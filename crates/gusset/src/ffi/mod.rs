@@ -44,10 +44,11 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// Bumped to 3 when `AllocStats` grew from 24 to 48 bytes with
+/// `device_live_bytes`, `unified_device_bytes`, and `parked_drops`. A Go binary
+/// built against version 2 refuses to start against this library, which is the
+/// intended outcome: its `AllocStats` is the wrong size.
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -795,11 +796,7 @@ pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
             Ok(s) => s,
             Err(payload) => {
                 drop_panic_payload(payload);
-                AllocStats {
-                    live_bytes: 0,
-                    peak_bytes: 0,
-                    alloc_count: 0,
-                }
+                AllocStats::default()
             }
         };
         unsafe {
