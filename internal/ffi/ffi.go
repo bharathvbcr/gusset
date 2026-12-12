@@ -623,6 +623,9 @@ func CancelAll(h unsafe.Pointer) error {
 func GetAllocStats() AllocStats {
 	var cStats C.AllocStats
 	C.gusset_alloc_stats(&cStats)
+	if unsafe.Sizeof(cStats) == unsafe.Sizeof(AllocStats{}) {
+		return *(*AllocStats)(unsafe.Pointer(&cStats))
+	}
 	return AllocStats{
 		LiveBytes:          uint64(cStats.live_bytes),
 		PeakBytes:          uint64(cStats.peak_bytes),

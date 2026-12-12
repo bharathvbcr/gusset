@@ -665,6 +665,29 @@ pub fn set_external_memory_hook(
     }
 }
 
+/// Invokes a non-null external memory hook inside a panic firewall so a
+/// panicking adopter hook never unwinds across `gusset_alloc_stats` and never
+/// penalizes the common no-hook fast path with `catch_unwind` setup.
+#[cold]
+#[inline(never)]
+fn invoke_external_memory_hook(ptr: *mut ()) -> ExternalMemoryStats {
+    // SAFETY: `EXTERNAL_MEMORY_HOOK` only ever stores null or a valid
+    // `fn() -> ExternalMemoryStats` pointer written by `set_external_memory_hook`.
+    let hook = unsafe { std::mem::transmute::<*mut (), fn() -> ExternalMemoryStats>(ptr) };
+    let ext = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
+        Ok(ext) => ext,
+        Err(payload) => {
+            crate::ffi::guard::drop_panic_payload(payload);
+            return ExternalMemoryStats::default();
+        }
+    };
+    ExternalMemoryStats {
+        device_live_bytes: reported(ext.device_live_bytes),
+        unified_device_bytes: reported(ext.unified_device_bytes.min(ext.device_live_bytes)),
+        parked_drops: reported(ext.parked_drops),
+    }
+}
+
 /// Reads external memory stats from the registered hook, if any.
 #[inline]
 fn read_external_memory() -> ExternalMemoryStats {
@@ -672,15 +695,7 @@ fn read_external_memory() -> ExternalMemoryStats {
     if ptr.is_null() {
         return ExternalMemoryStats::default();
     }
-    // SAFETY: `EXTERNAL_MEMORY_HOOK` only ever stores null or a valid
-    // `fn() -> ExternalMemoryStats` pointer written by `set_external_memory_hook`.
-    let hook = unsafe { std::mem::transmute::<*mut (), fn() -> ExternalMemoryStats>(ptr) };
-    let ext = hook();
-    ExternalMemoryStats {
-        device_live_bytes: reported(ext.device_live_bytes),
-        unified_device_bytes: reported(ext.unified_device_bytes.min(ext.device_live_bytes)),
-        parked_drops: reported(ext.parked_drops),
-    }
+    invoke_external_memory_hook(ptr)
 }
 
 /// Returns current Rust host heap live bytes via a single atomic load without
@@ -928,6 +943,22 @@ mod tests {
             assert_eq!(cleared.unified_device_bytes, 0);
             assert_eq!(cleared.parked_drops, 0);
         }
+    }
+
+    #[test]
+    fn external_memory_hook_panic_is_contained_and_preserves_host_stats() {
+        fn panicking_hook() -> ExternalMemoryStats {
+            panic!("simulated external memory hook failure");
+        }
+
+        let prev = set_external_memory_hook(Some(panicking_hook));
+        let st = get_alloc_stats();
+        set_external_memory_hook(prev);
+
+        assert_eq!(st.live_bytes, host_live_bytes());
+        assert_eq!(st.device_live_bytes, 0);
+        assert_eq!(st.unified_device_bytes, 0);
+        assert_eq!(st.parked_drops, 0);
     }
 
     #[test]

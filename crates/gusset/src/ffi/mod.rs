@@ -792,13 +792,11 @@ pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
     if !out.is_null() {
-        let stats = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(get_alloc_stats)) {
-            Ok(s) => s,
-            Err(payload) => {
-                drop_panic_payload(payload);
-                AllocStats::default()
-            }
-        };
+        // `COUNTERS.snapshot()` and the atomic hook load are panic-free; any
+        // panic inside a registered external memory hook is caught and disposed
+        // of by `read_external_memory` so the fast path pays no `catch_unwind`
+        // overhead when no hook is installed.
+        let stats = get_alloc_stats();
         unsafe {
             ptr::write(out, stats);
         }

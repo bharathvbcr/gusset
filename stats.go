@@ -24,15 +24,7 @@ type AllocStats struct {
 // The figures are process-global: they count the Rust and device allocations
 // of every handle in the process, not of one handle.
 func Stats() AllocStats {
-	raw := ffi.GetAllocStats()
-	return AllocStats{
-		LiveBytes:          raw.LiveBytes,
-		PeakBytes:          raw.PeakBytes,
-		AllocCount:         raw.AllocCount,
-		DeviceLiveBytes:    raw.DeviceLiveBytes,
-		UnifiedDeviceBytes: raw.UnifiedDeviceBytes,
-		ParkedDrops:        raw.ParkedDrops,
-	}
+	return AllocStats(ffi.GetAllocStats())
 }
 
 func clampInt64(v uint64) int64 {
