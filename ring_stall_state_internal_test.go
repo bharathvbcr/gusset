@@ -25,7 +25,7 @@ func TestRingStallState_NamesAPublishedSlotAtTheReadersPosition(t *testing.T) {
 	tr := newTicketReader(r)
 	tr.attachRing(fr.ring())
 
-	if !fr.tryPublish(encodeRecord(fuzzRecord{ticket: 7, inline: true, data: []byte("abc")})) {
+	if !fr.tryPublish(encodeRecord(fuzzRecord{ticket: 7, kind: recordInline, data: []byte("abc")})) {
 		t.Fatal("an empty ring refused a record")
 	}
 	atomic.StoreUint32(fr.waiting(), 1)

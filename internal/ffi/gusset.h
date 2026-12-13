@@ -60,7 +60,14 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: the caller accepts incremental streaming chunks before the final
+ * completion. Each chunk is carried in the completion ring (or pipe when no
+ * ring is attached) in the same two-word header format as an inline record,
+ * with GUSSET_STREAM_RECORD_FLAG set on word 0 instead of
+ * GUSSET_INLINE_RECORD_FLAG. */
+#define GUSSET_FLAG_STREAM 4u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
+#define GUSSET_STREAM_RECORD_FLAG (1ull << 62)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
 

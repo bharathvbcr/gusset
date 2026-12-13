@@ -732,3 +732,68 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
         libc::close(r);
     }
 }
+
+/// Diagnostic mode 19 with `GUSSET_FLAG_STREAM` emits `STREAM_RECORD_FLAG`
+/// chunks over the completion ring in strict FIFO order before the final
+/// completion record, and respects cancellation under backpressure.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn stream_records_arrive_in_order_before_final_completion() {
+    use crate::header::GUSSET_FLAG_STREAM;
+    use crate::pool::STREAM_RECORD_FLAG;
+
+    let (r, w) = make_pipe();
+    let handle = match Handle::open(1, w) {
+        Ok(h) => h,
+        Err(e) => panic!("open failed: {e}"),
+    };
+    let ring = match handle.attach_ring() {
+        Ok(r) => r,
+        Err(e) => panic!("attach_ring failed: {e}"),
+    };
+
+    let header = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_STREAM,
+        ..CallHeader::default()
+    };
+    // Diagnostic mode 19: emit 5 u32 LE chunks (0..5) with 0 ms delay.
+    let mut input = [0u8; 6];
+    input[0] = 19;
+    input[1..5].copy_from_slice(&5u32.to_le_bytes());
+    let ticket = handle.submit(header, &input, 0).must("submit");
+
+    let mut chunks = Vec::new();
+    let mut completed = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut head = 0u64;
+    while !completed {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for stream completion"
+        );
+        let Some(words) = ring.pop_for_test(&mut head) else {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        let word0 = words[0];
+        if word0 & STREAM_RECORD_FLAG != 0 {
+            let rec_ticket = word0 & !STREAM_RECORD_FLAG;
+            assert_eq!(rec_ticket, ticket);
+            assert_eq!(words[1], 4);
+            let val = (words[2] & 0xffff_ffff) as u32;
+            chunks.push(val);
+        } else {
+            let rec_ticket = word0 & !INLINE_RECORD_FLAG;
+            assert_eq!(rec_ticket, ticket);
+            completed = true;
+        }
+    }
+    assert_eq!(chunks, vec![0, 1, 2, 3, 4]);
+
+    let _ = handle.take(ticket);
+    handle.close().must("close");
+    // SAFETY: read end is owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}

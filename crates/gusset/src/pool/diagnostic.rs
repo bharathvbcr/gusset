@@ -288,6 +288,35 @@ pub fn diagnostic_dispatch(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, St
             let peak = IN_ENGINE_PEAK.swap(current, Ordering::AcqRel);
             Ok((peak as u64).to_le_bytes().to_vec())
         }
+        // Mode 19: emit `count` u32 LE sequence chunks (capped at 10_000 for
+        // fuzz safety) with an optional per-chunk delay of `delay_ms` (input[5],
+        // capped at 50 ms), returning `count` as u32 LE.
+        19 => {
+            const MAX_CHUNKS: u32 = 10_000;
+            const MAX_DELAY_MS: u8 = 50;
+            let count = if input.len() >= 5 {
+                u32::from_le_bytes([input[1], input[2], input[3], input[4]]).min(MAX_CHUNKS)
+            } else {
+                4
+            };
+            let delay_ms = input.get(5).copied().unwrap_or(0).min(MAX_DELAY_MS) as u64;
+            for i in 0..count {
+                ctx.emit(&i.to_le_bytes())?;
+                if delay_ms > 0 {
+                    thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+            Ok(count.to_le_bytes().to_vec())
+        }
+        // Mode 20: emit `count` chunks (input[1], capped at 16), then panic
+        // mid-stream to verify panic isolation and handle poisoning.
+        20 => {
+            let count = input.get(1).copied().unwrap_or(2).min(16) as u32;
+            for i in 0..count {
+                ctx.emit(&i.to_le_bytes())?;
+            }
+            panic!("mid-stream diagnostic panic after {count} chunks");
+        }
         // Default: echo
         _ => Ok(input.to_vec()),
     }

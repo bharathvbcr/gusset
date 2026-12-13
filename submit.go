@@ -134,6 +134,10 @@ func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 
 // submitInput submits either inline bytes (buf == nil) or a Buffer.
 func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) (uint64, error) {
+	return s.submitInputFlags(ctx, raw, buf, 0, nil)
+}
+
+func (s *handleState) submitInputFlags(ctx context.Context, raw []byte, buf *Buffer, extraFlags uint32, st *streamState) (uint64, error) {
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
@@ -191,7 +195,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 
 	// Trace carrier and opcode before the permit: the carrier is caller code,
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
-	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
+	header, err := callHeaderIDs(ctx, s.callFlags|extraFlags, s.defaultOpcode)
 	if err != nil {
 		return 0, err
 	}
@@ -275,6 +279,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 
 	s.mu.Lock()
 	s.semTickets[ticket] = struct{}{}
+	if st != nil {
+		s.streams[ticket] = st
+	}
 	// The reader can deliver this ticket before we get here: the worker ran
 	// between gusset_submit returning and this insert. deliver stored the
 	// result and left the permit, because the ticket was not in semTickets

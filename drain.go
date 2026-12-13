@@ -38,7 +38,7 @@ func drainPipe(s *handleState) {
 	var procsAt time.Time
 
 	for {
-		ticket, inlineData, inline, err := tr.next()
+		ticket, inlineData, kind, err := tr.nextRecord()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
 			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -82,10 +82,24 @@ func drainPipe(s *handleState) {
 			return
 		}
 
+		// Incremental streaming chunk: copy out of the reader's buffer and push
+		// to the ticket's bounded stream channel (applying backpressure if full).
+		if kind == recordStream {
+			var chunk []byte
+			if len(inlineData) > 0 {
+				chunk = make([]byte, len(inlineData))
+				copy(chunk, inlineData)
+			}
+			if s.deliverStream(ticket, chunk) && !tr.yieldsEachPoll() {
+				runtime.Gosched()
+			}
+			continue
+		}
+
 		// A small success arrived whole in its record: no gusset_take, no
 		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
 		// the reader's buffer, so they are copied out before the next read.
-		if inline {
+		if kind == recordInline {
 			var out []byte
 			if len(inlineData) > 0 {
 				out = make([]byte, len(inlineData))
@@ -188,6 +202,8 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 	s.mu.Lock()
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
+		delete(s.streams, ticket)
+		delete(s.earlyChunks, ticket)
 		heldPermit := false
 		if _, held := s.semTickets[ticket]; held {
 			delete(s.semTickets, ticket)

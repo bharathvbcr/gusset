@@ -51,7 +51,10 @@ type handleState struct {
 	// workers are still being joined. closeErr is written before closeDone
 	// closes, so every caller reports the same outcome.
 	closeDone chan struct{}
-	closeErr  error
+	// closeNotify is closed at the start of close so drainPipe immediately
+	// unblocks from any stream backpressure wait.
+	closeNotify chan struct{}
+	closeErr    error
 	// drainExited is set, under mu, when drainPipe stops reading. After that
 	// no completion can ever be delivered, so a new submission or waiter is
 	// refused instead of parking forever.
@@ -96,6 +99,11 @@ type handleState struct {
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// streams maps an active streaming ticket to its bounded chunk sink (guarded by mu).
+	streams map[uint64]*streamState
+	// earlyChunks buffers stream chunks that arrived before CallStream inserted
+	// its streamState under mu (guarded by mu).
+	earlyChunks map[uint64][][]byte
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -217,12 +225,15 @@ func Open(opts ...Option) (*Handle, error) {
 		pipe:          r,
 		drainDone:     make(chan struct{}),
 		closeDone:     make(chan struct{}),
+		closeNotify:   make(chan struct{}),
 		pending:       make(map[uint64]chan callResult),
 		waitChans:     make([]chan callResult, 0, cfg.poolSize),
 		completed:     make(map[uint64]callResult),
 		semTickets:    make(map[uint64]struct{}),
 		abandoned:     make(map[uint64]struct{}),
 		takeIDs:       make(map[uint64]uint64),
+		streams:       make(map[uint64]*streamState),
+		earlyChunks:   make(map[uint64][][]byte),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
@@ -278,6 +289,7 @@ func (s *handleState) close() error {
 		<-s.closeDone
 		return s.closeErr
 	}
+	close(s.closeNotify)
 	var err error
 	defer func() {
 		s.closeErr = err

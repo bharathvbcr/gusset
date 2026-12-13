@@ -47,22 +47,22 @@ import (
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
-// fuzzRecord is one completion as the reader should report it.
+// fuzzRecord is one completion or stream chunk as the reader should report it.
 type fuzzRecord struct {
 	ticket uint64
 	data   []byte
-	inline bool
+	kind   recordKind
 }
 
 func (r fuzzRecord) String() string {
-	return fmt.Sprintf("{t=%#x inline=%v data=%x}", r.ticket, r.inline, r.data)
+	return fmt.Sprintf("{t=%#x kind=%d data=%x}", r.ticket, r.kind, r.data)
 }
 
 type oracleEnd int
 
 const (
 	endEOF     oracleEnd = iota // clean or partial trailing record: io.EOF
-	endCorrupt                  // an inline length word above InlineResultMax
+	endCorrupt                  // an invalid flag combination, zero ticket, or length above InlineResultMax
 )
 
 // oracleParse is the reference parser: the whole stream at once, no reads,
@@ -74,13 +74,18 @@ func oracleParse(b []byte) ([]fuzzRecord, oracleEnd) {
 			return out, endEOF
 		}
 		w := binary.NativeEndian.Uint64(b)
+		inline := w&ffi.InlineRecordFlag != 0
+		stream := w&ffi.StreamRecordFlag != 0
+		if inline && stream {
+			return out, endCorrupt
+		}
 		// Ticket 0 is not a completion without a ring (tickets start at 1); the
 		// reader refuses it once the whole record is buffered.
-		if w&ffi.InlineRecordFlag == 0 {
+		if !inline && !stream {
 			if w == 0 {
 				return out, endCorrupt
 			}
-			out = append(out, fuzzRecord{ticket: w})
+			out = append(out, fuzzRecord{ticket: w, kind: recordBare})
 			b = b[8:]
 			continue
 		}
@@ -95,25 +100,34 @@ func oracleParse(b []byte) ([]fuzzRecord, oracleEnd) {
 		if len(b) < size {
 			return out, endEOF
 		}
-		if w&^ffi.InlineRecordFlag == 0 {
+		tk := w &^ (ffi.InlineRecordFlag | ffi.StreamRecordFlag)
+		if tk == 0 {
 			return out, endCorrupt
 		}
+		kind := recordInline
+		if stream {
+			kind = recordStream
+		}
 		out = append(out, fuzzRecord{
-			ticket: w &^ ffi.InlineRecordFlag,
+			ticket: tk,
 			data:   append([]byte{}, b[16:16+n]...),
-			inline: true,
+			kind:   kind,
 		})
 		b = b[size:]
 	}
 }
 
-// encodeRecord writes one record exactly as pool::inline_record (or a bare
-// ticket) lays it out.
+// encodeRecord writes one record exactly as pool::inline_record,
+// pool::stream_record, or a bare ticket lays it out.
 func encodeRecord(r fuzzRecord) []byte {
-	if !r.inline {
+	if r.kind == recordBare {
 		return binary.NativeEndian.AppendUint64(nil, r.ticket)
 	}
-	out := binary.NativeEndian.AppendUint64(nil, r.ticket|ffi.InlineRecordFlag)
+	flag := ffi.InlineRecordFlag
+	if r.kind == recordStream {
+		flag = ffi.StreamRecordFlag
+	}
+	out := binary.NativeEndian.AppendUint64(nil, r.ticket|flag)
 	out = binary.NativeEndian.AppendUint64(out, uint64(len(r.data)))
 	out = append(out, r.data...)
 	for len(out)%8 != 0 {
@@ -249,7 +263,7 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 	defer close(stop)
 	go func() {
 		for i := 0; ; i++ {
-			tk, d, in, err := tr.next()
+			tk, d, kind, err := tr.nextRecord()
 			if err != nil {
 				steps <- step{err: err}
 				return
@@ -258,7 +272,7 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 				steps <- step{err: fmt.Errorf("record of %d bytes > InlineResultMax", len(d))}
 				return
 			}
-			if !in && d != nil {
+			if kind == recordBare && d != nil {
 				steps <- step{err: fmt.Errorf("bare ticket %#x carried %d bytes", tk, len(d))}
 				return
 			}
@@ -266,8 +280,8 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 				steps <- step{err: fmt.Errorf("reader cursor out of range: start %d end %d", tr.start, tr.end)}
 				return
 			}
-			rec := fuzzRecord{ticket: tk, inline: in}
-			if in {
+			rec := fuzzRecord{ticket: tk, kind: kind}
+			if kind != recordBare {
 				rec.data = append([]byte{}, d...)
 			}
 			select {
@@ -301,7 +315,7 @@ func sameRecords(a, b []fuzzRecord) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].ticket != b[i].ticket || a[i].inline != b[i].inline || !bytes.Equal(a[i].data, b[i].data) {
+		if a[i].ticket != b[i].ticket || a[i].kind != b[i].kind || !bytes.Equal(a[i].data, b[i].data) {
 			return false
 		}
 	}
@@ -343,15 +357,19 @@ func checkPipeStream(t *testing.T, data, splits []byte, rawConn bool) {
 // bytes, report a bad length as corruption, and always terminate.
 func FuzzTicketReaderPipeSplitReads(f *testing.F) {
 	bare := binary.NativeEndian.AppendUint64(nil, 7)
-	inl := encodeRecord(fuzzRecord{ticket: 9, data: []byte("hello"), inline: true})
-	full := encodeRecord(fuzzRecord{ticket: 1 << 40, data: bytes.Repeat([]byte{0xAB}, ffi.InlineResultMax), inline: true})
+	inl := encodeRecord(fuzzRecord{ticket: 9, data: []byte("hello"), kind: recordInline})
+	stm := encodeRecord(fuzzRecord{ticket: 11, data: []byte("chunk"), kind: recordStream})
+	full := encodeRecord(fuzzRecord{ticket: 1 << 40, data: bytes.Repeat([]byte{0xAB}, ffi.InlineResultMax), kind: recordInline})
 	bad := binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, 3|ffi.InlineRecordFlag), uint64(ffi.InlineResultMax+1))
+	both := binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, 3|ffi.InlineRecordFlag|ffi.StreamRecordFlag), 0)
 	huge := binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, 3|ffi.InlineRecordFlag), ^uint64(0))
 	f.Add([]byte{}, []byte{}, true)
 	f.Add(bare, []byte{1}, true)
 	f.Add(append(append([]byte{}, bare...), inl...), []byte{3, 5, 0x81}, false)
+	f.Add(append(append([]byte{}, stm...), inl...), []byte{4, 2, 0x41}, true)
 	f.Add(bytes.Repeat(full, 12), []byte{0x3F, 0x07, 0xC1}, true) // > 512 B buffer, reads end mid-record
 	f.Add(append(append([]byte{}, inl...), bad...), []byte{16}, true)
+	f.Add(both, []byte{8}, true)
 	f.Add(huge, []byte{9}, false)
 	f.Add(append(append([]byte{}, inl...), 1, 2, 3), []byte{2}, true) // partial trailing record
 
@@ -364,8 +382,8 @@ func FuzzTicketReaderPipeSplitReads(f *testing.F) {
 }
 
 // recordsFromFuzz decodes fuzz bytes into well-formed records: per record a
-// kind byte (bit 0: inline), a 7-byte ticket, and for inline a length byte
-// (mod InlineResultMax+1) followed by that many payload bytes.
+// kind byte (mod 3: bare, inline, stream), a 7-byte ticket, and for inline or
+// stream a length byte (mod InlineResultMax+1) followed by that many payload bytes.
 func recordsFromFuzz(b []byte) []fuzzRecord {
 	var out []fuzzRecord
 	for len(b) >= 8 {
@@ -374,9 +392,13 @@ func recordsFromFuzz(b []byte) []fuzzRecord {
 		copy(tb[:7], b[1:8])
 		b = b[8:]
 		// A ticket is never 0: tickets start at 1 and the reader refuses 0.
-		rec := fuzzRecord{ticket: max(1, binary.LittleEndian.Uint64(tb[:])&^ffi.InlineRecordFlag)}
-		if kind&1 == 1 {
-			rec.inline = true
+		rec := fuzzRecord{ticket: max(1, binary.LittleEndian.Uint64(tb[:])&^(ffi.InlineRecordFlag|ffi.StreamRecordFlag))}
+		if kind%3 != 0 {
+			if kind%3 == 1 {
+				rec.kind = recordInline
+			} else {
+				rec.kind = recordStream
+			}
 			n := 0
 			if len(b) > 0 {
 				n = int(b[0]) % (ffi.InlineResultMax + 1)
@@ -746,8 +768,13 @@ func FuzzTicketReaderPipeBytes(f *testing.F) {
 	rec = binary.NativeEndian.AppendUint64(rec, 3)
 	rec = append(rec, 'a', 'b', 'c', 0, 0, 0, 0, 0)
 	f.Add(rec)
+	srec := binary.NativeEndian.AppendUint64(nil, 7|ffi.StreamRecordFlag)
+	srec = binary.NativeEndian.AppendUint64(srec, 3)
+	srec = append(srec, 'a', 'b', 'c', 0, 0, 0, 0, 0)
+	f.Add(srec)
 	f.Add(binary.NativeEndian.AppendUint64(nil, 42))
 	f.Add(binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, ffi.InlineRecordFlag), 1<<40))
+	f.Add(binary.NativeEndian.AppendUint64(nil, 7|ffi.InlineRecordFlag|ffi.StreamRecordFlag))
 	f.Add([]byte{1, 2, 3})
 	f.Fuzz(func(t *testing.T, stream []byte) {
 		if len(stream) > 1<<16 {
@@ -766,7 +793,7 @@ func FuzzTicketReaderPipeBytes(f *testing.F) {
 		_ = r.SetReadDeadline(time.Now().Add(10 * time.Second))
 		records := 0
 		for {
-			_, data, inline, err := tr.next()
+			_, data, kind, err := tr.nextRecord()
 			if err != nil {
 				break
 			}
@@ -774,7 +801,7 @@ func FuzzTicketReaderPipeBytes(f *testing.F) {
 			if records > len(stream)/8 {
 				t.Fatalf("%d records from %d bytes: a record is at least 8", records, len(stream))
 			}
-			if !inline && data != nil {
+			if kind == recordBare && data != nil {
 				t.Fatal("a bare ticket carried data")
 			}
 			if len(data) > ffi.InlineResultMax {
@@ -809,6 +836,9 @@ func FuzzRingSlotDecode(f *testing.F) {
 	f.Add(uint64(9), uint64(0), []byte{})
 	f.Add(uint64(9)|ffi.InlineRecordFlag, uint64(5), []byte("hello"))
 	f.Add(uint64(9)|ffi.InlineRecordFlag, uint64(49), []byte{})
+	f.Add(uint64(9)|ffi.StreamRecordFlag, uint64(5), []byte("chunk"))
+	f.Add(uint64(9)|ffi.StreamRecordFlag, uint64(49), []byte{})
+	f.Add(uint64(9)|ffi.InlineRecordFlag|ffi.StreamRecordFlag, uint64(5), []byte("both!"))
 	f.Add(^uint64(0), ^uint64(0), []byte{0xff})
 	f.Fuzz(func(t *testing.T, w0, n uint64, data []byte) {
 		ring, _, slots := fakeRing(2)
@@ -824,15 +854,24 @@ func FuzzRingSlotDecode(f *testing.F) {
 
 		tr := &ticketReader{}
 		tr.attachRing(ring)
-		ticket, got, inline, err := tr.next()
+		ticket, got, kind, err := tr.nextRecord()
 		isInline := w0&ffi.InlineRecordFlag != 0
-		if isInline && n > uint64(ffi.InlineResultMax) {
+		isStream := w0&ffi.StreamRecordFlag != 0
+		if isInline && isStream {
+			if err == nil {
+				t.Fatalf("both inline and stream flags accepted from word %#x", w0)
+			}
+			return
+		}
+		hasPayload := isInline || isStream
+		if hasPayload && n > uint64(ffi.InlineResultMax) {
 			if err == nil {
 				t.Fatalf("length %d accepted", n)
 			}
 			return
 		}
-		if w0&^ffi.InlineRecordFlag == 0 {
+		wantTicket := w0 &^ (ffi.InlineRecordFlag | ffi.StreamRecordFlag)
+		if wantTicket == 0 {
 			// Tickets start at 1 and a ring slot never carries a wake token.
 			if err == nil {
 				t.Fatalf("ticket 0 accepted from word %#x", w0)
@@ -842,11 +881,20 @@ func FuzzRingSlotDecode(f *testing.F) {
 		if err != nil {
 			t.Fatalf("valid slot refused: %v", err)
 		}
-		if inline != isInline || ticket != w0&^ffi.InlineRecordFlag {
-			t.Fatalf("got ticket %d inline %v from word %#x", ticket, inline, w0)
+		wantKind := recordBare
+		if isInline {
+			wantKind = recordInline
+		} else if isStream {
+			wantKind = recordStream
 		}
-		if inline && string(got) != string(payload[:n]) {
+		if kind != wantKind || ticket != wantTicket {
+			t.Fatalf("got ticket %d kind %v from word %#x", ticket, kind, w0)
+		}
+		if hasPayload && string(got) != string(payload[:n]) {
 			t.Fatalf("data %q, want %q", got, payload[:n])
+		}
+		if !hasPayload && got != nil {
+			t.Fatalf("bare slot carried %d bytes", len(got))
 		}
 		if slots[0] != 2 || tr.head != 1 {
 			t.Fatalf("slot not handed back: seq %d head %d", slots[0], tr.head)

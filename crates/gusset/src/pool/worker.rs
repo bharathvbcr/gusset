@@ -42,6 +42,10 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
         return JobResult::Cancelled(reason);
     }
 
+    if unit.ctx.header().flags & crate::header::GUSSET_FLAG_STREAM != 0 {
+        unit.ctx.attach_stream(Weak::clone(weak), unit.ticket);
+    }
+
     let slice: &[u8] = match &unit.payload {
         TaskPayload::Small { len, bytes } => &bytes[..*len as usize],
         TaskPayload::Inline(vec) => vec.as_slice(),
