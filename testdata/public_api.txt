@@ -17,6 +17,8 @@ func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
+func (h *Handle) CallStream(ctx context.Context, in []byte, onChunk func([]byte) error) ([]byte, error)
+func (h *Handle) CallStreamBuffer(ctx context.Context, in *Buffer, onChunk func([]byte) error) ([]byte, error)
 func (h *Handle) Close() error
 func (h *Handle) Discard(ticket uint64) error
 func (h *Handle) NewBuffer(n int) (*Buffer, error)

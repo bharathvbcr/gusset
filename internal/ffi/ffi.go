@@ -266,9 +266,14 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagStream opts a submission into incremental streaming chunks before its
+// final completion. See GUSSET_FLAG_STREAM in gusset.h.
+const FlagStream uint32 = C.GUSSET_FLAG_STREAM
+
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
+	StreamRecordFlag uint64 = C.GUSSET_STREAM_RECORD_FLAG
 	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
 	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
 )

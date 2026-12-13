@@ -155,12 +155,12 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 		}
 		_ = tr.fillMode(readNow)
 		for {
-			tk, _, in, size, err := tr.parseBuffered()
+			tk, _, kind, size, err := tr.parseBuffered()
 			if err != nil || size == 0 {
 				break
 			}
 			tr.start += size
-			if tk != 0 || in {
+			if tk != 0 || kind != recordBare {
 				t.Fatalf("unexpected completion %d", tk)
 			}
 			tr.tokensOwed--

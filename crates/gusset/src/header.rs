@@ -2,7 +2,7 @@
 
 use static_assertions::{assert_eq_align, assert_eq_size};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// 40-byte call header passed from Go to Rust across FFI.
@@ -50,11 +50,23 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
+/// The caller accepts incremental streaming chunks before the final completion.
+///
+/// With this bit set, the engine may call [`JobContext::emit`] zero or more
+/// times before returning its final output. Each chunk travels in the
+/// completion ring (or pipe when no ring is attached) as a stream record
+/// (`[ticket | GUSSET_STREAM_RECORD_FLAG][len][data padded to 8]`, at most
+/// [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX) bytes per record).
+/// Backpressure from a slow consumer pauses [`JobContext::emit`] until room
+/// opens or the job is cancelled/closed.
+pub const GUSSET_FLAG_STREAM: u32 = 1 << 2;
+
 /// Mask of every `flags` bit this ABI version understands.
 ///
 /// A submission carrying an unknown bit is rejected rather than silently ignored,
 /// so a newer caller cannot believe a flag took effect against an older library.
-pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION;
+pub const GUSSET_FLAGS_KNOWN: u32 =
+    GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_STREAM;
 
 /// Cancellation or timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,13 +103,27 @@ impl From<CancelReason> for String {
 }
 
 /// Context for a job executing in the worker pool.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JobContext {
     header: CallHeader,
     submit_instant: Instant,
     deadline: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
     dequeued_at: Option<Instant>,
+    stream: Option<(Weak<crate::pool::Handle>, u64)>,
+}
+
+impl std::fmt::Debug for JobContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobContext")
+            .field("header", &self.header)
+            .field("submit_instant", &self.submit_instant)
+            .field("deadline", &self.deadline)
+            .field("cancel_flag", &self.cancel_flag)
+            .field("dequeued_at", &self.dequeued_at)
+            .field("streaming", &self.stream.is_some())
+            .finish()
+    }
 }
 
 impl JobContext {
@@ -111,7 +137,37 @@ impl JobContext {
             deadline,
             cancel_flag,
             dequeued_at: None,
+            stream: None,
         }
+    }
+
+    /// Attaches the handle and ticket so [`Self::emit`] can push streaming
+    /// chunks to the Go reader while the job runs.
+    pub(crate) fn attach_stream(&mut self, handle: Weak<crate::pool::Handle>, ticket: u64) {
+        self.stream = Some((handle, ticket));
+    }
+
+    /// Reports whether this job was submitted with [`GUSSET_FLAG_STREAM`].
+    pub fn is_streaming(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Pushes an incremental streaming chunk to the caller before the job completes.
+    ///
+    /// Checks cancellation and deadline before publishing and while waiting on
+    /// backpressure from a slow consumer. Payloads larger than
+    /// [`crate::pool::INLINE_RESULT_MAX`] (48 bytes) are split into consecutive
+    /// records. If the job was not submitted with [`GUSSET_FLAG_STREAM`], this
+    /// only checks cancellation and returns `Ok(())`.
+    pub fn emit(&self, data: &[u8]) -> Result<(), CancelReason> {
+        self.check()?;
+        let Some((ref weak, ticket)) = self.stream else {
+            return Ok(());
+        };
+        let Some(handle) = weak.upgrade() else {
+            return Err(CancelReason::Explicit);
+        };
+        handle.emit_stream(ticket, data, self)
     }
 
     /// Returns a reference to the call header.
@@ -271,9 +327,10 @@ mod tests {
     fn known_flags_are_exactly_the_documented_bits() {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
+        assert_eq!(GUSSET_FLAG_STREAM, 4);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
-            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION
+            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_STREAM
         );
         // Anything outside the known mask must be detectable as unknown.
         assert_ne!((1u32 << 31) & !GUSSET_FLAGS_KNOWN, 0);

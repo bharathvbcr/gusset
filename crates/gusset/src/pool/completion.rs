@@ -78,23 +78,38 @@ pub(super) fn write_completion(
 pub const INLINE_RESULT_MAX: usize = 48;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
-/// below 2^63 (`ID_CEILING`), so the bit never collides with a ticket.
+/// below 2^62 (`ID_CEILING`), so the bit never collides with a ticket.
 pub const INLINE_RECORD_FLAG: u64 = 1 << 63;
+
+/// Set on a record's first word when an incremental streaming chunk follows
+/// (see `GUSSET_FLAG_STREAM`). Tickets stay below 2^62 (`ID_CEILING`), so the
+/// bit never collides with a ticket or [`INLINE_RECORD_FLAG`].
+pub const STREAM_RECORD_FLAG: u64 = 1 << 62;
 
 /// Largest completion record: ticket word, length word, payload padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
 
-/// Builds an inline completion record into `buf`, returning its length.
+/// Builds a tagged inline/stream record into `buf`, returning its length.
 ///
-/// Layout, native-endian u64 words: `ticket | INLINE_RECORD_FLAG`, `len`, then
+/// Layout, native-endian u64 words: `ticket | flag`, `len`, then
 /// `len` bytes zero-padded to a multiple of 8.
-fn inline_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, data: &[u8]) -> usize {
-    buf[..8].copy_from_slice(&(ticket | INLINE_RECORD_FLAG).to_ne_bytes());
+fn tagged_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, flag: u64, data: &[u8]) -> usize {
+    buf[..8].copy_from_slice(&(ticket | flag).to_ne_bytes());
     buf[8..16].copy_from_slice(&(data.len() as u64).to_ne_bytes());
     let padded = data.len().div_ceil(8) * 8;
     buf[16..16 + data.len()].copy_from_slice(data);
     buf[16 + data.len()..16 + padded].fill(0);
     16 + padded
+}
+
+/// Builds an inline completion record into `buf`, returning its length.
+fn inline_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, data: &[u8]) -> usize {
+    tagged_record(buf, ticket, INLINE_RECORD_FLAG, data)
+}
+
+/// Builds a streaming chunk record into `buf`, returning its length.
+fn stream_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, data: &[u8]) -> usize {
+    tagged_record(buf, ticket, STREAM_RECORD_FLAG, data)
 }
 
 /// Sizes the completion pipe for `pool_size` unread completions and reports
@@ -186,6 +201,96 @@ impl Handle {
         // kept it spinning until the descriptor was finally closed.
         if landed {
             r.note_overflow();
+        }
+    }
+
+    /// Pushes one streaming chunk (split into <= `INLINE_RESULT_MAX` records)
+    /// to the completion ring (or pipe when no ring is attached) with bounded
+    /// backpressure.
+    ///
+    /// Unlike final completions, a full ring does not spill unboundedly into
+    /// the pipe: the worker pauses with short backoff while checking `ctx` and
+    /// `self.closed` on every iteration, so a stalled Go consumer applies
+    /// backpressure directly to the Rust producer without unbounded buffering.
+    pub(crate) fn emit_stream(
+        &self,
+        ticket: u64,
+        data: &[u8],
+        ctx: &crate::header::JobContext,
+    ) -> Result<(), crate::header::CancelReason> {
+        if data.is_empty() {
+            return self.emit_stream_record(ticket, &[], ctx);
+        }
+        for chunk in data.chunks(INLINE_RESULT_MAX) {
+            self.emit_stream_record(ticket, chunk, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn emit_stream_record(
+        &self,
+        ticket: u64,
+        chunk: &[u8],
+        ctx: &crate::header::JobContext,
+    ) -> Result<(), crate::header::CancelReason> {
+        ctx.check()?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(crate::header::CancelReason::Explicit);
+        }
+        let mut record = [0u8; INLINE_RECORD_MAX];
+        let len = stream_record(&mut record, ticket, chunk);
+        let rec = &record[..len];
+
+        if let Some(r) = self.ring.get() {
+            let mut backoff = std::time::Duration::from_micros(50);
+            const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
+            loop {
+                if r.try_publish(rec) {
+                    if r.take_waiter() {
+                        self.publish_completion(ticket, &0u64.to_ne_bytes());
+                    }
+                    return Ok(());
+                }
+                ctx.check()?;
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(crate::header::CancelReason::Explicit);
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+
+        // Pipe-only fallback (no ring attached): write with backoff on WouldBlock,
+        // checking ctx and closed on every retry.
+        let mut backoff = std::time::Duration::from_micros(50);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
+        loop {
+            ctx.check()?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(crate::header::CancelReason::Explicit);
+            }
+            let attempt = {
+                let _guard = lock_recover(&self.pipe_write_lock);
+                match self.pipe_write_fd.load(Ordering::Acquire) {
+                    -1 => return Err(crate::header::CancelReason::Explicit),
+                    raw => sys::write_record_attempt(raw, rec),
+                }
+            };
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(err) => {
+                    crate::ffi::log_event(&format!(
+                        "gusset: stream write failed for ticket {}: {}",
+                        ticket, err
+                    ));
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(crate::header::CancelReason::Explicit);
+                }
+            }
         }
     }
 

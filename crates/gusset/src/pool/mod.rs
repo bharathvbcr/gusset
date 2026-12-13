@@ -18,7 +18,9 @@ pub mod ring;
 pub mod sys;
 mod worker;
 
-pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
+pub use completion::{
+    INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, STREAM_RECORD_FLAG,
+};
 pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
 pub use engine::{
     clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
@@ -283,11 +285,13 @@ pub const MAX_BUFFER_BYTES: usize = sys::MAX_BUFFER_BYTES;
 /// a full pipe under the documented bounded-concurrency contract (I4, R11).
 pub const MAX_POOL_SIZE: usize = 1024;
 
-/// Tickets and buffer ids occupy the low 63 bits and start at 1.
+/// Tickets and buffer ids occupy the low 62 bits and start at 1.
 ///
-/// Zero means "no buffer" on the submit header. A counter that wraps, or that
-/// advances while refusing, later reissues an id that is still live.
-const ID_CEILING: u64 = TAKE_OWNED_FLAG;
+/// Zero means "no buffer" on the submit header. Bit 62 is
+/// [`STREAM_RECORD_FLAG`] and bit 63 is [`INLINE_RECORD_FLAG`] /
+/// [`TAKE_OWNED_FLAG`], so keeping ids below `1 << 62` guarantees neither flag
+/// ever collides with a ticket or buffer id.
+const ID_CEILING: u64 = STREAM_RECORD_FLAG;
 
 /// Set on `gusset_take`'s buffer id when that id is the result's own buffer,
 /// which the caller frees once consumed (`GUSSET_TAKE_OWNED_FLAG`). Every id is
