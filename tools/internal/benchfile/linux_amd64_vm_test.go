@@ -11,6 +11,7 @@ import (
 )
 
 var linuxVmFiles = []string{
+	"bench/results/linux-amd64-vm/completion-transport.txt",
 	"bench/results/linux-amd64-vm/inline-after.txt",
 	"bench/results/linux-amd64-vm/inline-before-a4e8f0b.txt",
 	"bench/results/linux-amd64-vm/ring-crossover-after.txt",
@@ -18,8 +19,11 @@ var linuxVmFiles = []string{
 	"bench/results/linux-amd64-vm/ring-main-after.txt",
 	"bench/results/linux-amd64-vm/ring-main-before-907ecb1.txt",
 	"bench/results/linux-amd64-vm/seed-micro.txt",
+	"bench/results/linux-amd64-vm/simd-native.txt",
 	"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
+	"bench/results/linux-amd64-vm/simd-sse2.txt",
 	"bench/results/linux-amd64-vm/simd.txt",
+	"bench/results/linux-amd64-vm/transport-after.txt",
 	"bench/results/linux-amd64-vm/waitchan-after.txt",
 	"bench/results/linux-amd64-vm/waitchan-before-2b3b32c.txt",
 }
@@ -112,9 +116,13 @@ func TestAdversarial_All11LinuxVmFilesValidProvenance(t *testing.T) {
 func TestAdversarial_StructurallyContiguousFilesPassFullParse(t *testing.T) {
 	root := repoRoot(t)
 	contiguousFiles := []string{
+		"bench/results/linux-amd64-vm/completion-transport.txt",
 		"bench/results/linux-amd64-vm/seed-micro.txt",
+		"bench/results/linux-amd64-vm/simd-native.txt",
 		"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
+		"bench/results/linux-amd64-vm/simd-sse2.txt",
 		"bench/results/linux-amd64-vm/simd.txt",
+		"bench/results/linux-amd64-vm/transport-after.txt",
 	}
 
 	for _, rel := range contiguousFiles {
