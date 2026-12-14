@@ -2,6 +2,9 @@
 name = "engine_b"
 version = "0.1.0"
 edition = "2021"
+# Built with R14_SKEW_TOOLCHAIN (default 1.97) in bench/r14/run.sh's skew
+# scenario; standalone staticlib not bound by Gusset's 1.100 floor.
+rust-version = "1.97"
 publish = false
 
 # A standalone staticlib, deliberately not part of Gusset's workspace or of any
