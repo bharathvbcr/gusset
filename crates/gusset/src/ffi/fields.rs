@@ -24,7 +24,7 @@ use super::{AbiLayout, ABI_TYPE_COUNT};
 
 /// Number of named fields across the four crossing structs, in struct order
 /// `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`.
-pub const ABI_FIELD_COUNT: usize = 17;
+pub const ABI_FIELD_COUNT: usize = 18;
 
 /// `Type.field` in the same order as [`layout`].
 ///
@@ -48,6 +48,7 @@ pub const ABI_FIELD_NAMES: [&str; ABI_FIELD_COUNT] = [
     "AllocStats.live_bytes",
     "AllocStats.peak_bytes",
     "AllocStats.alloc_count",
+    "AllocStats.dropped_logs",
 ];
 
 const _: [(); ABI_FIELD_COUNT] = [(); ABI_FIELD_NAMES.len()];
@@ -84,6 +85,7 @@ pub fn layout() -> ([u32; ABI_FIELD_COUNT], [u32; ABI_FIELD_COUNT]) {
         slot!(AllocStats, live_bytes, usize),
         slot!(AllocStats, peak_bytes, usize),
         slot!(AllocStats, alloc_count, usize),
+        slot!(AllocStats, dropped_logs, usize),
     ];
     let mut offsets = [0u32; ABI_FIELD_COUNT];
     let mut sizes = [0u32; ABI_FIELD_COUNT];

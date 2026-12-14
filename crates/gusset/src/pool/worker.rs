@@ -29,17 +29,32 @@ pub(super) struct Startup {
     ready: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// Converts a `Duration` to nanoseconds saturated to `u64::MAX`.
+fn duration_to_ns(d: std::time::Duration) -> u64 {
+    d.as_nanos().min(u64::MAX as u128) as u64
+}
+
 /// Runs one dequeued work unit to a result: early cancellation, the engine call
 /// behind its panic firewall, and the refusal of aliased output buffers.
 ///
 /// The worker calls this under a second `catch_unwind`, so the unit — and the
 /// input payload it owns — is consumed and dropped in here, inside that firewall.
-fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
+/// When `wants_timing` is true, also returns `(queue_delay_ns, exec_duration_ns)`.
+fn execute_unit(
+    weak: &Weak<Handle>,
+    mut unit: WorkUnit,
+    wants_timing: bool,
+) -> (JobResult, u64, u64) {
     unit.ctx.mark_dequeued();
+    let queue_delay_ns = if wants_timing {
+        unit.ctx.queue_delay().map(duration_to_ns).unwrap_or(0)
+    } else {
+        0
+    };
 
     // Check cancellation before starting
     if let Err(reason) = unit.ctx.check() {
-        return JobResult::Cancelled(reason);
+        return (JobResult::Cancelled(reason), queue_delay_ns, 0);
     }
 
     let slice: &[u8] = match &unit.payload {
@@ -54,8 +69,13 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
     // stale entry was reported as this job's panic site.
     let _ = take_panic_location();
     let dispatch_res = catch_unwind(AssertUnwindSafe(|| default_dispatch(&unit.ctx, slice)));
+    let exec_duration_ns = if wants_timing {
+        unit.ctx.exec_duration().map(duration_to_ns).unwrap_or(0)
+    } else {
+        0
+    };
 
-    match dispatch_res {
+    let result = match dispatch_res {
         Ok(Ok(JobOutput::Bytes(out))) => JobResult::Ok(out),
         // An engine that returns its *input* buffer as its output aliases memory
         // the caller still owns. Go frees a take buffer once it has copied the
@@ -105,7 +125,8 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
             Ok(()) => JobResult::Err(err),
         },
         Err(payload) => caught_panic(weak, payload, |msg| msg),
-    }
+    };
+    (result, queue_delay_ns, exec_duration_ns)
 }
 
 /// The result for a panic caught on a worker, either firewall: the handle is
@@ -155,6 +176,8 @@ fn deliver(
     ticket: u64,
     result: JobResult,
     wants_inline: bool,
+    queue_delay_ns: u64,
+    exec_duration_ns: u64,
     #[cfg(test)] trace: [u8; 16],
 ) {
     let Some(h) = weak.upgrade() else {
@@ -174,7 +197,13 @@ fn deliver(
         }),
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        h.complete(ticket, result, wants_inline)
+        h.complete(
+            ticket,
+            result,
+            wants_inline,
+            queue_delay_ns,
+            exec_duration_ns,
+        )
     })) {
         if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
             crate::ffi::log_event(&format!(
@@ -410,9 +439,10 @@ impl Handle {
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
                         #[cfg(test)]
                         let trace = unit.ctx.header().trace_id;
-                        let wants_inline = unit.ctx.header().flags
-                            & crate::header::GUSSET_FLAG_INLINE_COMPLETION
-                            != 0;
+                        let flags = unit.ctx.header().flags;
+                        let wants_inline =
+                            flags & crate::header::GUSSET_FLAG_INLINE_COMPLETION != 0;
+                        let wants_timing = flags & crate::header::GUSSET_FLAG_TIMING != 0;
 
                         // The engine call has its own firewall inside execute_unit;
                         // this one covers everything around it, including dropping
@@ -424,14 +454,19 @@ impl Handle {
                         // a panic while publishing is not retried (it could
                         // duplicate the ticket), so that ticket may stay
                         // uncompleted until Close or its deadline.
-                        let result = match catch_unwind(AssertUnwindSafe(|| {
-                            execute_unit(&weak_clone, unit)
-                        })) {
-                            Ok(r) => r,
-                            Err(payload) => caught_panic(&weak_clone, payload, |msg| {
-                                format!("worker fault outside the engine call: {}", msg)
-                            }),
-                        };
+                        let (result, queue_delay_ns, exec_duration_ns) =
+                            match catch_unwind(AssertUnwindSafe(|| {
+                                execute_unit(&weak_clone, unit, wants_timing)
+                            })) {
+                                Ok(r) => r,
+                                Err(payload) => (
+                                    caught_panic(&weak_clone, payload, |msg| {
+                                        format!("worker fault outside the engine call: {}", msg)
+                                    }),
+                                    0,
+                                    0,
+                                ),
+                            };
 
                         // Store result and wake netpoller if handle still alive.
                         // Guarded as a third layer: `deliver` guards each step
@@ -446,6 +481,8 @@ impl Handle {
                                 ticket,
                                 result,
                                 wants_inline,
+                                queue_delay_ns,
+                                exec_duration_ns,
                                 #[cfg(test)]
                                 trace,
                             )

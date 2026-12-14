@@ -4,7 +4,9 @@ import (
 	"errors"
 	"log/slog"
 	"runtime"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -13,11 +15,22 @@ import (
 func drainPipe(s *handleState) {
 	defer close(s.drainDone)
 	tr := newTicketReader(s.pipe)
+	tr.wantTiming = s.observer != nil
 	if s.ring.Owner != nil {
 		tr.attachRing(s.ring)
 		// Runs before drainDone closes: close waits on drainDone, so by the
-		// time it returns nothing reads the ring any more.
-		defer ffi.RingRelease(s.ring.Owner)
+		// time it returns nothing reads the ring any more. Snapshot overflow
+		// and mark ringReleased under mu so Handle.Stats never dereferences
+		// s.ring.Shared after RingRelease.
+		defer func() {
+			s.mu.Lock()
+			if s.ring.Shared != nil {
+				s.finalRingOverflow = atomic.LoadUint64((*uint64)(unsafe.Add(s.ring.Shared, ffi.RingOffOverflow)))
+				s.ringReleased = true
+			}
+			s.mu.Unlock()
+			ffi.RingRelease(s.ring.Owner)
+		}()
 	}
 	// Only a lone in-flight job earns the longer poll: under parallel load a
 	// completion is always pending, and polling between them took a core the
@@ -30,8 +43,8 @@ func drainPipe(s *handleState) {
 	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
-	handOff := func(ticket uint64, res callResult, takeID uint64) {
-		if s.deliver(ticket, res, takeID) && !tr.yieldsEachPoll() {
+	handOff := func(ticket uint64, res callResult, takeID uint64, queueNS, execNS uint64) {
+		if s.deliver(ticket, res, takeID, queueNS, execNS) && !tr.yieldsEachPoll() {
 			runtime.Gosched()
 		}
 	}
@@ -82,6 +95,8 @@ func drainPipe(s *handleState) {
 			return
 		}
 
+		queueNS, execNS := tr.lastQueueDelayNS, tr.lastExecDurNS
+
 		// A small success arrived whole in its record: no gusset_take, no
 		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
 		// the reader's buffer, so they are copied out before the next read.
@@ -91,7 +106,7 @@ func drainPipe(s *handleState) {
 				out = make([]byte, len(inlineData))
 				copy(out, inlineData)
 			}
-			handOff(ticket, callResult{data: out}, 0)
+			handOff(ticket, callResult{data: out}, 0, queueNS, execNS)
 			continue
 		}
 
@@ -103,7 +118,7 @@ func drainPipe(s *handleState) {
 		// Close took that long. During a close every result is discarded
 		// anyway, so keep reading and hand each waiter "closed".
 		if !s.enterCgo() {
-			handOff(ticket, callResult{err: errDrainClosed}, 0)
+			handOff(ticket, callResult{err: errDrainClosed}, 0, queueNS, execNS)
 			continue
 		}
 
@@ -138,7 +153,7 @@ func drainPipe(s *handleState) {
 		}
 		s.cgoMu.RUnlock()
 
-		handOff(ticket, res, takeID)
+		handOff(ticket, res, takeID, queueNS, execNS)
 	}
 }
 
@@ -184,10 +199,13 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // readied reports that the delivery may have made a goroutine runnable: a
 // waiter parked on its channel while at most one call was in flight (see
 // waitInternal), or a submitter parked on the permit returned here.
-func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
+func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, queueNS, execNS uint64) (readied bool) {
 	s.mu.Lock()
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
+		if s.timings != nil {
+			delete(s.timings, ticket)
+		}
 		heldPermit := false
 		if _, held := s.semTickets[ticket]; held {
 			delete(s.semTickets, ticket)
@@ -210,6 +228,12 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 
 	if takeID != 0 {
 		s.takeIDs[ticket] = takeID
+	}
+	if s.timings != nil {
+		t := s.timings[ticket]
+		t.rustQueueDelay = time.Duration(queueNS)
+		t.rustExecDur = time.Duration(execNS)
+		s.timings[ticket] = t
 	}
 	if ch := s.pending[ticket]; ch != nil {
 		// The entry stays, nil, until the waiter has collected: popped its take

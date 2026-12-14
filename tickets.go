@@ -42,6 +42,9 @@ func (s *handleState) takeUnclaimedLocked() []uint64 {
 		if id := s.popTakeIDLocked(ticket); id != 0 {
 			ids = append(ids, id)
 		}
+		if s.timings != nil {
+			delete(s.timings, ticket)
+		}
 	}
 	s.completed = make(map[uint64]callResult)
 	s.notifyUncollectedLocked()
@@ -65,11 +68,12 @@ func (s *handleState) notifyUncollectedLocked() {
 // ticket was still live in semTickets with no pending entry and no completed
 // result, and a second Wait read that as "nobody is waiting": it registered and
 // parked, to its deadline or forever, on a completion already handed out.
-func (s *handleState) collectLocked(ticket uint64) uint64 {
+func (s *handleState) collectLocked(ticket uint64) (uint64, callTiming) {
 	delete(s.pending, ticket)
 	takeID := s.popTakeIDLocked(ticket)
+	timing := s.popTimingLocked(ticket)
 	s.releaseSemLocked(ticket)
-	return takeID
+	return takeID, timing
 }
 
 // discardTake releases a take() buffer nobody is going to consume.

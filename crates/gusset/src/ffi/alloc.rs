@@ -36,6 +36,8 @@ pub struct AllocStats {
     pub peak_bytes: usize,
     /// Total number of allocations made.
     pub alloc_count: usize,
+    /// Total Rust diagnostic log lines dropped since process start.
+    pub dropped_logs: usize,
 }
 
 /// A value that owns its cache lines, so nothing else shares one with it.
@@ -244,6 +246,7 @@ impl Counters {
             live_bytes: reported(self.hot.live.load(Ordering::Relaxed)),
             peak_bytes: reported(self.peak.load(Ordering::Relaxed)),
             alloc_count: reported(self.hot.count.load(Ordering::Relaxed)),
+            dropped_logs: crate::ffi::log_dropped_total().min(usize::MAX as u64) as usize,
         }
     }
 }
@@ -770,8 +773,9 @@ mod tests {
             "peak is read on every allocation and must not sit on the line the \
              live total and the count are written on"
         );
-        // The C ABI struct is untouched by any of this.
-        assert_eq!(size_of::<AllocStats>(), 3 * size_of::<usize>());
+        // The C ABI struct holds four usize fields (ABI v3: live_bytes, peak_bytes,
+        // alloc_count, dropped_logs).
+        assert_eq!(size_of::<AllocStats>(), 4 * size_of::<usize>());
     }
 
     #[test]

@@ -1,0 +1,61 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:35:12Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . ./bench/...
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 24
+# gusset-bench-arms: ^(BenchmarkGussetCallNoop|BenchmarkGussetCallNoopObserver|BenchmarkGussetCallParallel|BenchmarkGussetCallParallelObserver)$
+# gusset-bench-benchtime: 500ms
+# gusset-bench-count: 10
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4               	  139048	      3917 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  168400	      3339 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  190406	      3447 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  153016	      3281 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  177158	      3288 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  194283	      3611 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  176938	      3337 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  173862	      3377 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  192572	      3296 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoop-4               	  180543	      3554 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  186667	      2776 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  235519	      2745 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  202165	      2789 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  226941	      2902 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  215432	      2646 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  224689	      2747 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  224869	      2752 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  208927	      2785 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  195205	      2736 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallel-4           	  185584	      2836 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  154587	      3643 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  170082	      3840 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  171312	      3968 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  162315	      3721 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  139684	      3719 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  135854	      3825 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  157692	      3654 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  159279	      3711 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  147804	      3818 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallNoopObserver-4       	  157768	      7338 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  110391	      5581 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	   99742	      5311 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  107919	      5484 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  139603	      4268 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  203928	      3045 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  210656	      3076 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  208926	      3040 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  194206	      3007 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  211860	      2990 ns/op	       1 B/op	       1 allocs/op
+BenchmarkGussetCallParallelObserver-4   	  191071	      3118 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	29.812s

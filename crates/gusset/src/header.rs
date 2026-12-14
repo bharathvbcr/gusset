@@ -50,11 +50,20 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
+/// Bit 2: record per-job Rust worker timings (`queue_delay_ns` and
+/// `exec_duration_ns`) into the shared-memory completion ring slot.
+///
+/// When clear, the worker skips the post-dispatch `Instant::now()` read and
+/// writes zero to the slot's timing fields, so uninstrumented handles pay no
+/// extra clock read on the hot path.
+pub const GUSSET_FLAG_TIMING: u32 = 1 << 2;
+
 /// Mask of every `flags` bit this ABI version understands.
 ///
 /// A submission carrying an unknown bit is rejected rather than silently ignored,
 /// so a newer caller cannot believe a flag took effect against an older library.
-pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION;
+pub const GUSSET_FLAGS_KNOWN: u32 =
+    GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_TIMING;
 
 /// Cancellation or timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +142,12 @@ impl JobContext {
     pub fn queue_delay(&self) -> Option<Duration> {
         self.dequeued_at
             .map(|d| d.saturating_duration_since(self.submit_instant))
+    }
+
+    /// Time elapsed since the worker dequeued this job, read now.
+    pub(crate) fn exec_duration(&self) -> Option<Duration> {
+        self.dequeued_at
+            .map(|d| Instant::now().saturating_duration_since(d))
     }
 
     /// Time elapsed since the job was submitted, read now.
@@ -271,11 +286,13 @@ mod tests {
     fn known_flags_are_exactly_the_documented_bits() {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
+        assert_eq!(GUSSET_FLAG_TIMING, 4);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
-            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION
+            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_TIMING
         );
         // Anything outside the known mask must be detectable as unknown.
+        assert_ne!((1u32 << 3) & !GUSSET_FLAGS_KNOWN, 0);
         assert_ne!((1u32 << 31) & !GUSSET_FLAGS_KNOWN, 0);
     }
 

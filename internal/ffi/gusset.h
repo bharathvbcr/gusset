@@ -60,6 +60,12 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: record per-job Rust worker timings (queue_delay_ns and
+ * exec_duration_ns, relative durations in nanoseconds) in the shared-memory
+ * completion ring slot at GUSSET_RING_SLOT_OFF_QUEUE_NS and
+ * GUSSET_RING_SLOT_OFF_EXEC_NS. Ignored when no ring is attached or when a
+ * completion spills to the pipe. */
+#define GUSSET_FLAG_TIMING 4u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
@@ -118,6 +124,7 @@ typedef struct {
     size_t live_bytes;
     size_t peak_bytes;
     size_t alloc_count;
+    size_t dropped_logs;
 } AllocStats;
 
 typedef struct GussetHandle GussetHandle;
@@ -153,6 +160,8 @@ typedef struct GussetRing GussetRing;
 #define GUSSET_RING_OFF_OVERFLOW 128u
 #define GUSSET_RING_SLOT_BYTES 128u
 #define GUSSET_RING_SLOT_OFF_RECORD 8u
+#define GUSSET_RING_SLOT_OFF_QUEUE_NS 72u
+#define GUSSET_RING_SLOT_OFF_EXEC_NS 80u
 
 void gusset_abi_layout(AbiLayout* out);
 /* Named-field offsets and sizes of the four structs above, in declaration

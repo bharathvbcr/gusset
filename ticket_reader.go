@@ -91,6 +91,11 @@ type ticketReader struct {
 	// yieldEachPoll reports whether a poll must yield its P (see pollPause).
 	// nil means always, for a reader that is not attached to a handle.
 	yieldEachPoll func() bool
+	// wantTiming enables reading Rust queue_delay_ns and exec_duration_ns
+	// from the ring slot tail in popRing (only when Handle has an Observer).
+	wantTiming       bool
+	lastQueueDelayNS uint64
+	lastExecDurNS    uint64
 }
 
 // readOnce behaviours on EAGAIN.
@@ -139,6 +144,8 @@ func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err err
 				continue
 			}
 			tr.overflowSeen++
+			tr.lastQueueDelayNS = 0
+			tr.lastExecDurNS = 0
 			tr.completed()
 			return t, d, in, nil
 		}
@@ -191,6 +198,10 @@ func (tr *ticketReader) popRing() (uint64, []byte, bool, error) {
 		// Tickets start at 1 and a ring slot never carries a wake token, so a
 		// zero id is a corrupt slot, not a completion.
 		return 0, nil, false, fmt.Errorf("gusset: corrupt ring record (ticket 0)")
+	}
+	if tr.wantTiming {
+		tr.lastQueueDelayNS = atomic.LoadUint64((*uint64)(unsafe.Add(slot, ffi.RingSlotOffQueueNS)))
+		tr.lastExecDurNS = atomic.LoadUint64((*uint64)(unsafe.Add(slot, ffi.RingSlotOffExecNS)))
 	}
 	atomic.StoreUint64((*uint64)(slot), tr.head+tr.ring.Capacity)
 	tr.head++
@@ -299,6 +310,8 @@ func (tr *ticketReader) nextPipe() (ticket uint64, data []byte, inline bool, err
 				return 0, nil, false, fmt.Errorf("gusset: corrupt completion record (ticket 0)")
 			}
 			tr.start += size
+			tr.lastQueueDelayNS = 0
+			tr.lastExecDurNS = 0
 			tr.completed()
 			return t, d, in, nil
 		}

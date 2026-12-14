@@ -41,11 +41,15 @@ const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
 
 /// One slot. `words` holds a completion record exactly as the pipe protocol
 /// would carry it: `[ticket | INLINE_RECORD_FLAG][len][data padded to 8]`, or a
-/// bare ticket in word 0.
+/// bare ticket in word 0. `queue_delay_ns` and `exec_duration_ns` sit in the
+/// tail of the 128-byte cache-line-padded slot and are populated when
+/// `GUSSET_FLAG_TIMING` is set on the submission (zero otherwise).
 #[repr(C, align(128))]
 pub struct Slot {
     seq: AtomicU64,
     words: [AtomicU64; RECORD_WORDS],
+    queue_delay_ns: AtomicU64,
+    exec_duration_ns: AtomicU64,
 }
 
 /// The ring's shared header. Each field another thread writes sits on its
@@ -86,6 +90,8 @@ impl Ring {
             .map(|i| Slot {
                 seq: AtomicU64::new(i as u64),
                 words: std::array::from_fn(|_| AtomicU64::new(0)),
+                queue_delay_ns: AtomicU64::new(0),
+                exec_duration_ns: AtomicU64::new(0),
             })
             .collect();
         Ring {
@@ -116,8 +122,20 @@ impl Ring {
     }
 
     /// Publishes `record` (at most `INLINE_RECORD_MAX` bytes, a multiple of
-    /// 8), or returns false when the ring is full.
+    /// 8) with zero timing fields, or returns false when the ring is full.
     pub fn try_publish(&self, record: &[u8]) -> bool {
+        self.try_publish_timed(record, 0, 0)
+    }
+
+    /// Publishes `record` (at most `INLINE_RECORD_MAX` bytes, a multiple of
+    /// 8) along with per-job Rust timings in nanoseconds, or returns false
+    /// when the ring is full.
+    pub fn try_publish_timed(
+        &self,
+        record: &[u8],
+        queue_delay_ns: u64,
+        exec_duration_ns: u64,
+    ) -> bool {
         debug_assert!(record.len() <= INLINE_RECORD_MAX && record.len().is_multiple_of(8));
         let mut pos = self.shared.tail.load(Ordering::Relaxed);
         loop {
@@ -135,6 +153,9 @@ impl Ring {
                         for (w, chunk) in slot.words.iter().zip(words) {
                             w.store(u64::from_ne_bytes(*chunk), Ordering::Relaxed);
                         }
+                        slot.queue_delay_ns.store(queue_delay_ns, Ordering::Relaxed);
+                        slot.exec_duration_ns
+                            .store(exec_duration_ns, Ordering::Relaxed);
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
                         return true;
                     }
@@ -167,18 +188,27 @@ impl Ring {
     }
 
     /// Test helper: takes the next completion as the reader would, returning
-    /// its record words.
+    /// its record words and `(queue_delay_ns, exec_duration_ns)`.
     #[cfg(test)]
-    pub fn pop_for_test(&self, head: &mut u64) -> Option<[u64; RECORD_WORDS]> {
+    pub fn pop_timed_for_test(&self, head: &mut u64) -> Option<([u64; RECORD_WORDS], u64, u64)> {
         let slot = &self.slots[(*head & self.mask) as usize];
         if slot.seq.load(Ordering::Acquire) != head.wrapping_add(1) {
             return None;
         }
         let words = std::array::from_fn(|i| slot.words[i].load(Ordering::Relaxed));
+        let q = slot.queue_delay_ns.load(Ordering::Relaxed);
+        let e = slot.exec_duration_ns.load(Ordering::Relaxed);
         slot.seq
             .store(head.wrapping_add(self.mask + 1), Ordering::Release);
         *head = head.wrapping_add(1);
-        Some(words)
+        Some((words, q, e))
+    }
+
+    /// Test helper: takes the next completion as the reader would, returning
+    /// its record words.
+    #[cfg(test)]
+    pub fn pop_for_test(&self, head: &mut u64) -> Option<[u64; RECORD_WORDS]> {
+        self.pop_timed_for_test(head).map(|(w, _, _)| w)
     }
 }
 
@@ -192,9 +222,15 @@ pub const RING_OFF_WAITING: usize = std::mem::offset_of!(RingShared, waiting);
 pub const RING_OFF_OVERFLOW: usize = std::mem::offset_of!(RingShared, overflow);
 /// Offset of the record inside a slot (the sequence word comes first).
 pub const RING_SLOT_OFF_RECORD: usize = std::mem::offset_of!(Slot, words);
+/// Offset of `queue_delay_ns` inside a slot.
+pub const RING_SLOT_OFF_QUEUE_NS: usize = std::mem::offset_of!(Slot, queue_delay_ns);
+/// Offset of `exec_duration_ns` inside a slot.
+pub const RING_SLOT_OFF_EXEC_NS: usize = std::mem::offset_of!(Slot, exec_duration_ns);
 
 const _: () = assert!(std::mem::size_of::<Slot>() == RING_SLOT_BYTES);
 const _: () = assert!(RING_SLOT_OFF_RECORD == 8);
+const _: () = assert!(RING_SLOT_OFF_QUEUE_NS == 72);
+const _: () = assert!(RING_SLOT_OFF_EXEC_NS == 80);
 
 #[cfg(test)]
 mod tests {
@@ -308,5 +344,59 @@ mod tests {
         }
         seen.sort_unstable();
         assert!(seen.iter().copied().eq(1..=4 * per));
+    }
+
+    #[test]
+    fn slot_size_stays_128_bytes_with_timing_offsets() {
+        assert_eq!(std::mem::size_of::<Slot>(), 128);
+        assert_eq!(std::mem::align_of::<Slot>(), 128);
+        assert_eq!(RING_SLOT_OFF_RECORD, 8);
+        assert_eq!(RING_SLOT_OFF_QUEUE_NS, 72);
+        assert_eq!(RING_SLOT_OFF_EXEC_NS, 80);
+    }
+
+    #[test]
+    fn timed_publish_delivers_timings_before_seq_release() {
+        let r = Arc::new(Ring::new(4));
+        let producer = {
+            let r = Arc::clone(&r);
+            std::thread::spawn(move || {
+                for i in 1..=200u64 {
+                    let q = i * 1_000;
+                    let e = i * 10_000 + 7;
+                    while !r.try_publish_timed(&rec(i), q, e) {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        };
+        let mut head = 0u64;
+        for i in 1..=200u64 {
+            let (words, q, e) = loop {
+                if let Some(item) = r.pop_timed_for_test(&mut head) {
+                    break item;
+                }
+                std::hint::spin_loop();
+            };
+            assert_eq!(words[0], i);
+            assert_eq!(q, i * 1_000, "queue_delay_ns mismatch for ticket {i}");
+            assert_eq!(
+                e,
+                i * 10_000 + 7,
+                "exec_duration_ns mismatch for ticket {i}"
+            );
+        }
+        if producer.join().is_err() {
+            panic!("producer panicked");
+        }
+        // Subsequent untimed publish resets timing words to zero on slot reuse.
+        assert!(r.try_publish(&rec(999)));
+        let (words, q, e) = match r.pop_timed_for_test(&mut head) {
+            Some(item) => item,
+            None => panic!("expected untimed record"),
+        };
+        assert_eq!(words[0], 999);
+        assert_eq!(q, 0);
+        assert_eq!(e, 0);
     }
 }

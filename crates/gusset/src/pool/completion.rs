@@ -140,7 +140,14 @@ impl Handle {
     /// for a caller that asked for inline records, travels in the record and
     /// is never stored; anything else is stored for `take` and announced by
     /// a bare ticket.
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        queue_delay_ns: u64,
+        exec_duration_ns: u64,
+    ) {
         let ring = self.ring.get();
         let mut record = [0u8; INLINE_RECORD_MAX];
         let (len, stored) = match result {
@@ -163,7 +170,7 @@ impl Handle {
             self.publish_completion(ticket, &record[..len]);
             return;
         };
-        if r.try_publish(&record[..len]) {
+        if r.try_publish_timed(&record[..len], queue_delay_ns, exec_duration_ns) {
             if r.take_waiter() {
                 // Ticket 0 is never issued: the reader drops it as a wake.
                 self.publish_completion(ticket, &0u64.to_ne_bytes());
