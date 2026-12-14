@@ -10,8 +10,8 @@ We take the security and integrity of this boundary seriously.
 
 | Version | Supported |
 | :--- | :--- |
-| `v0.0.3` | :white_check_mark: |
-| `< v0.0.3` | :x: |
+| `v0.1.0` | :white_check_mark: | <!-- x-release-please-version -->
+| `< v0.1.0` | :x: | <!-- x-release-please-version -->
 
 Only the latest release is supported. There are no backport branches: a fix lands on `main` and ships in the next release, so the remedy for an older version is to upgrade. v0.0.2 and earlier contain the `WaitBuffer` write-after-free fixed in v0.0.3 (`CHANGELOG.md`, `[0.0.3]`, Security).
 
