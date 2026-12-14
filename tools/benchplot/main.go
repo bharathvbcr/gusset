@@ -14,6 +14,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -694,9 +695,7 @@ func main() {
 	}
 	// The rest of the certified results: the main suite, the linux VM rounds,
 	// ThreadPressure. See gallery.go.
-	for name, body := range galleryCharts() {
-		files[name] = body
-	}
+	maps.Copy(files, galleryCharts())
 
 	// The adoption guide's tables, from the same medians as the charts beside
 	// them. They used to be typed in by hand: three recordings apart from the

@@ -433,7 +433,7 @@ func newFakeRing(capacity uint64, w *os.File) *fzFakeRing {
 	}
 	fr.shared[0] = capacity
 	fr.shared[1] = uint64(ffi.RingSlotBytes)
-	for i := uint64(0); i < capacity; i++ {
+	for i := range capacity {
 		fr.slots[i*uint64(ffi.RingSlotBytes/8)] = i
 	}
 	return fr
@@ -537,7 +537,7 @@ func FuzzTicketReaderFakeRing(f *testing.F) {
 		tr.attachRing(fr.ring())
 
 		var wg sync.WaitGroup
-		for p := 0; p < nprod; p++ {
+		for p := range nprod {
 			wg.Add(1)
 			go func(p int) {
 				defer wg.Done()
@@ -791,7 +791,7 @@ func fakeRing(capacity uint64) (ffi.Ring, []uint64, []uint64) {
 	slots := make([]uint64, capacity*uint64(ffi.RingSlotBytes)/8)
 	shared[ffi.RingOffCapacity/8] = capacity
 	shared[ffi.RingOffSlotBytes/8] = uint64(ffi.RingSlotBytes)
-	for i := uint64(0); i < capacity; i++ {
+	for i := range capacity {
 		slots[i*uint64(ffi.RingSlotBytes)/8] = i
 	}
 	return ffi.Ring{
@@ -817,7 +817,7 @@ func FuzzRingSlotDecode(f *testing.F) {
 		slots[rec+1] = n
 		payload := make([]byte, ffi.InlineResultMax)
 		copy(payload, data)
-		for i := 0; i < ffi.InlineResultMax/8; i++ {
+		for i := range ffi.InlineResultMax / 8 {
 			slots[rec+2+uint64(i)] = binary.NativeEndian.Uint64(payload[i*8:])
 		}
 		slots[0] = 1 // published for position 0

@@ -33,7 +33,7 @@ func waiterParked(s *handleState, ticket uint64) bool {
 func TestClose_ReleasesALiveContextWaiterWithErrClosed(t *testing.T) {
 	const reps = 200
 	var viaCancel int
-	for i := 0; i < reps; i++ {
+	for i := range reps {
 		// Four shapes, 50 reps each: the completion ring or the pipe alone, and
 		// Wait or WaitBuffer, which have separate result paths.
 		opts := []Option{WithPoolSize(1), WithDiagnosticEngine()}

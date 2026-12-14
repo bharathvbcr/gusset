@@ -268,7 +268,7 @@ func TestResourceLeak_GoroutinesAndPipesZeroLeakUnderSoak(t *testing.T) {
 			scratch := make([]byte, 1024)
 			discardIn := []byte{0, byte(wid), 1}
 
-			for i := 0; i < perWorker; i++ {
+			for range perWorker {
 				k := r.IntN(100)
 				switch {
 				case k < 50:
@@ -416,7 +416,7 @@ func TestResourceLeak_MultiHandleChurnAndTeardownZeroLeak(t *testing.T) {
 		t.Fatalf("Open warmHandle failed: %v", err)
 	}
 	ctx := context.Background()
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		_, _ = warmHandle.Call(ctx, []byte{0, byte(i)})
 	}
 	_ = warmHandle.Close()
@@ -447,7 +447,7 @@ func TestResourceLeak_MultiHandleChurnAndTeardownZeroLeak(t *testing.T) {
 				defer wg.Done()
 				r := rand.New(rand.NewPCG(uint64(cycle+1), uint64(wid)+1))
 				scratch := make([]byte, 512)
-				for i := 0; i < perWorker; i++ {
+				for i := range perWorker {
 					switch i % 3 {
 					case 0:
 						sz := 16 + r.IntN(256)
@@ -636,7 +636,7 @@ func TestResourceLeak_ThreadCountingFidelityAndActiveStackVerification(t *testin
 
 	// Run some work
 	ctx := context.Background()
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		_, err := h.Call(ctx, []byte{0, byte(i % 16)})
 		if err != nil {
 			t.Fatalf("Call failed: %v", err)
@@ -665,7 +665,7 @@ func TestResourceLeak_ThreadCountingFidelityAndActiveStackVerification(t *testin
 	}
 
 	// Test 10 repeated cycles of 16-worker handles to verify stack reclamation
-	for cycle := 0; cycle < 10; cycle++ {
+	for cycle := range 10 {
 		ch, err := gusset.Open(
 			gusset.WithPoolSize(poolWorkers),
 			gusset.WithDiagnosticEngine(),
@@ -673,7 +673,7 @@ func TestResourceLeak_ThreadCountingFidelityAndActiveStackVerification(t *testin
 		if err != nil {
 			t.Fatalf("Cycle %d Open failed: %v", cycle, err)
 		}
-		for i := 0; i < 20; i++ {
+		for i := range 20 {
 			_, _ = ch.Call(ctx, []byte{0, byte(i)})
 		}
 		if err := ch.Close(); err != nil {
@@ -715,7 +715,7 @@ func TestResourceLeak_ViolentCloseRace_CancellationAndFDZeroLeak(t *testing.T) {
 	base := takeResourceBaseline(t)
 
 	const iterations = 25
-	for iter := 0; iter < iterations; iter++ {
+	for iter := range iterations {
 		h, err := gusset.Open(
 			gusset.WithPoolSize(8),
 			gusset.WithDiagnosticEngine(),
@@ -730,7 +730,7 @@ func TestResourceLeak_ViolentCloseRace_CancellationAndFDZeroLeak(t *testing.T) {
 		)
 
 		const workers = 24
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			wg.Add(1)
 			go func(wid int) {
 				defer wg.Done()
@@ -840,7 +840,7 @@ func TestResourceLeak_KqueueNetpollerRapidChurnStress(t *testing.T) {
 	const churnCycles = 100
 	ctx := context.Background()
 
-	for i := 0; i < churnCycles; i++ {
+	for i := range churnCycles {
 		h, err := gusset.Open(
 			gusset.WithPoolSize(2),
 			gusset.WithDiagnosticEngine(),
@@ -850,7 +850,7 @@ func TestResourceLeak_KqueueNetpollerRapidChurnStress(t *testing.T) {
 		}
 
 		// Perform 5 fast calls
-		for j := 0; j < 5; j++ {
+		for j := range 5 {
 			_, _ = h.Call(ctx, []byte{0, byte(j)})
 		}
 
@@ -929,14 +929,14 @@ func TestResourceLeak_ProlongedSoakWithGoroutineLeakProfileAudit(t *testing.T) {
 	ctx := context.Background()
 	start := time.Now()
 
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(0x5555, uint64(wid)+1))
 			scratch := make([]byte, 1024)
 
-			for i := 0; i < perWorker; i++ {
+			for range perWorker {
 				k := r.IntN(100)
 				switch {
 				case k < 50:

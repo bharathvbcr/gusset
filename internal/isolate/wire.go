@@ -96,8 +96,7 @@ func encodeError(err error) *wireError {
 	if err == nil {
 		return nil
 	}
-	var fe *gusset.Error
-	if errors.As(err, &fe) {
+	if fe, ok := errors.AsType[*gusset.Error](err); ok {
 		return &wireError{Code: fe.Code, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
 	}
 	kind := kindOther

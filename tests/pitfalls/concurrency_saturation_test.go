@@ -231,7 +231,7 @@ func TestConcurrency_Saturation_MultiPoolContention(t *testing.T) {
 	const totalGoroutines = 512
 
 	handles := make([]*gusset.Handle, numPools)
-	for i := 0; i < numPools; i++ {
+	for i := range numPools {
 		h, err := gusset.Open(gusset.WithPoolSize(poolSize), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("Open pool %d failed: %v", i, err)
@@ -245,7 +245,7 @@ func TestConcurrency_Saturation_MultiPoolContention(t *testing.T) {
 	var wg sync.WaitGroup
 	var completed atomic.Int64
 
-	for g := 0; g < totalGoroutines; g++ {
+	for g := range totalGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
@@ -321,7 +321,7 @@ func TestConcurrency_Saturation_ViolentHandleTeardown(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
@@ -388,7 +388,7 @@ func TestConcurrency_Saturation_WorkerStackVerification(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	for i := 0; i < concurrentCallers; i++ {
+	for i := range concurrentCallers {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -459,12 +459,12 @@ func TestConcurrency_Saturation_ExtremeGoroutineSingleWorker(t *testing.T) {
 	var wg sync.WaitGroup
 	var completed, cancelled, discarded atomic.Int64
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(gid)+1, 99999))
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				op := r.IntN(100)
 				switch {
 				case op < 40: // 40% Synchronous Call (Mode 0 echo)
@@ -659,7 +659,7 @@ func TestConcurrency_Saturation_ViolentCloseContinuousHammer(t *testing.T) {
 	}
 
 	// 512 hammer goroutines running continuously
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
@@ -766,7 +766,7 @@ func TestConcurrency_Saturation_ViolentCloseContinuousHammer(t *testing.T) {
 	// Race 4 concurrent closers violently!
 	var closeWG sync.WaitGroup
 	var closeErrors [4]error
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		closeWG.Add(1)
 		go func(idx int) {
 			defer closeWG.Done()
@@ -820,7 +820,7 @@ func TestConcurrency_Saturation_MultiPoolMassiveChurnAndPoisonStorm(t *testing.T
 	}
 
 	pools := make([]*poolEntry, numPools)
-	for i := 0; i < numPools; i++ {
+	for i := range numPools {
 		h, err := gusset.Open(gusset.WithPoolSize(poolSize), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("Initial open pool %d failed: %v", i, err)
@@ -833,7 +833,7 @@ func TestConcurrency_Saturation_MultiPoolMassiveChurnAndPoisonStorm(t *testing.T
 	var completedCalls, caughtPanics, poolReplaces atomic.Int64
 
 	// 512 traffic workers
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
@@ -979,12 +979,12 @@ func TestConcurrency_Saturation_PermitLeakAudit_CancellationStorm(t *testing.T) 
 	var wg sync.WaitGroup
 	var cancelledCount atomic.Int64
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(gid)+1, 11111))
-			for i := 0; i < cancelsPerGoroutine; i++ {
+			for range cancelsPerGoroutine {
 				timeoutUs := time.Duration(r.IntN(200)+1) * time.Microsecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeoutUs)
 				// Mode 5: cooperative sleep for 5ms
@@ -1012,7 +1012,7 @@ func TestConcurrency_Saturation_PermitLeakAudit_CancellationStorm(t *testing.T) 
 
 	var permitErrors [poolSize]error
 
-	for i := 0; i < poolSize; i++ {
+	for i := range poolSize {
 		go func(idx int) {
 			defer permitWG.Done()
 			inFlightStarted.Done()
@@ -1192,7 +1192,7 @@ func TestConcurrency_Saturation_MaxPoolBoundaryAndRejection(t *testing.T) {
 	// Run concurrent calls across 1024 workers
 	var wg sync.WaitGroup
 	var completed atomic.Int64
-	for i := 0; i < 1024; i++ {
+	for i := range 1024 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
