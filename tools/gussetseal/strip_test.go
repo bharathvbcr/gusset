@@ -73,3 +73,22 @@ func TestStripLTOMain_UsageErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckLTOMain(t *testing.T) {
+	need(t, "cc", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, ltoSource("sym_check"))
+	if code := checkLTOMain([]string{in}); code != 1 {
+		t.Fatalf("unstripped archive: exit %d, want 1", code)
+	}
+	out := filepath.Join(dir, "clean.a")
+	if code := stripLTOMain(out, "", []string{in}); code != 0 {
+		t.Fatalf("strip exit %d, want 0", code)
+	}
+	if code := checkLTOMain([]string{out}); code != 0 {
+		t.Fatalf("stripped archive: exit %d, want 0", code)
+	}
+	if code := checkLTOMain(nil); code != 2 {
+		t.Fatalf("no args: exit %d, want 2", code)
+	}
+}

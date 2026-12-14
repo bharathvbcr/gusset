@@ -34,3 +34,23 @@ func stripLTOMain(out, tree string, args []string) int {
 	flag.Usage()
 	return 2
 }
+
+// checkLTOMain runs `gussetseal -check-lto IN.a`, returning 0 iff ltostrip.Scan
+// finds zero disallowed LTO IR sections.
+func checkLTOMain(args []string) int {
+	if len(args) != 1 {
+		flag.Usage()
+		return 2
+	}
+	found, err := ltostrip.Scan(args[0])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gussetseal: %v\n", err)
+		return 1
+	}
+	if len(found) > 0 {
+		fmt.Fprintf(os.Stderr, "gussetseal: %s carries %d disallowed LTO section(s) (first: %s)\n", args[0], len(found), found[0])
+		return 1
+	}
+	fmt.Printf("gussetseal: %s carries zero disallowed LTO sections\n", args[0])
+	return 0
+}

@@ -1,0 +1,24 @@
+[package]
+name = "gusset-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Build-time engine registration shim generator and post-build LTO-stripping wrapper for Gusset umbrella crates"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/gusset-build"
+readme = "README.md"
+keywords = ["cgo", "rust", "golang", "ffi", "build-script"]
+categories = ["development-tools::build-utils", "api-bindings", "os::unix-apis"]
+
+[lib]
+name = "gusset_build"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cargo-gusset-build"
+path = "src/bin/cargo_gusset_build.rs"
+
+[dependencies]

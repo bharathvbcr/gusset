@@ -59,17 +59,73 @@ name = "gusset"                    # <- the output must be libgusset.a
 crate-type = ["staticlib"]
 
 [dependencies]
-# Renamed, because this crate cannot also be called `gusset`. Gusset is not on
-# crates.io: pin a release tag, or use `path = ".../gusset/crates/gusset"` for a
-# local checkout, as the known adopters do. `Handle.Discard` (step 4) needs v0.0.3
-# or later.
-gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset", tag = "v0.0.3" }
+# Renamed, because this crate cannot also be called `gusset`. Pin the matching
+# crates.io release version (or use `git = "https://github.com/bharathvbcr/gusset",
+# tag = "v0.0.3"` / `path = ".../gusset/crates/gusset"` for a local checkout).
+# `Handle.Discard` (step 4) needs v0.0.3 or later.
+gusset_core = { package = "gusset", version = "0.0.3" }
 my-engine  = { path = "../my-engine" }
 
 [profile.release]
 codegen-units = 1
 panic = "unwind"                   # R2: catch_unwind cannot catch an abort
 ```
+
+### Automating shims and archive staging with `gusset-build`
+
+Instead of hand-writing the Rust `#[no_mangle] pub extern "C"` init/reset exports,
+the Go cgo shim with R5 directives, `exports.txt`, and cache-busting `cgo-env.sh`
+scripts, adopters can add `gusset-build` (published on crates.io in lockstep with
+`gusset`) under `[build-dependencies]`:
+
+```rust
+// build.rs
+fn main() {
+    if let Err(err) = gusset_build::Builder::new("acme")
+        .global_engine("crate::make_engine()")
+        .go_package("engine")
+        .go_out("../app/zz_gusset_shim.go")
+        .exports_out("../app/exports.txt")
+        .generate()
+    {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+```
+
+In `src/lib.rs`, include the generated exports:
+
+```rust
+include!(concat!(env!("OUT_DIR"), "/gusset_exports.rs"));
+```
+
+`gusset-build` validates `panic = "unwind"` (R2) and `[lib] name = "gusset"` with
+`staticlib` (R14), and generates:
+- `acme_engine_init` and `acme_engine_reset` wrapped in `catch_unwind` (R2),
+- `zz_gusset_shim.go` with `#cgo noescape` and `#cgo nocallback` (R5) that passes
+  `gussetvet` with zero manual edits, and
+- `exports.txt` for `gussetvet`.
+
+Because Cargo runs `build.rs` *before* `staticlib` linking completes, run the
+companion `cargo-gusset-build` CLI (`cargo install gusset-build`) to build, strip
+LLVM bitcode, stage `libgusset.a`, and update `zz_gusset_archive_hash.go`:
+
+```bash
+cargo gusset-build \
+  --manifest-path ./engine/Cargo.toml \
+  --stage-dir ./internal/native \
+  --go-package engine \
+  --hash-out ./internal/engine/zz_gusset_archive_hash.go
+```
+
+`cargo-gusset-build` wraps `cargo build --release`, removes disallowed LTO
+bitcode sections (verifying every member and defined global symbol), stages a
+clean `libgusset.a`, and updates `zz_gusset_archive_hash.go` so `go build`
+relinks automatically after any Rust edit without `go build -a` or custom
+`cgo-env.sh` scripts. `gusset-build` is strictly scoped to engine init/reset
+shims and cache-busting metadata: it does not generate general type marshalling
+or RPC bindings, and never bypasses `gussetseal` for secondary staticlibs (R14).
 
 `panic = "unwind"` is required — `build.rs` fails the build under `abort`, because
 the panic firewall silently becomes a no-op. LTO is **your** choice: `lto = "thin"`
@@ -355,11 +411,11 @@ ld: library 'gusset' not found
 > sections ([GO-2026-6853](https://pkg.go.dev/vuln/GO-2026-6853), no opt-out). Local
 > means a relative path, or an absolute one under the directory you run `go` from,
 > `GOMODCACHE` or `$TMPDIR`. Every Rust staticlib carries those sections whether or
-> not LTO is on, because it bundles the prebuilt std. Option A with an installed
-> prefix such as `/opt/myservice` and Option B (`CGO_LDFLAGS`) are outside that
-> check; a prefix under `/tmp` or your working directory is not. If a `#cgo` line
-> of yours, or the prefix `pkg-config` names, is local, put a stripped copy of the
-> archive there and nothing else:
+> not LTO is on, because it bundles the prebuilt std. Both `make install` (via
+> `internal/ltostrip`) and `cargo-gusset-build` strip LLVM bitcode before writing
+> `libgusset.a`, so local prefixes and local staged directories link cleanly on Go
+> 1.26.11 and 1.27.4+. If you stage an archive by hand into a local `#cgo -L`
+> directory, strip it with `gussetseal -strip-lto`:
 >
 > ```sh
 > go run github.com/bharathvbcr/gusset/tools/gussetseal -strip-lto \
@@ -405,12 +461,13 @@ make -C /path/to/gusset install \
 PKG_CONFIG_PATH=/opt/myservice/lib/pkgconfig go build -tags gusset_pkgconfig ./...
 ```
 
-`make install` writes `libgusset.a` (your archive, not rebuilt), `gusset.h`,
-`gusset.pc` and `gussetvet` under `PREFIX`; `LIBDIR`, `INCLUDEDIR`, `BINDIR` and
-`DESTDIR` override where, and the `.pc` names the directories the files
-finally live in. The version in it is Gusset's, read from `Cargo.toml`. Run it
-again after every umbrella rebuild: the installed archive is a copy. Paths with
-whitespace are refused, because pkg-config cannot split them.
+`make install` strips LLVM bitcode from `ARCHIVE` via `internal/ltostrip` and
+writes `libgusset.a` (your archive, not rebuilt), `gusset.h`, `gusset.pc` and
+`gussetvet` under `PREFIX`; `LIBDIR`, `INCLUDEDIR`, `BINDIR` and `DESTDIR`
+override where, and the `.pc` names the directories the files finally live in.
+The version in it is Gusset's, read from `Cargo.toml`. Run it again after every
+umbrella rebuild: the installed archive is a stripped copy. Paths with whitespace
+are refused, because pkg-config cannot split them.
 
 Go caches the link flags it got from `pkg-config` with the compiled cgo
 package, and the cache key does not include them. Changing the prefix, or
