@@ -534,3 +534,103 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
         libc::close(r);
     }
 }
+
+/// Per-handle RawBuffer pool recycling: preserves 64-byte alignment, zero-fills
+/// on `buf_alloc`, overwrites cleanly on `buf_from_bytes`, skips recycling while
+/// `Arc::strong_count > 1`, enforces the 4 MiB cap, and drains on `close`.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn buffer_pool_recycles_aligned_zeroed_respects_sharing_cap_and_close() {
+    let (r, w) = make_pipe();
+    let handle = Handle::open(2, w).must("open");
+
+    // 1. Allocate 64 KiB, write non-zero bytes, free -> recycled into pool.
+    let (id1, ptr1) = handle.buf_alloc(64 * 1024).must("buf_alloc 1");
+    assert_eq!(
+        (ptr1 as usize) % crate::alloc::BUFFER_ALIGN,
+        0,
+        "initial allocation must be 64-byte aligned"
+    );
+    // SAFETY: ptr1 points to a live 64 KiB buffer.
+    unsafe {
+        std::ptr::write_bytes(ptr1, 0xAB, 64 * 1024);
+    }
+    handle.buf_free(id1).must("buf_free 1");
+    assert_eq!(
+        lock_recover(&handle.buffer_pool).pooled_bytes(),
+        64 * 1024,
+        "freed 64 KiB buffer must enter the handle pool"
+    );
+
+    // 2. Next buf_alloc pops the same pointer, keeps 64-byte alignment, and zero-fills it.
+    let (id2, ptr2) = handle.buf_alloc(64 * 1024).must("buf_alloc 2");
+    assert_eq!(ptr2, ptr1, "buf_alloc must recycle the pooled 64 KiB block");
+    assert_eq!(
+        (ptr2 as usize) % crate::alloc::BUFFER_ALIGN,
+        0,
+        "recycled buffer must stay 64-byte aligned"
+    );
+    // SAFETY: ptr2 points to a live 64 KiB buffer.
+    let slice2 = unsafe { std::slice::from_raw_parts(ptr2, 64 * 1024) };
+    assert!(
+        slice2.iter().all(|&b| b == 0),
+        "recycled buffer from buf_alloc must be zero-filled"
+    );
+
+    // 3. Free and pop via buf_from_bytes -> reuses same block with new payload.
+    handle.buf_free(id2).must("buf_free 2");
+    let payload = vec![0x5Au8; 64 * 1024];
+    let (id3, ptr3) = handle.buf_from_bytes(&payload).must("buf_from_bytes");
+    assert_eq!(
+        ptr3, ptr1,
+        "buf_from_bytes must recycle the pooled 64 KiB block"
+    );
+    assert_eq!((ptr3 as usize) % crate::alloc::BUFFER_ALIGN, 0);
+    // SAFETY: ptr3 points to a live 64 KiB buffer.
+    let slice3 = unsafe { std::slice::from_raw_parts(ptr3, 64 * 1024) };
+    assert_eq!(slice3, payload.as_slice());
+
+    // 4. A buffer with Arc::strong_count > 1 must NOT enter the free list on buf_free.
+    let shared_arc = {
+        let map = lock_recover(&handle.buffers);
+        match map.get(&id3) {
+            Some(slot) => std::sync::Arc::clone(&slot.buf),
+            None => panic!("expected buffer {id3} in registry"),
+        }
+    };
+    handle.buf_free(id3).must("buf_free 3 while shared");
+    assert_eq!(
+        lock_recover(&handle.buffer_pool).pooled_bytes(),
+        0,
+        "shared buffer (strong_count > 1) must not enter pool"
+    );
+    drop(shared_arc);
+
+    // 5. Per-handle byte cap (4 MiB): 5 x 1 MiB freed -> at most 4 MiB retained.
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let (id, _) = handle.buf_alloc(1024 * 1024).must("buf_alloc 1 MiB");
+        ids.push(id);
+    }
+    for id in ids {
+        handle.buf_free(id).must("buf_free 1 MiB");
+    }
+    assert_eq!(
+        lock_recover(&handle.buffer_pool).pooled_bytes(),
+        4 * 1024 * 1024,
+        "pool must cap retained bytes at 4 MiB"
+    );
+
+    // 6. Handle::close drains all pooled buffers.
+    handle.close().must("close");
+    assert_eq!(
+        lock_recover(&handle.buffer_pool).pooled_bytes(),
+        0,
+        "Handle::close must drain the buffer pool"
+    );
+
+    // SAFETY: test owns read end `r`.
+    unsafe {
+        libc::close(r);
+    }
+}
