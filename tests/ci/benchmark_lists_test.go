@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -190,7 +190,7 @@ func benchmarkListViolations(found map[string]string, gated []string, manual map
 			out = append(out, n+": manual-only with no reason")
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -242,7 +242,7 @@ func (T) BenchmarkMethod(b *testing.B) {}
 	for n := range found {
 		got = append(got, n)
 	}
-	sort.Strings(got)
+	slices.Sort(got)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("discovered %v, want %v", got, want)
 	}
@@ -449,7 +449,7 @@ func manualOnlyInPackage(dir string) []string {
 			out = append(out, fn)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

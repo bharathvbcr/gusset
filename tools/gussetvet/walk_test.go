@@ -6,7 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -40,7 +40,7 @@ func reported(t *testing.T, root string) []string {
 	for _, line := range v {
 		files = append(files, filepath.ToSlash(line[:strings.Index(line, ":")]))
 	}
-	sort.Strings(files)
+	slices.Sort(files)
 	return files
 }
 

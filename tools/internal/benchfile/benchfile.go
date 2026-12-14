@@ -26,7 +26,7 @@ package benchfile
 import (
 	"fmt"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -296,7 +296,7 @@ func (f *File) checkMetricShape() error {
 		for u := range row.Sample {
 			units = append(units, u)
 		}
-		sort.Strings(units)
+		slices.Sort(units)
 		shape := strings.Join(units, ", ")
 
 		first, ok := seen[row.Name]
@@ -336,7 +336,7 @@ func (f *File) checkSampleCounts() error {
 	for name := range counts {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	for _, name := range names {
 		arm := Arm(name)
@@ -480,7 +480,7 @@ func (f *File) checkRecordedCount() error {
 	for name := range f.ByName {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, name := range names {
 		if got := len(f.ByName[name]); got != want {
 			return fmt.Errorf("%s: %q has %d row(s) but gusset-bench-count %d with %d variant(s) "+

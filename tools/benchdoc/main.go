@@ -27,7 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
@@ -170,7 +170,7 @@ func resultsFile(dir string, args []string) (string, error) {
 	if len(entries) == 0 {
 		return "", fmt.Errorf("no benchmark results in %s; run `make bench` first", dir)
 	}
-	sort.Strings(entries)
+	slices.Sort(entries)
 	if len(entries) == 1 {
 		return entries[0], nil
 	}

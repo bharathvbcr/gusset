@@ -10,7 +10,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -86,7 +86,7 @@ func publicSurface(dir string) (string, error) {
 			}
 		}
 	}
-	sort.Strings(entries)
+	slices.Sort(entries)
 	return "// Exported surface of package gusset. Generated: see public_api_test.go.\n" + strings.Join(entries, "\n") + "\n", nil
 }
 

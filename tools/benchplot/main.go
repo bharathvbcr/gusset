@@ -12,12 +12,13 @@
 package main
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -50,7 +51,7 @@ func median(samples []benchfile.Sample, unit string) (float64, bool) {
 	if len(vs) == 0 {
 		return 0, false
 	}
-	sort.Float64s(vs)
+	slices.Sort(vs)
 	n := len(vs)
 	if n%2 == 1 {
 		return vs[n/2], true
@@ -340,7 +341,7 @@ func checkCalibrationAgreement(m map[string][]benchfile.Sample) error {
 	for it := range byIters {
 		iterList = append(iterList, it)
 	}
-	sort.Ints(iterList)
+	slices.Sort(iterList)
 
 	for _, it := range iterList {
 		arms := byIters[it]
@@ -351,7 +352,7 @@ func checkCalibrationAgreement(m map[string][]benchfile.Sample) error {
 		for a := range arms {
 			names = append(names, a)
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 
 		// Each name pins its arm's calibration to an interval, not a point:
 		// label() formats with Duration.Microseconds(), which truncates, so
@@ -763,7 +764,7 @@ func discoverWorks(m map[string][]benchfile.Sample) []workPoint {
 		}
 		out = append(out, workPoint{iters: n, label: humanDuration(parts[1])})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].iters < out[j].iters })
+	slices.SortFunc(out, func(a, b workPoint) int { return cmp.Compare(a.iters, b.iters) })
 	if len(out) < 2 {
 		fatal(fmt.Errorf("found %d work sizes in the committed results; need at least 2", len(out)))
 	}
@@ -796,7 +797,7 @@ func discoverConcurrencies(m map[string][]benchfile.Sample) []int {
 			out = append(out, n)
 		}
 	}
-	sort.Ints(out)
+	slices.Sort(out)
 	if len(out) < 2 {
 		fatal(fmt.Errorf("found %d concurrency levels in the committed results; need at least 2; "+
 			"run `make bench-scaling`", len(out)))
@@ -828,7 +829,7 @@ func resolveOne(dir, glob string) (string, error) {
 	case 0:
 		return "", fmt.Errorf("no %s in %s; run `make bench-crossover` and `make bench-scaling`", glob, dir)
 	}
-	sort.Strings(hits)
+	slices.Sort(hits)
 	names := make([]string, len(hits))
 	for i, h := range hits {
 		names[i] = filepath.Base(h)
