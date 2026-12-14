@@ -35,6 +35,11 @@ compile_error!(
      see docs/platforms.md."
 );
 
+// R2: Refuse any non-unwinding panic strategy at compile time, protecting direct
+// `rustc` builds and non-Cargo build systems that skip `build.rs`.
+#[cfg(not(panic = "unwind"))]
+compile_error!("gusset requires panic = 'unwind', which is needed for the panic firewall (R2).");
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod alloc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

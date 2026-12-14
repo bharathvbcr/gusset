@@ -813,6 +813,35 @@ jobs:
           fi
           echo "illumos correctly refused with the declared error"
 
+      # R2: Every non-unwinding panic strategy disables catch_unwind. Passing
+      # --target keeps build.rs compiling on the host while applying RUSTFLAGS
+      # to the target crate. Under -C panic=immediate-abort, rustc sets both
+      # panic="abort" and panic="immediate-abort", which Cargo joins into
+      # CARGO_CFG_PANIC="abort,immediate-abort" (rust-lang/rust#147286).
+      - name: Non-unwinding panic strategies must fail with the named R2 error
+        run: |
+          if RUSTFLAGS="-C panic=abort" cargo check --locked -p gusset --target x86_64-unknown-linux-gnu 2>err.txt; then
+            echo "::error::a panic=abort build succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          echo "panic=abort correctly refused with the declared R2 error"
+
+          if RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Z unstable-options -C panic=immediate-abort" cargo check --locked -p gusset --target x86_64-unknown-linux-gnu 2>err.txt; then
+            echo "::error::a panic=immediate-abort build succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "abort,immediate-abort" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=immediate-abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          echo "panic=immediate-abort correctly refused with the declared R2 error"
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
