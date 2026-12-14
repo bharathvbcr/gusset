@@ -282,12 +282,10 @@ func TestInterop_ConcurrentCloseWaitsForTheFirst(t *testing.T) {
 
 	var firstDone atomic.Int64
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = h.Close()
 		firstDone.Store(time.Now().UnixNano())
-	}()
+	})
 	time.Sleep(50 * time.Millisecond)
 	_ = h.Close()
 	second := time.Now().UnixNano()

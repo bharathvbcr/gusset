@@ -1702,9 +1702,7 @@ func TestSupervisor_SubmitRacingSigkill(t *testing.T) {
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 		for i := 0; i < 4; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
@@ -1724,7 +1722,7 @@ func TestSupervisor_SubmitRacingSigkill(t *testing.T) {
 					advised.Add(1)
 					t.Errorf("Wait on a job whose worker was SIGKILLed returned %q", err)
 				}
-			}()
+			})
 		}
 		close(start)
 		if pid := pidOf(h.s); pid != 0 {

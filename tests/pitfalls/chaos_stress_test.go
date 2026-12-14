@@ -256,9 +256,7 @@ func TestHardening_ConcurrentSubmitClosePermitIntegrity(t *testing.T) {
 		const submitters = 20
 		hung := atomic.Bool{}
 		for s := 0; s < submitters; s++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for i := 0; i < 25; i++ {
 					ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 					ticket, submitErr := h.Submit(ctx, []byte{0, 1, 2})
@@ -267,7 +265,7 @@ func TestHardening_ConcurrentSubmitClosePermitIntegrity(t *testing.T) {
 					}
 					cancel()
 				}
-			}()
+			})
 		}
 
 		time.Sleep(2 * time.Millisecond)
@@ -315,9 +313,7 @@ func TestPitfall_WaitBufferOfLargeResultDoesNotDangleAcrossClose(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 
 		for s := 0; s < submitters; s++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				in, err := h.NewBuffer(payload)
 				if err != nil {
 					return
@@ -368,7 +364,7 @@ func TestPitfall_WaitBufferOfLargeResultDoesNotDangleAcrossClose(t *testing.T) {
 					badSuccess.Add(1)
 					t.Errorf("WaitBuffer succeeded with corrupted bytes: got[100]=%d", first)
 				}
-			}()
+			})
 		}
 
 		time.Sleep(time.Duration(2+trial) * time.Millisecond)
@@ -659,9 +655,7 @@ func TestConcurrentChaos_Invariants_I1_to_I6(t *testing.T) {
 	// 2. Handle Lifecycle Churner (concurrent rotation and close)
 	churnStop := make(chan struct{})
 	var churnWg sync.WaitGroup
-	churnWg.Add(1)
-	go func() {
-		defer churnWg.Done()
+	churnWg.Go(func() {
 		ticker := time.NewTicker(60 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -682,7 +676,7 @@ func TestConcurrentChaos_Invariants_I1_to_I6(t *testing.T) {
 				handleChurnCount.Add(1)
 			}
 		}
-	}()
+	})
 
 	time.Sleep(chaosDuration)
 
@@ -764,13 +758,11 @@ func TestConcurrentChaos_ConcurrentCloseRaces(t *testing.T) {
 		var wg sync.WaitGroup
 		const callers = 16
 		for i := 0; i < callers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 				defer cancel()
 				_, _ = h.Call(ctx, []byte{0, 1})
-			}()
+			})
 		}
 
 		// Concurrently invoke Close() from 4 distinct goroutines
@@ -905,9 +897,7 @@ func TestStress_ContainmentUnderLoad(t *testing.T) {
 	stopForks := make(chan struct{})
 	var forks sync.WaitGroup
 	var forked atomic.Int64
-	forks.Add(1)
-	go func() {
-		defer forks.Done()
+	forks.Go(func() {
 		for {
 			select {
 			case <-stopForks:
@@ -918,7 +908,7 @@ func TestStress_ContainmentUnderLoad(t *testing.T) {
 				forked.Add(1)
 			}
 		}
-	}()
+	})
 
 	var (
 		successes, panics, poisoned, closed atomic.Int64
@@ -950,14 +940,12 @@ func TestStress_ContainmentUnderLoad(t *testing.T) {
 			var wg sync.WaitGroup
 			for c := 0; c < callers; c++ {
 				seed := rng.Int63()
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					r := rand.New(rand.NewSource(seed))
 					for i := 0; i < callsPerCaller; i++ {
 						runOne(h, &guard, r, fail, &successes, &panics, &poisoned, &closed)
 					}
-				}()
+				})
 			}
 
 			// Half the rounds close while calls are still in flight.
