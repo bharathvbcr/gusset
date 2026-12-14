@@ -8,6 +8,7 @@
 // (dispatch), and `lifecycle` (shutdown and close). Their public items are
 // re-exported below, so every `gusset::pool::` path is the one it always was.
 
+mod async_rt;
 mod buffers;
 mod completion;
 mod diagnostic;
@@ -21,22 +22,25 @@ mod worker;
 pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
 pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
 pub use engine::{
-    clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    set_engine_handler, EngineFn,
+    clear_engine_handlers, default_dispatch, has_engine_handler, register_async_engine,
+    register_async_stream_engine, register_engine, register_stream_engine, set_engine_handler,
+    AsyncEngineFn, AsyncJobStream, AsyncSpawner, EngineFn, JobStream,
 };
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
 
-use crate::ffi::guard::install_panic_hook;
-use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
+use crate::ffi::guard::{extract_panic_payload, install_panic_hook, take_panic_location};
+use crate::header::{CallHeader, CancelReason, CancelState, JobContext, GUSSET_FLAGS_KNOWN};
 use buffers::BufferSlot;
 use completion::size_completion_pipe;
+use engine::{open_stream_dispatch, OpenedStream};
 use lifecycle::LIVE_HANDLES;
 use queue::{JobQueue, PushError, QueueSender};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use sys::RawBuffer;
 
@@ -55,6 +59,8 @@ pub(crate) enum PoolError {
     /// Anything else, including a state refusal (poisoned, closed, shutting
     /// down) and an unknown buffer id: `FFI_ERR`.
     Failed(String),
+    /// A panic caught while opening a stream: `FFI_PANIC` (handle is poisoned).
+    Panic(String),
 }
 
 impl From<String> for PoolError {
@@ -67,7 +73,7 @@ impl PoolError {
     /// The message alone, which is all the `String`-returning forms report.
     fn into_message(self) -> String {
         match self {
-            Self::BadArg(msg) | Self::Failed(msg) => msg,
+            Self::BadArg(msg) | Self::Failed(msg) | Self::Panic(msg) => msg,
         }
     }
 }
@@ -125,17 +131,74 @@ enum TaskPayload {
     Shared(Arc<RawBuffer>),
 }
 
+/// Live stream state stored inside [`Handle`].
+struct StreamEntry {
+    /// Set once the stream is closed, finished (EOF/error), or torn down on
+    /// panic/shutdown.
+    closed: AtomicBool,
+    /// Ensures at most one `stream_next` pull is in flight per stream at a time.
+    in_flight: AtomicBool,
+    /// Cancel state of the currently in-flight pull, if any, so `stream_close`
+    /// and `drop_all_streams` wake an async pull immediately.
+    active_cancel: Mutex<Option<Arc<CancelState>>>,
+    /// The boxed sync or async stream, temporarily taken out while a pull runs
+    /// so no mutex is held across `next()` or `.await`.
+    inner: Mutex<Option<OpenedStream>>,
+}
+
+impl StreamEntry {
+    fn new(stream: OpenedStream) -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            in_flight: AtomicBool::new(false),
+            active_cancel: Mutex::new(None),
+            inner: Mutex::new(Some(stream)),
+        }
+    }
+
+    /// Cancels any active pull and drops the inner stream if it is currently idle.
+    ///
+    /// Returns `Err(msg)` if dropping the inner stream panicked.
+    fn cancel_and_drop_idle(&self) -> Result<(), String> {
+        self.closed.store(true, Ordering::Release);
+        if let Some(cancel) = lock_recover(&self.active_cancel).take() {
+            cancel.cancel();
+        }
+        let idle = lock_recover(&self.inner).take();
+        if let Some(stream) = idle {
+            let _ = take_panic_location();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(stream))) {
+                return Err(extract_panic_payload(payload));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a dequeued [`WorkUnit`] asks the worker to run.
+enum WorkKind {
+    /// Unary sync or async job.
+    Job {
+        payload: TaskPayload,
+        /// Buffer id this unit's input came from, or 0 for an inline payload.
+        ///
+        /// Carried so the worker can refuse an engine that returns its own input as
+        /// its output. `TaskPayload::Shared` holds an `Arc`, not the id, and the id
+        /// is what Go frees.
+        input_buffer_id: u64,
+    },
+    /// Pull one chunk from an open stream.
+    StreamNext {
+        stream_id: u64,
+        entry: Arc<StreamEntry>,
+    },
+}
+
 /// Work unit sent to worker threads.
 struct WorkUnit {
     ticket: u64,
     ctx: JobContext,
-    payload: TaskPayload,
-    /// Buffer id this unit's input came from, or 0 for an inline payload.
-    ///
-    /// Carried so the worker can refuse an engine that returns its own input as
-    /// its output. `TaskPayload::Shared` holds an `Arc`, not the id, and the id
-    /// is what Go frees.
-    input_buffer_id: u64,
+    kind: WorkKind,
 }
 
 /// Output produced by an engine execution.
@@ -195,6 +258,8 @@ pub enum JobResult {
     },
     /// Job cancelled or timed out.
     Cancelled(CancelReason),
+    /// Stream reached clean end-of-stream (never inlined; mapped to `io.EOF` in Go).
+    StreamEof,
 }
 
 /// Locks one of this module's mutexes, recovering from poisoning.
@@ -229,8 +294,16 @@ pub struct Handle {
     /// parallel load that was most of the time Rust threads waited on a mutex.
     sender: QueueSender<WorkUnit>,
     results: Mutex<IdMap<u64, JobResult>>,
-    cancel_flags: Mutex<IdMap<u64, Arc<AtomicBool>>>,
+    cancel_flags: Mutex<IdMap<u64, Arc<CancelState>>>,
     buffers: Mutex<IdMap<u64, BufferSlot>>,
+    streams: Mutex<IdMap<u64, Arc<StreamEntry>>>,
+    /// Number of detached async futures currently spawned on an external
+    /// [`AsyncSpawner`] and not yet completed. `Handle::close` waits for this
+    /// to reach zero (within `CLOSE_JOIN_BUDGET`) before releasing the pipe or
+    /// freeing handle memory.
+    active_async: AtomicUsize,
+    /// Notified when `active_async` transitions to zero.
+    async_done: (Mutex<()>, Condvar),
     next_worker_id: AtomicU64,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     receiver: Arc<JobQueue<WorkUnit>>,
@@ -314,6 +387,11 @@ static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 /// and A's buffer was never handed back. Unique ids make a foreign id unknown
 /// on every handle but the one that minted it, so `claim_output` refuses it.
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Stream-id counter shared by every handle in the process, for the same reason
+/// as [`NEXT_TICKET`] and [`NEXT_BUFFER_ID`]: a foreign stream id is unknown on
+/// every handle except the one that opened it.
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Reserves the next id, or refuses without advancing once the space is exhausted.
 fn reserve_id(counter: &AtomicU64) -> Result<u64, String> {
@@ -405,7 +483,7 @@ impl Handle {
         #[cfg(test)]
         let inline_ok = inline_ok && !tests::force_ticket_only();
 
-        let (sender, receiver) = JobQueue::new(pool_size * 2);
+        let (sender, receiver) = JobQueue::new((pool_size * 2).max(512));
 
         let handle = Arc::new(Self {
             pool_size,
@@ -418,6 +496,9 @@ impl Handle {
             results: Mutex::new(IdMap::default()),
             cancel_flags: Mutex::new(IdMap::default()),
             buffers: Mutex::new(IdMap::default()),
+            streams: Mutex::new(IdMap::default()),
+            active_async: AtomicUsize::new(0),
+            async_done: (Mutex::new(()), Condvar::new()),
             next_worker_id: AtomicU64::new(0),
             workers: Mutex::new(Vec::with_capacity(pool_size)),
             receiver,
@@ -539,14 +620,16 @@ impl Handle {
         };
 
         let ticket = reserve_id(&NEXT_TICKET)?;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_state = Arc::new(CancelState::new());
 
-        let ctx = JobContext::new(header, Arc::clone(&cancel_flag));
+        let ctx = JobContext::with_cancel_state(header, Arc::clone(&cancel_state));
         let unit = WorkUnit {
             ticket,
             ctx,
-            payload,
-            input_buffer_id: buffer_id,
+            kind: WorkKind::Job {
+                payload,
+                input_buffer_id: buffer_id,
+            },
         };
 
         // The flag goes in before the send, and comes out again if the send is
@@ -557,14 +640,14 @@ impl Handle {
         // bound): `try_send` refuses it rather than blocking the cgo thread.
         {
             let mut flags = lock_recover(&self.cancel_flags);
-            flags.insert(ticket, Arc::clone(&cancel_flag));
+            flags.insert(ticket, Arc::clone(&cancel_state));
             // begin_shutdown sets SHUTTING_DOWN and then cancels every
             // flag under this lock. A submit that passed the check above
             // before the store, but inserts after that cancel_all, would
             // run uncancelled and eat the whole drain budget. Under the
             // lock, the store is visible here if cancel_all already ran.
             if is_shutting_down() {
-                cancel_flag.store(true, Ordering::Release);
+                cancel_state.cancel();
             }
         }
         if let Err(err) = self.sender.try_send(unit) {
@@ -577,6 +660,253 @@ impl Handle {
         }
 
         Ok(ticket)
+    }
+
+    /// Opens a pull-based stream backed by a registered stream engine (or the
+    /// diagnostic stream when `GUSSET_FLAG_DIAGNOSTIC_ENGINE` is set).
+    pub fn stream_open(
+        &self,
+        header: CallHeader,
+        input: &[u8],
+        buffer_id: u64,
+    ) -> Result<u64, String> {
+        self.stream_open_classified(header, input, buffer_id)
+            .map_err(PoolError::into_message)
+    }
+
+    /// [`Handle::stream_open`] with refusals classified for the C ABI.
+    pub(crate) fn stream_open_classified(
+        &self,
+        header: CallHeader,
+        input: &[u8],
+        buffer_id: u64,
+    ) -> Result<u64, PoolError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err("handle is poisoned".to_string().into());
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err("handle is closed".to_string().into());
+        }
+        if is_shutting_down() {
+            return Err("gusset runtime is shutting down".to_string().into());
+        }
+
+        let unknown = header.flags & !GUSSET_FLAGS_KNOWN;
+        if unknown != 0 {
+            return Err(PoolError::BadArg(format!(
+                "unknown CallHeader flag bits set: {:#010x} (known mask {:#010x})",
+                unknown, GUSSET_FLAGS_KNOWN
+            )));
+        }
+
+        self.ensure_workers()?;
+
+        let payload = if buffer_id > 0 {
+            let buffers = lock_recover(&self.buffers);
+            let rec = buffers
+                .get(&buffer_id)
+                .ok_or_else(|| format!("buffer id {} not found", buffer_id))?;
+            TaskPayload::Shared(Arc::clone(&rec.buf))
+        } else if input.len() > MAX_INLINE_INPUT {
+            return Err(format!(
+                "inline input {} bytes exceeds {}-byte copy limit; use a Buffer",
+                input.len(),
+                MAX_INLINE_INPUT
+            )
+            .into());
+        } else if input.len() <= SMALL_INPUT {
+            let mut bytes = [0u8; SMALL_INPUT];
+            bytes[..input.len()].copy_from_slice(input);
+            TaskPayload::Small {
+                len: input.len() as u8,
+                bytes,
+            }
+        } else {
+            TaskPayload::Inline(input.to_vec())
+        };
+
+        let slice: &[u8] = match &payload {
+            TaskPayload::Small { len, bytes } => &bytes[..*len as usize],
+            TaskPayload::Inline(vec) => vec.as_slice(),
+            TaskPayload::Shared(buf) => buf.as_slice(),
+        };
+
+        let ctx = JobContext::with_cancel_state(header, Arc::new(CancelState::new()));
+        let _ = take_panic_location();
+        let opened = match catch_unwind(AssertUnwindSafe(|| open_stream_dispatch(&ctx, slice))) {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(msg)) => return Err(PoolError::Failed(msg)),
+            Err(panic_payload) => {
+                self.poison();
+                self.drop_all_streams();
+                let msg = extract_panic_payload(panic_payload);
+                return Err(PoolError::Panic(msg));
+            }
+        };
+
+        let stream_id = reserve_id(&NEXT_STREAM_ID)?;
+        let entry = Arc::new(StreamEntry::new(opened));
+
+        {
+            let mut streams = lock_recover(&self.streams);
+            if self.poisoned.load(Ordering::Acquire)
+                || self.closed.load(Ordering::Acquire)
+                || is_shutting_down()
+            {
+                drop(streams);
+                let _ = entry.cancel_and_drop_idle();
+                return Err("handle is closed or shutting down".to_string().into());
+            }
+            streams.insert(stream_id, entry);
+        }
+
+        Ok(stream_id)
+    }
+
+    /// Submits a non-blocking pull for the next chunk from `stream_id`.
+    ///
+    /// Returns a completion ticket delivered over the handle's standard ring/pipe
+    /// completion path.
+    pub fn stream_next(&self, stream_id: u64, header: CallHeader) -> Result<u64, String> {
+        self.stream_next_classified(stream_id, header)
+            .map_err(PoolError::into_message)
+    }
+
+    /// [`Handle::stream_next`] with refusals classified for the C ABI.
+    pub(crate) fn stream_next_classified(
+        &self,
+        stream_id: u64,
+        header: CallHeader,
+    ) -> Result<u64, PoolError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err("handle is poisoned".to_string().into());
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err("handle is closed".to_string().into());
+        }
+        if is_shutting_down() {
+            return Err("gusset runtime is shutting down".to_string().into());
+        }
+
+        let unknown = header.flags & !GUSSET_FLAGS_KNOWN;
+        if unknown != 0 {
+            return Err(PoolError::BadArg(format!(
+                "unknown CallHeader flag bits set: {:#010x} (known mask {:#010x})",
+                unknown, GUSSET_FLAGS_KNOWN
+            )));
+        }
+
+        if stream_id == 0 {
+            return Err(PoolError::BadArg("stream_id must be nonzero".to_string()));
+        }
+
+        self.ensure_workers()?;
+
+        let entry = {
+            let streams = lock_recover(&self.streams);
+            streams.get(&stream_id).cloned()
+        }
+        .ok_or_else(|| PoolError::Failed(format!("stream {} not found or closed", stream_id)))?;
+
+        if entry.closed.load(Ordering::Acquire) {
+            return Err(PoolError::Failed(format!("stream {} is closed", stream_id)));
+        }
+
+        if entry.in_flight.swap(true, Ordering::AcqRel) {
+            return Err(PoolError::Failed(format!(
+                "stream {} already has a pull in flight",
+                stream_id
+            )));
+        }
+
+        let ticket = match reserve_id(&NEXT_TICKET) {
+            Ok(t) => t,
+            Err(e) => {
+                entry.in_flight.store(false, Ordering::Release);
+                return Err(PoolError::Failed(e));
+            }
+        };
+
+        let cancel_state = Arc::new(CancelState::new());
+        {
+            *lock_recover(&entry.active_cancel) = Some(Arc::clone(&cancel_state));
+            if entry.closed.load(Ordering::Acquire) {
+                cancel_state.cancel();
+                *lock_recover(&entry.active_cancel) = None;
+                entry.in_flight.store(false, Ordering::Release);
+                return Err(PoolError::Failed(format!("stream {} is closed", stream_id)));
+            }
+        }
+
+        let ctx = JobContext::with_cancel_state(header, Arc::clone(&cancel_state));
+        let unit = WorkUnit {
+            ticket,
+            ctx,
+            kind: WorkKind::StreamNext {
+                stream_id,
+                entry: Arc::clone(&entry),
+            },
+        };
+
+        {
+            let mut flags = lock_recover(&self.cancel_flags);
+            flags.insert(ticket, Arc::clone(&cancel_state));
+            if is_shutting_down() {
+                cancel_state.cancel();
+            }
+        }
+
+        if let Err(err) = self.sender.try_send(unit) {
+            lock_recover(&self.cancel_flags).remove(&ticket);
+            *lock_recover(&entry.active_cancel) = None;
+            entry.in_flight.store(false, Ordering::Release);
+            return Err(match err {
+                PushError::Full(_) => "submission queue is full".to_string(),
+                PushError::Closed(_) => "handle is closed".to_string(),
+            }
+            .into());
+        }
+
+        Ok(ticket)
+    }
+
+    /// Closes an open stream, cancelling any in-flight pull and dropping the
+    /// stream state. Idempotent: closing an unknown or already-closed stream id
+    /// succeeds without error.
+    pub fn stream_close(&self, stream_id: u64) -> Result<(), String> {
+        let entry = lock_recover(&self.streams).remove(&stream_id);
+        if let Some(entry) = entry {
+            if let Err(msg) = entry.cancel_and_drop_idle() {
+                self.poison();
+                self.drop_all_streams();
+                return Err(format!("stream destructor panicked: {}", msg));
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancels and drops all live streams owned by this handle.
+    ///
+    /// Called on handle poison (I2), `Handle::close`, and `gusset_shutdown`.
+    pub(crate) fn drop_all_streams(&self) {
+        let drained: Vec<Arc<StreamEntry>> = {
+            let mut streams = lock_recover(&self.streams);
+            streams.drain().map(|(_, v)| v).collect()
+        };
+        for entry in drained {
+            if let Err(msg) = entry.cancel_and_drop_idle() {
+                self.poison();
+                crate::ffi::log_event(&format!(
+                    "gusset: stream destructor panicked during teardown: {}",
+                    msg
+                ));
+            }
+        }
+    }
+
+    /// Number of currently open streams tracked by this handle.
+    pub fn active_streams(&self) -> usize {
+        lock_recover(&self.streams).len()
     }
 
     /// Moves out the result of a completed job (moves out exactly once).
@@ -596,24 +926,34 @@ impl Handle {
         let flags = lock_recover(&self.cancel_flags);
         match flags.get(&ticket) {
             Some(flag) => {
-                flag.store(true, Ordering::Release);
+                flag.cancel();
                 true
             }
             None => false,
         }
     }
 
-    /// Cancels all currently pending jobs (I3).
+    /// Cancels all currently pending jobs and active stream pulls (I3).
     ///
     /// Returns how many flags were set. `close` relies on this actually running:
     /// a silently skipped cancel leaves cooperative jobs running while `close`
     /// waits for them in `join`.
     pub fn cancel_all(&self) -> usize {
-        let flags = lock_recover(&self.cancel_flags);
-        for flag in flags.values() {
-            flag.store(true, Ordering::Release);
+        let count = {
+            let flags = lock_recover(&self.cancel_flags);
+            for flag in flags.values() {
+                flag.cancel();
+            }
+            flags.len()
+        };
+        let streams: Vec<Arc<StreamEntry>> =
+            lock_recover(&self.streams).values().cloned().collect();
+        for entry in streams {
+            if let Some(cancel) = lock_recover(&entry.active_cancel).as_ref() {
+                cancel.cancel();
+            }
         }
-        flags.len()
+        count
     }
 
     /// Latches the poison flag: a panic was caught on this handle's behalf (I2).

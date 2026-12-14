@@ -1,0 +1,157 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:33:55Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . ./bench/...
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 16
+# gusset-bench-arms: ^BenchmarkAsyncConcurrency$ ^BenchmarkStreamChunksVsUnary$
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 10
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkAsyncConcurrency/conc=1-4         	   26547	     53448 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   33356	     39906 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   36733	     47979 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   29236	     42507 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   28078	     40438 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   26650	     37892 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   28087	     36256 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   32818	     39162 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   33038	     40527 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=1-4         	   29068	     36041 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  123418	      9425 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  128977	      9354 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  131749	      9806 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  120820	      9548 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  122394	      9563 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  122583	      9252 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  117848	      9281 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  127989	      9579 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  128245	      9422 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=16-4        	  118543	      9784 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  210540	      6287 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  177874	      5970 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  197215	      6094 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  172356	      5879 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  212617	      5414 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  196575	      6307 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  168314	      6527 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  185506	      6480 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  215352	      5605 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=64-4        	  221122	      5993 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  251906	      4699 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  227456	      4859 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  228942	      4681 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  241905	      4434 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  276128	      5012 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  231032	      5300 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  251142	      4799 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  253945	      5164 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  230839	      4455 ns/op	       3 B/op	       1 allocs/op
+BenchmarkAsyncConcurrency/conc=256-4       	  251396	      4577 ns/op	       3 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	57.490s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   24308	     53985 ns/op	  75.87 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   29000	     44876 ns/op	  91.27 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   23512	     50858 ns/op	  80.54 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   22284	     50617 ns/op	  80.92 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   24135	     50372 ns/op	  81.32 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   21356	     48056 ns/op	  85.23 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   20779	     53425 ns/op	  76.67 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   27302	     44247 ns/op	  92.57 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   19417	     57833 ns/op	  70.82 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/4KiB-4         	   24847	     46120 ns/op	  88.81 MB/s	    4108 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   22665	     44417 ns/op	  92.22 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   25532	     55193 ns/op	  74.21 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   19416	     60662 ns/op	  67.52 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   21871	     49697 ns/op	  82.42 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   21571	     53454 ns/op	  76.63 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   21112	     58365 ns/op	  70.18 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   24297	     51196 ns/op	  80.01 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   19970	     64889 ns/op	  63.12 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   14696	     91125 ns/op	  44.95 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/4KiB-4  	   15214	     75732 ns/op	  54.09 MB/s	    4204 B/op	       2 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  126138	     11024 ns/op	 371.54 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  138237	     10400 ns/op	 393.86 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  116872	      9176 ns/op	 446.40 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  146833	      8323 ns/op	 492.12 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  147153	      7450 ns/op	 549.78 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  148270	      7292 ns/op	 561.70 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  166422	      6838 ns/op	 598.99 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  165028	      6938 ns/op	 590.40 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  147877	      6777 ns/op	 604.43 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/4KiB-4   	  161186	      8234 ns/op	 497.44 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   17559	     75913 ns/op	 215.83 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   19266	     74632 ns/op	 219.53 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   20217	     69307 ns/op	 236.40 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   18010	     72176 ns/op	 227.00 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   17100	     77714 ns/op	 210.82 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   17518	     65036 ns/op	 251.92 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   16711	     65883 ns/op	 248.68 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   20889	     67499 ns/op	 242.73 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   17426	     89042 ns/op	 184.00 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/16KiB-4        	   15982	     63698 ns/op	 257.21 MB/s	   16396 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   29278	     45375 ns/op	 361.08 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   25119	     41756 ns/op	 392.37 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   27742	     44978 ns/op	 364.27 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   33361	     38876 ns/op	 421.44 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   33531	     34235 ns/op	 478.58 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   31902	     35685 ns/op	 459.13 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   26344	     38833 ns/op	 421.90 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   35154	     36185 ns/op	 452.78 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   39016	     43058 ns/op	 380.51 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/16KiB-4 	   37724	     31539 ns/op	 519.49 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  165591	      7235 ns/op	2264.67 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  143240	      7978 ns/op	2053.52 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  137716	      7507 ns/op	2182.39 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  166258	      7531 ns/op	2175.47 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  149659	      7595 ns/op	2157.27 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  155530	      7396 ns/op	2215.30 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  150739	      7260 ns/op	2256.83 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  170755	      7036 ns/op	2328.74 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  170102	      7248 ns/op	2260.51 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/16KiB-4  	  146068	      7991 ns/op	2050.28 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   13992	     95361 ns/op	 687.24 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   10000	    106174 ns/op	 617.25 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   12446	     98341 ns/op	 666.42 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   12895	    100816 ns/op	 650.06 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   12134	     97201 ns/op	 674.23 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   10000	    103265 ns/op	 634.64 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   11794	    115646 ns/op	 566.70 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   11084	     97862 ns/op	 669.68 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   11965	    102258 ns/op	 640.89 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next/64KiB-4        	   11688	     96780 ns/op	 677.17 MB/s	   65548 B/op	       1 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   37270	     39496 ns/op	1659.29 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   33466	     34184 ns/op	1917.15 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   36813	     36146 ns/op	1813.11 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   39940	     30567 ns/op	2144.00 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   49580	     30892 ns/op	2121.43 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   36648	     30477 ns/op	2150.33 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   37766	     32428 ns/op	2020.95 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   34528	     29497 ns/op	2221.77 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   41668	     30960 ns/op	2116.77 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/stream_next_buffer/64KiB-4 	   31813	     31956 ns/op	2050.84 MB/s	     148 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  130359	      9257 ns/op	7079.30 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  135842	      9460 ns/op	6927.61 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  129403	      9393 ns/op	6977.09 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  128718	      9198 ns/op	7125.34 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  115507	      9575 ns/op	6844.45 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  130993	      9449 ns/op	6935.81 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  104336	      9768 ns/op	6709.49 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  124491	      9592 ns/op	6832.53 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  130972	      9855 ns/op	6649.84 MB/s	     136 B/op	       3 allocs/op
+BenchmarkStreamChunksVsUnary/unary_call_buffer/64KiB-4  	  110498	      9568 ns/op	6849.28 MB/s	     136 B/op	       3 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	154.515s

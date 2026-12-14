@@ -49,6 +49,7 @@ pub fn begin_shutdown() -> usize {
 
     for h in &live {
         h.cancel_all();
+        h.drop_all_streams();
     }
     live.len()
 }
@@ -136,8 +137,10 @@ impl Handle {
         // would leave every worker parked forever and hang the join.
         self.sender.close();
 
-        // 2. Signal cooperative cancellation to all active jobs.
+        // 2. Signal cooperative cancellation to all active jobs and drop all
+        // idle streams (cancelling any in-flight stream pulls).
         self.cancel_all();
+        self.drop_all_streams();
 
         // 3. Take the worker threads. `closed` is already set, and
         // `ensure_workers` re-checks it under this same mutex, so the lock
@@ -171,7 +174,7 @@ impl Handle {
             }
             foreign.push(handle);
         }
-        if foreign.is_empty() {
+        if foreign.is_empty() && self.active_async.load(Ordering::Acquire) == 0 {
             self.release_pipe();
             return Ok(());
         }
@@ -185,6 +188,8 @@ impl Handle {
                     drop_panic_payload(payload);
                 }
             }
+            self.wait_async_done();
+            self.drop_all_streams();
             self.release_pipe();
             return Ok(());
         };
@@ -208,6 +213,8 @@ impl Handle {
                         drop_panic_payload(payload);
                     }
                 }
+                keeper.wait_async_done();
+                keeper.drop_all_streams();
                 keeper.release_pipe();
                 let _ = tx.send(());
             });
@@ -222,6 +229,8 @@ impl Handle {
                         drop_panic_payload(payload);
                     }
                 }
+                self.wait_async_done();
+                self.drop_all_streams();
                 self.release_pipe();
                 return Ok(());
             }
@@ -250,6 +259,22 @@ impl Handle {
                 }
                 Err("close: joiner exited before the workers were joined".to_string())
             }
+        }
+    }
+
+    /// Blocks until every detached async future spawned by this handle has
+    /// finished and released its completion.
+    fn wait_async_done(&self) {
+        if self.active_async.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = lock_recover(&self.async_done.0);
+        while self.active_async.load(Ordering::Acquire) > 0 {
+            guard = self
+                .async_done
+                .1
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 

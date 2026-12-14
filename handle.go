@@ -152,6 +152,9 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.maxUncollectedErr != nil {
 		return nil, cfg.maxUncollectedErr
 	}
+	if cfg.maxInFlightErr != nil {
+		return nil, cfg.maxInFlightErr
+	}
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}
@@ -207,18 +210,23 @@ func Open(opts ...Option) (*Handle, error) {
 		}
 	}
 
+	semCap := int(cfg.poolSize)
+	if cfg.maxInFlightSet {
+		semCap = cfg.maxInFlight
+	}
+
 	state := &handleState{
 		ptr:           hPtr,
 		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
 		defaultOpcode: cfg.defaultOpcode,
 		bufBudget:     cfg.bufferBudget,
-		sem:           make(chan struct{}, cfg.poolSize),
+		sem:           make(chan struct{}, semCap),
 		ring:          ring,
 		pipe:          r,
 		drainDone:     make(chan struct{}),
 		closeDone:     make(chan struct{}),
 		pending:       make(map[uint64]chan callResult),
-		waitChans:     make([]chan callResult, 0, cfg.poolSize),
+		waitChans:     make([]chan callResult, 0, semCap),
 		completed:     make(map[uint64]callResult),
 		semTickets:    make(map[uint64]struct{}),
 		abandoned:     make(map[uint64]struct{}),
