@@ -705,6 +705,29 @@ func main() {
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
 	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+
+	simdMulti, simdNative, simdSSE2 := loadSIMDFiles()
+	simdBody := renderSIMDBlock(simdMulti, simdNative, simdSSE2)
+	if writeDocBlock(docPath, simdDocBlockName, simdBody, *check) {
+		stale = true
+	}
+
+	vmTransportFile, vmWorks, vmParallel := loadVMTransportCrossover()
+	vmCrossoverBody := renderVMCrossoverBlock(vmTransportFile.ByName, vmWorks, vmParallel)
+	if writeDocBlock(vmReadmePath, vmCrossoverBlock, vmCrossoverBody, *check) {
+		stale = true
+	}
+
+	vmCompletion := mustLoad(filepath.Join(vmResultsDir, "completion-transport.txt"))
+	vmTransportBody := renderVMTransportBlock(vmCompletion)
+	if writeDocBlock(vmReadmePath, vmTransportBlock, vmTransportBody, *check) {
+		stale = true
+	}
+	if writeDocBlock(vmReadmePath, vmSIMDDocBlockName, simdBody, *check) {
+		stale = true
+	}
+
+	files["vm-crossover.svg"] = vmCrossoverChart(vmTransportFile.ByName, vmWorks)
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
@@ -844,27 +867,30 @@ func resolveOne(dir, glob string) (string, error) {
 // -check mode reports whether they are stale. It returns true when stale.
 func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool) bool {
 	body := renderDocTables(tm, rm, gm, works, concs, parallel)
+	return writeDocBlock(docPath, docBlockName, body, check)
+}
 
-	doc, err := os.ReadFile(docPath)
+func writeDocBlock(path, blockName, body string, check bool) bool {
+	doc, err := os.ReadFile(path)
 	if err != nil {
 		fatal(err)
 	}
-	updated, err := docblock.Replace(string(doc), docPath, docBlockName, body)
+	updated, err := docblock.Replace(string(doc), path, blockName, body)
 	if err != nil {
 		fatal(err)
 	}
 	if updated == string(doc) {
-		fmt.Printf("benchplot: %s tables already current\n", docPath)
+		fmt.Printf("benchplot: %s (%s) already current\n", path, blockName)
 		return false
 	}
 	if check {
-		fmt.Fprintf(os.Stderr, "benchplot: %s tables are stale; run `go run ./tools/benchplot`\n", docPath)
+		fmt.Fprintf(os.Stderr, "benchplot: %s (%s) is stale; run `go run ./tools/benchplot`\n", path, blockName)
 		return true
 	}
-	if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("benchplot: rewrote %s tables\n", docPath)
+	fmt.Printf("benchplot: rewrote %s (%s)\n", path, blockName)
 	return false
 }
 
