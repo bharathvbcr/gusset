@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Enforce Conventional Commits on pull requests and require a breaking-change
 # marker (`!:` or `BREAKING CHANGE:` / `BREAKING-CHANGE:`) whenever rust-version,
-# go.mod, or TESSL_ABI_VERSION changes.
+# go.mod, or GUSSET_ABI_VERSION changes.
 #
 # Usage:
 #   tools/ci/commit_lint.sh [BASE_REF] [HEAD_REF]
@@ -76,8 +76,12 @@ if printf '%s\n' "$diff_text" | awk '
   breaking_reasons+=("go directive in go.mod")
 fi
 
-if printf '%s\n' "$diff_text" | grep -Eq '^[+-].*\bTESSL_ABI_VERSION\b'; then
-  breaking_reasons+=("TESSL_ABI_VERSION")
+if printf '%s\n' "$diff_text" | awk '
+  /^diff --git / { in_src = ($0 ~ /\.(rs|h|go)$/); next }
+  in_src && /^[+-].*[^A-Za-z0-9_]GUSSET_ABI_VERSION([^A-Za-z0-9_]|$)/ { found = 1 }
+  END { exit(found ? 0 : 1) }
+'; then
+  breaking_reasons+=("GUSSET_ABI_VERSION")
 fi
 
 if [[ ${#breaking_reasons[@]} -gt 0 && "$has_breaking" -eq 0 ]]; then
