@@ -23,6 +23,8 @@ import (
 	"context"
 	"debug/elf"
 	"debug/macho"
+	"debug/pe"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -66,7 +68,7 @@ func disallowedName(name string) bool {
 func disallowedSegment(name string) bool { return name == "__LLVM" || name == "__GNU_LTO" }
 
 // ObjectSections returns the disallowed sections of one object file, in the
-// form objcopy takes them. An object that is neither ELF nor Mach-O is an
+// form objcopy takes them. An object that is not ELF, Mach-O, or COFF is an
 // error, not a clean result: a check that could not read a file must not
 // report what a check that read it and found nothing reports.
 func ObjectSections(data []byte) ([]string, error) {
@@ -103,10 +105,22 @@ func ObjectSections(data []byte) ([]string, error) {
 			}
 		}
 		return out, nil
+	case isCOFF(data):
+		obj, err := parseCOFF(data)
+		if err != nil {
+			return nil, fmt.Errorf("unreadable COFF object: %w", err)
+		}
+		var out []string
+		for _, name := range obj.sections {
+			if disallowedName(name) {
+				out = append(out, name)
+			}
+		}
+		return out, nil
 	case bytes.HasPrefix(data, []byte("BC\xc0\xde")), bytes.HasPrefix(data, []byte{0xde, 0xc0, 0x17, 0x0b}):
 		return nil, errors.New("raw LLVM bitcode member; it has no sections to remove (built with -C linker-plugin-lto?)")
 	}
-	return nil, errors.New("member is neither ELF nor Mach-O, so it cannot be inspected")
+	return nil, errors.New("member is not ELF, Mach-O, or COFF, so it cannot be inspected")
 }
 
 // isMachO reports a thin Mach-O object. A universal (fat) object is left out on
@@ -122,6 +136,161 @@ func isMachO(data []byte) bool {
 		return true
 	}
 	return false
+}
+
+// coffBigObjClassID is the Microsoft ANON_OBJECT_HEADER_BIGOBJ ClassID GUID
+// ({D1BAA1C7-BAEE-4ba9-AF20-FAF66AA4DCB8}) in little-endian mixed GUID order.
+var coffBigObjClassID = [16]byte{
+	0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b,
+	0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8,
+}
+
+func isCOFFMachine(machine uint16) bool {
+	switch machine {
+	case pe.IMAGE_FILE_MACHINE_AMD64,
+		pe.IMAGE_FILE_MACHINE_I386,
+		pe.IMAGE_FILE_MACHINE_ARM64,
+		pe.IMAGE_FILE_MACHINE_ARMNT:
+		return true
+	}
+	return false
+}
+
+// isCOFF reports a Windows COFF relocatable object file (standard or bigobj).
+func isCOFF(data []byte) bool {
+	if len(data) >= 20 && isCOFFMachine(binary.LittleEndian.Uint16(data[:2])) {
+		return true
+	}
+	if len(data) >= 56 &&
+		binary.LittleEndian.Uint16(data[0:2]) == 0 &&
+		binary.LittleEndian.Uint16(data[2:4]) == 0xffff &&
+		binary.LittleEndian.Uint16(data[4:6]) >= 2 &&
+		isCOFFMachine(binary.LittleEndian.Uint16(data[6:8])) &&
+		bytes.Equal(data[12:28], coffBigObjClassID[:]) {
+		return true
+	}
+	return false
+}
+
+type coffObject struct {
+	sections []string
+	globals  []string
+}
+
+func parseCOFF(data []byte) (*coffObject, error) {
+	var (
+		nsecs   uint64
+		symOff  uint64
+		nsyms   uint64
+		secOff  uint64
+		symSize uint64
+		bigObj  bool
+	)
+	if len(data) >= 56 &&
+		binary.LittleEndian.Uint16(data[0:2]) == 0 &&
+		binary.LittleEndian.Uint16(data[2:4]) == 0xffff &&
+		bytes.Equal(data[12:28], coffBigObjClassID[:]) {
+		bigObj = true
+		nsecs = uint64(binary.LittleEndian.Uint32(data[44:48]))
+		symOff = uint64(binary.LittleEndian.Uint32(data[48:52]))
+		nsyms = uint64(binary.LittleEndian.Uint32(data[52:56]))
+		secOff = 56
+		symSize = 20
+	} else {
+		if len(data) < 20 {
+			return nil, errors.New("truncated COFF header")
+		}
+		nsecs = uint64(binary.LittleEndian.Uint16(data[2:4]))
+		symOff = uint64(binary.LittleEndian.Uint32(data[8:12]))
+		nsyms = uint64(binary.LittleEndian.Uint32(data[12:16]))
+		optSize := uint64(binary.LittleEndian.Uint16(data[16:18]))
+		secOff = 20 + optSize
+		symSize = 18
+	}
+
+	fileLen := uint64(len(data))
+	if secOff > fileLen || nsecs > (fileLen-secOff)/40 {
+		return nil, errors.New("COFF section table extends past end of object")
+	}
+
+	var strtab []byte
+	if symOff != 0 || nsyms != 0 {
+		if symOff > fileLen || nsyms > (fileLen-symOff)/symSize {
+			return nil, errors.New("COFF symbol table extends past end of object")
+		}
+		strOff := symOff + nsyms*symSize
+		if strOff+4 <= fileLen {
+			strLen := uint64(binary.LittleEndian.Uint32(data[strOff : strOff+4]))
+			if strLen < 4 || strOff+strLen > fileLen {
+				return nil, errors.New("COFF string table has invalid length")
+			}
+			strtab = data[strOff : strOff+strLen]
+		}
+	}
+
+	readStr := func(off uint64) (string, error) {
+		if off < 4 || off >= uint64(len(strtab)) {
+			return "", fmt.Errorf("COFF string table offset %d out of range", off)
+		}
+		rest := strtab[off:]
+		end := bytes.IndexByte(rest, 0)
+		if end < 0 {
+			return "", fmt.Errorf("unterminated COFF string at offset %d", off)
+		}
+		return string(rest[:end]), nil
+	}
+
+	sections := make([]string, 0, nsecs)
+	for i := uint64(0); i < nsecs; i++ {
+		hdr := data[secOff+i*40 : secOff+(i+1)*40]
+		name := string(bytes.TrimRight(hdr[:8], "\x00"))
+		if ref, ok := strings.CutPrefix(name, "/"); ok {
+			off, err := strconv.ParseUint(ref, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid COFF long section name %q: %w", name, err)
+			}
+			if name, err = readStr(off); err != nil {
+				return nil, err
+			}
+		}
+		sections = append(sections, name)
+	}
+
+	const imageSymClassExternal = 2
+	var globals []string
+	for i := uint64(0); i < nsyms; {
+		rec := data[symOff+i*symSize : symOff+(i+1)*symSize]
+		val := binary.LittleEndian.Uint32(rec[8:12])
+		var secNum int32
+		var storageClass, numAux uint8
+		if bigObj {
+			secNum = int32(binary.LittleEndian.Uint32(rec[12:16]))
+			storageClass = rec[18]
+			numAux = rec[19]
+		} else {
+			secNum = int32(int16(binary.LittleEndian.Uint16(rec[12:14])))
+			storageClass = rec[16]
+			numAux = rec[17]
+		}
+		if i+1+uint64(numAux) > nsyms {
+			return nil, errors.New("COFF auxiliary symbol records extend past symbol table")
+		}
+		if storageClass == imageSymClassExternal && (secNum > 0 || secNum == -1 || (secNum == 0 && val != 0)) {
+			var name string
+			if binary.LittleEndian.Uint32(rec[0:4]) == 0 {
+				var err error
+				if name, err = readStr(uint64(binary.LittleEndian.Uint32(rec[4:8]))); err != nil {
+					return nil, err
+				}
+			} else {
+				name = string(bytes.TrimRight(rec[0:8], "\x00"))
+			}
+			globals = append(globals, name)
+		}
+		i += 1 + uint64(numAux)
+	}
+	sort.Strings(globals)
+	return &coffObject{sections: sections, globals: globals}, nil
 }
 
 // definedGlobals returns the sorted global symbols an object defines, commons
@@ -161,8 +330,14 @@ func definedGlobals(data []byte) ([]string, error) {
 				}
 			}
 		}
+	case isCOFF(data):
+		obj, err := parseCOFF(data)
+		if err != nil {
+			return nil, err
+		}
+		return obj.globals, nil
 	default:
-		return nil, errors.New("member is neither ELF nor Mach-O")
+		return nil, errors.New("member is not ELF, Mach-O, or COFF")
 	}
 	sort.Strings(names)
 	return names, nil
@@ -496,7 +671,11 @@ func rustObjcopy(ctx context.Context) string {
 	if host == "" {
 		return ""
 	}
-	p := filepath.Join(strings.TrimSpace(string(sysroot)), "lib", "rustlib", host, "bin", "rust-objcopy")
+	bin := "rust-objcopy"
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	p := filepath.Join(strings.TrimSpace(string(sysroot)), "lib", "rustlib", host, "bin", bin)
 	if _, err := os.Stat(p); err != nil {
 		return ""
 	}

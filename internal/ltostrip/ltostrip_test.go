@@ -3,6 +3,8 @@ package ltostrip
 import (
 	"bytes"
 	"context"
+	"debug/pe"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,19 +18,34 @@ import (
 // ltoSection is the section a Rust staticlib's std members carry, as this
 // host's objcopy names it, and the asm that makes one.
 func ltoSection() (name, asm string) {
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		return "__LLVM,__bitcode", ".section __LLVM,__bitcode\n.byte 1,2,3,4\n.text\n"
+	case "windows":
+		return ".llvmbc", ".section .llvmbc,\"r\"\n.byte 1,2,3,4\n.text\n"
+	default:
+		return ".llvmbc", ".section .llvmbc,\"\",%progbits\n.byte 1,2,3,4\n.text\n"
 	}
-	return ".llvmbc", ".section .llvmbc,\"\",%progbits\n.byte 1,2,3,4\n.text\n"
+}
+
+func findCC(t *testing.T) string {
+	t.Helper()
+	for _, cand := range []string{os.Getenv("CC"), "cc", "gcc"} {
+		if cand == "" {
+			continue
+		}
+		if p, err := exec.LookPath(cand); err == nil {
+			return p
+		}
+	}
+	t.Fatalf("no cc or gcc on PATH: cgo cannot work here either, so this test cannot run")
+	return ""
 }
 
 // object compiles one C object defining symbol, with the LTO section when lto.
 func object(t *testing.T, dir, file, symbol string, lto bool) string {
 	t.Helper()
-	cc, err := exec.LookPath("cc")
-	if err != nil {
-		t.Fatalf("no cc on PATH: cgo cannot work here either, so this test cannot run: %v", err)
-	}
+	cc := findCC(t)
 	src := "int " + symbol + " = 1;\n"
 	if lto {
 		_, asm := ltoSection()
@@ -240,7 +257,12 @@ func TestStrip_RefusesWhatItCannotInspect(t *testing.T) {
 func TestFindTool_ProbesBeforeTrusting(t *testing.T) {
 	dir := t.TempDir()
 	broken := filepath.Join(dir, "objcopy")
-	if err := os.WriteFile(broken, []byte("#!/bin/sh\necho 'dyld: Library not loaded: libLLVM.dylib' >&2\nexit 1\n"), 0o755); err != nil {
+	script := "#!/bin/sh\necho 'dyld: Library not loaded: libLLVM.dylib' >&2\nexit 1\n"
+	if runtime.GOOS == "windows" {
+		broken += ".bat"
+		script = "@echo dyld: Library not loaded: libLLVM.dylib 1>&2\r\n@exit /b 1\r\n"
+	}
+	if err := os.WriteFile(broken, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("OBJCOPY", broken)
@@ -324,5 +346,114 @@ func TestReadArchive_ResolvesGNULongNames(t *testing.T) {
 	write(build("/abc"))
 	if _, err := ReadArchive(path); err == nil {
 		t.Error("a non-numeric long-name reference was accepted")
+	}
+}
+
+// buildSyntheticCOFF builds a minimal valid x86_64 COFF object file with the
+// given section names and symbol table entries so PE/COFF inspection and global
+// symbol extraction are tested on every OS, not only Windows runners.
+func buildSyntheticCOFF(sections []string, syms []struct {
+	name         string
+	val          uint32
+	secNum       int16
+	storageClass uint8
+}) []byte {
+	var strtab bytes.Buffer
+	strtab.Write([]byte{0, 0, 0, 0}) // placeholder for 4-byte total length
+	addStr := func(s string) uint32 {
+		off := uint32(strtab.Len())
+		strtab.WriteString(s)
+		strtab.WriteByte(0)
+		return off
+	}
+
+	secHeaders := make([]byte, len(sections)*40)
+	for i, name := range sections {
+		hdr := secHeaders[i*40 : (i+1)*40]
+		if len(name) <= 8 {
+			copy(hdr[:8], name)
+		} else {
+			copy(hdr[:8], fmt.Sprintf("/%d", addStr(name)))
+		}
+	}
+
+	symRecords := make([]byte, len(syms)*18)
+	for i, sym := range syms {
+		rec := symRecords[i*18 : (i+1)*18]
+		if len(sym.name) <= 8 {
+			copy(rec[:8], sym.name)
+		} else {
+			binary.LittleEndian.PutUint32(rec[0:4], 0)
+			binary.LittleEndian.PutUint32(rec[4:8], addStr(sym.name))
+		}
+		binary.LittleEndian.PutUint32(rec[8:12], sym.val)
+		binary.LittleEndian.PutUint16(rec[12:14], uint16(sym.secNum))
+		rec[16] = sym.storageClass
+	}
+
+	strBytes := strtab.Bytes()
+	binary.LittleEndian.PutUint32(strBytes[0:4], uint32(len(strBytes)))
+
+	symOff := uint32(20 + len(secHeaders))
+	var out bytes.Buffer
+	var hdr [20]byte
+	binary.LittleEndian.PutUint16(hdr[0:2], pe.IMAGE_FILE_MACHINE_AMD64)
+	binary.LittleEndian.PutUint16(hdr[2:4], uint16(len(sections)))
+	binary.LittleEndian.PutUint32(hdr[8:12], symOff)
+	binary.LittleEndian.PutUint32(hdr[12:16], uint32(len(syms)))
+	out.Write(hdr[:])
+	out.Write(secHeaders)
+	out.Write(symRecords)
+	out.Write(strBytes)
+	return out.Bytes()
+}
+
+func TestCOFFObjectSectionsAndDefinedGlobals(t *testing.T) {
+	const (
+		symExternal = 2
+		symStatic   = 3
+	)
+	obj := buildSyntheticCOFF(
+		[]string{".text", ".llvmbc", ".llvmcmd", ".gnu.lto_.inline.12345"},
+		[]struct {
+			name         string
+			val          uint32
+			secNum       int16
+			storageClass uint8
+		}{
+			{name: "gusset_init", val: 0, secNum: 1, storageClass: symExternal},
+			{name: "short_g", val: 0, secNum: 1, storageClass: symExternal},
+			{name: "common_g", val: 16, secNum: 0, storageClass: symExternal},
+			{name: "undef_ext", val: 0, secNum: 0, storageClass: symExternal},
+			{name: "local_fn", val: 0, secNum: 1, storageClass: symStatic},
+		},
+	)
+
+	secs, err := ObjectSections(obj)
+	if err != nil {
+		t.Fatalf("ObjectSections(COFF): %v", err)
+	}
+	wantSecs := []string{".llvmbc", ".llvmcmd", ".gnu.lto_.inline.12345"}
+	if !slices.Equal(secs, wantSecs) {
+		t.Errorf("COFF sections = %v, want %v", secs, wantSecs)
+	}
+
+	globals, err := definedGlobals(obj)
+	if err != nil {
+		t.Fatalf("definedGlobals(COFF): %v", err)
+	}
+	wantGlobals := []string{"common_g", "gusset_init", "short_g"}
+	if !slices.Equal(globals, wantGlobals) {
+		t.Errorf("COFF globals = %v, want %v", globals, wantGlobals)
+	}
+
+	clean := buildSyntheticCOFF([]string{".text", ".rdata"}, nil)
+	if secs, err := ObjectSections(clean); err != nil || len(secs) != 0 {
+		t.Errorf("clean COFF: sections = %v, err = %v; want none", secs, err)
+	}
+
+	// Truncated COFF must fail, not report clean.
+	if _, err := ObjectSections(obj[:30]); err == nil {
+		t.Error("truncated COFF object was accepted")
 	}
 }

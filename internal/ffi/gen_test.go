@@ -66,17 +66,29 @@ var builtPaths = []string{
 // staticlib carries, using the host's cc and ar as cgo does.
 func ltoArchive(t *testing.T, path, symbol string) {
 	t.Helper()
-	cc, err := exec.LookPath("cc")
-	if err != nil {
-		t.Fatalf("no cc on PATH: cgo cannot work here either, so this test cannot run: %v", err)
+	var cc string
+	for _, cand := range []string{os.Getenv("CC"), "cc", "gcc"} {
+		if cand == "" {
+			continue
+		}
+		if p, err := exec.LookPath(cand); err == nil {
+			cc = p
+			break
+		}
+	}
+	if cc == "" {
+		t.Fatalf("no cc or gcc on PATH: cgo cannot work here either, so this test cannot run")
 	}
 	ar, err := exec.LookPath("ar")
 	if err != nil {
 		t.Fatalf("no ar on PATH: %v", err)
 	}
 	asm := ".section .llvmbc,\\\"\\\",%progbits\\n.byte 1,2,3,4\\n.text\\n"
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		asm = ".section __LLVM,__bitcode\\n.byte 1,2,3,4\\n.text\\n"
+	case "windows":
+		asm = ".section .llvmbc,\\\"r\\\"\\n.byte 1,2,3,4\\n.text\\n"
 	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, symbol+".c")
