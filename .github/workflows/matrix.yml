@@ -1073,3 +1073,32 @@ jobs:
             tests/pitfalls/testdata/
             testdata/fuzz/
           if-no-files-found: ignore
+
+  rustdoc:
+    name: rustdoc (-D warnings)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-rustdoc.yml@ac98092eef507fbc5b90fa8fdb796a97a1ab579e # v1
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 20
+      doc-args-list: '--locked --workspace'
+
+  cargo-deny-shared:
+    name: cargo-deny (shared baseline + overlay)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-cargo-deny.yml@ac98092eef507fbc5b90fa8fdb796a97a1ab579e # v1
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      manifest-paths: |
+        Cargo.toml
+        fuzz/Cargo.toml
+      overlay-path: deny-overlay.toml
+      policy-ref: ac98092eef507fbc5b90fa8fdb796a97a1ab579e
+
+  govulncheck-shared:
+    name: govulncheck (shared workflow)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-govulncheck.yml@ac98092eef507fbc5b90fa8fdb796a97a1ab579e # v1
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      module-dirs: '.'
+      go-version: '1.27.x'
