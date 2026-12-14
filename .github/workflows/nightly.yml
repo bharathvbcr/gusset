@@ -20,7 +20,7 @@ permissions:
 # jobs did exactly that between nightly-2026-10-01 and -10-05. Bump this and
 # RUST_NIGHTLY in matrix.yml together, in a commit of their own.
 env:
-  RUST_NIGHTLY: nightly-2026-10-05
+  RUST_NIGHTLY: nightly-2026-12-14
   # Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
   # skipping, so a probe that did not run cannot read as a pass. Set here and
   # nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
@@ -129,16 +129,13 @@ jobs:
             --test drain_logs_boundaries --test counting_global_buffers
 
       # BufferAlloc, Counting as an Allocator, and the adopted buffer's manual
-      # dealloc(capacity, 64). Not under -Zbuild-std: the allocator probe cannot
-      # see a build-std sysroot and would compile this path out, so the step
-      # uses the prebuilt std and GUSSET_ALLOCATOR_API=1 fails the build rather
-      # than silently testing the fallback.
+      # dealloc(capacity, 64). Runs with prebuilt std and --locked; since the
+      # Rust 1.100 floor removed the allocator probe and fallback (DECISIONS.md),
+      # the allocator API surface is always compiled in.
       - name: Run the allocator suite under ASan
         env:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
-          GUSSET_ALLOCATOR_API: '1'
-          GUSSET_EXPECT_ALLOCATOR_API: '1'
         run: |
           cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
             --test rust_allocator_api --test rust_allocator_counting --test rust_sigpipe \
@@ -347,16 +344,15 @@ jobs:
           GUSSET_STRESS=5m GOGC=1 \
             ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
-  # Stable does not have std::alloc::Allocator, so the adopter walkthrough
-  # warns and does not compile the step-5 snippet. This nightly does: the same
-  # walkthrough, with the probe forced on, must compile that snippet. The fuzz
-  # jobs below are unchanged.
+  # Exercises the adopter walkthrough on the pinned nightly Rust so the step-5
+  # Allocator snippet in docs/adoption.md keeps compiling on nightly as well as
+  # on the Rust 1.100+ floor. GUSSET_REQUIRE_STEP5 stays set so a skipped
+  # step-5 compile still fails the job. The fuzz jobs below are unchanged.
   step5-snippet:
     name: Step 5 snippet (nightly)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      GUSSET_ALLOCATOR_API: '1'
       GUSSET_REQUIRE_STEP5: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

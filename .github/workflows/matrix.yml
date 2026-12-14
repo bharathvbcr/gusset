@@ -33,7 +33,7 @@ concurrency:
 
 # Pinned by date per AGENTS.md; bump together with RUST_NIGHTLY in nightly.yml.
 env:
-  RUST_NIGHTLY: nightly-2026-10-05
+  RUST_NIGHTLY: nightly-2026-12-14
   # Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
   # skipping, so a probe that did not run cannot read as a pass. Set here and
   # nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
@@ -605,11 +605,11 @@ jobs:
   # toolchain setup as the musl job below.
   #
   # The image is pinned by the digest of the multi-arch index that
-  # golang:1.27-alpine resolved to on 2026-10-24 (Go 1.27.3 on Alpine 3.24.3,
-  # built 2026-10-21; its linux/amd64 manifest is sha256:bff16a94...). A tag
+  # golang:1.27-alpine resolved to on 2026-12-14 (Go 1.27.5 on Alpine 3.25.0,
+  # built 2026-12-08; its linux/amd64 manifest is sha256:8880bf9b...). A tag
   # can be moved under a required check; a digest cannot. The cost is that this
   # job no longer floats with the Go 1.27.x patch the other jobs get from
-  # setup-go: it tests Go 1.27.3 until the digest is bumped. Bump both musl jobs
+  # setup-go: it tests Go 1.27.5 until the digest is bumped. Bump both musl jobs
   # together (tests/ci fails if they differ):
   #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
   #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
@@ -627,7 +627,7 @@ jobs:
     name: R14 sealed staticlibs (musl)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.0, 2026-12-14
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -686,7 +686,7 @@ jobs:
     name: musl (I5, R8)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.0, 2026-12-14
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -715,8 +715,7 @@ jobs:
         run: cargo build --locked --release
 
       # build-base brings binutils, whose objcopy removes the archive's LTO
-      # sections. The image's Go is older than 1.27.4 today; this keeps the job
-      # working the day the pinned image moves.
+      # sections, which Go 1.27.4+ (GO-2026-6853) rejects under local -L dirs.
       - name: Stage the archive cgo links
         run: go generate ./internal/ffi
 
