@@ -323,6 +323,18 @@ func checkPipeStream(t *testing.T, data, splits []byte, rawConn bool) {
 	got, rerr := drainReader(t, tr, r, nil)
 	_ = r.Close() // unblocks a writer still holding bytes after a corrupt record
 
+	if !rawConn && blockingPipeFallbackUnsafe() {
+		// On Go < 1.27.6 (Go issues #81759/#83882), fill fails closed when
+		// RawConn is unavailable instead of calling blocking io.ReadAtLeast.
+		if len(got) != 0 {
+			t.Fatalf("rawConn=false returned %d records while blocking pipe fallback is disabled", len(got))
+		}
+		if rerr == nil || !strings.Contains(rerr.Error(), "blocking pipe fallback disabled") {
+			t.Fatalf("rawConn=false error = %v, want blocking pipe fallback disabled error", rerr)
+		}
+		return
+	}
+
 	if !sameRecords(got, wantRecs) {
 		t.Fatalf("records differ (rawConn=%v)\n got %v\nwant %v", rawConn, got, wantRecs)
 	}

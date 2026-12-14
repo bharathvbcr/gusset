@@ -163,6 +163,10 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Bu
 
 	if id > 0 {
 		// AddCleanup backstop if caller forgets to explicitly Free.
+		//
+		// Patch advisory: Go 1.25 through 1.27.5 can stall runtime.AddCleanup
+		// progress when GOMAXPROCS is lowered during GC sweeps (Go issue #83389);
+		// containerized deployments with dynamic CPU quotas should run Go 1.27.6+.
 		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
 			releaseForgottenBuffer(info)
 		}, bufferCleanupInfo{state: s, id: id, budgeted: charge})

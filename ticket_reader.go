@@ -50,6 +50,7 @@ const ticketReaderSpinBusy = 200 * time.Microsecond
 type ticketReader struct {
 	f     *os.File
 	rc    syscall.RawConn
+	rcErr error
 	buf   [512]byte
 	start int
 	end   int
@@ -108,8 +109,10 @@ func (tr *ticketReader) attachRing(r ffi.Ring) {
 
 func newTicketReader(f *os.File) *ticketReader {
 	tr := &ticketReader{f: f}
-	if rc, err := f.SyscallConn(); err == nil {
+	if rc, err := pipeSyscallConn(f); err == nil {
 		tr.rc = rc
+	} else {
+		tr.rcErr = err
 	}
 	tr.readFn = tr.readOnce
 	return tr
@@ -311,8 +314,18 @@ func (tr *ticketReader) nextPipe() (ticket uint64, data []byte, inline bool, err
 
 // fill reads what is available, polling briefly before letting the netpoller
 // park the goroutine. Returns io.EOF when every write end is closed.
+//
+// When SyscallConn is unavailable (tr.rc == nil), Go versions before Go 1.27.6
+// fail closed instead of calling blocking io.ReadAtLeast, which can hang
+// stop-the-world GC (Go issues #81759 and #83882).
 func (tr *ticketReader) fill(p []byte) (int, error) {
 	if tr.rc == nil {
+		if blockingPipeFallbackUnsafe() {
+			if tr.rcErr != nil {
+				return 0, fmt.Errorf("gusset: blocking pipe fallback disabled without RawConn on %s (Go issues #81759/#83882): %w", runtime.Version(), tr.rcErr)
+			}
+			return 0, fmt.Errorf("gusset: blocking pipe fallback disabled without RawConn on %s (Go issues #81759/#83882)", runtime.Version())
+		}
 		return io.ReadAtLeast(tr.f, p, 1)
 	}
 	tr.dst, tr.n, tr.rerr = p, 0, nil
