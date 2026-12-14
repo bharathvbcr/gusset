@@ -2,7 +2,9 @@
 
 ## [Unreleased]
 
-Changes since v0.0.3. The C ABI layout is unchanged (17 exports, ABI layout version 2): the status-code change below is a change of value, not of layout, so an installed v0.0.3 library and a rebuilt Go package still agree on every struct.
+## [0.1.0] - 2026-12-13
+
+Breaking toolchain, C-ABI, and Go behavior release since `v0.0.3`: Rust floor moves from `1.97` to `1.100` (`Cargo.toml`), Go floor moves from `1.26` to `1.27` (`go.mod`), C-ABI argument refusals move from `FFI_ERR` to `FFI_BAD_ARG` (`internal/ffi/gusset.h`), uncollected async completions are bounded by `DefaultMaxUncollected = 1024` (`options.go`), and Go refusal error prefixes move from `gusset: ` to `gusset error [4]: `. The C ABI layout is unchanged (17 exports, ABI layout version 2): the status-code change below is a change of value, not of layout, so an installed v0.0.3 library and a rebuilt Go package still agree on every struct. Automated release management (`release-please`), tag-triggered GitHub Releases, and post-release `-dev` versioning are added for subsequent releases.
 
 ### Fixed
 
