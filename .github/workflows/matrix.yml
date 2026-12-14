@@ -310,6 +310,7 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
           cache: false
 
       - name: Install the pinned lint tools
@@ -1073,3 +1074,32 @@ jobs:
             tests/pitfalls/testdata/
             testdata/fuzz/
           if-no-files-found: ignore
+
+  rustdoc:
+    name: rustdoc (-D warnings)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-rustdoc.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v1
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 20
+      doc-args-list: '--locked --workspace'
+
+  cargo-deny-shared:
+    name: cargo-deny (shared baseline + overlay)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-cargo-deny.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v1
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      manifest-paths: |
+        Cargo.toml
+        fuzz/Cargo.toml
+      overlay-path: deny-overlay.toml
+      policy-ref: e764ce10ab6d05ae4248b849904f34489d3fc902
+
+  govulncheck-shared:
+    name: govulncheck (shared workflow)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-govulncheck.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v1
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      module-dirs: '.'
+      go-version: '1.27.x'
