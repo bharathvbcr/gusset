@@ -10,18 +10,32 @@ import (
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
 
-var linuxVmFiles = []string{
+// Historical hand-run snapshots under bench/results/linux-amd64-vm/. They were
+// run by hand without bench/record.sh, so they carry no provenance header and
+// must be refused by RequireProvenance.
+var uncertifiedLinuxVmFiles = []string{
 	"bench/results/linux-amd64-vm/inline-after.txt",
 	"bench/results/linux-amd64-vm/inline-before-a4e8f0b.txt",
 	"bench/results/linux-amd64-vm/ring-crossover-after.txt",
 	"bench/results/linux-amd64-vm/ring-crossover-before-907ecb1.txt",
 	"bench/results/linux-amd64-vm/ring-main-after.txt",
 	"bench/results/linux-amd64-vm/ring-main-before-907ecb1.txt",
+	"bench/results/linux-amd64-vm/waitchan-after.txt",
+	"bench/results/linux-amd64-vm/waitchan-before-2b3b32c.txt",
+}
+
+// Active Linux VM benchmarks recorded through bench/record.sh. Every file here
+// must pass full structural parsing and RequireProvenance.
+var certifiedLinuxVmFiles = []string{
+	"bench/results/linux-amd64-vm/main-after.txt",
+	"bench/results/linux-amd64-vm/scaling-gusset-after.txt",
+	"bench/results/linux-amd64-vm/scaling-rawcgo.txt",
 	"bench/results/linux-amd64-vm/seed-micro.txt",
 	"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
 	"bench/results/linux-amd64-vm/simd.txt",
-	"bench/results/linux-amd64-vm/waitchan-after.txt",
-	"bench/results/linux-amd64-vm/waitchan-before-2b3b32c.txt",
+	"bench/results/linux-amd64-vm/threads-gusset-after.txt",
+	"bench/results/linux-amd64-vm/threads-rawcgo.txt",
+	"bench/results/linux-amd64-vm/transport-after.txt",
 }
 
 // Find repository root from current test package directory.
@@ -75,19 +89,46 @@ func parseProvenanceHeadersOnly(content string) (*benchfile.File, error) {
 	return benchfile.Parse(tmp.Name())
 }
 
-// 1. Verify that all 11 Linux VM benchmark data files carry valid provenance headers.
-func TestAdversarial_All11LinuxVmFilesValidProvenance(t *testing.T) {
+// 1. Verify that the 8 historical hand-run Linux VM snapshots have no provenance
+// header and are refused by RequireProvenance.
+func TestLinuxVmHistoricalSnapshotsFailRequireProvenance(t *testing.T) {
 	root := repoRoot(t)
-	for _, rel := range linuxVmFiles {
+	for _, rel := range uncertifiedLinuxVmFiles {
 		t.Run(filepath.Base(rel), func(t *testing.T) {
 			path := filepath.Join(root, rel)
 			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatalf("ReadFile(%s): %v", rel, err)
 			}
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "# gusset-bench") {
+					t.Fatalf("%s is a historical hand-run snapshot and must not carry synthetic provenance header %q", rel, line)
+				}
+			}
 			f, err := parseProvenanceHeadersOnly(string(data))
 			if err != nil {
 				t.Fatalf("parseProvenanceHeadersOnly(%s) failed: %v", rel, err)
+			}
+			err = f.RequireProvenance()
+			if err == nil {
+				t.Fatalf("RequireProvenance(%s) succeeded on uncertified historical snapshot; want refusal", rel)
+			}
+			if !strings.Contains(err.Error(), "no provenance header") {
+				t.Fatalf("RequireProvenance(%s) error = %v; want 'no provenance header'", rel, err)
+			}
+		})
+	}
+}
+
+// 2. Verify that freshly recorded active Linux VM files pass full Parse + RequireProvenance.
+func TestLinuxVmCertifiedFilesPassFullParseAndProvenance(t *testing.T) {
+	root := repoRoot(t)
+	for _, rel := range certifiedLinuxVmFiles {
+		t.Run(filepath.Base(rel), func(t *testing.T) {
+			path := filepath.Join(root, rel)
+			f, err := benchfile.Parse(path)
+			if err != nil {
+				t.Fatalf("Parse(%s) failed: %v", rel, err)
 			}
 			if err := f.RequireProvenance(); err != nil {
 				t.Fatalf("RequireProvenance(%s) failed: %v", rel, err)
@@ -101,41 +142,22 @@ func TestAdversarial_All11LinuxVmFilesValidProvenance(t *testing.T) {
 			if f.Env.MinIdle <= 0 {
 				t.Fatalf("Expected positive min-idle for %s, got %v", rel, f.Env.MinIdle)
 			}
-			if f.Env.IdleBefore <= 0 || f.Env.IdleAfter <= 0 {
-				t.Fatalf("Expected positive idle before/after for %s, got %v / %v", rel, f.Env.IdleBefore, f.Env.IdleAfter)
+			if f.Env.IdleBefore < f.Env.MinIdle || f.Env.IdleAfter < f.Env.MinIdle {
+				t.Fatalf("Idle readings below floor for %s: before=%v after=%v min=%v",
+					rel, f.Env.IdleBefore, f.Env.IdleAfter, f.Env.MinIdle)
+			}
+			if commit := f.Env.Raw["commit"]; len(commit) != 40 {
+				t.Fatalf("Expected 40-char git commit provenance in %s, got %q", rel, commit)
 			}
 		})
 	}
 }
 
-// 2. Empirical verification: Structurally contiguous benchmark files pass full Parse + RequireProvenance.
-func TestAdversarial_StructurallyContiguousFilesPassFullParse(t *testing.T) {
-	root := repoRoot(t)
-	contiguousFiles := []string{
-		"bench/results/linux-amd64-vm/seed-micro.txt",
-		"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
-		"bench/results/linux-amd64-vm/simd.txt",
-	}
-
-	for _, rel := range contiguousFiles {
-		t.Run(filepath.Base(rel), func(t *testing.T) {
-			path := filepath.Join(root, rel)
-			f, err := benchfile.Parse(path)
-			if err != nil {
-				t.Fatalf("Parse(%s) failed: %v", rel, err)
-			}
-			if err := f.RequireProvenance(); err != nil {
-				t.Fatalf("RequireProvenance(%s) failed: %v", rel, err)
-			}
-		})
-	}
-}
-
-// 3. Empirical verification: Adversarial corruption of provenance headers is strictly caught across ALL 11 files.
-func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
+// 3. Adversarial corruption of provenance headers is strictly caught across certified files.
+func TestAdversarial_LinuxVmCertifiedFilesRejectCorruptedProvenance(t *testing.T) {
 	root := repoRoot(t)
 
-	for _, rel := range linuxVmFiles {
+	for _, rel := range certifiedLinuxVmFiles {
 		t.Run(filepath.Base(rel), func(t *testing.T) {
 			path := filepath.Join(root, rel)
 			data, err := os.ReadFile(path)

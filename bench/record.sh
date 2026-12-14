@@ -79,21 +79,39 @@
 #   nothing) would otherwise be assembled as an empty section behind a header
 #   that says it ran.
 #
-# Two optional environment variables, both off by default:
+# Four optional environment variables, all off by default:
 #
-#   RECORD_CPU       passed to -cpu (e.g. 2,3,4,8). Each benchmark runs once per
-#                    GOMAXPROCS value and carries it as its -N name suffix.
-#   RECORD_VARIANTS  space-separated NAME=DIR pairs: builds of the same
-#                    benchmarks to compare, one checkout each, with DIR in place
-#                    of RECORD_DIR. COUNT becomes a number of rounds, and each
-#                    round runs every arm once (-count=1) in every variant.
-#                    Variant order alternates by round (round 1 A then B,
-#                    round 2 B then A), so a drift in the machine's clock or
-#                    load cannot land only on the variant that always runs
-#                    last. The provenance header records the order each round
-#                    used. The output is still grouped by arm, then by variant,
-#                    with each block behind a `variant: NAME` configuration
-#                    line, which is what `benchstat -col variant` splits on.
+#   RECORD_CPU              passed to -cpu (e.g. 2,3,4,8). Each benchmark runs
+#                           once per GOMAXPROCS value and carries it as its -N
+#                           name suffix.
+#   RECORD_VARIANTS         space-separated NAME=DIR pairs: builds of the same
+#                           benchmarks to compare, one checkout each, with DIR
+#                           in place of RECORD_DIR. COUNT becomes a number of
+#                           rounds, and each round runs every arm once
+#                           (-count=1) in every variant. Variant order
+#                           alternates by round (round 1 A then B, round 2 B
+#                           then A), so a drift in the machine's clock or load
+#                           cannot land only on the variant that always runs
+#                           last. The provenance header records the order each
+#                           round used. The output is still grouped by arm,
+#                           then by variant, with each block behind a
+#                           `variant: NAME` configuration line, which is what
+#                           `benchstat -col variant` splits on.
+#   RECORD_INTERLEAVE       set to 1 to run COUNT interleaved rounds across all
+#                           arms in RECORD_DIR. Each round runs every arm once
+#                           (-count=1) in its own fresh process; odd rounds
+#                           walk arms as listed and even rounds reverse them
+#                           (ABBA), so thermal or load drift lands symmetrically
+#                           across arms. Output is still grouped by arm so
+#                           benchfile sees one unbroken run per arm. Cannot be
+#                           combined with RECORD_VARIANTS, RECORD_ISOLATE_SAMPLES,
+#                           or cargo: arms.
+#   RECORD_ISOLATE_SAMPLES  set to 1 to run each of the COUNT samples of each
+#                           arm in its own fresh OS process (-count=1). Needed
+#                           by ThreadPressure, because Go never destroys an M
+#                           thread created during an earlier in-process
+#                           repetition. Cannot be combined with RECORD_VARIANTS,
+#                           RECORD_INTERLEAVE, or cargo: arms.
 
 set -eu
 
@@ -114,6 +132,29 @@ RECORD_DIR=${RECORD_DIR:-bench/seed/go}
 RECORD_PKG=${RECORD_PKG:-.}
 RECORD_CPU=${RECORD_CPU:-}
 RECORD_VARIANTS=${RECORD_VARIANTS:-}
+RECORD_INTERLEAVE=${RECORD_INTERLEAVE:-}
+RECORD_ISOLATE_SAMPLES=${RECORD_ISOLATE_SAMPLES:-}
+
+if [ -n "$RECORD_INTERLEAVE" ] && [ "$RECORD_INTERLEAVE" != "1" ]; then
+	echo "record: RECORD_INTERLEAVE must be 1 or empty, got '$RECORD_INTERLEAVE'" >&2
+	exit 2
+fi
+if [ -n "$RECORD_ISOLATE_SAMPLES" ] && [ "$RECORD_ISOLATE_SAMPLES" != "1" ]; then
+	echo "record: RECORD_ISOLATE_SAMPLES must be 1 or empty, got '$RECORD_ISOLATE_SAMPLES'" >&2
+	exit 2
+fi
+if [ -n "$RECORD_INTERLEAVE" ] && [ -n "$RECORD_VARIANTS" ]; then
+	echo "record: RECORD_INTERLEAVE cannot be combined with RECORD_VARIANTS" >&2
+	exit 2
+fi
+if [ -n "$RECORD_ISOLATE_SAMPLES" ] && [ -n "$RECORD_VARIANTS" ]; then
+	echo "record: RECORD_ISOLATE_SAMPLES cannot be combined with RECORD_VARIANTS" >&2
+	exit 2
+fi
+if [ -n "$RECORD_INTERLEAVE" ] && [ -n "$RECORD_ISOLATE_SAMPLES" ]; then
+	echo "record: RECORD_INTERLEAVE cannot be combined with RECORD_ISOLATE_SAMPLES" >&2
+	exit 2
+fi
 
 # Checked before the lock is taken, so a typo costs nothing and the previous
 # results file is never at risk. A COUNT of 0 or a non-number used to skip the
@@ -135,6 +176,14 @@ for a in "$@"; do
 		# it compares; comparing two builds of it is two recordings.
 		if [ -n "$RECORD_VARIANTS" ]; then
 			echo "record: arm '$a': a cargo arm cannot be a RECORD_VARIANTS arm (variant mode runs one round per arm, below the bench's floor)" >&2
+			exit 2
+		fi
+		if [ -n "$RECORD_INTERLEAVE" ]; then
+			echo "record: arm '$a': a cargo arm cannot be used with RECORD_INTERLEAVE (interleaved mode runs one round per arm, below the bench's floor)" >&2
+			exit 2
+		fi
+		if [ -n "$RECORD_ISOLATE_SAMPLES" ]; then
+			echo "record: arm '$a': a cargo arm cannot be used with RECORD_ISOLATE_SAMPLES (isolated mode runs one round per arm, below the bench's floor)" >&2
 			exit 2
 		fi
 		;;
@@ -767,20 +816,119 @@ run_arm() {
 	grep -E '^Benchmark' "$TMP/run" | cut -c1-120 || true
 }
 
+# normalize_arm_calibrations COUNT INFILE OUTFILE
+#
+# When an arm runs across multiple isolated processes (RECORD_INTERLEAVE=1 or
+# RECORD_ISOLATE_SAMPLES=1), each process calibrates its own <N>it-<D>(ns|us)
+# duration label. Even on an idle host, sub-microsecond truncation wobble
+# (e.g. 112us vs 113us) produces distinct benchmark names, which causes
+# benchfile and benchstat to split one arm's samples into separate rows.
+#
+# This pass computes the per-iteration-count median calibration across all COUNT
+# rounds of one arm, refuses the recording if half or more rounds drifted >10%
+# from that median (0 allowed for COUNT <= 2), and rewrites each row's duration
+# tag to the arm's median label. Different arms are normalized independently,
+# so cross-arm calibration agreement in tools/benchplot remains completely
+# independent and strictly enforced at 10%.
+normalize_arm_calibrations() {
+	expected=$1
+	infile=$2
+	outfile=$3
+	if ! awk -v expected="$expected" '
+		function to_ns(v, u) { return (u == "us") ? v * 1000.0 : v }
+		function sort_idx(arr, n,   i, j, tmp) {
+			for (i = 2; i <= n; i++) {
+				tmp = arr[i]
+				j = i - 1
+				while (j >= 1 && arr[j] > tmp) {
+					arr[j + 1] = arr[j]
+					j--
+				}
+				arr[j + 1] = tmp
+			}
+		}
+		{
+			lines[NR] = $0
+			if ($0 ~ /^Benchmark/ && match($0, /[0-9]+it-[0-9]+(ns|us)/)) {
+				tok = substr($0, RSTART, RLENGTH)
+				split(tok, parts, "it-")
+				iters = parts[1]
+				rest = parts[2]
+				unit = substr(rest, length(rest) - 1, 2)
+				val = substr(rest, 1, length(rest) - 2) + 0
+				if (iters != "0") {
+					c = ++cnt[iters]
+					vals[iters, c] = val
+					units[iters, c] = unit
+					ns[iters, c] = to_ns(val, unit)
+					seen_iters[iters] = 1
+				}
+			}
+		}
+		END {
+			max_outliers = int((expected - 1) / 2)
+			for (iters in seen_iters) {
+				n = cnt[iters]
+				for (i = 1; i <= n; i++) sorted[i] = ns[iters, i]
+				sort_idx(sorted, n)
+				med_ns = sorted[int((n + 1) / 2)]
+				# Pick the observed (val, unit) matching med_ns as the canonical label.
+				for (i = 1; i <= n; i++) {
+					if (ns[iters, i] == med_ns) {
+						canon_val[iters] = vals[iters, i]
+						canon_unit[iters] = units[iters, i]
+						break
+					}
+				}
+				lo_med = to_ns(canon_val[iters], canon_unit[iters])
+				hi_med = to_ns(canon_val[iters] + 1, canon_unit[iters])
+				outliers = 0
+				worst_spread = 0
+				worst_tok = ""
+				for (i = 1; i <= n; i++) {
+					lo2 = to_ns(vals[iters, i], units[iters, i])
+					hi2 = to_ns(vals[iters, i] + 1, units[iters, i])
+					loMax = (lo_med > lo2) ? lo_med : lo2
+					hiMin = (hi_med < hi2) ? hi_med : hi2
+					if (loMax > hiMin && hiMin > 0) {
+						spread = loMax / hiMin - 1.0
+						if (spread > 0.10) {
+							outliers++
+							if (spread > worst_spread) {
+								worst_spread = spread
+								worst_tok = vals[iters, i] units[iters, i]
+							}
+						}
+					}
+				}
+				if (outliers > max_outliers) {
+					printf("record: within-arm calibration drifted by %.1f%% for %sit (%d/%d rounds >10%% from median %s%s; worst %s); refusing contaminated recording\n",
+						worst_spread * 100.0, iters, outliers, n, canon_val[iters], canon_unit[iters], worst_tok) > "/dev/stderr"
+					exit 1
+				}
+			}
+			for (r = 1; r <= NR; r++) {
+				line = lines[r]
+				if (line ~ /^Benchmark/ && match(line, /[0-9]+it-[0-9]+(ns|us)/)) {
+					tok = substr(line, RSTART, RLENGTH)
+					split(tok, parts, "it-")
+					iters = parts[1]
+					if (iters != "0" && (iters in canon_val)) {
+						canon = iters "it-" canon_val[iters] canon_unit[iters]
+						line = substr(line, 1, RSTART - 1) canon substr(line, RSTART + RLENGTH)
+					}
+				}
+				print line
+			}
+		}
+	' "$infile" > "$outfile"; then
+		exit 1
+	fi
+}
+
 : > "$TMP/parts"
 n=0
-if [ -z "$RECORD_VARIANTS" ]; then
-	for arm in "$@"; do
-		n=$((n + 1))
-		if [ "$n" -gt 1 ]; then
-			require_exclusive "between arms, before $arm"
-		fi
-		echo "record: arm $n/$# — $arm"
-		run_arm "$RECORD_DIR" "$arm" "$COUNT"
-		mv "$TMP/run" "$TMP/arm.$n"
-		echo "$TMP/arm.$n" >> "$TMP/parts"
-	done
-else
+if [ -n "$RECORD_VARIANTS" ]; then
 	n=$#
 	runs=0
 	round=0
@@ -832,6 +980,85 @@ else
 				} >> "$part"
 			done
 		done < "$TMP/arms"
+	done
+elif [ -n "$RECORD_INTERLEAVE" ]; then
+	n=$#
+	runs=0
+	round=0
+	idx=0
+	for arm in "$@"; do
+		idx=$((idx + 1))
+		printf '%s\n' "$arm" > "$TMP/armname.$idx"
+		echo "$TMP/arm.$idx" >> "$TMP/parts"
+		: > "$TMP/arm.$idx.raw"
+	done
+	: > "$TMP/roundorder"
+	while [ "$round" -lt "$COUNT" ]; do
+		round=$((round + 1))
+		# Odd rounds walk arms as listed; even rounds reverse them (ABBA).
+		order_idx=
+		if [ $((round % 2)) -eq 0 ]; then
+			k=$n
+			while [ "$k" -ge 1 ]; do
+				order_idx="${order_idx:+$order_idx }$k"
+				k=$((k - 1))
+			done
+		else
+			k=1
+			while [ "$k" -le "$n" ]; do
+				order_idx="${order_idx:+$order_idx }$k"
+				k=$((k + 1))
+			done
+		fi
+		names=
+		for k in $order_idx; do
+			arm=$(cat "$TMP/armname.$k")
+			names="${names:+$names }$arm"
+		done
+		echo "# gusset-bench-round-$round: $names" >> "$TMP/roundorder"
+		for k in $order_idx; do
+			arm=$(cat "$TMP/armname.$k")
+			runs=$((runs + 1))
+			if [ "$runs" -gt 1 ]; then
+				require_exclusive "between runs, before round $round of $arm"
+			fi
+			echo "record: round $round/$COUNT — $arm"
+			run_arm "$RECORD_DIR" "$arm" 1
+			cat "$TMP/run" >> "$TMP/arm.$k.raw"
+		done
+	done
+	k=1
+	while [ "$k" -le "$n" ]; do
+		normalize_arm_calibrations "$COUNT" "$TMP/arm.$k.raw" "$TMP/arm.$k"
+		k=$((k + 1))
+	done
+elif [ -n "$RECORD_ISOLATE_SAMPLES" ]; then
+	for arm in "$@"; do
+		n=$((n + 1))
+		: > "$TMP/arm.$n.raw"
+		echo "$TMP/arm.$n" >> "$TMP/parts"
+		sample=0
+		while [ "$sample" -lt "$COUNT" ]; do
+			sample=$((sample + 1))
+			if [ "$n" -gt 1 ] || [ "$sample" -gt 1 ]; then
+				require_exclusive "between isolated samples, before sample $sample of $arm"
+			fi
+			echo "record: arm $n/$# sample $sample/$COUNT (isolated) — $arm"
+			run_arm "$RECORD_DIR" "$arm" 1
+			cat "$TMP/run" >> "$TMP/arm.$n.raw"
+		done
+		normalize_arm_calibrations "$COUNT" "$TMP/arm.$n.raw" "$TMP/arm.$n"
+	done
+else
+	for arm in "$@"; do
+		n=$((n + 1))
+		if [ "$n" -gt 1 ]; then
+			require_exclusive "between arms, before $arm"
+		fi
+		echo "record: arm $n/$# — $arm"
+		run_arm "$RECORD_DIR" "$arm" "$COUNT"
+		mv "$TMP/run" "$TMP/arm.$n"
+		echo "$TMP/arm.$n" >> "$TMP/parts"
 	done
 fi
 
@@ -886,6 +1113,11 @@ require_idle "after the last arm" "$IDLE_AFTER"
 			mods=$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
 			echo "# gusset-bench-variant-${v%%=*}: $rev, $mods tracked path(s) modified, $dir"
 		done
+	elif [ -n "$RECORD_INTERLEAVE" ]; then
+		echo "# gusset-bench-order: $COUNT rounds; each round ran every arm once (-count=1) in its own process; arm order alternates (odd rounds listed, even rounds reversed)"
+		cat "$TMP/roundorder"
+	elif [ -n "$RECORD_ISOLATE_SAMPLES" ]; then
+		echo "# gusset-bench-isolated-samples: yes"
 	fi
 	echo "# gusset-bench-cpu-idle-before: $IDLE_BEFORE"
 	echo "# gusset-bench-cpu-idle-after: $IDLE_AFTER"
