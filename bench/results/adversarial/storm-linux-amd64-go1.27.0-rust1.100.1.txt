@@ -1,0 +1,33 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:16:05Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 4
+# gusset-bench-arms: advbench:storm --transport=gusset --rate=200 --duration=2s --deadline=30ms --slow-rate=0.25 --slow-ms=250 --jsonl=/app/gusset/bench/results/adversarial/storm-gusset.jsonl advbench:storm --transport=rawcgo --rate=200 --duration=2s --deadline=30ms --slow-rate=0.25 --slow-ms=250 --jsonl=/app/gusset/bench/results/adversarial/storm-rawcgo.jsonl
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench/cmd/advbench
+BenchmarkAdvStorm/Gusset-4	400	2.65e+07 ns/op	3.063e+07 p50-ns/op	3.125e+07 p95-ns/op	3.137e+07 p99-ns/op	3.805e+07 p999-ns/op	7 peak-threads	7.621 peak-rss-mib	77.25 timeout-pct
+BenchmarkAdvStorm/Gusset-4	400	2.823e+07 ns/op	3.066e+07 p50-ns/op	3.127e+07 p95-ns/op	3.14e+07 p99-ns/op	3.161e+07 p999-ns/op	7 peak-threads	8.848 peak-rss-mib	82.75 timeout-pct
+BenchmarkAdvStorm/Gusset-4	400	2.561e+07 ns/op	3.056e+07 p50-ns/op	3.125e+07 p95-ns/op	3.135e+07 p99-ns/op	3.143e+07 p999-ns/op	7 peak-threads	9.992 peak-rss-mib	69.75 timeout-pct
+BenchmarkAdvStorm/Gusset-4	400	2.785e+07 ns/op	3.065e+07 p50-ns/op	3.127e+07 p95-ns/op	3.143e+07 p99-ns/op	3.364e+07 p999-ns/op	7 peak-threads	10.52 peak-rss-mib	76.25 timeout-pct
+BenchmarkAdvStorm/Gusset-4	400	2.715e+07 ns/op	3.06e+07 p50-ns/op	3.132e+07 p95-ns/op	3.14e+07 p99-ns/op	3.153e+07 p999-ns/op	7 peak-threads	10.78 peak-rss-mib	76 timeout-pct
+BenchmarkAdvStorm/Gusset-4	400	2.321e+07 ns/op	3.05e+07 p50-ns/op	3.122e+07 p95-ns/op	3.137e+07 p99-ns/op	3.144e+07 p999-ns/op	7 peak-threads	10.86 peak-rss-mib	66.5 timeout-pct
+goos: linux
+goarch: amd64
+pkg: ffibench/cmd/advbench
+BenchmarkAdvStorm/RawCgo-4	400	6.327e+07 ns/op	9.137e+05 p50-ns/op	2.512e+08 p95-ns/op	2.515e+08 p99-ns/op	2.515e+08 p999-ns/op	23 peak-threads	7.367 peak-rss-mib	25 timeout-pct
+BenchmarkAdvStorm/RawCgo-4	400	7.018e+07 ns/op	9.72e+05 p50-ns/op	2.513e+08 p95-ns/op	2.515e+08 p99-ns/op	2.517e+08 p999-ns/op	24 peak-threads	8.551 peak-rss-mib	27.75 timeout-pct
+BenchmarkAdvStorm/RawCgo-4	400	5.821e+07 ns/op	8.655e+05 p50-ns/op	2.512e+08 p95-ns/op	2.513e+08 p99-ns/op	2.515e+08 p999-ns/op	24 peak-threads	9.703 peak-rss-mib	23 timeout-pct
+BenchmarkAdvStorm/RawCgo-4	400	6.265e+07 ns/op	9.06e+05 p50-ns/op	2.512e+08 p95-ns/op	2.515e+08 p99-ns/op	2.516e+08 p999-ns/op	25 peak-threads	10.07 peak-rss-mib	24.75 timeout-pct
+BenchmarkAdvStorm/RawCgo-4	400	6.263e+07 ns/op	8.707e+05 p50-ns/op	2.512e+08 p95-ns/op	2.515e+08 p99-ns/op	2.515e+08 p999-ns/op	26 peak-threads	10.59 peak-rss-mib	24.75 timeout-pct
+BenchmarkAdvStorm/RawCgo-4	400	6.138e+07 ns/op	8.748e+05 p50-ns/op	2.513e+08 p95-ns/op	2.515e+08 p99-ns/op	2.516e+08 p999-ns/op	26 peak-threads	10.59 peak-rss-mib	24.25 timeout-pct

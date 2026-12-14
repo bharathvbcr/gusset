@@ -1,0 +1,33 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:16:46Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 4
+# gusset-bench-arms: advbench:gc --transport=gusset --duration=2s --alloc-kb=64 --work-iters=100000 --jsonl=/app/gusset/bench/results/adversarial/gc-gusset.jsonl advbench:gc --transport=rawcgo --duration=2s --alloc-kb=64 --work-iters=100000 --jsonl=/app/gusset/bench/results/adversarial/gc-rawcgo.jsonl
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.26
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench/cmd/advbench
+BenchmarkAdvGC/Gusset-4	26822	5.559e+05 ns/op	1.162e+06 call-p99-ns	6.554e+05 gc-pause-p99-ns	7.864e+05 gc-pause-max-ns	199 gc-cycles	9 peak-threads
+BenchmarkAdvGC/Gusset-4	26669	5.62e+05 ns/op	1.163e+06 call-p99-ns	7.864e+05 gc-pause-p99-ns	9.175e+05 gc-pause-max-ns	199 gc-cycles	9 peak-threads
+BenchmarkAdvGC/Gusset-4	25381	5.909e+05 ns/op	1.297e+06 call-p99-ns	7.864e+05 gc-pause-p99-ns	2.097e+06 gc-pause-max-ns	189 gc-cycles	9 peak-threads
+BenchmarkAdvGC/Gusset-4	26790	5.583e+05 ns/op	1.129e+06 call-p99-ns	6.554e+05 gc-pause-p99-ns	1.049e+06 gc-pause-max-ns	201 gc-cycles	9 peak-threads
+BenchmarkAdvGC/Gusset-4	26861	5.584e+05 ns/op	1.158e+06 call-p99-ns	1.049e+06 gc-pause-p99-ns	3.67e+06 gc-pause-max-ns	200 gc-cycles	9 peak-threads
+BenchmarkAdvGC/Gusset-4	26638	5.621e+05 ns/op	1.149e+06 call-p99-ns	7.864e+05 gc-pause-p99-ns	1.049e+06 gc-pause-max-ns	198 gc-cycles	9 peak-threads
+goos: linux
+goarch: amd64
+pkg: ffibench/cmd/advbench
+BenchmarkAdvGC/RawCgo-4	35542	2.57e+05 ns/op	3.507e+06 call-p99-ns	3.67e+06 gc-pause-p99-ns	6.291e+06 gc-pause-max-ns	202 gc-cycles	13 peak-threads
+BenchmarkAdvGC/RawCgo-4	30044	3.051e+05 ns/op	4.089e+06 call-p99-ns	2.621e+06 gc-pause-p99-ns	4.194e+06 gc-pause-max-ns	170 gc-cycles	14 peak-threads
+BenchmarkAdvGC/RawCgo-4	26343	3.777e+05 ns/op	4.291e+06 call-p99-ns	1.835e+06 gc-pause-p99-ns	4.194e+06 gc-pause-max-ns	165 gc-cycles	14 peak-threads
+BenchmarkAdvGC/RawCgo-4	37588	2.36e+05 ns/op	3.309e+06 call-p99-ns	2.621e+06 gc-pause-p99-ns	6.291e+06 gc-pause-max-ns	201 gc-cycles	14 peak-threads
+BenchmarkAdvGC/RawCgo-4	36133	2.573e+05 ns/op	3.624e+06 call-p99-ns	3.146e+06 gc-pause-p99-ns	5.243e+06 gc-pause-max-ns	201 gc-cycles	14 peak-threads
+BenchmarkAdvGC/RawCgo-4	36107	2.655e+05 ns/op	3.62e+06 call-p99-ns	4.194e+06 gc-pause-p99-ns	6.291e+06 gc-pause-max-ns	189 gc-cycles	14 peak-threads

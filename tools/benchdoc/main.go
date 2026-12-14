@@ -126,17 +126,20 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("benchdoc: README.md matches benchstat over %s\n", resultsFile)
-		return
+	} else if updated == string(readme) {
+		fmt.Printf("benchdoc: README.md already matches benchstat over %s\n", resultsFile)
+	} else {
+		if err := os.WriteFile(readmePath, []byte(updated), 0o644); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("benchdoc: regenerated the README table from %s\n", resultsFile)
 	}
 
-	if updated == string(readme) {
-		fmt.Printf("benchdoc: README.md already matches benchstat over %s\n", resultsFile)
-		return
+	if len(flag.Args()) == 0 {
+		if err := runAdversarial(*check); err != nil {
+			fatal(err)
+		}
 	}
-	if err := os.WriteFile(readmePath, []byte(updated), 0o644); err != nil {
-		fatal(err)
-	}
-	fmt.Printf("benchdoc: regenerated the README table from %s\n", resultsFile)
 }
 
 func fatal(err error) {
