@@ -333,12 +333,25 @@ func TestMakefileFuzzListsEqualTheGoFuzzTargets(t *testing.T) {
 // job does not run, each with the concrete reason. An entry here that the job
 // runs, or that names no binary, fails below, so the list cannot rot.
 var asanExcluded = map[string]string{
+	"exports_match":         "reads exports.txt and the archive's symbol table; executes no gusset code under test",
+	"header_match":          "parses gusset.h and the Rust sources as text; executes no gusset code under test",
+	"constants_match":       "compares #define and const lines as text; executes no gusset code under test",
+	"header_field_types":    "compares field types in gusset.h and the Rust sources as text; executes no gusset code under test",
+	"resource_hygiene":      "it counts glibc malloc arenas and /proc/self/maps lines, and pins one arena with mallopt(M_ARENA_MAX, 1); under ASan the allocator is ASan's, so mallopt returns 0 and the maps count would measure ASan's own mappings and quarantine; it runs un-sanitized on the Linux matrix rows (Rust 1.97 floor, Allocator API on ubuntu-latest, Unit & Pitfalls on ubuntu-24.04-arm), and hygiene_baseline and handle_fd_reuse are the procfs checks the ASan job keeps",
+	"ffi_exports_bound":     "its own header says it commits up to 1 GiB per gusset_buf_alloc call; under ASan's shadow and quarantine that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
+	"tsan_negative_control": "ThreadSanitizer negative-control binary; proves -Zsanitizer=thread detects a planted data race in the nightly tsan job",
+}
+
+// tsanExcluded lists the `-p gusset` test binaries the nightly ThreadSanitizer
+// job does not run, each with the concrete reason. An entry here that the job
+// runs, or that names no binary, fails below, so the list cannot rot.
+var tsanExcluded = map[string]string{
 	"exports_match":      "reads exports.txt and the archive's symbol table; executes no gusset code under test",
 	"header_match":       "parses gusset.h and the Rust sources as text; executes no gusset code under test",
 	"constants_match":    "compares #define and const lines as text; executes no gusset code under test",
 	"header_field_types": "compares field types in gusset.h and the Rust sources as text; executes no gusset code under test",
-	"resource_hygiene":   "it counts glibc malloc arenas and /proc/self/maps lines, and pins one arena with mallopt(M_ARENA_MAX, 1); under ASan the allocator is ASan's, so mallopt returns 0 and the maps count would measure ASan's own mappings and quarantine; it runs un-sanitized on the Linux matrix rows (Rust 1.97 floor, Allocator API on ubuntu-latest, Unit & Pitfalls on ubuntu-24.04-arm), and hygiene_baseline and handle_fd_reuse are the procfs checks the ASan job keeps",
-	"ffi_exports_bound":  "its own header says it commits up to 1 GiB per gusset_buf_alloc call; under ASan's shadow and quarantine that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
+	"resource_hygiene":   "counts glibc malloc arenas and /proc/self/maps lines with mallopt(M_ARENA_MAX, 1); TSan replaces the allocator and maps internal shadow/slab regions, so it runs un-sanitized on the Linux matrix rows while hygiene_baseline and handle_fd_reuse cover fd and thread hygiene under TSan",
+	"ffi_exports_bound":  "commits up to 1 GiB per gusset_buf_alloc call; under TSan's 4x shadow memory overhead that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
 }
 
 // rustTestBinaries lists the integration-test binaries of crates/gusset: every
@@ -383,11 +396,11 @@ func rustTestBinaries(t *testing.T) []string {
 
 var testFlag = regexp.MustCompile(`--test\s+([A-Za-z0-9_]+)`)
 
-// asanRunBinaries is every `--test X` the sanitizer job passes to cargo test.
-func asanRunBinaries(lines []string) map[string]bool {
+// jobRunBinaries is every `--test X` the named job passes to cargo test.
+func jobRunBinaries(lines []string, jobHeader string) map[string]bool {
 	run := map[string]bool{}
 	for _, job := range splitJobs(lines) {
-		if strings.TrimSpace(strings.SplitN(job, "\n", 2)[0]) != "sanitizer:" {
+		if strings.TrimSpace(strings.SplitN(job, "\n", 2)[0]) != jobHeader {
 			continue
 		}
 		for _, b := range runBlocks(strings.Split(job, "\n")) {
@@ -404,7 +417,17 @@ func asanRunBinaries(lines []string) map[string]bool {
 	return run
 }
 
-func asanCoverageViolations(binaries []string, run map[string]bool, excluded map[string]string) []string {
+// asanRunBinaries is every `--test X` the sanitizer job passes to cargo test.
+func asanRunBinaries(lines []string) map[string]bool {
+	return jobRunBinaries(lines, "sanitizer:")
+}
+
+// tsanRunBinaries is every `--test X` the tsan job passes to cargo test.
+func tsanRunBinaries(lines []string) map[string]bool {
+	return jobRunBinaries(lines, "tsan:")
+}
+
+func sanitizerCoverageViolations(jobLabel, excludedName string, binaries []string, run map[string]bool, excluded map[string]string) []string {
 	var out []string
 	known := map[string]bool{}
 	for _, b := range binaries {
@@ -412,25 +435,29 @@ func asanCoverageViolations(binaries []string, run map[string]bool, excluded map
 		reason, isExcluded := excluded[b]
 		switch {
 		case run[b] && isExcluded:
-			out = append(out, b+" is run by the ASan job and also excluded; drop the exclusion")
+			out = append(out, b+" is run by the "+jobLabel+" job and also excluded; drop the exclusion")
 		case !run[b] && !isExcluded:
-			out = append(out, b+" is a test binary the nightly ASan job neither runs nor excludes with a reason")
+			out = append(out, b+" is a test binary the nightly "+jobLabel+" job neither runs nor excludes with a reason")
 		case isExcluded && strings.TrimSpace(reason) == "":
 			out = append(out, b+" is excluded with an empty reason")
 		}
 	}
 	for b := range run {
 		if !known[b] {
-			out = append(out, "the ASan job runs --test "+b+", which is no test binary of crates/gusset")
+			out = append(out, "the "+jobLabel+" job runs --test "+b+", which is no test binary of crates/gusset")
 		}
 	}
 	for b := range excluded {
 		if !known[b] {
-			out = append(out, "asanExcluded names "+b+", which is no test binary of crates/gusset")
+			out = append(out, excludedName+" names "+b+", which is no test binary of crates/gusset")
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+func asanCoverageViolations(binaries []string, run map[string]bool, excluded map[string]string) []string {
+	return sanitizerCoverageViolations("ASan", "asanExcluded", binaries, run, excluded)
 }
 
 func TestNightlyASanRunsEveryRustTestBinaryOrNamesWhyNot(t *testing.T) {
@@ -440,6 +467,17 @@ func TestNightlyASanRunsEveryRustTestBinaryOrNamesWhyNot(t *testing.T) {
 		t.Fatalf("found %d test binaries and %d in the ASan job: the scan matched nothing, so coverage is unproven", len(binaries), len(run))
 	}
 	for _, v := range asanCoverageViolations(binaries, run, asanExcluded) {
+		t.Error(v)
+	}
+}
+
+func TestNightlyTSanRunsEveryRustTestBinaryOrNamesWhyNot(t *testing.T) {
+	binaries := rustTestBinaries(t)
+	run := tsanRunBinaries(workflows(t)["nightly.yml"])
+	if len(binaries) == 0 || len(run) == 0 {
+		t.Fatalf("found %d test binaries and %d in the TSan job: the scan matched nothing, so coverage is unproven", len(binaries), len(run))
+	}
+	for _, v := range sanitizerCoverageViolations("TSan", "tsanExcluded", binaries, run, tsanExcluded) {
 		t.Error(v)
 	}
 }

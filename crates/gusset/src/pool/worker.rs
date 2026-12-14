@@ -291,6 +291,11 @@ impl Handle {
             #[cfg(test)]
             let exit_delay_ms = super::tests::injected_delay_ms(&super::tests::DELAY_AFTER_EXIT);
 
+            // Test-only: in-memory completion handles bypass OS signal/stack
+            // syscalls unsupported by Miri.
+            #[cfg(test)]
+            let in_memory = self.completion.is_in_memory();
+
             let weak_clone = weak_handle.clone();
             let exited = Arc::clone(&self.exited);
             let receiver_clone = Arc::clone(&self.receiver);
@@ -301,9 +306,15 @@ impl Handle {
             // The worker reports whether its sigaltstack installed (see below).
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
-            let builder = thread::Builder::new()
-                .name(format!("gusset-w{}", worker_id))
-                .stack_size(WORKER_STACK_SIZE);
+            let builder = thread::Builder::new().name(format!("gusset-w{}", worker_id));
+            #[cfg(test)]
+            let builder = if in_memory {
+                builder
+            } else {
+                builder.stack_size(WORKER_STACK_SIZE)
+            };
+            #[cfg(not(test))]
+            let builder = builder.stack_size(WORKER_STACK_SIZE);
 
             let join_handle = builder
                 .spawn(move || {
@@ -322,81 +333,128 @@ impl Handle {
                         #[cfg(test)]
                         exit_delay_ms,
                     );
-                    // A write to a pipe whose read end is gone raises SIGPIPE on
-                    // the writing thread. On a thread Go did not create, Go's
-                    // handler re-raises it with the default action and the whole
-                    // process exits (status 141) — from a completion write, or
-                    // from the panic hook printing to a closed stderr. Blocked
-                    // here, the write returns EPIPE and is handled as an error.
-                    if !sys::block_sigpipe_on_this_thread() {
-                        crate::ffi::log_event(&format!(
-                            "gusset: worker gusset-w{} could not block SIGPIPE; a write to a \
-                             closed pipe from this thread will terminate the process",
-                            worker_id
-                        ));
-                    }
-
-                    // I5/R8: a staticlib never runs std::rt::init, so nothing has
-                    // installed an alternate signal stack for this thread. Go
-                    // requires one on threads it did not create: without it, a
-                    // signal arriving while this thread's stack is nearly used up
-                    // has nowhere to run Go's handler. (An overflow is still fatal
-                    // either way; see sys::sigaltstack_size.) A failure here is a
-                    // real loss of protection: the worker refuses to start and
-                    // reports why to the spawner, so `open` fails and a respawn
-                    // surfaces as a submit error instead of a pool that runs
-                    // unprotected and logs once.
                     #[cfg(test)]
-                    let altstack = if fail_altstack {
+                    let _sig_guard = if in_memory {
+                        let _ = ready_tx.send(Ok(()));
                         None
                     } else {
-                        sys::install_sigaltstack()
-                    };
-                    #[cfg(not(test))]
-                    let altstack = sys::install_sigaltstack();
-                    let _sig_guard = match altstack {
-                        Some(g) => g,
-                        None => {
-                            let msg = format!(
-                                "worker gusset-w{} could not install its sigaltstack (mmap, \
-                                 mprotect or sigaltstack failed); refusing to run without it \
-                                 (I5/R8)",
+                        if !sys::block_sigpipe_on_this_thread() {
+                            crate::ffi::log_event(&format!(
+                                "gusset: worker gusset-w{} could not block SIGPIPE; a write to a \
+                                 closed pipe from this thread will terminate the process",
                                 worker_id
-                            );
-                            crate::ffi::log_event(&format!("gusset: {}", msg));
-                            #[cfg(test)]
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                super::tests::FAILING_WORKER_MS.load(Ordering::Acquire),
                             ));
-                            // The spawner may have given up waiting; nothing to do then.
-                            let _ = ready_tx.send(Err(msg));
-                            return;
                         }
+                        let altstack = if fail_altstack {
+                            None
+                        } else {
+                            sys::install_sigaltstack()
+                        };
+                        let guard = match altstack {
+                            Some(g) => g,
+                            None => {
+                                let msg = format!(
+                                    "worker gusset-w{} could not install its sigaltstack (mmap, \
+                                     mprotect or sigaltstack failed); refusing to run without it \
+                                     (I5/R8)",
+                                    worker_id
+                                );
+                                crate::ffi::log_event(&format!("gusset: {}", msg));
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    super::tests::FAILING_WORKER_MS.load(Ordering::Acquire),
+                                ));
+                                let _ = ready_tx.send(Err(msg));
+                                return;
+                            }
+                        };
+                        let _ = ready_tx.send(Ok(()));
+                        match sys::current_thread_stack_size() {
+                            Some(got) if got < WORKER_STACK_SIZE => {
+                                crate::ffi::log_event(&format!(
+                                    "gusset: worker gusset-w{} has a {} byte stack, below the \
+                                     requested {} bytes; deep engine recursion may overflow (I5/R8)",
+                                    worker_id, got, WORKER_STACK_SIZE
+                                ));
+                            }
+                            Some(_) => {}
+                            None => {
+                                crate::ffi::log_event(&format!(
+                                    "gusset: worker gusset-w{} could not read back its stack size; \
+                                     the 8 MiB guarantee is unverified on this platform (I5/R8)",
+                                    worker_id
+                                ));
+                            }
+                        }
+                        Some(guard)
                     };
-                    let _ = ready_tx.send(Ok(()));
 
-                    // I5/R8: `Builder::stack_size` is a request. A platform that
-                    // rounded it down, or a future refactor that dropped the call,
-                    // would leave heavy work running on whatever the pthread default
-                    // happens to be — 128 KiB on musl — and nothing would say so
-                    // until a deep engine blew the stack in production.
-                    match sys::current_thread_stack_size() {
-                        Some(got) if got < WORKER_STACK_SIZE => {
+                    #[cfg(not(test))]
+                    let _sig_guard = {
+                        // A write to a pipe whose read end is gone raises SIGPIPE on
+                        // the writing thread. On a thread Go did not create, Go's
+                        // handler re-raises it with the default action and the whole
+                        // process exits (status 141) — from a completion write, or
+                        // from the panic hook printing to a closed stderr. Blocked
+                        // here, the write returns EPIPE and is handled as an error.
+                        if !sys::block_sigpipe_on_this_thread() {
                             crate::ffi::log_event(&format!(
-                                "gusset: worker gusset-w{} has a {} byte stack, below the \
-                                 requested {} bytes; deep engine recursion may overflow (I5/R8)",
-                                worker_id, got, WORKER_STACK_SIZE
-                            ));
-                        }
-                        Some(_) => {}
-                        None => {
-                            crate::ffi::log_event(&format!(
-                                "gusset: worker gusset-w{} could not read back its stack size; \
-                                 the 8 MiB guarantee is unverified on this platform (I5/R8)",
+                                "gusset: worker gusset-w{} could not block SIGPIPE; a write to a \
+                                 closed pipe from this thread will terminate the process",
                                 worker_id
                             ));
                         }
-                    }
+
+                        // I5/R8: a staticlib never runs std::rt::init, so nothing has
+                        // installed an alternate signal stack for this thread. Go
+                        // requires one on threads it did not create: without it, a
+                        // signal arriving while this thread's stack is nearly used up
+                        // has nowhere to run Go's handler. (An overflow is still fatal
+                        // either way; see sys::sigaltstack_size.) A failure here is a
+                        // real loss of protection: the worker refuses to start and
+                        // reports why to the spawner, so `open` fails and a respawn
+                        // surfaces as a submit error instead of a pool that runs
+                        // unprotected and logs once.
+                        let guard = match sys::install_sigaltstack() {
+                            Some(g) => g,
+                            None => {
+                                let msg = format!(
+                                    "worker gusset-w{} could not install its sigaltstack (mmap, \
+                                     mprotect or sigaltstack failed); refusing to run without it \
+                                     (I5/R8)",
+                                    worker_id
+                                );
+                                crate::ffi::log_event(&format!("gusset: {}", msg));
+                                // The spawner may have given up waiting; nothing to do then.
+                                let _ = ready_tx.send(Err(msg));
+                                return;
+                            }
+                        };
+                        let _ = ready_tx.send(Ok(()));
+
+                        // I5/R8: `Builder::stack_size` is a request. A platform that
+                        // rounded it down, or a future refactor that dropped the call,
+                        // would leave heavy work running on whatever the pthread default
+                        // happens to be — 128 KiB on musl — and nothing would say so
+                        // until a deep engine blew the stack in production.
+                        match sys::current_thread_stack_size() {
+                            Some(got) if got < WORKER_STACK_SIZE => {
+                                crate::ffi::log_event(&format!(
+                                    "gusset: worker gusset-w{} has a {} byte stack, below the \
+                                     requested {} bytes; deep engine recursion may overflow (I5/R8)",
+                                    worker_id, got, WORKER_STACK_SIZE
+                                ));
+                            }
+                            Some(_) => {}
+                            None => {
+                                crate::ffi::log_event(&format!(
+                                    "gusset: worker gusset-w{} could not read back its stack size; \
+                                     the 8 MiB guarantee is unverified on this platform (I5/R8)",
+                                    worker_id
+                                ));
+                            }
+                        }
+                        guard
+                    };
 
                     loop {
                         // Spin briefly, then park (see pool::queue). None once

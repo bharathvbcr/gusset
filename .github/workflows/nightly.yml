@@ -233,6 +233,115 @@ jobs:
           cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
             --test rust_status_overwrite --test rust_worker_containment
 
+  # Rust ThreadSanitizer (-Zsanitizer=thread). Runs on Rust binaries only:
+  # Rust TSan and Go -race embed incompatible ThreadSanitizer runtimes and
+  # must not be linked into the same binary. Requires -Zbuild-std so std's
+  # synchronization primitives (Mutex, Condvar, Arc, thread::spawn) are
+  # instrumented and do not produce false positives.
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: rust-src
+
+      # Skip respawn_and_failed_open_release_threads_and_mappings because it
+      # asserts /proc/self/maps line counts, which include TSan's own internal
+      # shadow/slab mappings; fd and thread hygiene are still covered by
+      # hygiene_baseline and handle_fd_reuse below.
+      - name: Run lib unit tests under TSan
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          cargo test -p gusset -Zbuild-std \
+            --target x86_64-unknown-linux-gnu \
+            --lib -- --skip respawn_and_failed_open_release_threads_and_mappings
+
+      - name: Run Rust integration tests under TSan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          cargo test -p gusset -Zbuild-std \
+            --target x86_64-unknown-linux-gnu \
+            --test rust_runtime --test rust_shutdown \
+            --test ffi_null_status --test engine_error_bounded \
+            --test drain_logs_boundaries --test counting_global_buffers \
+            --test rust_deadline --test rust_counting_flip \
+            --test engine_registry_recovery --test boundary_props \
+            --test log_ring_props --test log_ring_contention \
+            --test take_ownership --test hygiene_baseline --test handle_fd_reuse \
+            --test rust_status_overwrite --test rust_worker_containment \
+            --test rust_allocator_api --test rust_allocator_counting \
+            --test rust_sigpipe --test rust_unwind_reclaim
+
+      # Negative control: proves -Zsanitizer=thread is actively instrumenting
+      # and catches a planted data race between two threads.
+      - name: TSan negative control (planted data race must be detected)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+          GUSSET_TSAN_EXPECT_RACE: '1'
+        run: |
+          set -o pipefail
+          cargo test -p gusset -Zbuild-std \
+            --target x86_64-unknown-linux-gnu \
+            --test tsan_negative_control -- --nocapture | tee tsan_neg.txt
+          if ! grep -qE '^test tsan_detects_planted_data_race \.\.\. ok$' tsan_neg.txt; then
+            echo "::error::tsan_detects_planted_data_race did not run and pass under TSan"
+            exit 1
+          fi
+
+  # C-ABI UndefinedBehaviorSanitizer harness compiled with clang against
+  # internal/ffi/gusset.h and libgusset.a. Verifies all 17 exported C ABI
+  # functions, struct alignment/offsets, enum/status codes, and null-pointer
+  # boundary contracts, plus a planted UB negative control.
+  ubsan:
+    name: UndefinedBehaviorSanitizer (C ABI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+
+      - name: Build libgusset.a
+        run: cargo build --locked --release -p gusset
+
+      - name: Compile and run C-ABI UBSan harness
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror \
+            -fsanitize=undefined -fno-sanitize-recover=all \
+            -Iinternal/ffi tests/ubsan/abi_ubsan.c target/release/libgusset.a \
+            -lpthread -ldl -lm -o target/ubsan_abi_driver
+          ./target/ubsan_abi_driver
+
+      - name: UBSan negative control (planted UB must be detected)
+        run: |
+          if ./target/ubsan_abi_driver --plant-ub >ubsan_neg.txt 2>&1; then
+            echo "::error::planted UB exited 0 under UBSan; sanitizer is not active"
+            cat ubsan_neg.txt
+            exit 1
+          fi
+          cat ubsan_neg.txt
+          if ! grep -q 'runtime error:' ubsan_neg.txt; then
+            echo "::error::planted UB exited non-zero without a UBSan runtime error report"
+            exit 1
+          fi
+
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found
   # (183b007) showed up a few times per minute, never in 2 s.
@@ -496,7 +605,7 @@ jobs:
   # cancelled, this job skipped).
   report:
     name: Open an issue on failure
-    needs: [miri, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
+    needs: [miri, sanitizer, tsan, ubsan, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))

@@ -4,6 +4,173 @@ use super::{lock_recover, ring, sys, Handle, JobResult};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Internal completion-transport abstraction (I4).
+///
+/// Production builds (`#[cfg(not(test))]`) compile to a single zero-overhead OS
+/// pipe descriptor with no enum tag, extra branch, or dynamic dispatch. Test
+/// builds (`#[cfg(test)]`) add an in-memory channel sink so Miri can exercise
+/// handle-bound FFI exports without unsupported OS syscalls (`pipe`, `fcntl`,
+/// `sigaltstack`, `pthread`).
+#[cfg(not(test))]
+pub(super) struct CompletionSink {
+    pipe_write_fd: AtomicI32,
+    pipe_write_lock: Mutex<()>,
+}
+
+#[cfg(test)]
+pub(super) enum CompletionSink {
+    Pipe {
+        pipe_write_fd: AtomicI32,
+        pipe_write_lock: Mutex<()>,
+    },
+    InMemory {
+        tx: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    },
+}
+
+/// Test-only receiver paired with an in-memory [`CompletionSink`].
+#[cfg(test)]
+pub(crate) struct InMemoryCompletions {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl InMemoryCompletions {
+    /// Blocks until the next completion record arrives, or returns `None` once
+    /// the handle closes and releases the sink.
+    pub(crate) fn recv_record(&self) -> Option<Vec<u8>> {
+        self.rx.recv().ok()
+    }
+}
+
+impl CompletionSink {
+    /// Constructs a pipe sink that does not yet own a descriptor (`-1`).
+    pub(super) fn new_pipe_unowned() -> Self {
+        #[cfg(not(test))]
+        {
+            Self {
+                pipe_write_fd: AtomicI32::new(-1),
+                pipe_write_lock: Mutex::new(()),
+            }
+        }
+        #[cfg(test)]
+        {
+            Self::Pipe {
+                pipe_write_fd: AtomicI32::new(-1),
+                pipe_write_lock: Mutex::new(()),
+            }
+        }
+    }
+
+    /// Constructs an in-memory completion sink and its matching receiver.
+    #[cfg(test)]
+    pub(super) fn new_in_memory() -> (Self, InMemoryCompletions) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            Self::InMemory {
+                tx: Mutex::new(Some(tx)),
+            },
+            InMemoryCompletions { rx },
+        )
+    }
+
+    /// Reports whether this sink is backed by the in-memory test channel.
+    #[cfg(test)]
+    pub(super) fn is_in_memory(&self) -> bool {
+        matches!(self, Self::InMemory { .. })
+    }
+
+    /// Publishes ownership of `fd` once the pool is up.
+    pub(super) fn store_fd(&self, fd: i32) {
+        #[cfg(not(test))]
+        {
+            self.pipe_write_fd.store(fd, Ordering::Release);
+        }
+        #[cfg(test)]
+        {
+            if let Self::Pipe { pipe_write_fd, .. } = self {
+                pipe_write_fd.store(fd, Ordering::Release);
+            }
+        }
+    }
+
+    /// Swaps the underlying descriptor for tests that inject a socket.
+    #[cfg(test)]
+    pub(super) fn swap_fd(&self, new_fd: i32) -> i32 {
+        match self {
+            Self::Pipe { pipe_write_fd, .. } => pipe_write_fd.swap(new_fd, Ordering::AcqRel),
+            Self::InMemory { .. } => -1,
+        }
+    }
+
+    /// Writes a completion record to the underlying transport.
+    pub(super) fn write(
+        &self,
+        closed: &AtomicBool,
+        ticket: u64,
+        record: &[u8],
+    ) -> Result<(), WriteEnd> {
+        #[cfg(not(test))]
+        {
+            write_completion(
+                &self.pipe_write_lock,
+                &self.pipe_write_fd,
+                closed,
+                ticket,
+                record,
+            )
+        }
+        #[cfg(test)]
+        match self {
+            Self::Pipe {
+                pipe_write_fd,
+                pipe_write_lock,
+            } => write_completion(pipe_write_lock, pipe_write_fd, closed, ticket, record),
+            Self::InMemory { tx } => {
+                if closed.load(Ordering::Acquire) {
+                    return Err(WriteEnd::Closed);
+                }
+                let guard = lock_recover(tx);
+                match guard.as_ref() {
+                    Some(sender) => sender.send(record.to_vec()).map_err(|_| {
+                        WriteEnd::Failed(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "in-memory completion receiver dropped",
+                        ))
+                    }),
+                    None => Err(WriteEnd::Closed),
+                }
+            }
+        }
+    }
+
+    /// Releases the underlying transport once. For a pipe sink, swaps the fd
+    /// to `-1` under the write lock and invokes `close`. For an in-memory sink,
+    /// drops the sender so readers observe EOF.
+    pub(super) fn release_with(&self, close: impl FnOnce(i32)) {
+        #[cfg(not(test))]
+        {
+            let _w = lock_recover(&self.pipe_write_lock);
+            let fd = self.pipe_write_fd.swap(-1, Ordering::AcqRel);
+            close(fd);
+        }
+        #[cfg(test)]
+        match self {
+            Self::Pipe {
+                pipe_write_fd,
+                pipe_write_lock,
+            } => {
+                let _w = lock_recover(pipe_write_lock);
+                let fd = pipe_write_fd.swap(-1, Ordering::AcqRel);
+                close(fd);
+            }
+            Self::InMemory { tx } => {
+                *lock_recover(tx) = None;
+            }
+        }
+    }
+}
+
 /// Why [`write_completion`] stopped without delivering a record.
 #[derive(Debug)]
 pub(super) enum WriteEnd {
@@ -191,15 +358,9 @@ impl Handle {
 
     /// Writes a completion ticket (see [`write_completion`] for the retry rule).
     ///
-    /// Returns whether the record reached the pipe.
+    /// Returns whether the record reached the sink.
     fn publish_completion(&self, ticket: u64, record: &[u8]) -> bool {
-        match write_completion(
-            &self.pipe_write_lock,
-            &self.pipe_write_fd,
-            &self.closed,
-            ticket,
-            record,
-        ) {
+        match self.completion.write(&self.closed, ticket, record) {
             Ok(()) => true,
             // Closing: the waiter is told "closed" by Go.
             Err(WriteEnd::Closed) => false,

@@ -1255,13 +1255,10 @@ mod fault {
 mod export_panic_poisons_tests {
     use super::*;
 
-    fn open() -> (Arc<Handle>, i32) {
-        let mut fds = [0i32; 2];
-        // SAFETY: `fds` is a valid two-element array for pipe(2) to fill.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
-        match Handle::open(1, fds[1]) {
-            Ok(h) => (h, fds[0]),
-            Err(e) => panic!("open failed: {e}"),
+    fn open() -> (Arc<Handle>, crate::pool::InMemoryCompletions) {
+        match Handle::open_in_memory(1) {
+            Ok(pair) => pair,
+            Err(e) => panic!("open_in_memory failed: {e}"),
         }
     }
 
@@ -1314,7 +1311,6 @@ mod export_panic_poisons_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn a_panic_caught_in_any_handle_export_poisons_the_handle() {
         let calls: [(&str, Call); 7] = [
             ("gusset_submit", submit),
@@ -1327,7 +1323,7 @@ mod export_panic_poisons_tests {
         ];
 
         for (name, call) in calls {
-            let (handle, r) = open();
+            let (handle, _rx) = open();
             let raw = Arc::as_ptr(&handle) as *mut Handle;
             let mut st = FfiStatus::ok();
 
@@ -1357,8 +1353,6 @@ mod export_panic_poisons_tests {
             assert_eq!(rc, FFI_POISONED, "{name}: a later buf_alloc must fail fast");
 
             assert!(handle.close().is_ok());
-            // SAFETY: `r` is the read end this test opened.
-            unsafe { libc::close(r) };
         }
     }
 
@@ -1397,10 +1391,9 @@ mod export_panic_poisons_tests {
     /// of every other validation, so a header that would otherwise be refused
     /// as malformed still reads as poisoned.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn submit_after_a_panic_is_refused_with_handle_is_poisoned() {
         // Poisoned by an FFI_PANIC.
-        let (handle, r) = open();
+        let (handle, _rx) = open();
         let raw = Arc::as_ptr(&handle) as *mut Handle;
         let mut st = FfiStatus::ok();
         fault::arm();
@@ -1415,11 +1408,9 @@ mod export_panic_poisons_tests {
         };
         assert_refused_as_poisoned(raw, &bad_flags, "after FFI_PANIC, unknown flag bits");
         assert!(handle.close().is_ok());
-        // SAFETY: `r` is the read end this test opened.
-        unsafe { libc::close(r) };
 
         // Poisoned by the engine panicking on a worker (diagnostic mode 1).
-        let (handle, r) = open();
+        let (handle, rx) = open();
         let raw = Arc::as_ptr(&handle) as *mut Handle;
         let diag = CallHeader {
             flags: crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE,
@@ -1432,14 +1423,102 @@ mod export_panic_poisons_tests {
         let rc = unsafe { gusset_submit(raw, &diag, input.as_ptr(), 1, 0, &mut ticket, &mut st) };
         assert_eq!(rc, FFI_OK);
         // The completion record is written after the worker latched the poison.
-        let mut rec = [0u8; 8];
-        // SAFETY: reading 8 bytes into a local buffer from the pipe this test owns.
-        let n = unsafe { libc::read(r, rec.as_mut_ptr() as *mut libc::c_void, 8) };
-        assert_eq!(n, 8, "no completion record for the panicking job");
+        let rec = match rx.recv_record() {
+            Some(r) => r,
+            None => panic!("no completion record for the panicking job"),
+        };
+        assert_eq!(rec.len(), 8, "unexpected completion record length");
         assert_refused_as_poisoned(raw, &ok_header, "after an engine panic on a worker");
         assert!(handle.close().is_ok());
-        // SAFETY: `r` is the read end this test opened.
-        unsafe { libc::close(r) };
+    }
+
+    /// Exercises the full handle-bound C ABI surface under Miri using the
+    /// in-memory completion sink so Stacked/Tree Borrows verify every raw
+    /// pointer conversion and `ptr::write` contract.
+    #[test]
+    fn handle_exports_round_trip_under_in_memory_sink() {
+        let (handle, rx) = open();
+        let raw = Arc::as_ptr(&handle) as *mut Handle;
+
+        // Allocate, write into, and free a Rust-owned buffer.
+        let (mut buf_id, mut buf_ptr) = (0u64, ptr::null_mut());
+        let mut st = FfiStatus::ok();
+        // SAFETY: `raw` is live; every out pointer is a valid local.
+        let rc = unsafe { gusset_buf_alloc(raw, 64, &mut buf_id, &mut buf_ptr, &mut st) };
+        assert_eq!(rc, FFI_OK);
+        assert!(buf_id > 0);
+        assert!(!buf_ptr.is_null());
+        // SAFETY: `buf_ptr` points to 64 writable bytes owned by `buf_id`.
+        unsafe {
+            std::slice::from_raw_parts_mut(buf_ptr, 64)[0] = 0; // diagnostic echo
+            std::slice::from_raw_parts_mut(buf_ptr, 64)[1] = 0x5A;
+        }
+
+        // Submit the buffer through the diagnostic engine, wait for completion, and take.
+        let diag = CallHeader {
+            flags: crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+            ..CallHeader::default()
+        };
+        let mut ticket = 0u64;
+        // SAFETY: `raw` is live; `diag`, `ticket`, and `st` are valid locals.
+        let rc = unsafe { gusset_submit(raw, &diag, ptr::null(), 0, buf_id, &mut ticket, &mut st) };
+        assert_eq!(rc, FFI_OK);
+        let rec = match rx.recv_record() {
+            Some(r) => r,
+            None => panic!("no completion record for echo job"),
+        };
+        assert_eq!(rec.len(), 8);
+        assert_eq!(
+            u64::from_ne_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]]),
+            ticket
+        );
+
+        let (mut out_buf_id, mut out_ptr, mut out_len) = (0u64, ptr::null_mut(), 0usize);
+        // SAFETY: `raw` is live; all out pointers are valid locals.
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut out_buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            )
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(out_len, 64);
+        assert!(!out_ptr.is_null());
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until freed.
+        let out_bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(out_bytes[1], 0x5A);
+
+        // Free both input and output buffers, exercise cancel/cancel_all and ring attach/release.
+        let clean_out_id = out_buf_id & !crate::pool::TAKE_OWNED_FLAG;
+        if clean_out_id != 0 {
+            // SAFETY: `raw` is live; `clean_out_id` is a valid buffer id.
+            assert_eq!(
+                unsafe { gusset_buf_free(raw, clean_out_id, &mut st) },
+                FFI_OK
+            );
+        }
+        // SAFETY: `raw` is live; `buf_id` is still owned by the caller.
+        assert_eq!(unsafe { gusset_buf_free(raw, buf_id, &mut st) }, FFI_OK);
+        assert_eq!(unsafe { gusset_cancel(raw, ticket, &mut st) }, FFI_OK);
+        assert_eq!(unsafe { gusset_cancel_all(raw, &mut st) }, FFI_OK);
+
+        let mut ring: *const Ring = ptr::null();
+        let (mut sh, mut sl, mut cap) = (ptr::null(), ptr::null(), 0u64);
+        // SAFETY: `raw` is live; out pointers are valid locals.
+        let rc = unsafe { gusset_handle_ring(raw, &mut ring, &mut sh, &mut sl, &mut cap, &mut st) };
+        assert_eq!(rc, FFI_OK);
+        assert!(!ring.is_null());
+        assert!(!sh.is_null());
+        assert!(!sl.is_null());
+        assert!(cap >= 1);
+        // SAFETY: `ring` was returned by `gusset_handle_ring`.
+        unsafe { gusset_ring_release(ring) };
+
+        assert!(handle.close().is_ok());
     }
 }
 
@@ -1565,12 +1644,10 @@ mod argument_refusal_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn submit_refuses_unknown_flag_bits_as_bad_arg() {
-        let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
-            Ok(h) => h,
-            Err(e) => panic!("open failed: {e}"),
+        let (handle, _rx) = match Handle::open_in_memory(1) {
+            Ok(pair) => pair,
+            Err(e) => panic!("open_in_memory failed: {e}"),
         };
         let raw = Arc::as_ptr(&handle) as *mut Handle;
         let input = [0u8; 1];
@@ -1594,16 +1671,13 @@ mod argument_refusal_tests {
         );
 
         assert!(handle.close().is_ok());
-        close_fd(r);
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn buf_alloc_refuses_a_bad_length_as_bad_arg() {
-        let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
-            Ok(h) => h,
-            Err(e) => panic!("open failed: {e}"),
+        let (handle, _rx) = match Handle::open_in_memory(1) {
+            Ok(pair) => pair,
+            Err(e) => panic!("open_in_memory failed: {e}"),
         };
         let raw = Arc::as_ptr(&handle) as *mut Handle;
 
@@ -1632,18 +1706,15 @@ mod argument_refusal_tests {
         assert!(handle.buf_free(id).is_ok());
 
         assert!(handle.close().is_ok());
-        close_fd(r);
     }
 
     /// The change is the enumerated refusals and nothing more: a refusal that
     /// is not the caller's argument stays `FFI_ERR`.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn refusals_outside_the_argument_list_stay_ffi_err() {
-        let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
-            Ok(h) => h,
-            Err(e) => panic!("open failed: {e}"),
+        let (handle, _rx) = match Handle::open_in_memory(1) {
+            Ok(pair) => pair,
+            Err(e) => panic!("open_in_memory failed: {e}"),
         };
         let raw = Arc::as_ptr(&handle) as *mut Handle;
 
@@ -1667,7 +1738,6 @@ mod argument_refusal_tests {
         assert_eq!(rc, FFI_ERR, "an unknown ticket: {msg}");
 
         assert!(handle.close().is_ok());
-        close_fd(r);
     }
 }
 

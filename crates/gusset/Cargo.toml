@@ -105,6 +105,12 @@ path = "../../tests/rust/rust_counting_flip.rs"
 name = "rust_unwind_reclaim"
 path = "../../tests/rust/rust_unwind_reclaim.rs"
 
+# Separate binary: ThreadSanitizer negative control proving -Zsanitizer=thread
+# catches a planted data race in the nightly tsan job.
+[[test]]
+name = "tsan_negative_control"
+path = "../../tests/rust/tsan_negative_control.rs"
+
 # In-process dispatch comparisons. A bench binary, not a second staticlib:
 # the package still builds one libgusset and this target does not export a C ABI.
 [[bench]]
