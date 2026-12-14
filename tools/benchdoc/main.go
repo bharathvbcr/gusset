@@ -207,7 +207,7 @@ func parseBenchstat(out string) ([]row, []string, error) {
 		section string
 	)
 
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue

@@ -337,7 +337,7 @@ func unignoredOSTests(fns []rsFn, osFns, types map[string]bool) []string {
 // testAttrLines counts the lines of code that open with #[test].
 func testAttrLines(code string) int {
 	n := 0
-	for _, line := range strings.Split(code, "\n") {
+	for line := range strings.SplitSeq(code, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "#[test]") {
 			n++
 		}

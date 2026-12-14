@@ -47,7 +47,7 @@ func repoRoot(t *testing.T) string {
 func parseProvenanceHeadersOnly(content string) (*benchfile.File, error) {
 	var headerLines []string
 	count, variants := 0, 0
-	for _, line := range strings.Split(content, "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		if strings.HasPrefix(line, "# gusset-bench") {
 			headerLines = append(headerLines, line)
 		}
@@ -147,7 +147,7 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 			// Attack 1: Remove all provenance headers
 			t.Run("missing_provenance", func(t *testing.T) {
 				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
+				for line := range strings.SplitSeq(content, "\n") {
 					if !strings.HasPrefix(line, "# gusset-bench") {
 						strippedLines = append(strippedLines, line)
 					}
@@ -180,7 +180,7 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 			// Attack 3: Corrupt cpu-idle-after below floor
 			t.Run("corrupt_idle_below_floor", func(t *testing.T) {
 				corrupt := content
-				for _, line := range strings.Split(content, "\n") {
+				for line := range strings.SplitSeq(content, "\n") {
 					if strings.HasPrefix(line, "# gusset-bench-cpu-idle-after:") {
 						corrupt = strings.Replace(content, line, "# gusset-bench-cpu-idle-after: 5.0", 1)
 						break
@@ -200,7 +200,7 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 			// Attack 4: Remove min-idle floor line
 			t.Run("missing_min_idle_floor", func(t *testing.T) {
 				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
+				for line := range strings.SplitSeq(content, "\n") {
 					if !strings.HasPrefix(line, "# gusset-bench-min-idle:") {
 						strippedLines = append(strippedLines, line)
 					}
@@ -219,7 +219,7 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 			// Attack 5: Remove cpu-idle-before line
 			t.Run("missing_cpu_idle_before", func(t *testing.T) {
 				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
+				for line := range strings.SplitSeq(content, "\n") {
 					if !strings.HasPrefix(line, "# gusset-bench-cpu-idle-before:") {
 						strippedLines = append(strippedLines, line)
 					}
@@ -237,7 +237,7 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 
 			// Attack 6: Corrupt cpu-idle-before with non-numeric value
 			t.Run("corrupt_non_numeric_idle", func(t *testing.T) {
-				for _, line := range strings.Split(content, "\n") {
+				for line := range strings.SplitSeq(content, "\n") {
 					if strings.HasPrefix(line, "# gusset-bench-cpu-idle-before:") {
 						corrupt := strings.Replace(content, line, "# gusset-bench-cpu-idle-before: notanumber", 1)
 						f, err := parseProvenanceHeadersOnly(corrupt)

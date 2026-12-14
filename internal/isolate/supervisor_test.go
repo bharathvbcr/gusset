@@ -185,7 +185,7 @@ func countPayload(t *testing.T, path string, payload []byte) int {
 		want = strings.TrimSpace(strings.ToLower(hexBytes(payload)))
 	}
 	n := 0
-	for _, line := range strings.Split(string(b), "\n") {
+	for line := range strings.SplitSeq(string(b), "\n") {
 		if line == want {
 			n++
 		}

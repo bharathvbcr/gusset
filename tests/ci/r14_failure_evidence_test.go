@@ -254,7 +254,7 @@ exit 1
 		t.Errorf("the last lines were not printed")
 	}
 	wide := false
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if strings.HasPrefix(l, "R14-STDERR: wide-") {
 			wide = true
 			if want := len("R14-STDERR: ") + 500; len(l) != want {
