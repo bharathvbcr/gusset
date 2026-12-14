@@ -65,7 +65,7 @@ fn adopter_engine_runs_and_displaces_the_diagnostic_engine() {
     );
 
     let (r, w) = make_pipe();
-    let handle = match Handle::open(4, w) {
+    let handle = match Handle::open(4, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };

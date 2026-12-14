@@ -135,16 +135,48 @@ jobs:
           go test -timeout 10m ./...
           go test -run SIMD -count=1 ./bench
 
-      # bench/record.sh is the one way a benchmark figure is recorded, and its
-      # guards (the lock and its takeover, signal cleanup, the zero-row and COUNT
-      # refusals, the cargo arm, the idle sampling) were code nothing ran: no
-      # workflow or make target invoked its test. It needs only sh, python3 and
-      # the stubs it writes, so it runs on every leg here. On the Linux legs the
-      # /proc/stat branch of cpu_idle executes for real, as the test's idle case
-      # reads it unstubbed; the macOS leg takes the top branch.
+      # tools/benchrecord is the cross-platform Go benchmark recorder replacing
+      # POSIX-only bench/record.sh. Its self-test exercises lock acquisition,
+      # ABBA interleaving, fresh-process isolation, 10% calibration gating, and
+      # native CPU idle sampling on every platform.
       - name: Benchmark recorder self-test
         if: success() || failure()
-        run: sh bench/record_test.sh
+        run: go test -v ./tools/benchrecord/...
+
+  windows-unit:
+    name: Windows ABI v3 & Recorder (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust (GNU toolchain for cgo)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          components: clippy, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Clippy on Windows
+        run: cargo clippy --locked -p gusset --lib -- -D warnings
+
+      - name: Build Rust static library (Windows)
+        run: cargo build --locked --release -p gusset
+
+      - name: Generate Go archive hash
+        run: go generate ./internal/ffi
+
+      - name: Run Windows Go tests and benchrecord self-test
+        run: |
+          go test -v ./tools/benchrecord/...
+          go test -v -timeout 10m . ./internal/ffi/...
 
   # go.mod declares Go 1.27 (owner override of latest-minus-one, 2026-11-16,
   # DECISIONS). Every other lane floats on the newest 1.27.x patch; this one
@@ -748,29 +780,11 @@ jobs:
             aarch64-unknown-linux-gnu,
             x86_64-unknown-linux-musl,
             x86_64-apple-darwin,
-            aarch64-apple-darwin
+            aarch64-apple-darwin,
+            x86_64-pc-windows-gnu
 
-      # The matrix used to name a cross job covering windows/amd64-gnu that did
-      # not exist. Gusset is unix-only by construction — POSIX pipe, sigaltstack,
-      # pthread stack accounting — so the honest gate is to compile the platforms
-      # that are actually supported and to assert the build *fails* on the ones
-      # that are not. See docs/platforms.md.
       - name: Compile every supported target
         run: make cross
-
-      - name: Windows must fail with a named error, not a symbol cascade
-        run: |
-          rustup target add x86_64-pc-windows-msvc
-          if cargo check --locked -p gusset --target x86_64-pc-windows-msvc 2>err.txt; then
-            echo "::error::a Windows build succeeded; docs/platforms.md says it cannot"
-            exit 1
-          fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
-            echo "::error::Windows build failed, but not with the declared platform error"
-            cat err.txt
-            exit 1
-          fi
-          echo "Windows correctly refused with the declared error"
 
       # FreeBSD, OpenBSD and illumos are unix, so cfg(not(unix)) did not fire
       # and pool::sys failed with E0425 on pthread_getattr_np. A green step
@@ -782,7 +796,7 @@ jobs:
             echo "::error::a FreeBSD build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+          if ! grep -q "gusset supports Linux, macOS, and Windows only" err.txt; then
             echo "::error::FreeBSD build failed, but not with the declared platform error"
             cat err.txt
             exit 1
@@ -801,7 +815,7 @@ jobs:
             echo "::error::an illumos build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+          if ! grep -q "gusset supports Linux, macOS, and Windows only" err.txt; then
             echo "::error::illumos build failed, but not with the declared platform error"
             cat err.txt
             exit 1
@@ -819,23 +833,23 @@ jobs:
           go-version: '1.27.x'
           cache: false
 
-      - name: Non-cgo and Windows Go builds must fail with a named error
+      - name: Non-cgo and unsupported-OS Go builds must fail with a named error
         run: |
           if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then
             echo "::error::a CGO_ENABLED=0 build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+          if ! grep -q "gusset requires cgo on linux, darwin, or windows" err.txt || ! grep -q "docs/platforms.md" err.txt; then
             echo "::error::CGO_ENABLED=0 build failed, but not with the declared cgo error"
             cat err.txt
             exit 1
           fi
-          if GOOS=windows go build ./... >err.txt 2>&1; then
-            echo "::error::a Windows Go build succeeded; docs/platforms.md says it cannot"
+          if GOOS=freebsd go build ./... >err.txt 2>&1; then
+            echo "::error::a FreeBSD Go build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
-            echo "::error::Windows Go build failed, but not with the declared cgo error"
+          if ! grep -q "gusset requires cgo on linux, darwin, or windows" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+            echo "::error::FreeBSD Go build failed, but not with the declared platform error"
             cat err.txt
             exit 1
           fi

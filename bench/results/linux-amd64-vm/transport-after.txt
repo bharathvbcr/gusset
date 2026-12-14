@@ -1,156 +1,206 @@
 # gusset-bench: v1
-# gusset-bench-recorded: 2026-09-25T20:54:16Z
-# gusset-bench-host: vm
-# gusset-bench-uname: Linux 6.18.44-fc-v37 x86_64
-# gusset-bench-package: bench/seed/go .
-# gusset-bench-arms: CrossoverSerial/RawCgo CrossoverSerial/Gusset CrossoverParallel/RawCgo CrossoverParallel/Gusset
-# gusset-bench-benchtime: 1s
+# gusset-bench-date: 2026-12-14T20:27:42Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: linux amd64 (4 CPUs)
+# gusset-bench-go: go1.27.0
+# gusset-bench-rust: rustc 1.100.1 (20ddd0171 2026-11-25)
+# gusset-bench-dir: bench/seed/go
+# gusset-bench-pkg: .
+# gusset-bench-benchtime: 250ms
 # gusset-bench-count: 6
-# gusset-bench-cpu-idle-before: 99.50
-# gusset-bench-cpu-idle-after: 100.00
 # gusset-bench-min-idle: 60
+# gusset-bench-cpu-idle-before: 100.00
+# gusset-bench-cpu-idle-after: 100.00
 # gusset-bench-exclusive: yes
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) Processor @ 2.80GHz
-BenchmarkCrossoverSerial/RawCgo/noop-4         	31372690	        39.65 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/noop-4         	30618886	        40.91 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/noop-4         	31523580	        42.86 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/noop-4         	30012720	        39.23 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/noop-4         	29931938	        40.89 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/noop-4         	27543828	        39.97 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	 1000000	      1146 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	 1000000	      1112 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	 1000000	      1134 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	 1000000	      1113 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	 1000000	      1130 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	 1000000	      1169 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/10000it-10us-4 	  111560	     10955 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/10000it-10us-4 	  110923	     10936 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/10000it-10us-4 	  107343	     11423 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/10000it-10us-4 	  111702	     11089 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/10000it-10us-4 	  108207	     11405 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/10000it-10us-4 	  111330	     11128 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/100000it-115us-4         	   10000	    110823 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/100000it-115us-4         	   10000	    108458 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/100000it-115us-4         	   10000	    113305 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/100000it-115us-4         	   10000	    109583 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/100000it-115us-4         	   10000	    108679 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/100000it-115us-4         	   10000	    107448 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000000it-1057us-4       	    1084	   1085570 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000000it-1057us-4       	    1080	   1088610 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000000it-1057us-4       	    1116	   1086641 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000000it-1057us-4       	    1093	   1093714 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000000it-1057us-4       	    1114	   1095993 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCrossoverSerial/RawCgo/1000000it-1057us-4       	    1099	   1071613 ns/op	       0 B/op	       0 allocs/op
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverSerial/RawCgo/noop-4         	 4590708	        65.84 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/noop-4         	 4601244	        64.52 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/noop-4         	 4612927	        57.31 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/noop-4         	 5193186	        66.60 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/noop-4         	 5288533	        59.09 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/noop-4         	 4792593	        57.90 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	  229264	      1380 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	  225508	      1321 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	  229495	      1331 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	  206162	      1331 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	  228770	      1322 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000it-1us-4   	  212775	      1335 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1450it-1us-4   	  160297	      1948 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1450it-1us-4   	  156891	      1896 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1450it-1us-4   	  159350	      1894 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1450it-1us-4   	  160737	      1908 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1450it-1us-4   	  158410	      1873 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1450it-1us-4   	  161766	      1874 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/10000it-12us-4 	   23830	     12761 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/10000it-12us-4 	   23365	     12800 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/10000it-12us-4 	   23412	     12753 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/10000it-12us-4 	   23590	     12659 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/10000it-12us-4 	   23328	     12609 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/10000it-12us-4 	   23642	     12848 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/14500it-17us-4 	   16360	     18914 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/14500it-17us-4 	   15987	     18418 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/14500it-17us-4 	   16060	     18409 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/14500it-17us-4 	   16279	     18473 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/14500it-17us-4 	   16399	     18299 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/14500it-17us-4 	   12300	     27067 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/100000it-123us-4         	    1711	    192197 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/100000it-123us-4         	    1675	    183356 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/100000it-123us-4         	    1683	    187340 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/100000it-123us-4         	    2047	    149773 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/100000it-123us-4         	    2390	    137999 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/100000it-123us-4         	    2391	    134656 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000000it-1231us-4       	     236	   1279766 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000000it-1231us-4       	     236	   1291944 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000000it-1231us-4       	     234	   1277017 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000000it-1231us-4       	     236	   1280641 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000000it-1231us-4       	     237	   1267355 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCrossoverSerial/RawCgo/1000000it-1231us-4       	     235	   1270782 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	ffibench	38.080s
+ok  	ffibench	16.651s
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) Processor @ 2.80GHz
-BenchmarkCrossoverSerial/Gusset/noop-4         	  166724	     10868 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/noop-4         	  116853	      9604 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/noop-4         	  119340	     10267 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/noop-4         	  113528	     11197 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/noop-4         	  111186	      9918 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/noop-4         	  128253	     10545 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	  102764	     12701 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   98380	     11583 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	  103788	     11665 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   94033	     12127 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	  105687	     11541 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   80563	     13011 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/10000it-10us-4 	   56866	     22682 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/10000it-10us-4 	   50072	     22528 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/10000it-10us-4 	   46177	     21717 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/10000it-10us-4 	   56064	     22133 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/10000it-10us-4 	   53905	     22980 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/10000it-10us-4 	   47623	     23148 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/100000it-106us-4         	    8328	    131483 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/100000it-106us-4         	    8421	    129421 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/100000it-106us-4         	    8473	    129884 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/100000it-106us-4         	    8934	    128922 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/100000it-106us-4         	    8191	    130051 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/100000it-106us-4         	    9128	    136792 ns/op	     167 B/op	       2 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000000it-1042us-4       	     960	   1220423 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000000it-1042us-4       	    1003	   1239230 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000000it-1042us-4       	     930	   1261460 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000000it-1042us-4       	     945	   1243784 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000000it-1042us-4       	     879	   1233878 ns/op	     168 B/op	       3 allocs/op
-BenchmarkCrossoverSerial/Gusset/1000000it-1042us-4       	     991	   1266806 ns/op	     168 B/op	       3 allocs/op
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverSerial/Gusset/noop-4         	   86737	      3377 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   78397	      3881 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   83823	      3566 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   76972	      3373 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   86186	      3600 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   93502	      3655 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   59191	      4781 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   61741	      4794 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   53338	      5034 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   65167	      4624 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   62722	      5128 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   54644	      4956 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   49306	      5387 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   49130	      5666 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   58142	      5544 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   54404	      5258 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   49790	      5490 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   51151	      5726 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   18406	     17487 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   14044	     18342 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   14832	     22195 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   16750	     23271 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   14758	     19062 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   16299	     18799 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-18us-4 	   12547	     22914 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-18us-4 	   11893	     23745 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-18us-4 	   12284	     25931 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-18us-4 	   12810	     24273 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-18us-4 	   12818	     25056 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-18us-4 	   10000	     25428 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-125us-4         	    1933	    162355 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-125us-4         	    1869	    151498 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-125us-4         	    1742	    157646 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-125us-4         	    1905	    158465 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-125us-4         	    1834	    151137 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-125us-4         	    1936	    153424 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1275us-4       	     210	   1423211 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1275us-4       	     201	   1419015 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1275us-4       	     211	   1428873 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1275us-4       	     210	   1411476 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1275us-4       	     207	   1409176 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1275us-4       	     214	   1410476 ns/op	       8 B/op	       1 allocs/op
 PASS
-ok  	ffibench	46.296s
+ok  	ffibench	16.733s
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) Processor @ 2.80GHz
-BenchmarkCrossoverParallel/RawCgo/noop-4         	100000000	        12.47 ns/op	         2.000 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/noop-4         	104650620	        11.71 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/noop-4         	100000000	        12.70 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/noop-4         	100000000	        12.15 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/noop-4         	100000000	        11.84 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/noop-4         	99421947	        11.87 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	 3280815	       357.6 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	 3490029	       349.9 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	 3385418	       351.3 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	 3640755	       358.5 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	 3368206	       351.7 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	 3325821	       356.7 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/10000it-10us-4 	  309722	      3541 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/10000it-10us-4 	  327164	      3559 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/10000it-10us-4 	  331591	      3494 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/10000it-10us-4 	  315460	      3401 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/10000it-10us-4 	  371538	      3654 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/10000it-10us-4 	  349866	      3592 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/100000it-105us-4         	   36183	     30758 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/100000it-105us-4         	   35757	     30970 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/100000it-105us-4         	   37598	     32589 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/100000it-105us-4         	   37935	     31864 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/100000it-105us-4         	   36514	     31335 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/100000it-105us-4         	   37486	     31295 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000000it-1064us-4       	    4202	    283175 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000000it-1064us-4       	    3834	    279547 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000000it-1064us-4       	    4101	    282890 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000000it-1064us-4       	    4117	    283421 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000000it-1064us-4       	    4105	    283327 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
-BenchmarkCrossoverParallel/RawCgo/1000000it-1064us-4       	    4281	    276278 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverParallel/RawCgo/noop-4         	18571722	        16.00 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/noop-4         	16790194	        16.62 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/noop-4         	19603371	        16.43 ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/noop-4         	20715888	        16.36 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/noop-4         	19667157	        15.74 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/noop-4         	19996426	        16.52 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	  722150	       421.8 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	  788838	       415.5 ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	  735333	       403.0 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	  875829	       419.0 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	  869713	       422.6 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000it-1us-4   	  852081	       419.1 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1450it-1us-4   	  584756	       598.4 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1450it-1us-4   	  521541	       611.2 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1450it-1us-4   	  537823	       610.0 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1450it-1us-4   	  594238	       579.0 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1450it-1us-4   	  562809	       618.5 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1450it-1us-4   	  574884	       605.5 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/10000it-12us-4 	   74389	      4155 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/10000it-12us-4 	   70555	      3976 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/10000it-12us-4 	   81236	      4270 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/10000it-12us-4 	   74748	      4279 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/10000it-12us-4 	   80776	      4004 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/10000it-12us-4 	   74826	      4138 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/14500it-17us-4 	   47749	      5818 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/14500it-17us-4 	   45441	      6082 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/14500it-17us-4 	   52615	      5683 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/14500it-17us-4 	   48889	      5994 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/14500it-17us-4 	   48194	      6147 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/14500it-17us-4 	   48247	      6135 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/100000it-123us-4         	    7815	     37430 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/100000it-123us-4         	    8576	     36880 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/100000it-123us-4         	    9316	     37016 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/100000it-123us-4         	    9097	     37879 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/100000it-123us-4         	    7954	     37351 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/100000it-123us-4         	    8828	     36455 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000000it-1246us-4       	     859	    338912 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000000it-1246us-4       	     842	    342077 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000000it-1246us-4       	     866	    337964 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000000it-1246us-4       	     836	    351715 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000000it-1246us-4       	     894	    336194 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkCrossoverParallel/RawCgo/1000000it-1246us-4       	     787	    337918 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
 PASS
-ok  	ffibench	42.272s
+ok  	ffibench	15.477s
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) Processor @ 2.80GHz
-BenchmarkCrossoverParallel/Gusset/noop-4         	  266971	      5476 ns/op	         2.000 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/noop-4         	  237438	      5137 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/noop-4         	  183768	      5492 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/noop-4         	  293426	      4489 ns/op	         1.000 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/noop-4         	  208628	      5431 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/noop-4         	  261661	      5507 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  200349	      6884 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  187695	      7007 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  183606	      6646 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  171032	      6640 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  233464	      6468 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  195882	      6189 ns/op	         0 Δthreads	     166 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/10000it-10us-4 	  148975	      7717 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/10000it-10us-4 	  153044	      7977 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/10000it-10us-4 	  135939	      7826 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/10000it-10us-4 	  138301	      8626 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/10000it-10us-4 	  133408	      8621 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/10000it-10us-4 	  140482	      7750 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/100000it-118us-4         	   20180	     58259 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/100000it-118us-4         	   22837	     53377 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/100000it-118us-4         	   21286	     54909 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/100000it-118us-4         	   21148	     56424 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/100000it-118us-4         	   22340	     58400 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/100000it-118us-4         	   22723	     56564 ns/op	         0 Δthreads	     167 B/op	       2 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000000it-1060us-4       	    3222	    315608 ns/op	         0 Δthreads	     168 B/op	       3 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000000it-1060us-4       	    3636	    320390 ns/op	         0 Δthreads	     168 B/op	       3 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000000it-1060us-4       	    3506	    319327 ns/op	         0 Δthreads	     168 B/op	       3 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000000it-1060us-4       	    3204	    320914 ns/op	         0 Δthreads	     168 B/op	       3 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000000it-1060us-4       	    3364	    322575 ns/op	         0 Δthreads	     168 B/op	       3 allocs/op
-BenchmarkCrossoverParallel/Gusset/1000000it-1060us-4       	    3786	    325372 ns/op	         0 Δthreads	     168 B/op	       3 allocs/op
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverParallel/Gusset/noop-4         	   90961	      3087 ns/op	         1.000 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/noop-4         	   95343	      2997 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/noop-4         	   99355	      3074 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/noop-4         	   90757	      2982 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/noop-4         	   98935	      2950 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/noop-4         	  104109	      2901 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	   90430	      3074 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  109516	      2893 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	   92691	      2793 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	   96247	      2953 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  103466	      2896 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000it-1us-4   	  103738	      3031 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1450it-1us-4   	   87764	      3030 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1450it-1us-4   	  105120	      3412 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1450it-1us-4   	   93178	      3294 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1450it-1us-4   	   94609	      2990 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1450it-1us-4   	   85252	      3399 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1450it-1us-4   	   97635	      2912 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/10000it-12us-4 	   53074	      5918 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/10000it-12us-4 	   56754	      5521 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/10000it-12us-4 	   50529	      6270 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/10000it-12us-4 	   53200	      5541 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/10000it-12us-4 	   54510	      5692 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/10000it-12us-4 	   51976	      5544 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/14500it-18us-4 	   41050	      8597 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/14500it-18us-4 	   38590	      7509 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/14500it-18us-4 	   36552	      7659 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/14500it-18us-4 	   40650	      7217 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/14500it-18us-4 	   41391	      7341 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/14500it-18us-4 	   43956	      7472 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/100000it-126us-4         	    5688	     55677 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/100000it-126us-4         	    4884	     59561 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/100000it-126us-4         	    5278	     56301 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/100000it-126us-4         	    5221	     56100 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/100000it-126us-4         	    5654	     57209 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/100000it-126us-4         	    4953	     55025 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000000it-1229us-4       	     783	    362666 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000000it-1229us-4       	     730	    369246 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000000it-1229us-4       	     824	    367138 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000000it-1229us-4       	     793	    361677 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000000it-1229us-4       	     810	    362360 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkCrossoverParallel/Gusset/1000000it-1229us-4       	     802	    362176 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
 PASS
-ok  	ffibench	49.957s
+ok  	ffibench	14.817s

@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -129,10 +128,6 @@ func backstopClose(s *handleState) {
 	_ = s.close()
 }
 
-// setNonblock is syscall.SetNonblock, replaceable so a test can fail the call
-// Open makes on the duplicated completion-pipe write end.
-var setNonblock = syscall.SetNonblock
-
 // Open opens a new Gusset handle with bounded concurrency (I4).
 //
 // A nil Option, a [WithPoolSize] outside 1 to [MaxPoolSize] and a negative
@@ -156,52 +151,26 @@ func Open(opts ...Option) (*Handle, error) {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}
 
-	r, w, err := os.Pipe()
+	r, writeHandle, closeWrite, err := openCompletionPipe()
 	if err != nil {
 		return nil, err
 	}
 
-	// Duplicate write descriptor so Rust owns an independent OS descriptor.
-	//
-	// Dup does not carry close-on-exec over, and a child process that inherits
-	// the write end keeps the pipe open after Rust closes its copy: drainPipe
-	// never sees EOF and Close blocks until that child exits. ForkLock stops a
-	// concurrent exec from forking between the dup and the flag.
-	syscall.ForkLock.RLock()
-	writeFD, err := syscall.Dup(int(w.Fd()))
-	if err == nil {
-		syscall.CloseOnExec(writeFD)
-	}
-	syscall.ForkLock.RUnlock()
+	hPtr, err := ffi.HandleOpen(cfg.poolSize, writeHandle)
 	if err != nil {
 		_ = r.Close()
-		_ = w.Close()
-		return nil, err
-	}
-	_ = w.Close()
-	if err := setNonblock(writeFD, true); err != nil {
-		// Rust would get a blocking write end, and a full pipe would block a
-		// worker inside write. Nothing else exists yet to unwind.
-		_ = r.Close()
-		_ = syscall.Close(writeFD)
-		return nil, fmt.Errorf("gusset: set completion pipe non-blocking: %w", err)
-	}
-
-	hPtr, err := ffi.HandleOpen(cfg.poolSize, writeFD)
-	if err != nil {
-		_ = r.Close()
-		_ = syscall.Close(writeFD)
+		closeWrite()
 		return nil, err
 	}
 
 	// Completions go through shared memory; the pipe only wakes a parked
-	// reader. The ring reader needs non-blocking reads through the RawConn,
-	// so without one it stays on the pipe.
+	// reader. The ring reader needs non-blocking reads, so without a pollable
+	// completion pipe it stays on the pipe.
 	var ring ffi.Ring
-	if _, rcErr := r.SyscallConn(); rcErr == nil && !cfg.pipeOnly {
+	if canAttachRing(r) && !cfg.pipeOnly {
 		ring, err = ffi.HandleRing(hPtr)
 		if err != nil {
-			_ = ffi.HandleClose(hPtr) // owns and closes writeFD
+			_ = ffi.HandleClose(hPtr) // owns and closes writeHandle
 			_ = r.Close()
 			return nil, err
 		}

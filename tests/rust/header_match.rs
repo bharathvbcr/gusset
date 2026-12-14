@@ -57,6 +57,7 @@ fn rust_type_to_c(t: &str) -> String {
 
     let base = match rest {
         "i32" => "int32_t",
+        "isize" => "intptr_t",
         "u32" => "uint32_t",
         "u64" => "uint64_t",
         "u8" => "uint8_t",

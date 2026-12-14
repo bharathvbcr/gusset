@@ -444,7 +444,7 @@ It was measured on a 4-vCPU Linux VM (Xeon, AVX-512), taking the median of 6
 runs. The raw data and the full before/after comparison are in
 [`bench/results/linux-amd64-vm/`](../bench/results/linux-amd64-vm/README.md).
 The two tables in this section are not generated: they are medians of 6
-transcribed by hand from `bench/results/linux-amd64-vm/simd.txt` and
+transcribed by hand from `bench/results/linux-amd64-vm/archive/simd.txt` and
 `simd-ring-multiversion.txt`, and `make docs-check` does not check them. Every
 table median was re-derived from those files on 2026-10-24 (the first table
 leaves out the 256 B row). The GB/s and crossover-size figures in the prose are
@@ -466,7 +466,7 @@ arithmetic on those medians, or come from the write-up beside the raw files
   that branch stopped LLVM from vectorizing it. An earlier hand-recorded run put
   that version at about 1.4 GB/s, but no raw file for it is committed, so treat
   that figure as historical and unbacked. The 7 GB/s and 4 GB/s figures are
-  1 MiB over the medians in `bench/results/linux-amd64-vm/simd.txt` (151 µs and
+  1 MiB over the medians in `bench/results/linux-amd64-vm/archive/simd.txt` (151 µs and
   242 µs). See
   [adoption](adoption.md#4-use-the-handle) for the chunked pattern.
 

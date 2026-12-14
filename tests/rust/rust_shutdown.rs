@@ -127,7 +127,7 @@ fn shutdown_drains_in_flight_work_and_then_refuses_submissions() {
     let (r, w) = make_pipe();
     let drainer = spawn_drainer(r);
 
-    let handle = match Handle::open(4, w) {
+    let handle = match Handle::open(4, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -201,7 +201,7 @@ fn shutdown_drains_in_flight_work_and_then_refuses_submissions() {
 fn shutdown_reports_non_cooperative_work_that_outlives_its_budget() {
     let _serial = serial();
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as isize).must("open");
 
     // The job can only be reported as outliving the budget while it is in the
     // engine, and the engine holds it for `HOLD` at the very least (a sleep is
@@ -294,7 +294,7 @@ fn shutdown_reports_non_cooperative_work_that_outlives_its_budget() {
 fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     let _serial = serial();
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as isize).must("open");
 
     // Mode 5 checks between 10 ms units, so both cancels land.
     let input = [5u8, 100u8];

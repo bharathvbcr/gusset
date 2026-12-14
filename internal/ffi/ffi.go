@@ -33,7 +33,9 @@ package ffi
 // libgusset.a whatever the package is called.
 
 #cgo CFLAGS: -I${SRCDIR}
-#cgo !gusset_pkgconfig LDFLAGS: -L${SRCDIR}/../../target/gusset -lgusset -lpthread -lm -ldl
+#cgo !gusset_pkgconfig LDFLAGS: -L${SRCDIR}/../../target/gusset -lgusset
+#cgo !windows,!gusset_pkgconfig LDFLAGS: -lpthread -lm -ldl
+#cgo windows,!gusset_pkgconfig LDFLAGS: -lws2_32 -luserenv -lntdll -lbcrypt
 #cgo gusset_pkgconfig pkg-config: gusset
 #cgo noescape gusset_abi_layout
 #cgo nocallback gusset_abi_layout
@@ -470,10 +472,12 @@ func shutdownError(code int) error {
 }
 
 // HandleOpen opens a new Rust handle.
-func HandleOpen(poolSize uint32, pipeWriteFD int) (unsafe.Pointer, error) {
+// completionHandle is a POSIX pipe write fd on Unix or a Win32 named-pipe
+// write HANDLE on Windows, passed across ABI v3 as intptr_t.
+func HandleOpen(poolSize uint32, completionHandle uintptr) (unsafe.Pointer, error) {
 	var cHandle *C.GussetHandle
 	var st C.FfiStatus
-	code := C.gusset_handle_open(C.uint32_t(poolSize), C.int32_t(pipeWriteFD), &cHandle, &st)
+	code := C.gusset_handle_open(C.uint32_t(poolSize), C.intptr_t(completionHandle), &cHandle, &st)
 	if code != C.FFI_OK {
 		return nil, statusToError(&st)
 	}

@@ -1,7 +1,7 @@
 //! Completion records: building, writing and publishing them (I4).
 
 use super::{lock_recover, ring, sys, Handle, JobResult};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Why [`write_completion`] stopped without delivering a record.
@@ -32,7 +32,7 @@ pub(super) enum WriteEnd {
 /// `close` has already released and the process has reused for another file.
 pub(super) fn write_completion(
     lock: &Mutex<()>,
-    fd: &AtomicI32,
+    fd: &AtomicIsize,
     closed: &AtomicBool,
     ticket: u64,
     record: &[u8],

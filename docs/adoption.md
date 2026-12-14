@@ -502,7 +502,7 @@ Things worth knowing before you hit them:
   on every iteration: a branch in the hot loop stops LLVM from vectorizing it.
   Moving the check made the example engine's sum of squares faster, but the
   size of the speedup is not backed by a committed benchmark: only the chunked
-  kernel is recorded (`bench/results/linux-amd64-vm/simd.txt`), and no run
+  kernel is recorded (`bench/results/linux-amd64-vm/archive/simd.txt`), and no run
   with the check inside the loop is committed (see
   [choosing](choosing.md)). Note that `gusset.Shutdown` will report an
   engine that never checks as still in flight when its drain budget expires.

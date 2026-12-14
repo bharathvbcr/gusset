@@ -311,79 +311,12 @@ func checkTransportOrdering(m map[string][]benchfile.Sample, works []workPoint) 
 // 10% is wide enough for thermal drift between arms recorded minutes apart and
 // narrow enough to catch what was observed: a clean machine calibrated 728 µs
 // where a contaminated arm called the same loop 875 µs.
-const calibrationTolerance = 0.10
+const calibrationTolerance = benchfile.CalibrationTolerance
 
 // checkCalibrationAgreement refuses a dataset whose arms disagree about how long
 // an identical, deterministic Rust loop takes.
-//
-// This is the check that was staring at the previous version of this file and
-// got worked around instead of read. findByIters and medianByIters exist
-// precisely because the arms' names disagreed — they resolve a benchmark by
-// iteration count "whatever duration its name was calibrated to". That
-// divergence was not an inconvenience to route around. It was the contamination
-// announcing itself in the data's own filenames.
 func checkCalibrationAgreement(m map[string][]benchfile.Sample) error {
-	// iters -> arm -> the interval the name pins the calibration to.
-	byIters := map[int]map[string]calibration{}
-	for name := range m {
-		iters, c, ok := calibratedFromName(name)
-		if !ok || iters == 0 {
-			continue
-		}
-		if byIters[iters] == nil {
-			byIters[iters] = map[string]calibration{}
-		}
-		byIters[iters][benchfile.Arm(name)] = c
-	}
-
-	iterList := make([]int, 0, len(byIters))
-	for it := range byIters {
-		iterList = append(iterList, it)
-	}
-	sort.Ints(iterList)
-
-	for _, it := range iterList {
-		arms := byIters[it]
-		if len(arms) < 2 {
-			continue
-		}
-		names := make([]string, 0, len(arms))
-		for a := range arms {
-			names = append(names, a)
-		}
-		sort.Strings(names)
-
-		// Each name pins its arm's calibration to an interval, not a point:
-		// label() formats with Duration.Microseconds(), which truncates, so
-		// "10000it-6us" means [6, 7) µs. The arms are consistent when their
-		// intervals share any value — and at small sizes they often differ by a
-		// whole unit for no reason but rounding. Comparing the printed numbers
-		// instead of the intervals makes an identical 6.9 µs loop look like a
-		// 17% disagreement, which is a check that fails honest data.
-		loArm, hiArm := names[0], names[0]
-		for _, a := range names {
-			if arms[a].lo > arms[loArm].lo {
-				loArm = a // highest lower bound
-			}
-			if arms[a].hi < arms[hiArm].hi {
-				hiArm = a // lowest upper bound
-			}
-		}
-		loMax, hiMin := arms[loArm].lo, arms[hiArm].hi
-		if loMax <= hiMin || hiMin <= 0 {
-			continue // the intervals overlap: no arm contradicts another
-		}
-		if spread := loMax/hiMin - 1; spread > calibrationTolerance {
-			return fmt.Errorf(
-				"arms disagree by %.0f%% about how long %d iterations of the same Rust loop "+
-					"take: %s calibrated %s, %s calibrated %s. The loop is deterministic, so "+
-					"the arms did not run on the same machine conditions and their timings "+
-					"cannot be compared. Re-record with `make bench-crossover`",
-				spread*100, it,
-				hiArm, humanNanos(arms[hiArm].lo), loArm, humanNanos(arms[loArm].lo))
-		}
-	}
-	return nil
+	return benchfile.CheckCalibrationAgreement(m)
 }
 
 // calibration is the interval a benchmark name pins its arm's measurement to.

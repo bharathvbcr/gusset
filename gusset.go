@@ -162,7 +162,9 @@ var errHandlePoisoned = &ffi.Error{
 // header drifting from the Rust structs.
 const (
 	// ExpectedAbiVersion is the version gusset_abi_layout must report.
-	ExpectedAbiVersion = 2
+	// Bumped to 3 when gusset_handle_open widened its completion handle
+	// parameter from int32_t to intptr_t for Windows HANDLE support.
+	ExpectedAbiVersion = 3
 	// ExpectedHeaderSize is size_of CallHeader, in bytes.
 	ExpectedHeaderSize = 40
 	// ExpectedStatusSize is size_of FfiStatus, in bytes.
