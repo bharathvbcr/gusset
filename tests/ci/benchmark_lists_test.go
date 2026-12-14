@@ -79,6 +79,7 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip": "seed study; see BenchmarkBatch16.",
 	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
+	"bench/wasm:BenchmarkWasmSpin":               "wazero Wasm sandbox comparison in its own module (bench/wasm/go.mod); recorded by `make bench-wasm`, not part of the product's CI regression gate.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a
