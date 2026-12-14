@@ -12,6 +12,7 @@ mod buffers;
 mod completion;
 mod diagnostic;
 mod engine;
+mod error;
 mod lifecycle;
 pub mod queue;
 pub mod ring;
@@ -19,11 +20,12 @@ pub mod sys;
 mod worker;
 
 pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
-pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
+pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED, DIAG_MODE_DOMAIN_ERR};
 pub use engine::{
     clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    set_engine_handler, EngineFn,
+    register_typed_engine, set_engine_handler, set_typed_engine_handler, EngineFn,
 };
+pub use error::{DomainError, EngineError};
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
 
@@ -184,6 +186,8 @@ pub enum JobResult {
     Buffer(u64),
     /// Returned error.
     Err(String),
+    /// Returned typed domain error (boxed so `size_of::<JobResult>()` does not grow).
+    DomainErr(Box<DomainError>),
     /// Panic caught by firewall with source location.
     Panic {
         /// Panic message string.

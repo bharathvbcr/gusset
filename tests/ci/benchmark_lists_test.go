@@ -37,6 +37,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkDeadlineExpiry",
 	"bench:BenchmarkDeadlineInFlight",
 	"bench:BenchmarkDiscard",
+	"bench:BenchmarkDomainErrorCall",
 	"bench:BenchmarkGussetBufferLarge",
 	"bench:BenchmarkGussetBufferLargeZeroCopy",
 	"bench:BenchmarkGussetCallNoop",

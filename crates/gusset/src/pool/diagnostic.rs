@@ -1,7 +1,8 @@
 //! The built-in diagnostic engine behind the panic zoo and pitfall suite.
 
-use super::{sys, JobOutput, MAX_BUFFER_BYTES};
+use super::{sys, DomainError, EngineError, JobOutput, MAX_BUFFER_BYTES};
 use crate::header::JobContext;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -46,6 +47,67 @@ pub(super) fn diagnostic_allocated(ctx: &JobContext, input: &[u8]) -> Result<Job
         i += n;
     }
     Ok(out.into())
+}
+
+/// Diagnostic mode 19: returns typed [`DomainError`] cases for Go tests and
+/// benchmarks of the `FFI_DOMAIN_ERR` envelope.
+///
+/// Submode is selected by `input.get(1)`:
+/// - absent or `0`: standard domain error (`code = 42`, `kind = "diag.domain_error"`).
+/// - `1`: embedded NUL bytes in `kind`, `message`, and binary `detail` (R3).
+/// - `2`: oversized (>32 KiB) multi-byte UTF-8 `message` and `detail` to exercise
+///   the 32 KiB envelope cap and UTF-8 boundary truncation.
+/// - `3`: returns a custom error whose `Into<EngineError>` panics (I2, R2).
+/// - `4`: sleeps `input.get(2)` × 10 ms (default 50 ms) and then returns a
+///   `DomainError`, exercising cooperative cancellation precedence over `DomainError`.
+pub const DIAG_MODE_DOMAIN_ERR: u8 = 19;
+
+pub(super) fn diagnostic_domain_error(
+    _ctx: &JobContext,
+    input: &[u8],
+) -> Result<JobOutput, EngineError> {
+    match input.get(1).copied().unwrap_or(0) {
+        0 => Err(EngineError::Domain(
+            DomainError::new(42, "diag.domain_error", "diagnostic domain error")
+                .with_detail(b"diag-detail".to_vec()),
+        )),
+        1 => Err(EngineError::Domain(DomainError {
+            code: 7,
+            kind: Cow::Borrowed("diag\0kind"),
+            message: "msg\0with\0nul".to_string(),
+            detail: b"det\0ail\xff\xfe".to_vec(),
+        })),
+        2 => Err(EngineError::Domain(DomainError {
+            code: 99,
+            kind: Cow::Borrowed("diag.oversized"),
+            message: "€".repeat(15_000),
+            detail: vec![0xAB; 4096],
+        })),
+        3 => {
+            struct PanicOnInto;
+            impl From<PanicOnInto> for EngineError {
+                fn from(_: PanicOnInto) -> Self {
+                    panic!("panic inside Into<EngineError>");
+                }
+            }
+            let res: Result<JobOutput, PanicOnInto> = Err(PanicOnInto);
+            res.map_err(Into::into)
+        }
+        4 => {
+            let units = input.get(2).copied().unwrap_or(5) as u64;
+            thread::sleep(std::time::Duration::from_millis(units * 10));
+            Err(EngineError::Domain(DomainError::new(
+                42,
+                "diag.late_domain_error",
+                "returned after delay",
+            )))
+        }
+        other => Err(EngineError::Domain(DomainError::new(
+            other as u32,
+            "diag.custom",
+            format!("diagnostic domain error submode {}", other),
+        ))),
+    }
 }
 
 /// Built-in diagnostic engine driving the panic zoo and the pitfall suite.

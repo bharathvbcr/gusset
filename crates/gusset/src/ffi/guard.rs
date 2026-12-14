@@ -1,7 +1,7 @@
 //! Panic firewall and FFI boundary guard (R1, R2, R3).
 #![allow(unsafe_code)]
 
-use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
+use super::status::{FfiStatus, FFI_BAD_ARG, FFI_DOMAIN_ERR, FFI_ERR, FFI_OK, FFI_PANIC};
 use crate::pool::PoolError;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
@@ -205,14 +205,30 @@ fn describe_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
 /// Structured error passed through ffi_guard_code to populate FfiStatus (R1, R2, R3).
 #[derive(Debug, Clone)]
 pub struct FfiError {
-    /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG).
+    /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG, FFI_DOMAIN_ERR).
     pub code: i32,
-    /// Detailed error message.
+    /// Detailed error message (UTF-8 text for non-domain status codes).
     pub msg: String,
+    /// Optional raw binary payload (used for `FFI_DOMAIN_ERR` envelopes).
+    pub(crate) raw: Option<Vec<u8>>,
     /// Source file path where error occurred.
     pub file: Option<&'static str>,
     /// Source line number where error occurred.
     pub line: u32,
+}
+
+impl FfiError {
+    /// Constructs an `FFI_DOMAIN_ERR` carrying a pre-encoded, 32 KiB-capped
+    /// binary envelope with no source location (`file = NULL`, `line = 0`).
+    pub(crate) fn domain(envelope: Vec<u8>) -> Self {
+        Self {
+            code: FFI_DOMAIN_ERR,
+            msg: String::new(),
+            raw: Some(envelope),
+            file: None,
+            line: 0,
+        }
+    }
 }
 
 /// An `FFI_ERR` with no source location.
@@ -225,6 +241,7 @@ impl From<String> for FfiError {
         Self {
             code: FFI_ERR,
             msg,
+            raw: None,
             file: None,
             line: 0,
         }
@@ -239,6 +256,7 @@ impl From<PoolError> for FfiError {
             PoolError::BadArg(msg) => Self {
                 code: FFI_BAD_ARG,
                 msg,
+                raw: None,
                 file: None,
                 line: 0,
             },
@@ -291,22 +309,43 @@ where
         }
         Ok(Err(ffi_err)) => {
             if !status.is_null() {
-                // Capped like a panic payload. An engine's Err(String) is as
-                // unbounded as its input, and Go reads at most 64 KiB of a
-                // status message, cutting wherever that lands.
-                let msg = truncate_payload(ffi_err.msg);
-                let bytes = msg.as_bytes();
                 // No location is a null file, not a placeholder name: the
                 // field is read as a path in this crate.
                 let (file_ptr, file_len) = match ffi_err.file {
                     Some(f) => (f.as_ptr(), f.len()),
                     None => (ptr::null(), 0),
                 };
-                unsafe {
-                    ptr::write(
-                        status,
-                        FfiStatus::new_err(ffi_err.code, bytes, file_ptr, file_len, ffi_err.line),
-                    );
+                if let Some(raw) = ffi_err.raw {
+                    unsafe {
+                        ptr::write(
+                            status,
+                            FfiStatus::new_err(
+                                ffi_err.code,
+                                &raw,
+                                file_ptr,
+                                file_len,
+                                ffi_err.line,
+                            ),
+                        );
+                    }
+                } else {
+                    // Capped like a panic payload. An engine's Err(String) is as
+                    // unbounded as its input, and Go reads at most 64 KiB of a
+                    // status message, cutting wherever that lands.
+                    let msg = truncate_payload(ffi_err.msg);
+                    let bytes = msg.as_bytes();
+                    unsafe {
+                        ptr::write(
+                            status,
+                            FfiStatus::new_err(
+                                ffi_err.code,
+                                bytes,
+                                file_ptr,
+                                file_len,
+                                ffi_err.line,
+                            ),
+                        );
+                    }
                 }
             }
             Err(ffi_err.code)
@@ -371,6 +410,7 @@ mod tests {
                 Err(FfiError {
                     code: FFI_BAD_ARG,
                     msg: "x".to_string(),
+                    raw: None,
                     file: None,
                     line: 0,
                 })

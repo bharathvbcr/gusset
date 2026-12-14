@@ -1,7 +1,8 @@
 use super::{make_pipe, read_ticket, Must, REGISTRY_TEST_LOCK};
 use crate::header::CallHeader;
 use crate::pool::{
-    clear_engine_handlers, has_engine_handler, lock_recover, register_engine, Handle, JobResult,
+    clear_engine_handlers, has_engine_handler, lock_recover, register_engine, EngineError, Handle,
+    JobResult,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -231,6 +232,193 @@ fn close_returns_while_a_worker_ignores_cancel() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
+    unsafe {
+        libc::close(r);
+    }
+}
+
+#[test]
+fn job_result_size_does_not_grow() {
+    assert!(
+        std::mem::size_of::<JobResult>() <= 48,
+        "JobResult grew to {} bytes (must stay <= 48)",
+        std::mem::size_of::<JobResult>()
+    );
+}
+
+#[test]
+fn engine_error_conversions_and_from_error() {
+    let from_str: EngineError = "boom".into();
+    assert!(matches!(from_str, EngineError::Runtime(ref s) if s == "boom"));
+
+    let from_string: EngineError = String::from("runtime fail").into();
+    assert!(matches!(from_string, EngineError::Runtime(ref s) if s == "runtime fail"));
+
+    let cancel_err: EngineError = crate::pool::CancelReason::DeadlineExceeded.into();
+    assert!(
+        matches!(cancel_err, EngineError::Runtime(ref s) if s.contains("DeadlineExceeded")),
+        "unexpected cancel error: {cancel_err:?}"
+    );
+
+    let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing file");
+    let runtime_err = EngineError::from_error(io_err);
+    assert!(matches!(runtime_err, EngineError::Runtime(ref s) if s.contains("missing file")));
+
+    let dom_err = EngineError::domain(404, "io.not_found", "missing file");
+    match dom_err {
+        EngineError::Domain(d) => {
+            assert_eq!(d.code, 404);
+            assert_eq!(d.kind, "io.not_found");
+            assert!(d.message.contains("missing file"));
+            assert!(d.detail.is_empty());
+        }
+        other => panic!("expected EngineError::Domain, got {other:?}"),
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn register_typed_engine_returns_domain_error_without_poisoning() {
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9304;
+    clear_engine_handlers();
+
+    // Opcode 0 must be rejected just like register_engine.
+    let zero_err = crate::pool::register_typed_engine(0, |_ctx, _input: &[u8]| {
+        Ok::<Vec<u8>, crate::pool::DomainError>(Vec::new())
+    });
+    assert!(zero_err.is_err());
+
+    crate::pool::register_typed_engine(OPCODE, |_ctx, input: &[u8]| {
+        if input == b"fail" {
+            return Err(
+                crate::pool::DomainError::new(422, "val.bad", "invalid input")
+                    .with_detail(vec![0, 9, 8]),
+            );
+        }
+        Ok(input.to_vec())
+    })
+    .must("register typed");
+
+    // Duplicate registration must be refused.
+    let dup = crate::pool::register_typed_engine(OPCODE, |_ctx, _input: &[u8]| {
+        Ok::<Vec<u8>, crate::pool::DomainError>(Vec::new())
+    });
+    assert!(dup.is_err());
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let header = CallHeader {
+        reserved: OPCODE,
+        ..Default::default()
+    };
+
+    let t1 = handle.submit(header, b"fail", 0).must("submit fail");
+    assert_eq!(read_ticket(r), t1);
+    match handle.take(t1).must("take fail") {
+        JobResult::DomainErr(dom) => {
+            assert_eq!(dom.code, 422);
+            assert_eq!(dom.kind, "val.bad");
+            assert_eq!(dom.message, "invalid input");
+            assert_eq!(dom.detail, vec![0, 9, 8]);
+        }
+        other => panic!("expected JobResult::DomainErr, got {other:?}"),
+    }
+    assert!(
+        !handle.is_poisoned(),
+        "domain error must not poison the handle"
+    );
+
+    // Handle remains healthy for subsequent calls.
+    let t2 = handle.submit(header, b"ok", 0).must("submit ok");
+    assert_eq!(read_ticket(r), t2);
+    match handle.take(t2).must("take ok") {
+        JobResult::Ok(bytes) => assert_eq!(bytes, b"ok"),
+        other => panic!("expected JobResult::Ok after domain error, got {other:?}"),
+    }
+
+    handle.close().must("close");
+    unsafe {
+        libc::close(r);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn typed_engine_cancellation_beats_domain_error_and_panicking_into_poisons() {
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9305;
+    clear_engine_handlers();
+
+    struct PanicInto;
+    impl From<PanicInto> for EngineError {
+        fn from(_: PanicInto) -> Self {
+            panic!("into engine error exploded");
+        }
+    }
+
+    crate::pool::register_typed_engine(
+        OPCODE,
+        |ctx, input: &[u8]| -> Result<Vec<u8>, EngineError> {
+            if input == b"panic-into" {
+                let _: EngineError = PanicInto.into();
+            }
+            if input == b"cancel-first" {
+                let start = std::time::Instant::now();
+                while start.elapsed() < std::time::Duration::from_millis(120) {
+                    if ctx.check().is_err() {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                return Err(crate::pool::DomainError::new(500, "late.err", "too late").into());
+            }
+            Ok(input.to_vec())
+        },
+    )
+    .must("register typed");
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+
+    // Submit with a short deadline so ctx.check() is cancelled before the handler returns DomainError.
+    let cancel_header = CallHeader {
+        timeout_ns: 20_000_000,
+        reserved: OPCODE,
+        ..Default::default()
+    };
+    let t_cancel = handle
+        .submit(cancel_header, b"cancel-first", 0)
+        .must("submit cancel-first");
+    assert_eq!(read_ticket(r), t_cancel);
+    match handle.take(t_cancel).must("take cancel-first") {
+        JobResult::Cancelled(crate::pool::CancelReason::DeadlineExceeded) => {}
+        other => panic!("expected Cancelled(DeadlineExceeded), got {other:?}"),
+    }
+    assert!(!handle.is_poisoned());
+
+    // Panicking inside Into<EngineError> must be caught and poison the handle.
+    let panic_header = CallHeader {
+        reserved: OPCODE,
+        ..Default::default()
+    };
+    let t_panic = handle
+        .submit(panic_header, b"panic-into", 0)
+        .must("submit panic-into");
+    assert_eq!(read_ticket(r), t_panic);
+    match handle.take(t_panic).must("take panic-into") {
+        JobResult::Panic { msg, .. } => {
+            assert!(
+                msg.contains("into engine error exploded"),
+                "unexpected panic msg: {msg}"
+            );
+        }
+        other => panic!("expected JobResult::Panic, got {other:?}"),
+    }
+    assert!(handle.is_poisoned());
+
+    clear_engine_handlers();
+    handle.close().must("close");
     unsafe {
         libc::close(r);
     }

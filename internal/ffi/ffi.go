@@ -81,11 +81,12 @@ import (
 )
 
 const (
-	FFI_OK       = int(C.FFI_OK)
-	FFI_ERR      = int(C.FFI_ERR)
-	FFI_PANIC    = int(C.FFI_PANIC)
-	FFI_POISONED = int(C.FFI_POISONED)
-	FFI_BAD_ARG  = int(C.FFI_BAD_ARG)
+	FFI_OK         = int(C.FFI_OK)
+	FFI_ERR        = int(C.FFI_ERR)
+	FFI_PANIC      = int(C.FFI_PANIC)
+	FFI_POISONED   = int(C.FFI_POISONED)
+	FFI_BAD_ARG    = int(C.FFI_BAD_ARG)
+	FFI_DOMAIN_ERR = int(C.FFI_DOMAIN_ERR)
 )
 
 // Error represents an error returned across the FFI boundary.
@@ -188,6 +189,28 @@ func statusToError(st *C.FfiStatus) error {
 	}
 
 	code := int(st.code)
+	if code == FFI_DOMAIN_ERR {
+		var raw []byte
+		oversized := false
+		if st.msg != nil && st.msg_len > 0 {
+			if st.msg_len > 65536 {
+				oversized = true
+			} else {
+				raw = C.GoBytes(unsafe.Pointer(st.msg), C.int(st.msg_len))
+			}
+		}
+		C.gusset_status_free(st)
+		if !oversized {
+			if domErr, ok := decodeDomainError(raw); ok {
+				return domErr
+			}
+		}
+		return &Error{
+			Code: FFI_ERR,
+			Msg:  "malformed FFI_DOMAIN_ERR envelope",
+		}
+	}
+
 	var msg string
 	if st.msg != nil && st.msg_len > 0 {
 		msgLen := st.msg_len

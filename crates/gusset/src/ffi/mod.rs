@@ -14,7 +14,9 @@ use guard::{
     drop_panic_payload, extract_panic_payload, ffi_guard_code, install_panic_hook, FfiError,
 };
 use static_assertions::{assert_eq_align, assert_eq_size};
-use status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+use status::{
+    encode_domain_error, FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED,
+};
 use std::mem::{align_of, size_of};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -608,9 +610,11 @@ pub unsafe extern "C" fn gusset_take(
                 // No location: an engine error has none the runtime knows, and
                 // this export's own line is not where it came from.
                 JobResult::Err(msg) => Err(FfiError::from(msg)),
+                JobResult::DomainErr(dom) => Err(FfiError::domain(encode_domain_error(&dom))),
                 JobResult::Panic { msg, file, line } => Err(FfiError {
                     code: FFI_PANIC,
                     msg: format!("PANIC: {}", msg),
+                    raw: None,
                     file,
                     line,
                 }),

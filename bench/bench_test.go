@@ -2,6 +2,7 @@ package bench_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/bharathvbcr/gusset"
@@ -182,4 +183,25 @@ func BenchmarkChannelHop(b *testing.B) {
 	}
 	close(ch)
 	<-done
+}
+
+func BenchmarkDomainErrorCall(b *testing.B) {
+	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+	if err != nil {
+		b.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	ctx := context.Background()
+	payload := []byte{19}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		_, err := h.Call(ctx, payload)
+		if !errors.Is(err, gusset.ErrDomain) {
+			b.Fatalf("expected ErrDomain, got: %v", err)
+		}
+	}
 }

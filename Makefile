@@ -314,6 +314,7 @@ FUZZ_TARGETS_ROOT ?= FuzzTicketReaderPipeBytes FuzzRingSlotDecode \
 	FuzzTicketReaderPipeSplitReads FuzzTicketReaderPipeRecords FuzzTicketReaderFakeRing \
 	FuzzTicketReaderRustRing FuzzOpcodeFromContext FuzzReadTraceCarrier \
 	FuzzExtractCallHeaderDeadline FuzzHandleOpSequence
+FUZZ_TARGETS_FFI ?= FuzzDecodeDomainError
 fuzz:
 	go generate ./internal/ffi
 	@for t in $(FUZZ_TARGETS); do \
@@ -323,6 +324,10 @@ fuzz:
 	@for t in $(FUZZ_TARGETS_ROOT); do \
 		echo "== fuzzing $$t for $(FUZZTIME)"; \
 		go test -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) -fuzzminimizetime 10x . || exit 1; \
+	done
+	@for t in $(FUZZ_TARGETS_FFI); do \
+		echo "== fuzzing $$t for $(FUZZTIME)"; \
+		go test -run '^$$' -fuzz "^$$t\$$" -fuzztime $(FUZZTIME) -fuzzminimizetime 10x ./internal/ffi/ || exit 1; \
 	done
 
 # One pipeline, shared with the CI "Lint & Boundary Audits" job: gofmt, go vet,

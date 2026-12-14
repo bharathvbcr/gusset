@@ -181,6 +181,7 @@ func TestEveryTeePipeRunsUnderPipefail(t *testing.T) {
 var fuzzLists = map[string]string{
 	"FUZZ_TARGETS":      "tests/pitfalls",
 	"FUZZ_TARGETS_ROOT": ".",
+	"FUZZ_TARGETS_FFI":  "internal/ffi",
 }
 
 var fuzzFunc = regexp.MustCompile(`(?m)^func (Fuzz\w*)\(\w+ \*testing\.F\)`)
@@ -320,6 +321,8 @@ func TestMakefileFuzzListsEqualTheGoFuzzTargets(t *testing.T) {
 		`-fuzztime $(FUZZTIME) ./tests/pitfalls/ || exit 1`,
 		`$(FUZZ_TARGETS_ROOT); do`,
 		`-fuzzminimizetime 10x . || exit 1`,
+		`$(FUZZ_TARGETS_FFI); do`,
+		`-fuzzminimizetime 10x ./internal/ffi/ || exit 1`,
 	} {
 		if !strings.Contains(recipe, want) {
 			t.Errorf("Makefile fuzz recipe no longer contains %q; fuzzLists pairs each list with a directory by that recipe", want)
@@ -476,7 +479,7 @@ func TestPlantedCheckWiringViolationsAreCaught(t *testing.T) {
 		{"set +eo pipefail before the tee", teeWithoutPipefailViolations("x", step("", "set -eo pipefail", "set +eo pipefail", tee)), nil},
 		{"set +o pipefail disarms a pipefail shell", teeWithoutPipefailViolations("x", step("bash -o pipefail {0}", "set +o pipefail", tee)), teeWithoutPipefailViolations("x", step("bash -o pipefail {0}", tee))},
 		{"an earlier step's pipefail does not carry over", teeWithoutPipefailViolations("x", append(step("", "set -o pipefail", "true"), step("", tee)...)), nil},
-		{"unlisted Fuzz target", fuzzSetViolations(map[string][]string{".": {"FuzzA", "FuzzB"}, "tests/pitfalls": {"FuzzP"}}, map[string][]string{"FUZZ_TARGETS": {"FuzzP"}, "FUZZ_TARGETS_ROOT": {"FuzzA"}}), fuzzSetViolations(map[string][]string{".": {"FuzzA"}, "tests/pitfalls": {"FuzzP"}}, map[string][]string{"FUZZ_TARGETS": {"FuzzP"}, "FUZZ_TARGETS_ROOT": {"FuzzA"}})},
+		{"unlisted Fuzz target", fuzzSetViolations(map[string][]string{".": {"FuzzA", "FuzzB"}, "tests/pitfalls": {"FuzzP"}, "internal/ffi": {"FuzzF"}}, map[string][]string{"FUZZ_TARGETS": {"FuzzP"}, "FUZZ_TARGETS_ROOT": {"FuzzA"}, "FUZZ_TARGETS_FFI": {"FuzzF"}}), fuzzSetViolations(map[string][]string{".": {"FuzzA"}, "tests/pitfalls": {"FuzzP"}, "internal/ffi": {"FuzzF"}}, map[string][]string{"FUZZ_TARGETS": {"FuzzP"}, "FUZZ_TARGETS_ROOT": {"FuzzA"}, "FUZZ_TARGETS_FFI": {"FuzzF"}})},
 		{"renamed Fuzz target", fuzzSetViolations(map[string][]string{".": {"FuzzARenamed"}, "tests/pitfalls": {"FuzzP"}}, map[string][]string{"FUZZ_TARGETS": {"FuzzP"}, "FUZZ_TARGETS_ROOT": {"FuzzA"}}), nil},
 		{"duplicate list entry", fuzzSetViolations(map[string][]string{".": {"FuzzA"}, "tests/pitfalls": {"FuzzP"}}, map[string][]string{"FUZZ_TARGETS": {"FuzzP"}, "FUZZ_TARGETS_ROOT": {"FuzzA", "FuzzA"}}), nil},
 		{"Fuzz target in an unmapped directory", fuzzSetViolations(map[string][]string{".": {"FuzzA"}, "tests/pitfalls": {"FuzzP"}, "internal/x": {"FuzzX"}}, map[string][]string{"FUZZ_TARGETS": {"FuzzP"}, "FUZZ_TARGETS_ROOT": {"FuzzA"}}), nil},

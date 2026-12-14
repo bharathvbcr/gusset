@@ -31,6 +31,15 @@ extern "C" {
  * returned FFI_ERR (DECISIONS.md 2026-10-24); a host that tested for FFI_ERR
  * there must now test for FFI_BAD_ARG.
  *
+ * FFI_DOMAIN_ERR (5) is a typed application error reported by a Rust engine
+ * registered with set_typed_engine_handler / register_typed_engine. It does
+ * not poison the handle. Its FfiStatus.msg / FfiStatus.msg_len carry a
+ * NUL-safe little-endian binary envelope capped at 32 KiB:
+ *   [domain_code: u32 LE][kind_len: u32 LE][msg_len: u32 LE]
+ *   [kind_utf8 (kind_len bytes)][msg_utf8 (msg_len bytes)][detail_bytes (rest)]
+ * with file == NULL, file_len == 0, line == 0. Pass the status to
+ * gusset_status_free as with any other non-OK status.
+ *
  * The exports that return nothing cannot report a refusal. Given a NULL
  * pointer they do nothing: gusset_abi_layout, gusset_alloc_stats,
  * gusset_status_free and gusset_ring_release write or free nothing, and
@@ -42,6 +51,7 @@ extern "C" {
 #define FFI_PANIC 2
 #define FFI_POISONED 3
 #define FFI_BAD_ARG 4
+#define FFI_DOMAIN_ERR 5
 
 /* CallHeader.flags bits. Bit 0 opts a submission into the built-in diagnostic
  * engine, which selects behaviour from the first input byte. Production callers

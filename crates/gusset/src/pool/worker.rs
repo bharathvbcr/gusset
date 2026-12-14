@@ -2,7 +2,7 @@
 
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
-use super::{lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
+use super::{lock_recover, sys, EngineError, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
 use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -102,7 +102,10 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
         // caller's deadline had passed either way, and Go's ctx says the same.
         Ok(Err(err)) => match unit.ctx.check() {
             Err(reason) => JobResult::Cancelled(reason),
-            Ok(()) => JobResult::Err(err),
+            Ok(()) => match err {
+                EngineError::Runtime(msg) => JobResult::Err(msg),
+                EngineError::Domain(dom) => JobResult::DomainErr(Box::new(dom)),
+            },
         },
         Err(payload) => caught_panic(weak, payload, |msg| msg),
     }

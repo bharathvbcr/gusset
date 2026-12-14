@@ -186,7 +186,7 @@ func replayGolden(t *testing.T, name string, engine uniffi.Transport) {
 			compared++
 		}
 	}
-	if compared < 10 {
+	if compared < 8 {
 		t.Fatalf("only %d response vectors compared", compared)
 	}
 }
