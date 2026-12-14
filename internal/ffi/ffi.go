@@ -266,6 +266,14 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagTraceFlagsShift is the bit offset of the 8-bit W3C trace-flags byte in
+// CallHeader.flags. See GUSSET_FLAG_TRACE_FLAGS_SHIFT in gusset.h.
+const FlagTraceFlagsShift uint32 = C.GUSSET_FLAG_TRACE_FLAGS_SHIFT
+
+// FlagTraceFlagsMask is the mask of the 8-bit W3C trace-flags byte in
+// CallHeader.flags (bits 8..15). See GUSSET_FLAG_TRACE_FLAGS_MASK in gusset.h.
+const FlagTraceFlagsMask uint32 = C.GUSSET_FLAG_TRACE_FLAGS_MASK
+
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG

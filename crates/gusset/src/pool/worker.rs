@@ -29,6 +29,17 @@ pub(super) struct Startup {
     ready: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+#[cfg(feature = "tracing")]
+fn encode_hex<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; M];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[2 * i] = HEX[(b >> 4) as usize];
+        out[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
 /// Runs one dequeued work unit to a result: early cancellation, the engine call
 /// behind its panic firewall, and the refusal of aliased output buffers.
 ///
@@ -53,7 +64,25 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
     // `resume_unwind` (rayon, cross-thread joins) never runs the hook, so the
     // stale entry was reported as this job's panic site.
     let _ = take_panic_location();
-    let dispatch_res = catch_unwind(AssertUnwindSafe(|| default_dispatch(&unit.ctx, slice)));
+    let dispatch_res = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(feature = "tracing")]
+        let _span = {
+            let trace_id_buf = encode_hex::<16, 32>(&unit.ctx.trace_id());
+            let span_id_buf = encode_hex::<8, 16>(&unit.ctx.span_id());
+            let trace_id = std::str::from_utf8(&trace_id_buf).unwrap_or("");
+            let span_id = std::str::from_utf8(&span_id_buf).unwrap_or("");
+            tracing::info_span!(
+                "gusset.job",
+                opcode = unit.ctx.opcode(),
+                trace_id = trace_id,
+                span_id = span_id,
+                trace_flags = unit.ctx.trace_flags(),
+                sampled = unit.ctx.is_sampled(),
+            )
+            .entered()
+        };
+        default_dispatch(&unit.ctx, slice)
+    }));
 
     match dispatch_res {
         Ok(Ok(JobOutput::Bytes(out))) => JobResult::Ok(out),

@@ -132,11 +132,15 @@ func run(ctx context.Context, h Caller, in []byte) ([]byte, error) {
 	return h.Wait(ctx, ticket)
 }
 
-// wireTrace is a TraceCarrier rebuilt from a request's trace field.
-type wireTrace [24]byte
+// wireTrace is a TraceFlagsCarrier rebuilt from a request's trace fields.
+type wireTrace struct {
+	ids   [24]byte
+	flags byte
+}
 
-func (t wireTrace) TraceID() (id [16]byte) { copy(id[:], t[:16]); return id }
-func (t wireTrace) SpanID() (id [8]byte)   { copy(id[:], t[16:]); return id }
+func (t wireTrace) TraceID() (id [16]byte) { copy(id[:], t.ids[:16]); return id }
+func (t wireTrace) SpanID() (id [8]byte)   { copy(id[:], t.ids[16:]); return id }
+func (t wireTrace) TraceFlags() byte       { return t.flags }
 
 func requestContext(req request) (context.Context, context.CancelFunc) {
 	ctx := context.Background()
@@ -144,7 +148,7 @@ func requestContext(req request) (context.Context, context.CancelFunc) {
 		ctx = gusset.ContextWithOpcode(ctx, *req.Opcode)
 	}
 	if req.Trace != nil {
-		ctx = context.WithValue(ctx, gusset.SpanContextKey, wireTrace(*req.Trace))
+		ctx = context.WithValue(ctx, gusset.SpanContextKey, wireTrace{ids: *req.Trace, flags: req.TraceFlags})
 	}
 	if req.TimeoutNS > 0 {
 		return context.WithTimeout(ctx, time.Duration(min(req.TimeoutNS, uint64(1<<63-1))))

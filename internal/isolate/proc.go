@@ -1050,6 +1050,7 @@ func readContext(ctx context.Context, req *request) error {
 		// recover is duplicated here. A reflect nil check would refuse a
 		// carrier whose methods are nil-safe.
 		var trace [24]byte
+		var traceFlags byte
 		err := func() (err error) {
 			defer func() {
 				if r := recover(); r != nil {
@@ -1059,12 +1060,18 @@ func readContext(ctx context.Context, req *request) error {
 			tid, sid := sc.TraceID(), sc.SpanID()
 			copy(trace[:16], tid[:])
 			copy(trace[16:], sid[:])
+			if fc, ok := sc.(gusset.TraceFlagsCarrier); ok {
+				traceFlags = fc.TraceFlags()
+			} else if s, ok := sc.(interface{ IsSampled() bool }); ok && s.IsSampled() {
+				traceFlags = 0x01
+			}
 			return nil
 		}()
 		if err != nil {
 			return err
 		}
 		req.Trace = &trace
+		req.TraceFlags = traceFlags
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
 		op, ok := v.(uint32)
