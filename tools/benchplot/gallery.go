@@ -277,12 +277,14 @@ func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]b
 		false, func(v float64) string { return fmt.Sprintf("%.0f", v) })
 }
 
-// pressureName finds the ThreadPressure benchmark for a transport. The name
-// carries a calibrated duration ("10000000it-7180us") that differs per host,
-// so it is discovered rather than spelled out.
+// pressureName finds the ThreadPressure benchmark for a transport. Legacy runs
+// carry a calibrated duration ("10000000it-7180us"); isolated multi-process
+// runs (`RECORD_ISOLATE_COUNT=1`) use the fixed label "10000000it".
 func pressureName(m map[string][]benchfile.Sample, transport string) (string, bool) {
 	for name := range m {
-		if strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it-") && strings.Contains(name, "/"+transport+"/") {
+		if (strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it-") ||
+			strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it/")) &&
+			strings.Contains(name, "/"+transport+"/") {
 			return name, true
 		}
 	}
@@ -295,13 +297,16 @@ func pressureName(m map[string][]benchfile.Sample, transport string) (string, bo
 // the SVGs by file name.
 func galleryCharts() map[string]string {
 	darwin := mustLoad(mustOne(darwinResultsDir, "darwin-*.txt"))
-	dRaw := mustLoad(mustOne(resultsDir, "threads-rawcgo-*.txt"))
-	dGus := mustLoad(mustOne(resultsDir, "threads-gusset-*.txt"))
+	dRaw := mustLoadLegacyPressure(mustOne(resultsDir, "threads-rawcgo-*.txt"))
+	dGus := mustLoadLegacyPressure(mustOne(resultsDir, "threads-gusset-*.txt"))
 
 	vm := func(name string) map[string][]benchfile.Sample { return mustLoad(filepath.Join(vmResultsDir, name)) }
+	vmPressure := func(name string) map[string][]benchfile.Sample {
+		return mustLoadLegacyPressure(filepath.Join(vmResultsDir, name))
+	}
 	mainBefore, mainAfter := vm("main-before.txt"), vm("main-after.txt")
 	scRaw, scBefore, scAfter := vm("scaling-rawcgo.txt"), vm("scaling-gusset-before.txt"), vm("scaling-gusset-after.txt")
-	thRaw, thBefore, thAfter := vm("threads-rawcgo.txt"), vm("threads-gusset-before.txt"), vm("threads-gusset-after.txt")
+	thRaw, thBefore, thAfter := vmPressure("threads-rawcgo.txt"), vmPressure("threads-gusset-before.txt"), vmPressure("threads-gusset-after.txt")
 
 	concs := discoverConcurrencies(scRaw)
 	return map[string]string{

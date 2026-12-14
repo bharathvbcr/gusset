@@ -515,7 +515,11 @@ func BenchmarkThreadPressure(b *testing.B) {
 	// count. Measuring only the short case is how "cgo is fine" survives
 	// benchmarking.
 	for _, iters := range []uint32{100_000, 10_000_000} {
-		b.Run(label(iters), func(b *testing.B) { threadPressure(b, iters) })
+		name := label(iters)
+		if os.Getenv("GUSSET_FIXED_LABEL") == "1" {
+			name = fmt.Sprintf("%dit", iters)
+		}
+		b.Run(name, func(b *testing.B) { threadPressure(b, iters) })
 	}
 }
 

@@ -35,13 +35,17 @@ import (
 )
 
 const (
-	readmePath = "README.md"
-	resultsDir = "bench/results"
+	readmePath    = "README.md"
+	resultsDir    = "bench/results"
+	toolchainsDir = "bench/results/toolchains"
+	goModPath     = "go.mod"
+	cargoTomlPath = "Cargo.toml"
 
 	// The generated block is delimited so the surrounding prose stays
 	// hand-written. tools/internal/docblock owns the marker mechanics, shared
 	// with tools/benchplot.
-	blockName = "BENCHDOC"
+	blockName          = "BENCHDOC"
+	toolchainBlockName = "TOOLCHAIN_DELTAS"
 )
 
 // row is one benchmark's summary across the three benchstat sections.
@@ -68,11 +72,19 @@ var friendly = map[string]string{
 
 func main() {
 	check := flag.Bool("check", false, "verify README.md is up to date instead of rewriting it")
+	strictFloors := flag.Bool("strict-floors", false, "reject results files lacking Go/Rust provenance headers or below go.mod/Cargo.toml floors")
+	tcDir := flag.String("toolchains", toolchainsDir, "directory of ABBA cross-toolchain recordings to summarise")
+	regressThreshold := flag.Float64("regress-threshold", 0, "fail if any cross-toolchain delta exceeds this percent with non-overlapping 95% CI (0 disables)")
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "usage: benchdoc [-check] [results-file]\n")
+		fmt.Fprintf(flag.CommandLine.Output(), "usage: benchdoc [-check] [-strict-floors] [-toolchains dir] [-regress-threshold pct] [results-file]\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	floors, err := benchfile.ReadToolchainFloors(goModPath, cargoTomlPath)
+	if err != nil {
+		fatal(err)
+	}
 
 	resultsFile, err := resultsFile(resultsDir, flag.Args())
 	if err != nil {
@@ -89,6 +101,12 @@ func main() {
 		fatal(err)
 	}
 	if err := f.RequireProvenance(); err != nil {
+		fatal(err)
+	}
+	if err := f.RequireToolchainFloor(floors, *strictFloors); err != nil {
+		fatal(err)
+	}
+	if err := f.RequireMinSamples(benchfile.MinSamples); err != nil {
 		fatal(err)
 	}
 
@@ -118,25 +136,32 @@ func main() {
 		fatal(err)
 	}
 
+	stale := false
 	if *check {
 		if updated != string(readme) {
 			fmt.Fprintf(os.Stderr,
 				"benchdoc: README.md is out of date with %s.\nRun `make docs` and commit the result.\n",
 				resultsFile)
-			os.Exit(1)
+			stale = true
+		} else {
+			fmt.Printf("benchdoc: README.md matches benchstat over %s\n", resultsFile)
 		}
-		fmt.Printf("benchdoc: README.md matches benchstat over %s\n", resultsFile)
-		return
+	} else if updated == string(readme) {
+		fmt.Printf("benchdoc: README.md already matches benchstat over %s\n", resultsFile)
+	} else {
+		if err := os.WriteFile(readmePath, []byte(updated), 0o644); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("benchdoc: regenerated the README table from %s\n", resultsFile)
 	}
 
-	if updated == string(readme) {
-		fmt.Printf("benchdoc: README.md already matches benchstat over %s\n", resultsFile)
-		return
-	}
-	if err := os.WriteFile(readmePath, []byte(updated), 0o644); err != nil {
+	tcStale, err := syncToolchainDeltas(*tcDir, floors, *check, *regressThreshold)
+	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("benchdoc: regenerated the README table from %s\n", resultsFile)
+	if stale || tcStale {
+		os.Exit(1)
+	}
 }
 
 func fatal(err error) {

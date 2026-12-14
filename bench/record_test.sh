@@ -415,6 +415,10 @@ install_stubs() {
 	case $kind in
 	slow)
 		printf '%s\n' '#!/bin/sh' \
+			'case "${1:-}" in' \
+			'version) echo "${FAKE_GO_VERSION:-go version go1.27.2 test/test}"; exit 0 ;;' \
+			'env) echo "/fake/goroot"; exit 0 ;;' \
+			'esac' \
 			'sleep 120 &' \
 			'gc=$!' \
 			'echo $(/bin/ps -o lstart= -p $gc) > "${GO_GC_PIDFILE%.pid}.lstart"' \
@@ -424,10 +428,19 @@ install_stubs() {
 			'wait' >"$dest/go"
 		;;
 	norows)
-		printf '%s\n' '#!/bin/sh' 'echo PASS' 'exit 0' >"$dest/go"
+		printf '%s\n' '#!/bin/sh' \
+			'case "${1:-}" in' \
+			'version) echo "${FAKE_GO_VERSION:-go version go1.27.2 test/test}"; exit 0 ;;' \
+			'env) echo "/fake/goroot"; exit 0 ;;' \
+			'esac' \
+			'echo PASS' 'exit 0' >"$dest/go"
 		;;
 	*)
 		printf '%s\n' '#!/bin/sh' \
+			'case "${1:-}" in' \
+			'version) echo "${FAKE_GO_VERSION:-go version go1.27.2 test/test}"; exit 0 ;;' \
+			'env) echo "/fake/goroot"; exit 0 ;;' \
+			'esac' \
 			'prev=' \
 			'dir=' \
 			'for a in "$@"; do' \
@@ -442,6 +455,11 @@ install_stubs() {
 		;;
 	esac
 	printf '%s\n' '#!/bin/sh' \
+		'if [ "${1:-}" = "--version" ]; then echo "${FAKE_RUST_VERSION:-rustc 1.100.1 (stub 2026-11-25)}"; exit 0; fi' \
+		'case "${1:-}" in +*) tc=${1#+}; echo "rustc 1.100.1-${tc} (stub 2026-11-25)"; exit 0 ;; esac' \
+		'echo "rustc 1.100.1 (stub 2026-11-25)"' \
+		'exit 0' >"$dest/rustc"
+	printf '%s\n' '#!/bin/sh' \
 		'echo "$*" >> "$CARGO_LOG"' \
 		'echo "   Compiling noise-that-must-not-be-recorded" >&2' \
 		'for a in "$@"; do' \
@@ -450,7 +468,7 @@ install_stubs() {
 		'echo "BenchmarkDispatch/stub_arm	10	100.0 ns/op"' \
 		'echo "BenchmarkDispatch/stub_arm	10	101.0 ns/op"' \
 		'exit 0' >"$dest/cargo"
-	chmod +x "$dest/top" "$dest/ps" "$dest/go" "$dest/cargo"
+	chmod +x "$dest/top" "$dest/ps" "$dest/go" "$dest/rustc" "$dest/cargo"
 }
 
 # new_case NAME KIND [UNAME]: a scratch directory with stubs, a run directory and
@@ -1475,6 +1493,109 @@ run_case() {
 	"$@"
 }
 
+# --- provenance records exact Go and Rust versions ---
+toolchain_header_case() {
+	new_case toolchains fast
+	rec "$D" "FAKE_GO_VERSION=go version go1.27.4 linux/amd64" "FAKE_RUST_VERSION=rustc 1.100.1 (20ddd0171 2026-11-25)" \
+		-- "$D/out.txt" 1x 1 "Dispatch\$"
+	[ "$REC_RC" = 0 ] || { cat "$D/stderr" >&2; fail "toolchain header: exit $REC_RC"; }
+	grep -qx '# gusset-bench-go: go version go1.27.4 linux/amd64' "$D/out.txt" || { head -15 "$D/out.txt" >&2; fail "missing exact Go version header"; }
+	grep -qx '# gusset-bench-rust: rustc 1.100.1 (20ddd0171 2026-11-25)' "$D/out.txt" || { head -15 "$D/out.txt" >&2; fail "missing exact Rust version header"; }
+	echo "ok provenance exact Go and Rust versions"
+}
+
+# --- multi-toolchain ABBA variant runs ---
+variant_toolchain_case() {
+	new_case vtc fast
+	mkdir -p "$D/va" "$D/vb"
+	cat >"$D/go-base" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+version) echo "go version go1.27.4 linux/amd64"; exit 0 ;;
+env) echo "/fake/go127"; exit 0 ;;
+esac
+echo "go-base:${GOTOOLCHAIN:-unset}" >> "$ORDER_LOG"
+echo "BenchmarkDispatch 1 100 ns/op"
+EOF
+	cat >"$D/go-tip" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+version) echo "go version devel go1.28-abc123 linux/amd64"; exit 0 ;;
+env) echo "/fake/gotip"; exit 0 ;;
+esac
+echo "go-tip:${GOTOOLCHAIN:-unset}" >> "$ORDER_LOG"
+echo "BenchmarkDispatch 1 95 ns/op"
+EOF
+	chmod +x "$D/go-base" "$D/go-tip"
+
+	# Unknown variant name in RECORD_VARIANT_GO is refused before locking.
+	rec "$D" "RECORD_VARIANTS=go127=../va gotip=../vb" "RECORD_VARIANT_GO=bogus=$D/go-base" \
+		-- "$D/bad1.txt" 1x 2 "Dispatch\$"
+	[ "$REC_RC" = 2 ] || fail "unknown RECORD_VARIANT_GO variant: exit $REC_RC, want 2"
+
+	# Non-executable go binary is refused before locking.
+	rec "$D" "RECORD_VARIANTS=go127=../va gotip=../vb" "RECORD_VARIANT_GO=go127=$D/nonexistent" \
+		-- "$D/bad2.txt" 1x 2 "Dispatch\$"
+	[ "$REC_RC" = 2 ] || fail "non-executable RECORD_VARIANT_GO binary: exit $REC_RC, want 2"
+
+	# Valid multi-toolchain ABBA run.
+	: >"$D/order.log"
+	rec "$D" \
+		"RECORD_VARIANTS=go127=../va gotip=../vb" \
+		"RECORD_VARIANT_GO=go127=$D/go-base gotip=$D/go-tip" \
+		"RECORD_VARIANT_RUST=go127=1.100.0 gotip=beta" \
+		-- "$D/out.txt" 1x 2 "Dispatch\$"
+	[ "$REC_RC" = 0 ] || { cat "$D/stderr" >&2; fail "multi-toolchain ABBA run: exit $REC_RC"; }
+	grep -qx '# gusset-bench-round-1: go127 gotip' "$D/out.txt" || fail "round 1 not AB"
+	grep -qx '# gusset-bench-round-2: gotip go127' "$D/out.txt" || fail "round 2 not BA"
+	grep -qx '# gusset-bench-variant-go127-go: go version go1.27.4 linux/amd64' "$D/out.txt" || { head -25 "$D/out.txt" >&2; fail "missing variant go127 go version"; }
+	grep -qx '# gusset-bench-variant-gotip-go: go version devel go1.28-abc123 linux/amd64' "$D/out.txt" || { head -25 "$D/out.txt" >&2; fail "missing variant gotip go version"; }
+	grep -qx '# gusset-bench-variant-go127-rust: rustc 1.100.1-1.100.0 (stub 2026-11-25)' "$D/out.txt" || { head -25 "$D/out.txt" >&2; fail "missing variant go127 rust version"; }
+	grep -qx '# gusset-bench-variant-gotip-rust: rustc 1.100.1-beta (stub 2026-11-25)' "$D/out.txt" || { head -25 "$D/out.txt" >&2; fail "missing variant gotip rust version"; }
+	# Confirm GOTOOLCHAIN=local was passed to variant go binaries in ABBA order (skipping warmup line 1).
+	seq_lines=$(tail -n 4 "$D/order.log" | tr '\n' ' ')
+	[ "$seq_lines" = "go-base:local go-tip:local go-tip:local go-base:local " ] || fail "variant go invocation sequence was '$seq_lines', want ABBA with GOTOOLCHAIN=local"
+	echo "ok multi-toolchain ABBA variant runs"
+}
+
+# --- isolated per-sample execution (ThreadPressure >= 6 processes) ---
+isolate_count_case() {
+	new_case isolate fast
+	cat >"$D/bin/go" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+version) echo "go version go1.27.4 linux/amd64"; exit 0 ;;
+env) echo "/fake/go127"; exit 0 ;;
+esac
+echo "pid=$$ fixed=${GUSSET_FIXED_LABEL:-0} args=$*" >> "$ORDER_LOG"
+echo "BenchmarkThreadPressure/10000000it/RawCgo/conc512-4 5 1000 ns/op 40.0 peakThreads"
+EOF
+	chmod +x "$D/bin/go"
+
+	# Invalid value refused.
+	rec "$D" "RECORD_ISOLATE_COUNT=2" -- "$D/bad1.txt" 5x 6 "ThreadPressure"
+	[ "$REC_RC" = 2 ] || fail "invalid RECORD_ISOLATE_COUNT: exit $REC_RC, want 2"
+
+	# Combining with cargo arm refused.
+	rec "$D" "RECORD_ISOLATE_COUNT=1" -- "$D/bad2.txt" 1s 6 "cargo:gusset/dispatch"
+	[ "$REC_RC" = 2 ] || fail "RECORD_ISOLATE_COUNT with cargo: exit $REC_RC, want 2"
+
+	# Valid 6-process isolated run.
+	: >"$D/order.log"
+	rec "$D" "RECORD_ISOLATE_COUNT=1" -- "$D/out.txt" 5x 6 "ThreadPressure/10000000it/RawCgo"
+	[ "$REC_RC" = 0 ] || { cat "$D/stderr" >&2; fail "isolated count run: exit $REC_RC"; }
+	grep -qx '# gusset-bench-isolate-count: yes' "$D/out.txt" || fail "missing isolate-count provenance header"
+	grep -qx '# gusset-bench-count: 6' "$D/out.txt" || fail "missing count: 6 header"
+	rows=$(grep -c '^BenchmarkThreadPressure/' "$D/out.txt" || true)
+	[ "$rows" = 6 ] || fail "isolated run produced $rows rows, want 6"
+	# 1 warm-up + 6 measured processes = 7 distinct invocations, all with -count=1 and GUSSET_FIXED_LABEL=1.
+	invocations=$(wc -l <"$D/order.log" | tr -d ' ')
+	[ "$invocations" = 7 ] || { cat "$D/order.log" >&2; fail "isolated run invoked go $invocations times, want 7 (1 warmup + 6 isolated)"; }
+	fixed_hits=$(grep -c 'fixed=1 .* -count=1 ' "$D/order.log" || true)
+	[ "$fixed_hits" = 7 ] || { cat "$D/order.log" >&2; fail "only $fixed_hits/7 invocations had GUSSET_FIXED_LABEL=1 and -count=1"; }
+	echo "ok isolated per-sample execution (ThreadPressure)"
+}
+
 run_case count_case
 run_case dup_variant_case
 run_case norows_case
@@ -1499,6 +1620,9 @@ run_case cargo_case
 run_case arm_failure_case
 run_case foreign_case
 run_case commit_case
+run_case toolchain_header_case
+run_case variant_toolchain_case
+run_case isolate_count_case
 run_case real_idle_case
 run_case linux_branch_case
 run_case mutant_case

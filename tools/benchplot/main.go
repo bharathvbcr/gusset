@@ -26,14 +26,23 @@ import (
 )
 
 const (
-	resultsDir = "bench/results/crossover"
-	outDir     = "docs/img"
+	resultsDir    = "bench/results/crossover"
+	toolchainsDir = "bench/results/toolchains"
+	outDir        = "docs/img"
+	goModPath     = "go.mod"
+	cargoTomlPath = "Cargo.toml"
 
 	// The adoption guide's measured tables, generated from the same medians as
 	// the charts that sit beside them. tools/internal/docblock owns the marker
 	// mechanics, shared with tools/benchdoc.
 	docPath      = "docs/choosing.md"
 	docBlockName = "BENCHPLOT"
+)
+
+var (
+	plotFloors        benchfile.ToolchainFloors
+	plotStrictFloors  bool
+	plotStrictSamples bool
 )
 
 // median of one metric across a benchmark's repetitions.
@@ -429,7 +438,8 @@ func humanNanos(ns float64) string {
 }
 
 // mustLoad parses a results file and refuses it unless it carries proof of the
-// conditions it was recorded under.
+// conditions it was recorded under, meets the toolchain floors, and has at
+// least benchfile.MinSamples (6) samples per benchmark.
 func mustLoad(path string) map[string][]benchfile.Sample {
 	return mustLoadFile(path).ByName
 }
@@ -437,14 +447,50 @@ func mustLoad(path string) map[string][]benchfile.Sample {
 // mustLoadFile is mustLoad for a caller that needs more than the samples, such
 // as the GOMAXPROCS the rows carry.
 func mustLoadFile(path string) *benchfile.File {
-	f, err := benchfile.Parse(path)
+	f, err := loadValidatedFile(path, plotFloors, plotStrictFloors, true)
 	if err != nil {
 		fatal(err)
 	}
-	if err := f.RequireProvenance(); err != nil {
+	return f
+}
+
+// mustLoadLegacyPressure loads a ThreadPressure file. Fresh recordings (those
+// carrying `# gusset-bench-isolate-count: yes` or `# gusset-bench-go:`) and
+// `-strict-samples` runs must have at least benchfile.MinSamples (6) samples.
+func mustLoadLegacyPressure(path string) map[string][]benchfile.Sample {
+	f, err := loadValidatedFile(path, plotFloors, plotStrictFloors, plotStrictSamples)
+	if err != nil {
 		fatal(err)
 	}
-	return f
+	if f.Env != nil && (f.Env.IsolateCount || f.Env.GoVersion != "") {
+		if err := f.RequireMinSamples(benchfile.MinSamples); err != nil {
+			fatal(err)
+		}
+	}
+	return f.ByName
+}
+
+// loadValidatedFile parses path and enforces provenance, toolchain floors, and
+// (when requireMinSamples is true) >= 6 samples per benchmark.
+func loadValidatedFile(path string, floors benchfile.ToolchainFloors, strictFloors, requireMinSamples bool) (*benchfile.File, error) {
+	f, err := benchfile.Parse(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.RequireProvenance(); err != nil {
+		return nil, err
+	}
+	if floors.GoRaw != "" || floors.RustRaw != "" {
+		if err := f.RequireToolchainFloor(floors, strictFloors); err != nil {
+			return nil, err
+		}
+	}
+	if requireMinSamples {
+		if err := f.RequireMinSamples(benchfile.MinSamples); err != nil {
+			return nil, err
+		}
+	}
+	return f, nil
 }
 
 // crossoverChart plots Gusset's cost as a multiple of blocking cgo's, against
@@ -649,7 +695,17 @@ func memChart(raw, gus map[string][]benchfile.Sample, concs []int, title, sub st
 
 func main() {
 	check := flag.Bool("check", false, "fail if the committed charts are stale")
+	strictFloors := flag.Bool("strict-floors", false, "reject results files lacking Go/Rust provenance headers or below go.mod/Cargo.toml floors")
+	strictSamples := flag.Bool("strict-samples", false, "reject any plotted dataset (including legacy ThreadPressure files) with fewer than 6 samples")
 	flag.Parse()
+
+	floors, err := benchfile.ReadToolchainFloors(goModPath, cargoTomlPath)
+	if err != nil {
+		fatal(err)
+	}
+	plotFloors = floors
+	plotStrictFloors = *strictFloors
+	plotStrictSamples = *strictSamples
 
 	transport := mustOne(resultsDir, "transport-*.txt")
 	scalingRaw := mustOne(resultsDir, "scaling-rawcgo-*.txt")
@@ -696,6 +752,12 @@ func main() {
 	// ThreadPressure. See gallery.go.
 	for name, body := range galleryCharts() {
 		files[name] = body
+	}
+
+	// Validate any certified cross-toolchain ABBA recordings under
+	// bench/results/toolchains/ against go.mod/Cargo.toml floors and >=6 samples.
+	if _, err := validateToolchainDir(toolchainsDir, plotFloors); err != nil {
+		fatal(err)
 	}
 
 	// The adoption guide's tables, from the same medians as the charts beside
