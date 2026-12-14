@@ -488,7 +488,7 @@ func rustObjcopy(ctx context.Context) string {
 		return ""
 	}
 	var host string
-	for _, line := range strings.Split(string(verbose), "\n") {
+	for line := range strings.SplitSeq(string(verbose), "\n") {
 		if h, ok := strings.CutPrefix(line, "host: "); ok {
 			host = strings.TrimSpace(h)
 		}

@@ -259,7 +259,7 @@ func TestRequireProvenanceAcceptsACertifiedRecording(t *testing.T) {
 // header has to be something benchstat ignores — which is why it is a comment.
 // This pins the shape so nobody "tidies" it into a config line.
 func TestProvenanceIsACommentBenchstatIgnores(t *testing.T) {
-	for _, line := range strings.Split(strings.TrimSpace(goodHeader), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(goodHeader), "\n") {
 		if !strings.HasPrefix(line, "#") {
 			t.Errorf("provenance line is not a comment, benchstat will group by it: %q", line)
 		}

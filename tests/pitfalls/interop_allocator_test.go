@@ -393,7 +393,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	}
 	stacks := make([]byte, 1<<20)
 	stacks = stacks[:runtime.Stack(stacks, true)]
-	for _, g := range strings.Split(string(stacks), "\n\n") {
+	for g := range strings.SplitSeq(string(stacks), "\n\n") {
 		if strings.Contains(g, "bufFreeCleanup") {
 			t.Fatalf("a forgotten buffer's cleanup is parked while Close joins the engine (a blocked cleanup stalls the queue behind it):\n%s", g)
 		}

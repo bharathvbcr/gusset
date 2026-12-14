@@ -153,11 +153,11 @@ func linkDirs(t *testing.T) []string {
 	}
 	const directive = "#cgo !gusset_pkgconfig LDFLAGS:"
 	var dirs []string
-	for _, line := range strings.Split(string(src), "\n") {
+	for line := range strings.SplitSeq(string(src), "\n") {
 		if !strings.HasPrefix(line, directive) {
 			continue
 		}
-		for _, f := range strings.Fields(strings.TrimPrefix(line, directive)) {
+		for f := range strings.FieldsSeq(strings.TrimPrefix(line, directive)) {
 			dir, ok := strings.CutPrefix(f, "-L")
 			if !ok {
 				continue
