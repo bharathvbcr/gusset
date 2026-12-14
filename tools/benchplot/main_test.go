@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -165,5 +167,124 @@ func TestTransportOrderingAcceptsRealMeasurement(t *testing.T) {
 	works := []workPoint{{iters: 1000000, label: "709 µs"}}
 	if err := checkTransportOrdering(m, works); err != nil {
 		t.Fatalf("real measurement rejected: %v", err)
+	}
+}
+
+func simdSamples(nsVals, mbsVals []float64) []benchfile.Sample {
+	out := make([]benchfile.Sample, len(nsVals))
+	for i := range nsVals {
+		out[i] = benchfile.Sample{"ns/op": nsVals[i], "MB/s": mbsVals[i]}
+	}
+	return out
+}
+
+func TestRenderSimdBlockIncludesSpreadThroughputAndCrossover(t *testing.T) {
+	f := &benchfile.File{
+		Path: "bench/results/linux-amd64-vm/simd.txt",
+		Env:  &benchfile.Env{Recorded: "2026-09-25T23:25:00Z"},
+		ByName: map[string][]benchfile.Sample{
+			"BenchmarkSumSquares/256B/GoScalar":     simdSamples([]float64{170, 180, 175}, []float64{1500, 1420, 1460}),
+			"BenchmarkSumSquares/256B/GoSIMD":       simdSamples([]float64{62, 66, 64}, []float64{4100, 3880, 4000}),
+			"BenchmarkSumSquares/256B/Gusset":       simdSamples([]float64{10300, 10800, 10500}, []float64{24.8, 23.7, 24.4}),
+			"BenchmarkSumSquares/1048576B/GoScalar": simdSamples([]float64{700000, 750000, 725000}, []float64{1498, 1398, 1446}),
+			"BenchmarkSumSquares/1048576B/GoSIMD":   simdSamples([]float64{230000, 250000, 240000}, []float64{4559, 4194, 4369}),
+			"BenchmarkSumSquares/1048576B/Gusset":   simdSamples([]float64{148000, 158000, 151000}, []float64{7085, 6637, 6944}),
+		},
+	}
+
+	got := renderSimdBlock(f, "Gusset → Rust (chunked kernel)")
+	for _, want := range []string{
+		"n=3 runs",
+		"2026-09-25T23:25:00Z",
+		"| 256 B |",
+		"| 1 MiB |",
+		"175.00 ns (170.00 ns–180.00 ns)",
+		"4.37 GB/s",
+		"6.94 GB/s",
+		"linear throughput crossover",
+		"Go SIMD leads through 256 B and Gusset → Rust leads at 1 MiB",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("renderSimdBlock missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestSyncDocBlockDetectsSimdDriftInCheckMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "choosing.md")
+	initial := "# Doc\n\n<!-- BENCHPLOT_SIMD:BEGIN -->\nstale table\n<!-- BENCHPLOT_SIMD:END -->\n"
+	if err := os.WriteFile(path, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	body := "| Input | Go scalar |\n| --- | ---: |\n| 256 B | 175.00 ns |\n"
+
+	// -check mode detects drift and leaves the file untouched.
+	stale, err := syncDocBlock(path, simdBlockName, body, true)
+	if err != nil {
+		t.Fatalf("syncDocBlock(check=true): %v", err)
+	}
+	if !stale {
+		t.Fatal("expected stale=true for drifted SIMD block")
+	}
+	afterCheck, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterCheck) != initial {
+		t.Fatal("-check mode modified the file")
+	}
+
+	// Write mode updates the block, and a subsequent -check passes cleanly.
+	stale, err = syncDocBlock(path, simdBlockName, body, false)
+	if err != nil {
+		t.Fatalf("syncDocBlock(check=false): %v", err)
+	}
+	if stale {
+		t.Fatal("expected stale=false after write")
+	}
+	stale, err = syncDocBlock(path, simdBlockName, body, true)
+	if err != nil {
+		t.Fatalf("syncDocBlock(check=true after write): %v", err)
+	}
+	if stale {
+		t.Fatal("expected stale=false when file matches generated SIMD block")
+	}
+}
+
+func TestCheckToolchainParity(t *testing.T) {
+	// Matching darwin-arm64 suffixes pass.
+	if err := checkToolchainParity(
+		"bench/results/crossover/transport-darwin-arm64-go1.27.2-rust1.99.0.txt",
+		"bench/results/crossover/scaling-rawcgo-darwin-arm64-go1.27.2-rust1.99.0.txt",
+		"bench/results/crossover/scaling-gusset-darwin-arm64-go1.27.2-rust1.99.0.txt",
+	); err != nil {
+		t.Fatalf("matching suffixes rejected: %v", err)
+	}
+
+	// Mixing post-ring go1.27.2/rust1.99.0 crossover with go1.27.1/rust1.98.0 scaling is refused.
+	err := checkToolchainParity(
+		"bench/results/crossover/transport-darwin-arm64-go1.27.2-rust1.99.0.txt",
+		"bench/results/crossover/scaling-rawcgo-darwin-arm64-go1.27.1-rust1.98.0.txt",
+		"bench/results/crossover/scaling-gusset-darwin-arm64-go1.27.1-rust1.98.0.txt",
+	)
+	if err == nil {
+		t.Fatal("mismatched crossover vs scaling suffixes were accepted")
+	}
+	for _, want := range []string{"mix eras/toolchains", "go1.27.2-rust1.99.0", "go1.27.1-rust1.98.0", "make bench-scaling"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error missing %q: %v", want, err)
+		}
+	}
+
+	// Mixing scaling-rawcgo and scaling-gusset suffixes is refused.
+	err = checkToolchainParity(
+		"bench/results/crossover/transport-darwin-arm64-go1.27.2-rust1.99.0.txt",
+		"bench/results/crossover/scaling-rawcgo-darwin-arm64-go1.27.2-rust1.99.0.txt",
+		"bench/results/crossover/scaling-gusset-darwin-arm64-go1.27.1-rust1.98.0.txt",
+	)
+	if err == nil || !strings.Contains(err.Error(), "scaling files mix toolchains") {
+		t.Errorf("expected scaling mismatch error, got %v", err)
 	}
 }

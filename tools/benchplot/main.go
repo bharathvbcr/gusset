@@ -32,8 +32,12 @@ const (
 	// The adoption guide's measured tables, generated from the same medians as
 	// the charts that sit beside them. tools/internal/docblock owns the marker
 	// mechanics, shared with tools/benchdoc.
-	docPath      = "docs/choosing.md"
-	docBlockName = "BENCHPLOT"
+	docPath              = "docs/choosing.md"
+	docBlockName         = "BENCHPLOT"
+	simdBlockName        = "BENCHPLOT_SIMD"
+	simdMultiBlockName   = "BENCHPLOT_SIMD_MULTIVERSION"
+	vmDocPath            = "bench/results/linux-amd64-vm/README.md"
+	vmCrossoverBlockName = "BENCHPLOT_VM_CROSSOVER"
 )
 
 // median of one metric across a benchmark's repetitions.
@@ -455,9 +459,13 @@ func mustLoadFile(path string) *benchfile.File {
 // own workload. The break-even line is drawn because crossing it is the whole
 // point — below it, the safer transport is also the faster one.
 func crossoverChart(m map[string][]benchfile.Sample, works []workPoint) string {
-	c := newChart(780, 430,
+	return crossoverChartWithTitle(m, works,
 		"What Gusset's coordination costs, against how much work a call does",
 		"Gusset ÷ one blocking cgo call, same Rust loop on both sides. Lower is better; 1× is break-even.")
+}
+
+func crossoverChartWithTitle(m map[string][]benchfile.Sample, works []workPoint, title, sub string) string {
+	c := newChart(780, 430, title, sub)
 
 	// Ceiling above the largest measured ratio, so the noop point — which is
 	// the whole point of the left-hand end — is on the chart rather than
@@ -655,10 +663,34 @@ func main() {
 	scalingRaw := mustOne(resultsDir, "scaling-rawcgo-*.txt")
 	scalingGus := mustOne(resultsDir, "scaling-gusset-*.txt")
 
+	if err := checkToolchainParity(transport, scalingRaw, scalingGus); err != nil {
+		if isKnownPendingDarwinScalingMismatch(transport, scalingRaw, scalingGus) {
+			fmt.Fprintf(os.Stderr, "benchplot: warning: %v\n", err)
+		} else {
+			fatal(err)
+		}
+	}
+
 	transportFile := mustLoadFile(transport)
 	tm := transportFile.ByName
 	rm := mustLoad(scalingRaw)
 	gm := mustLoad(scalingGus)
+
+	// Certified Linux VM SIMD and crossover recordings.
+	simdFile := mustLoadFile(filepath.Join(vmResultsDir, "simd.txt"))
+	simdMultiFile := mustLoadFile(filepath.Join(vmResultsDir, "simd-ring-multiversion.txt"))
+	vmTransportFile := mustLoadFile(filepath.Join(vmResultsDir, "transport-after.txt"))
+	vmWorks := discoverWorks(vmTransportFile.ByName)
+	if err := checkCalibrationAgreement(vmTransportFile.ByName); err != nil {
+		fatal(fmt.Errorf("linux-amd64-vm/transport-after.txt: %w", err))
+	}
+	if err := checkTransportOrdering(vmTransportFile.ByName, vmWorks); err != nil {
+		fatal(fmt.Errorf("linux-amd64-vm/transport-after.txt: %w", err))
+	}
+	vmParallel, err := parallelGoroutines(vmTransportFile)
+	if err != nil {
+		fatal(fmt.Errorf("linux-amd64-vm/transport-after.txt: %w", err))
+	}
 
 	// The work-size fragments are read back out of the committed benchmark
 	// names rather than hardcoded: the duration in each name is calibrated on
@@ -693,8 +725,8 @@ func main() {
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
 	}
 	// The rest of the certified results: the main suite, the linux VM rounds,
-	// ThreadPressure. See gallery.go.
-	for name, body := range galleryCharts() {
+	// ThreadPressure, VM SIMD, and VM crossover. See gallery.go.
+	for name, body := range galleryCharts(simdMultiFile.ByName, vmTransportFile.ByName, vmWorks) {
 		files[name] = body
 	}
 
@@ -705,6 +737,15 @@ func main() {
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
 	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+	if writeDocBlock(docPath, simdBlockName, renderSimdBlock(simdFile, "Gusset → Rust (chunked kernel)"), *check) {
+		stale = true
+	}
+	if writeDocBlock(docPath, simdMultiBlockName, renderSimdBlock(simdMultiFile, "Gusset → Rust (multiversioned)"), *check) {
+		stale = true
+	}
+	if writeDocBlock(vmDocPath, vmCrossoverBlockName, renderVMCrossoverTable(vmTransportFile, vmWorks, vmParallel), *check) {
+		stale = true
+	}
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
@@ -844,28 +885,115 @@ func resolveOne(dir, glob string) (string, error) {
 // -check mode reports whether they are stale. It returns true when stale.
 func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool) bool {
 	body := renderDocTables(tm, rm, gm, works, concs, parallel)
+	return writeDocBlock(docPath, docBlockName, body, check)
+}
 
-	doc, err := os.ReadFile(docPath)
+// writeDocBlock replaces one named docblock region in path, or reports whether
+// it is stale when check is true.
+func writeDocBlock(path, blockName, body string, check bool) bool {
+	stale, err := syncDocBlock(path, blockName, body, check)
 	if err != nil {
 		fatal(err)
 	}
-	updated, err := docblock.Replace(string(doc), docPath, docBlockName, body)
+	return stale
+}
+
+func syncDocBlock(path, blockName, body string, check bool) (bool, error) {
+	doc, err := os.ReadFile(path)
 	if err != nil {
-		fatal(err)
+		return false, err
+	}
+	updated, err := docblock.Replace(string(doc), path, blockName, body)
+	if err != nil {
+		return false, err
 	}
 	if updated == string(doc) {
-		fmt.Printf("benchplot: %s tables already current\n", docPath)
-		return false
+		fmt.Printf("benchplot: %s (%s) already current\n", path, blockName)
+		return false, nil
 	}
 	if check {
-		fmt.Fprintf(os.Stderr, "benchplot: %s tables are stale; run `go run ./tools/benchplot`\n", docPath)
-		return true
+		fmt.Fprintf(os.Stderr, "benchplot: %s (%s) is stale; run `go run ./tools/benchplot`\n", path, blockName)
+		return true, nil
 	}
-	if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
-		fatal(err)
+	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+		return false, err
 	}
-	fmt.Printf("benchplot: rewrote %s tables\n", docPath)
-	return false
+	fmt.Printf("benchplot: rewrote %s (%s)\n", path, blockName)
+	return false, nil
+}
+
+// toolchainSuffix extracts the platform+toolchain suffix from a crossover
+// results filename like "transport-darwin-arm64-go1.27.2-rust1.99.0.txt".
+func toolchainSuffix(path, prefix string) (string, error) {
+	base := filepath.Base(path)
+	if !strings.HasPrefix(base, prefix) || !strings.HasSuffix(base, ".txt") {
+		return "", fmt.Errorf("results file %q does not match %s<platform-toolchain>.txt", base, prefix)
+	}
+	suffix := strings.TrimSuffix(strings.TrimPrefix(base, prefix), ".txt")
+	if suffix == "" {
+		return "", fmt.Errorf("results file %q has empty toolchain suffix", base)
+	}
+	return suffix, nil
+}
+
+// checkToolchainParity verifies that transport-*.txt, scaling-rawcgo-*.txt,
+// and scaling-gusset-*.txt share the same platform and toolchain suffix so
+// charts and tables do not silently mix measurements from different eras.
+func checkToolchainParity(transport, scalingRaw, scalingGus string) error {
+	tSuf, err := toolchainSuffix(transport, "transport-")
+	if err != nil {
+		return err
+	}
+	rSuf, err := toolchainSuffix(scalingRaw, "scaling-rawcgo-")
+	if err != nil {
+		return err
+	}
+	gSuf, err := toolchainSuffix(scalingGus, "scaling-gusset-")
+	if err != nil {
+		return err
+	}
+	if rSuf != gSuf {
+		return fmt.Errorf(
+			"scaling files mix toolchains: %s (%s) vs %s (%s); re-record both with `make bench-scaling`",
+			filepath.Base(scalingRaw), rSuf, filepath.Base(scalingGus), gSuf)
+	}
+	if tSuf != rSuf {
+		return fmt.Errorf(
+			"crossover and scaling files mix eras/toolchains: %s (%s) vs %s (%s); "+
+				"re-record scaling with `make bench-scaling` on the same toolchain",
+			filepath.Base(transport), tSuf, filepath.Base(scalingRaw), rSuf)
+	}
+	return nil
+}
+
+// isKnownPendingDarwinScalingMismatch identifies the single known pre-existing
+// darwin-arm64 era split (post-ring go1.27.2/rust1.99.0 crossover paired with
+// 2026-09-21 go1.27.1/rust1.98.0 scaling) awaiting re-recording on darwin-arm64.
+// Any other mismatch is fatal.
+func isKnownPendingDarwinScalingMismatch(transport, scalingRaw, scalingGus string) bool {
+	tSuf, err1 := toolchainSuffix(transport, "transport-")
+	rSuf, err2 := toolchainSuffix(scalingRaw, "scaling-rawcgo-")
+	gSuf, err3 := toolchainSuffix(scalingGus, "scaling-gusset-")
+	return err1 == nil && err2 == nil && err3 == nil &&
+		tSuf == "darwin-arm64-go1.27.2-rust1.99.0" &&
+		rSuf == "darwin-arm64-go1.27.1-rust1.98.0" &&
+		gSuf == "darwin-arm64-go1.27.1-rust1.98.0"
+}
+
+func renderVMCrossoverTable(f *benchfile.File, works []workPoint, parallel string) string {
+	var b strings.Builder
+	b.WriteString("<!-- Generated by `make docs` (tools/benchplot). Do not edit by hand. -->\n\n")
+	if f.Env != nil && f.Env.Recorded != "" {
+		b.WriteString(fmt.Sprintf("Certified recording `%s` (recorded `%s`, `calibrationTolerance` 10%%):\n\n",
+			filepath.ToSlash(f.Path), f.Env.Recorded))
+	} else {
+		b.WriteString(fmt.Sprintf("Certified recording `%s` (`calibrationTolerance` 10%%):\n\n",
+			filepath.ToSlash(f.Path)))
+	}
+	b.WriteString(renderCostTable(f.ByName, works, parallel))
+	repLo, repHi := repetitions(f.ByName, works)
+	b.WriteString(renderCrossover(crossoverArms(f.ByName, works), repLo, repHi, parallel))
+	return b.String()
 }
 
 func renderDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string) string {

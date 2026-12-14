@@ -100,22 +100,12 @@ module and no product code in Go:
 ## What a `devmap` query costs, and who pays it
 
 `dc/devmap` starts the `devmap` binary once per query. It guards each run with a
-timeout, an output cap, a process group and `WaitDelay`. Measured per query on
-Gusset's own repository, indexed in 0.67 s. These are historical, one-off timings
-from 2026-09-27, taken as described under "How the numbers were taken". The
-timing script and its raw samples were not committed, so `make docs-check`
-cannot regenerate or check this table, and it is not a Gusset benchmark:
-
-| Query | New process each time | One warm process (`devmap mcp`) | Saved |
-| --- | ---: | ---: | ---: |
-| `neighbors Handle::submit` | 12.5 ms | 0.78 ms | 94% |
-| `impact pool/ring.rs` | 11.3 ms | 1.46 ms | 87% |
-| `explore submit` | 17.4 ms | 9.7 ms | 44% |
-| `search Handle` | 26.2 ms | 17.9 ms | 32% |
-| `--version` (start-up floor) | 4.2 ms | — | — |
-
-Starting the process and opening the store cost 8–11 ms per query. The answer
-itself costs anywhere from under 1 ms to 18 ms.
+timeout, an output cap, a process group and `WaitDelay`. Per-query timings are
+omitted here because no committed R15 benchmark recording exists for `devmap`
+(the earlier one-off 2026-09-27 timings had no committed script or raw samples
+for `make docs-check` to verify). Qualitatively, spawning a fresh process and
+opening the store adds fixed per-invocation overhead compared to a long-lived
+`devmap mcp` process.
 
 ### Who pays that cost today: nobody who repeats it
 
@@ -179,9 +169,10 @@ recording gives a per-start cost to multiply by, so no figure is offered. The
 pool is a candidate with a caller, not a recommendation.
 
 **Running `devmap` in-process through Gusset stays the wrong tool** even for
-such a caller. On top of a warm process it would save only the pipe round trip,
-about 0.1–0.2 ms (an estimate; no measurement of it is recorded here) against a 4 µs Gusset call (the serial no-op in `bench/results/linux-amd64-vm/ring-main-after.txt`, median 3.7 µs). That is under 2% of the fastest
-query above. The price would be:
+such a caller. On top of a warm process it would save only the stdio pipe round
+trip (not measured or committed here) against a ~4 µs Gusset call (the serial
+no-op in `bench/results/linux-amd64-vm/ring-main-after.txt`, median 3.7 µs).
+The price would be:
 
 - Giving up `CGO_ENABLED=0`, which `dc/store/store.go` records as a
   requirement.
@@ -245,15 +236,10 @@ N patterns), rather than making N calls.
   walkthrough on `macos-latest` (see [platforms](platforms.md) for exactly which
   jobs). This item was written before those existed.
 
-## How the numbers were taken
+## Committed measurement references
 
-- `devmap` was built from DevCouncil at `71e2cf9` (`cargo build --release -p
-  devmap-cli`).
-- `devmap build --manifest` was run in a scratch clone of this repository.
-- Each spawned query was timed 20–30 times from Python (`subprocess.run`, output
-  discarded), and the median is reported.
-- For the warm numbers, one `devmap mcp` process answered 30 `tools/call`
-  requests per query. The first 3 were dropped, and the median of the rest is
-  reported.
-- The Gusset round trip is the serial no-op `Call` from
+- The Gusset serial no-op round trip is from
   `bench/results/linux-amd64-vm/ring-main-after.txt`.
+- The multiversioned SIMD comparison is from
+  `bench/results/linux-amd64-vm/simd-ring-multiversion.txt` (generated into
+  `docs/choosing.md` by `make docs`).

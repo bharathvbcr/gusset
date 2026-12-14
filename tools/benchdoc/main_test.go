@@ -169,3 +169,23 @@ func TestResultsFile(t *testing.T) {
 		t.Error("a results file that does not exist was accepted")
 	}
 }
+
+func TestRenderTableEmitsRecordedTimestamp(t *testing.T) {
+	rows := []row{
+		{name: "GussetCallNoop", secOp: "1.576µ ± 11%", bytesOp: "1.000 ± 0%", allocs: "1.000 ± 0%"},
+	}
+	metaLines := []string{"goos: darwin", "goarch: arm64"}
+
+	withTS := renderTable(rows, metaLines, "bench/results/darwin-arm64-go1.27.2-rust1.99.0.txt", "2026-10-10T17:10:17Z")
+	if !strings.Contains(withTS, "(recorded `2026-10-10T17:10:17Z`)") {
+		t.Errorf("renderTable with recorded timestamp missing timestamp:\n%s", withTS)
+	}
+	if !strings.Contains(withTS, "| **Gusset Call No-op** | 1.576µ ± 11% | 1.000 ± 0% | 1.000 ± 0% |") {
+		t.Errorf("renderTable missing formatted row:\n%s", withTS)
+	}
+
+	withoutTS := renderTable(rows, metaLines, "bench/results/darwin-arm64-go1.27.2-rust1.99.0.txt", "")
+	if strings.Contains(withoutTS, "recorded") {
+		t.Errorf("renderTable with empty timestamp should not emit recorded clause:\n%s", withoutTS)
+	}
+}

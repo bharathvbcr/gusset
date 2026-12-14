@@ -8,15 +8,11 @@ package main
 // raw output, every file goes through mustLoad (so one without a provenance
 // header is fatal, not charted), and `-check` fails when an SVG drifts.
 //
-// What is deliberately absent: the linux-amd64-vm files with no header
-// (inline-*, ring-*, waitchan-*, seed-micro, simd*). They were run by hand, so
-// nothing certifies the machine was idle, and charting them would present an
-// unverified run as a measurement. docs/benchmarks.md names them instead.
-//
-// Also absent: the VM's transport (crossover) recording. It has a header, but
-// checkCalibrationAgreement refuses it: the arms disagree by 11% about how long
-// the same Rust loop takes, over the 10% tolerance. The check is not loosened
-// to get a chart; the file needs re-recording on that host.
+// What is deliberately absent: the linux-amd64-vm interleaved A/B files
+// (inline-*, ring-*, waitchan-*), which carry provenance headers but interleave
+// variants across rounds so single-writer contiguity checks do not apply to
+// them directly, and seed-micro.txt (cgo floor microbenchmarks).
+// docs/benchmarks.md names them instead.
 
 import (
 	"fmt"
@@ -293,7 +289,7 @@ func pressureName(m map[string][]benchfile.Sample, transport string) (string, bo
 
 // galleryCharts loads every certified file the gallery draws from and returns
 // the SVGs by file name.
-func galleryCharts() map[string]string {
+func galleryCharts(simdMulti, vmTransport map[string][]benchfile.Sample, vmWorks []workPoint) map[string]string {
 	darwin := mustLoad(mustOne(darwinResultsDir, "darwin-*.txt"))
 	dRaw := mustLoad(mustOne(resultsDir, "threads-rawcgo-*.txt"))
 	dGus := mustLoad(mustOne(resultsDir, "threads-gusset-*.txt"))
@@ -313,5 +309,9 @@ func galleryCharts() map[string]string {
 			"Peak resident memory under the same load (4 vCPU Linux VM)",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
 		"thread-pressure.svg": pressureChart(dRaw, dGus, thRaw, thBefore, thAfter),
+		"vm-simd.svg":         vmSimdChart(simdMulti),
+		"vm-crossover.svg": crossoverChartWithTitle(vmTransport, vmWorks,
+			"What Gusset's coordination costs against work size (4 vCPU Linux VM)",
+			"Gusset ÷ one blocking cgo call, same Rust loop on both sides. Lower is better; 1× is break-even."),
 	}
 }
