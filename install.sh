@@ -35,7 +35,7 @@
 
 set -euo pipefail
 
-GUSSET_DEFAULT_REF="v0.0.3"
+GUSSET_DEFAULT_REF="v0.1.0"
 # The commit GUSSET_DEFAULT_REF must resolve to, so a default install of a tag
 # that was moved refuses instead of building the new tree. lint.sh's
 # version-parity holds it to the tag when the tag is present. A tag's own

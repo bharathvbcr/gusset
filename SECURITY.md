@@ -10,8 +10,8 @@ We take the security and integrity of this boundary seriously.
 
 | Version | Supported |
 | :--- | :--- |
-| `v0.0.3` | :white_check_mark: |
-| `< v0.0.3` | :x: |
+| `v0.1.0` | :white_check_mark: |
+| `< v0.1.0` | :x: |
 
 Only the latest release is supported. There are no backport branches: a fix lands on `main` and ships in the next release, so the remedy for an older version is to upgrade. v0.0.2 and earlier contain the `WaitBuffer` write-after-free fixed in v0.0.3 (`CHANGELOG.md`, `[0.0.3]`, Security).
 
@@ -69,6 +69,7 @@ From `.github/workflows/`. Linux means GitHub's Ubuntu runners on glibc unless a
 | `cross` | Linux | `cargo check` for every supported target |
 | `fuzz` | Linux | every Go native fuzz target for 45 s (`make fuzz`) |
 | `lint` | Linux | `tools/ci/lint.sh`: gofmt, go vet, gussetvet, staticcheck, govulncheck, the forbidden-pattern audit, version parity, clippy, cargo fmt, cargo-deny |
+| `semver-gate` | Linux | `tools/ci/check_semver_drift.sh`: compares `HEAD` against the latest `v*` tag for unversioned `rust-version`, `go.mod`, `internal/ffi/gusset.h` status code, and `cargo-semver-checks` Rust API breaks |
 | `bench` | Linux | interleaved benchmark comparison against the base revision; README numbers checked against `bench/results` |
 
 The adopter walkthrough (`adopter.yml`, Linux and macOS) also runs on every push to `main` and every pull request.

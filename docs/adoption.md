@@ -63,7 +63,7 @@ crate-type = ["staticlib"]
 # crates.io: pin a release tag, or use `path = ".../gusset/crates/gusset"` for a
 # local checkout, as the known adopters do. `Handle.Discard` (step 4) needs v0.0.3
 # or later.
-gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset", tag = "v0.0.3" }
+gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset", tag = "v0.1.0" }
 my-engine  = { path = "../my-engine" }
 
 [profile.release]

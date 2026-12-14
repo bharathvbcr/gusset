@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
-Changes since v0.0.3. The C ABI layout is unchanged (17 exports, ABI layout version 2): the status-code change below is a change of value, not of layout, so an installed v0.0.3 library and a rebuilt Go package still agree on every struct.
+## [0.1.0] — 2026-12-13
+
+Breaking toolchain, C-ABI refusal, and Go behavior release. The minor version moves because `rust-version` rose from `1.97` to `1.100`, `go.mod` rose from `1.26` to `1.27`, C-ABI argument refusals in `internal/ffi/gusset.h` changed from `FFI_ERR` to `FFI_BAD_ARG`, `DefaultMaxUncollected = 1024` bounds uncollected async completions by default (`options.go`), and Go validation errors now return `*Error` (`gusset error [4]: ...` instead of `gusset: ...`). The C ABI struct layout is unchanged (17 exports, ABI layout version 2).
+
+### Added
+
+- **CI SemVer, floor, and FFI status-code drift gate (`tools/ci/check_semver_drift.sh`, `.github/workflows/matrix.yml`, `tools/ci/versions.env`).** Compares `HEAD` against the latest `v*` tag and fails pull requests that raise `rust-version`, raise `go.mod`, alter `internal/ffi/gusset.h` `#define FFI_*` status codes, or introduce breaking Rust public API changes (via `cargo-semver-checks`) while `Cargo.toml` still declares the latest tag's version.
 
 ### Fixed
 

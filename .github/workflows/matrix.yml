@@ -365,6 +365,32 @@ jobs:
         if: success() || failure()
         run: tools/ci/lint.sh cargo-deny
 
+  # Compares HEAD against the latest v* tag and blocks unversioned breaking Rust
+  # API, rust-version, go.mod, or internal/ffi/gusset.h status-code changes
+  # while Cargo.toml still declares the published tag's version.
+  semver-gate:
+    name: SemVer, Floor & FFI Drift Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Install cargo-semver-checks
+        run: |
+          . tools/ci/versions.env
+          cargo install cargo-semver-checks --locked --version "$CARGO_SEMVER_CHECKS_VERSION"
+
+      - name: Check SemVer, toolchain floor, and FFI status-code drift
+        run: tools/ci/check_semver_drift.sh
+
   cgocheck2:
     name: cgocheck2 (R6, R16)
     runs-on: ubuntu-latest
