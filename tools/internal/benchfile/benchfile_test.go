@@ -249,6 +249,9 @@ func TestRequireProvenanceAcceptsACertifiedRecording(t *testing.T) {
 	if f.Env.Host != "testhost" {
 		t.Errorf("host = %q, want testhost", f.Env.Host)
 	}
+	if f.Env.Raw["recorded"] != "2026-09-20T21:10:03Z" {
+		t.Errorf("raw recorded = %q, want 2026-09-20T21:10:03Z", f.Env.Raw["recorded"])
+	}
 	if f.Env.IdleBefore != 80.1 || f.Env.IdleAfter != 79.4 {
 		t.Errorf("idle = %v/%v, want 80.1/79.4", f.Env.IdleBefore, f.Env.IdleAfter)
 	}

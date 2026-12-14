@@ -54,9 +54,7 @@ type Row struct {
 
 // Env is what bench/record.sh certified about the machine at recording time.
 type Env struct {
-	Recorded   string
 	Host       string
-	Uname      string
 	IdleBefore float64
 	IdleAfter  float64
 	MinIdle    float64
@@ -385,12 +383,8 @@ func (f *File) readProvenance(line string) {
 		return v
 	}
 	switch key {
-	case "recorded":
-		f.Env.Recorded = value
 	case "host":
 		f.Env.Host = value
-	case "uname":
-		f.Env.Uname = value
 	case "cpu-idle-before":
 		f.Env.IdleBefore = num(value)
 	case "cpu-idle-after":
