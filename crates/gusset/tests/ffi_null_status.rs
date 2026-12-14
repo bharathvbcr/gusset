@@ -44,7 +44,7 @@ fn open(pool: u32) -> Open {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
     let mut st = FfiStatus::ok();
-    let code = unsafe { gusset_handle_open(pool, w, &mut handle, &mut st) };
+    let code = unsafe { gusset_handle_open(pool, w as isize, &mut handle, &mut st) };
     if code != FFI_OK {
         panic!("open failed with {code}");
     }

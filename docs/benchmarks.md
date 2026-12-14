@@ -7,20 +7,25 @@ Every chart here is drawn by [`tools/benchplot`](../tools/benchplot) from raw
 `make docs-check` fails if a chart and its data disagree. The values are printed
 on the charts, so this page carries none of its own.
 
-A file is only charted if it carries the provenance header `bench/record.sh`
+A file is only charted if it carries the provenance header [`tools/benchrecord`](../tools/benchrecord)
 writes: a lock held across the run, one process per arm, CPU idle checked before
 and after. `benchplot` refuses a file without one, and refuses a recording whose
 arms disagree about how long the same Rust loop takes. This page lists what that
 leaves out at the end.
 
-Two hosts are recorded, and charts from different hosts are not comparable:
+Charts from different hosts are not comparable:
 
 - **darwin/arm64** — Apple M5 Pro, 18 cores. The suite and the crossover and
   thread-pressure files are Go 1.27.2, Rust 1.99.0; the concurrency sweep is
   Go 1.27.1, Rust 1.98.0.
-- **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Its "before" files
-  are the original `main`; its "after" files are the spin-then-park completion
-  path. Compare a before bar with its after bar, never a VM bar with a darwin one.
+- **linux/amd64 VM** — 4 vCPU Xeon. Its "before" files are the original `main`;
+  its "after" files cover the spin-then-park completion path and the certified
+  ABI v3 crossover, thread-pressure, micro, and SIMD recordings. Compare a before
+  bar with its after bar, never a VM bar with a darwin one.
+- **windows/amd64** — `tools/benchrecord` and `tools/benchplot` support a third
+  platform directory (`bench/results/windows-amd64/`). Windows charts are drawn
+  automatically once recordings from a dedicated Windows host are committed
+  there.
 
 ## Gusset's own suite
 
@@ -43,6 +48,11 @@ difference is transport. See [Should you adopt Gusset?](choosing.md) for how to
 read it.
 
 ![Serial and parallel cost against work size](img/crossover.svg)
+
+The same crossover sweep recorded on the Linux VM via `tools/benchrecord`
+(passes the 10% calibration-agreement gate across all four arms):
+
+![Serial and parallel cost against work size on the Linux VM](img/vm-crossover.svg)
 
 ## Threads and memory under concurrency
 
@@ -71,14 +81,12 @@ that difference is consistent across its six samples per level and does not move
 with concurrency. The recordings do not say why, and this page does not guess.
 
 `ThreadPressure` is the single-point version: 512 calls in flight at once, each
-transport in its own process. Each bar is **one run**, because a thread count is
-only attributable to the first transport sampled in a process, so these files are
-recorded at `-count=1`. On the VM the "before" run peaks lower than the current
-code. One run per bar cannot say whether that is a regression or noise, and
-blocking cgo's count is several times either, so read the chart as "bounded
-against unbounded", not as a ranking of the two Gusset builds. The scaling sweep
-above, with six samples per level, is the better evidence for the before/after
-comparison.
+transport in its own process. Because Go never destroys an M, a thread count is
+only attributable to the first transport sampled in a process; `tools/benchrecord -fresh-process`
+runs each sample in a fresh OS process (the certified Linux VM `after` and `rawcgo`
+recordings take six independent processes per bar, while earlier darwin and VM
+`before` recordings took one). Read the chart as "bounded against unbounded":
+blocking cgo's count is several times Gusset's regardless of host.
 
 ![Peak threads at 512 in flight](img/thread-pressure.svg)
 
@@ -87,11 +95,11 @@ comparison.
 | Benchmark | Where it is defined | Chart |
 | --- | --- | --- |
 | `GussetCallNoop`, `GussetCallParallel`, `GussetSubmitWait`, `GussetBufferLarge`, `GussetBufferLargeZeroCopy`, `ChannelHop` | `bench/bench_test.go` | darwin suite, VM suite. `GussetCallNoop` at GOMAXPROCS 2-8 across three builds: tables only, see below |
-| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin). **VM: refused, see below** |
+| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin), VM crossover (`vm-crossover.svg`) |
 | `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
 | `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
-| `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: only an uncertified VM file exists |
-| `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: only uncertified VM files exist |
+| `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: certified VM file (`seed-micro.txt`) exists, not plotted in the main gallery |
+| `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: certified VM file (`simd-ring-multiversion.txt`) exists, not plotted in the main gallery |
 | `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | none: no committed results file |
 | `CallNoopBare`, `CallNoopTraced` | `handle_internal_test.go` | none: no committed results file |
 | `Plain`, `NoEscape` | `bench/seed/esc/esc_test.go` | none: no committed results file |
@@ -105,16 +113,6 @@ comparison.
 
 ## What is not charted, and why
 
-**Refused by a check.** `linux-amd64-vm/transport-after.txt` has a provenance
-header, but its arms disagree by 11% about how long 100,000 iterations of the same
-deterministic Rust loop take, against a 10% tolerance. That means the arms did
-not run under the same machine conditions, so a ratio between them would describe
-the load as much as the code. The tolerance is not loosened to draw the chart.
-The VM crossover therefore has no chart, and the table of it in
-[`bench/results/linux-amd64-vm/README.md`](../bench/results/linux-amd64-vm/README.md)
-is hand-typed from the same file; treat it with the same suspicion until it is
-re-recorded.
-
 **Refused by a check: `handoff-gomaxprocs/crossover-serial-*.txt`.** Serial
 `CrossoverSerial/Gusset` at GOMAXPROCS 2, 3, 4 and 8 for three builds, recorded
 in 30 interleaved processes. Each process calibrates its own job time into the
@@ -126,18 +124,30 @@ gives the command and the benchstat tables. Its sibling
 `serial-call-*.txt` passes every check; neither is charted yet, because the
 gallery has no chart for one benchmark across builds and GOMAXPROCS values.
 
-**No provenance header.** These were run by hand, so nothing certifies that the
-machine was idle: `inline-*`, `ring-*`, `waitchan-*`, `seed-micro`, `simd` and
-`simd-ring-multiversion`, all in `bench/results/linux-amd64-vm/`. They carry the
-ring, inline-record and reused-channel rounds, the cgo floor and the SIMD
-crossover.
+**Archived historical snapshots.** Earlier hand-recorded optimisation-round files
+(`inline-*`, `ring-*`, `waitchan-*`, and pre-ring `simd.txt`) were superseded by
+the certified recordings and moved to `bench/results/linux-amd64-vm/archive/`.
+
+**Windows recordings.** `tools/benchrecord` runs natively on Windows (using
+`GetSystemTimes` for CPU idle and Win32 file locking) and `tools/benchplot`
+automatically generates `windows-crossover.svg`, `windows-threads.svg`,
+`windows-memory.svg`, and a Windows bar in `thread-pressure.svg` when certified
+recordings are placed in `bench/results/windows-amd64/`. No synthetic or
+emulated Windows numbers are committed; record on a dedicated Windows host with:
+
+```powershell
+go run ./tools/benchrecord -out bench/results/windows-amd64/transport.txt -count 6 -- ./bench/seed/go "^BenchmarkCrossover"
+go run ./tools/benchrecord -out bench/results/windows-amd64/threads-rawcgo.txt -count 6 -fresh-process -- ./bench/seed/go "^BenchmarkThreadPressure/RawCgo$"
+go run ./tools/benchrecord -out bench/results/windows-amd64/threads-gusset.txt -count 6 -fresh-process -- ./bench/seed/go "^BenchmarkThreadPressure/Gusset$"
+go run ./tools/benchrecord -out bench/results/windows-amd64/scaling-rawcgo.txt -count 6 -- ./bench/seed/go "^BenchmarkThreadScaling/RawCgo$"
+go run ./tools/benchrecord -out bench/results/windows-amd64/scaling-gusset.txt -count 6 -- ./bench/seed/go "^BenchmarkThreadScaling/Gusset$"
+```
 
 **Never recorded.** `CompletionTransport`, `CallNoopBare`/`CallNoopTraced`, the
 `esc` pair and the r14 host have no committed output at all.
 
 **Candidate and baseline recordings in subdirectories.** Baseline recordings for dispatch, deadlines, Discard and Stats sit under [`bench/results/dispatch/`](../bench/results/dispatch/README.md). Coordination overhead profiling and A/B evaluations for candidates R6, R8, R10, R11 and G6–G8 (with R9 profiles) sit under [`bench/results/gp-feat-001/`](../bench/results/gp-feat-001/README.md); R7's records stay on its archived tip, as that README says. Each directory documents its own methodology and is not part of the main comparison gallery.
 
-To get any of these charted, re-record them through `bench/record.sh` on the host
-that matters, commit the file, and add the chart to
-[`tools/benchplot/gallery.go`](../tools/benchplot/gallery.go). The commands are
-under "Reproduce" in the VM README.
+To get any of these charted, re-record them through `go run ./tools/benchrecord`
+on the host that matters, commit the file, and add the chart to
+[`tools/benchplot/gallery.go`](../tools/benchplot/gallery.go).

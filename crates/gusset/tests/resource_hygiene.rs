@@ -57,7 +57,7 @@ fn pin_malloc_arenas() {
 /// just before the close, while everything the handle owns is live.
 fn one_lifetime(pool: u32, ring: bool) -> Usage {
     let (r, w) = make_pipe();
-    let h = match Handle::open(pool, w) {
+    let h = match Handle::open(pool, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {e}"),
     };
@@ -131,7 +131,7 @@ fn handles_release_descriptors_threads_and_mappings() {
         // Pool above the ceiling: refused before any thread exists.
         // It must not change the descriptor it never took, either.
         let (r, w) = make_pipe();
-        assert!(Handle::open(MAX_POOL_SIZE as u32 + 1, w).is_err());
+        assert!(Handle::open(MAX_POOL_SIZE as u32 + 1, w as isize).is_err());
         let flags = unsafe { libc::fcntl(w, libc::F_GETFL) };
         assert_eq!(
             flags & libc::O_NONBLOCK,
@@ -146,7 +146,10 @@ fn handles_release_descriptors_threads_and_mappings() {
         let (r, w) = make_pipe();
         close(w);
         close(r);
-        assert!(Handle::open(2, w).is_err(), "a closed fd must be refused");
+        assert!(
+            Handle::open(2, w as isize).is_err(),
+            "a closed fd must be refused"
+        );
     }
     let after_failures = settled(base);
 

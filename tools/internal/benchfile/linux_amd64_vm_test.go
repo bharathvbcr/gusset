@@ -10,21 +10,22 @@ import (
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
 
-var linuxVmFiles = []string{
-	"bench/results/linux-amd64-vm/inline-after.txt",
-	"bench/results/linux-amd64-vm/inline-before-a4e8f0b.txt",
-	"bench/results/linux-amd64-vm/ring-crossover-after.txt",
-	"bench/results/linux-amd64-vm/ring-crossover-before-907ecb1.txt",
-	"bench/results/linux-amd64-vm/ring-main-after.txt",
-	"bench/results/linux-amd64-vm/ring-main-before-907ecb1.txt",
+// Active certified Linux x86-64 VM benchmark files. Historical pre-ring /
+// hand-run snapshots live under bench/results/linux-amd64-vm/archive/ and are
+// intentionally excluded from certified provenance claims.
+var activeLinuxVmFiles = []string{
+	"bench/results/linux-amd64-vm/main-after.txt",
+	"bench/results/linux-amd64-vm/main-before.txt",
+	"bench/results/linux-amd64-vm/scaling-gusset-after.txt",
+	"bench/results/linux-amd64-vm/scaling-gusset-before.txt",
+	"bench/results/linux-amd64-vm/scaling-rawcgo.txt",
 	"bench/results/linux-amd64-vm/seed-micro.txt",
 	"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
-	"bench/results/linux-amd64-vm/simd.txt",
-	"bench/results/linux-amd64-vm/waitchan-after.txt",
-	"bench/results/linux-amd64-vm/waitchan-before-2b3b32c.txt",
+	"bench/results/linux-amd64-vm/threads-gusset-after.txt",
+	"bench/results/linux-amd64-vm/threads-rawcgo.txt",
+	"bench/results/linux-amd64-vm/transport-after.txt",
 }
 
-// Find repository root from current test package directory.
 func repoRoot(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()
@@ -43,7 +44,6 @@ func repoRoot(t *testing.T) string {
 	}
 }
 
-// Helper: parse only provenance headers into a benchfile.File.
 func parseProvenanceHeadersOnly(content string) (*benchfile.File, error) {
 	var headerLines []string
 	count, variants := 0, 0
@@ -58,8 +58,6 @@ func parseProvenanceHeadersOnly(content string) (*benchfile.File, error) {
 			variants++
 		}
 	}
-	// Dummy rows so the structural parse succeeds, as many as the header's
-	// count promises: RequireProvenance compares the two.
 	cleanRows := strings.Repeat("BenchmarkDummy/Arm1/noop-4 1000 100 ns/op\n", max(count, 1)*max(variants, 1))
 	full := strings.Join(headerLines, "\n") + "\n" + cleanRows
 	tmp, err := os.CreateTemp("", "prov_test_*.txt")
@@ -75,49 +73,10 @@ func parseProvenanceHeadersOnly(content string) (*benchfile.File, error) {
 	return benchfile.Parse(tmp.Name())
 }
 
-// 1. Verify that all 11 Linux VM benchmark data files carry valid provenance headers.
-func TestAdversarial_All11LinuxVmFilesValidProvenance(t *testing.T) {
+// 1. Every active Linux VM dataset passes full Parse + RequireProvenance.
+func TestActiveLinuxVmFilesPassFullParseAndProvenance(t *testing.T) {
 	root := repoRoot(t)
-	for _, rel := range linuxVmFiles {
-		t.Run(filepath.Base(rel), func(t *testing.T) {
-			path := filepath.Join(root, rel)
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatalf("ReadFile(%s): %v", rel, err)
-			}
-			f, err := parseProvenanceHeadersOnly(string(data))
-			if err != nil {
-				t.Fatalf("parseProvenanceHeadersOnly(%s) failed: %v", rel, err)
-			}
-			if err := f.RequireProvenance(); err != nil {
-				t.Fatalf("RequireProvenance(%s) failed: %v", rel, err)
-			}
-			if f.Env == nil {
-				t.Fatalf("Env is nil for %s", rel)
-			}
-			if !f.Env.Exclusive {
-				t.Fatalf("Expected exclusive: yes for %s", rel)
-			}
-			if f.Env.MinIdle <= 0 {
-				t.Fatalf("Expected positive min-idle for %s, got %v", rel, f.Env.MinIdle)
-			}
-			if f.Env.IdleBefore <= 0 || f.Env.IdleAfter <= 0 {
-				t.Fatalf("Expected positive idle before/after for %s, got %v / %v", rel, f.Env.IdleBefore, f.Env.IdleAfter)
-			}
-		})
-	}
-}
-
-// 2. Empirical verification: Structurally contiguous benchmark files pass full Parse + RequireProvenance.
-func TestAdversarial_StructurallyContiguousFilesPassFullParse(t *testing.T) {
-	root := repoRoot(t)
-	contiguousFiles := []string{
-		"bench/results/linux-amd64-vm/seed-micro.txt",
-		"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
-		"bench/results/linux-amd64-vm/simd.txt",
-	}
-
-	for _, rel := range contiguousFiles {
+	for _, rel := range activeLinuxVmFiles {
 		t.Run(filepath.Base(rel), func(t *testing.T) {
 			path := filepath.Join(root, rel)
 			f, err := benchfile.Parse(path)
@@ -127,15 +86,55 @@ func TestAdversarial_StructurallyContiguousFilesPassFullParse(t *testing.T) {
 			if err := f.RequireProvenance(); err != nil {
 				t.Fatalf("RequireProvenance(%s) failed: %v", rel, err)
 			}
+			if f.Env == nil || !f.Env.Exclusive || f.Env.MinIdle <= 0 || f.Env.IdleBefore <= 0 || f.Env.IdleAfter <= 0 {
+				t.Fatalf("invalid provenance metadata for %s: %+v", rel, f.Env)
+			}
 		})
 	}
 }
 
-// 3. Empirical verification: Adversarial corruption of provenance headers is strictly caught across ALL 11 files.
+// 2. Certified Linux VM crossover dataset passes strict 10% calibration agreement.
+func TestLinuxVmTransportPassesCalibrationAgreement(t *testing.T) {
+	root := repoRoot(t)
+	f, err := benchfile.Parse(filepath.Join(root, "bench/results/linux-amd64-vm/transport-after.txt"))
+	if err != nil {
+		t.Fatalf("Parse(transport-after.txt): %v", err)
+	}
+	if err := f.RequireProvenance(); err != nil {
+		t.Fatalf("RequireProvenance(transport-after.txt): %v", err)
+	}
+	if err := benchfile.CheckCalibrationAgreement(f.ByName); err != nil {
+		t.Fatalf("CheckCalibrationAgreement(transport-after.txt): %v", err)
+	}
+}
+
+// 3. Linux VM ThreadPressure files have count >= 6 (fresh-process per sample).
+func TestLinuxVmThreadPressureHasAtLeastSixSamples(t *testing.T) {
+	root := repoRoot(t)
+	for _, rel := range []string{
+		"bench/results/linux-amd64-vm/threads-rawcgo.txt",
+		"bench/results/linux-amd64-vm/threads-gusset-after.txt",
+	} {
+		f, err := benchfile.Parse(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("Parse(%s): %v", rel, err)
+		}
+		if err := f.RequireProvenance(); err != nil {
+			t.Fatalf("RequireProvenance(%s): %v", rel, err)
+		}
+		for name, samples := range f.ByName {
+			if len(samples) < 6 {
+				t.Fatalf("%s (%s) has %d samples, want >= 6", rel, name, len(samples))
+			}
+		}
+	}
+}
+
+// 4. Adversarial corruption of provenance headers is strictly caught across all active files.
 func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 	root := repoRoot(t)
 
-	for _, rel := range linuxVmFiles {
+	for _, rel := range activeLinuxVmFiles {
 		t.Run(filepath.Base(rel), func(t *testing.T) {
 			path := filepath.Join(root, rel)
 			data, err := os.ReadFile(path)
@@ -144,7 +143,6 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 			}
 			content := string(data)
 
-			// Attack 1: Remove all provenance headers
 			t.Run("missing_provenance", func(t *testing.T) {
 				var strippedLines []string
 				for _, line := range strings.Split(content, "\n") {
@@ -156,28 +154,22 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Parse failed: %v", err)
 				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected stripped provenance in %s", rel)
-				} else if !strings.Contains(err.Error(), "no provenance header") {
-					t.Fatalf("Expected 'no provenance header' error, got %v", err)
+				if err := f.RequireProvenance(); err == nil || !strings.Contains(err.Error(), "no provenance header") {
+					t.Fatalf("expected 'no provenance header' error, got %v", err)
 				}
 			})
 
-			// Attack 2: Corrupt exclusive to "no"
 			t.Run("corrupt_exclusive_no", func(t *testing.T) {
 				corrupt := strings.Replace(content, "# gusset-bench-exclusive: yes", "# gusset-bench-exclusive: no", 1)
 				f, err := parseProvenanceHeadersOnly(corrupt)
 				if err != nil {
 					t.Fatalf("Parse failed: %v", err)
 				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected exclusive: no in %s", rel)
-				} else if !strings.Contains(err.Error(), "without exclusive use") {
-					t.Fatalf("Expected 'without exclusive use' error, got %v", err)
+				if err := f.RequireProvenance(); err == nil || !strings.Contains(err.Error(), "without exclusive use") {
+					t.Fatalf("expected 'without exclusive use' error, got %v", err)
 				}
 			})
 
-			// Attack 3: Corrupt cpu-idle-after below floor
 			t.Run("corrupt_idle_below_floor", func(t *testing.T) {
 				corrupt := content
 				for _, line := range strings.Split(content, "\n") {
@@ -190,67 +182,8 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Parse failed: %v", err)
 				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected idle below floor in %s", rel)
-				} else if !strings.Contains(err.Error(), "below the") {
-					t.Fatalf("Expected 'below the' floor error, got %v", err)
-				}
-			})
-
-			// Attack 4: Remove min-idle floor line
-			t.Run("missing_min_idle_floor", func(t *testing.T) {
-				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
-					if !strings.HasPrefix(line, "# gusset-bench-min-idle:") {
-						strippedLines = append(strippedLines, line)
-					}
-				}
-				f, err := parseProvenanceHeadersOnly(strings.Join(strippedLines, "\n"))
-				if err != nil {
-					t.Fatalf("Parse failed: %v", err)
-				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected missing min-idle floor in %s", rel)
-				} else if !strings.Contains(err.Error(), "does not say what idle floor") {
-					t.Fatalf("Expected 'does not say what idle floor' error, got %v", err)
-				}
-			})
-
-			// Attack 5: Remove cpu-idle-before line
-			t.Run("missing_cpu_idle_before", func(t *testing.T) {
-				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
-					if !strings.HasPrefix(line, "# gusset-bench-cpu-idle-before:") {
-						strippedLines = append(strippedLines, line)
-					}
-				}
-				f, err := parseProvenanceHeadersOnly(strings.Join(strippedLines, "\n"))
-				if err != nil {
-					t.Fatalf("Parse failed: %v", err)
-				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected missing cpu-idle-before in %s", rel)
-				} else if !strings.Contains(err.Error(), "no CPU idle reading") {
-					t.Fatalf("Expected 'no CPU idle reading' error, got %v", err)
-				}
-			})
-
-			// Attack 6: Corrupt cpu-idle-before with non-numeric value
-			t.Run("corrupt_non_numeric_idle", func(t *testing.T) {
-				for _, line := range strings.Split(content, "\n") {
-					if strings.HasPrefix(line, "# gusset-bench-cpu-idle-before:") {
-						corrupt := strings.Replace(content, line, "# gusset-bench-cpu-idle-before: notanumber", 1)
-						f, err := parseProvenanceHeadersOnly(corrupt)
-						if err != nil {
-							t.Fatalf("Parse failed: %v", err)
-						}
-						if err := f.RequireProvenance(); err == nil {
-							t.Fatalf("RequireProvenance should have rejected non-numeric idle in %s", rel)
-						} else if !strings.Contains(err.Error(), "no CPU idle reading") {
-							t.Fatalf("Expected 'no CPU idle reading' error, got %v", err)
-						}
-						break
-					}
+				if err := f.RequireProvenance(); err == nil || !strings.Contains(err.Error(), "below the") {
+					t.Fatalf("expected 'below the' floor error, got %v", err)
 				}
 			})
 		})

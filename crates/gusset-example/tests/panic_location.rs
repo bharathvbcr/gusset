@@ -35,7 +35,7 @@ fn a_resumed_panic_does_not_inherit_a_handled_panics_location() {
     .is_ok());
 
     let (r, w) = make_pipe();
-    let h = match Handle::open(1, w) {
+    let h = match Handle::open(1, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };

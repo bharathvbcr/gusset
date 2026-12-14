@@ -8,19 +8,20 @@ package main
 // raw output, every file goes through mustLoad (so one without a provenance
 // header is fatal, not charted), and `-check` fails when an SVG drifts.
 //
-// What is deliberately absent: the linux-amd64-vm files with no header
-// (inline-*, ring-*, waitchan-*, seed-micro, simd*). They were run by hand, so
-// nothing certifies the machine was idle, and charting them would present an
-// unverified run as a measurement. docs/benchmarks.md names them instead.
+// All active linux-amd64-vm files (including transport-after.txt, which passes
+// the 10% calibration gate across all 7 work sizes) are certified via
+// tools/benchrecord. Superseded pre-ring snapshots live under
+// bench/results/linux-amd64-vm/archive/.
 //
-// Also absent: the VM's transport (crossover) recording. It has a header, but
-// checkCalibrationAgreement refuses it: the arms disagree by 11% about how long
-// the same Rust loop takes, over the 10% tolerance. The check is not loosened
-// to get a chart; the file needs re-recording on that host.
+// Windows x86-64 charts (windows-crossover.svg, windows-threads.svg,
+// windows-memory.svg, and the Windows bar in thread-pressure.svg) are rendered
+// automatically whenever certified recordings exist under
+// bench/results/windows-amd64/.
 
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -29,8 +30,9 @@ import (
 )
 
 const (
-	darwinResultsDir = "bench/results"
-	vmResultsDir     = "bench/results/linux-amd64-vm"
+	darwinResultsDir  = "bench/results"
+	vmResultsDir      = "bench/results/linux-amd64-vm"
+	windowsResultsDir = "bench/results/windows-amd64"
 
 	// A "before" arm is drawn in grey, in the same slot its "after" arm takes
 	// in blue, so the reader compares a pair rather than decoding two hues.
@@ -256,7 +258,7 @@ func scalingThreadsChart(raw, before, after map[string][]benchfile.Sample, concs
 
 // pressureChart compares peak OS threads at 512 in-flight calls, one group per
 // recorded platform. Linear, because the point is 255 against 21.
-func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]benchfile.Sample) string {
+func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter, winRaw, winGus map[string][]benchfile.Sample) string {
 	peak := func(m map[string][]benchfile.Sample, transport string) float64 {
 		name, ok := pressureName(m, transport)
 		if !ok {
@@ -264,17 +266,32 @@ func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]b
 		}
 		return mustMedian(m, name, "peakThreads")
 	}
+	groups := []string{"darwin arm64, 18 cores", "linux amd64 VM, 4 vCPU"}
+	rawVals := []float64{peak(darwinRaw, "RawCgo"), peak(vmRaw, "RawCgo")}
+	beforeVals := []float64{nan(), peak(vmBefore, "Gusset")}
+	gusVals := []float64{peak(darwinGus, "Gusset"), peak(vmAfter, "Gusset")}
+	if winRaw != nil && winGus != nil {
+		groups = append(groups, "windows amd64")
+		rawVals = append(rawVals, peak(winRaw, "RawCgo"))
+		beforeVals = append(beforeVals, nan())
+		gusVals = append(gusVals, peak(winGus, "Gusset"))
+	}
 	return barChart(
 		"Peak OS threads with 512 calls in flight",
-		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. A single run per bar, so a gap of a few threads is not resolved.",
+		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. Fresh OS process per sample (count >= 6 on Linux VM).",
 		"peak OS threads",
-		[]string{"darwin arm64, 18 cores", "linux amd64 VM, 4 vCPU"},
+		groups,
 		[]barSeries{
-			{"blocking cgo", colRaw, []float64{peak(darwinRaw, "RawCgo"), peak(vmRaw, "RawCgo")}},
-			{"Gusset, before", colBefore, []float64{nan(), peak(vmBefore, "Gusset")}},
-			{"Gusset", colGus, []float64{peak(darwinGus, "Gusset"), peak(vmAfter, "Gusset")}},
+			{"blocking cgo", colRaw, rawVals},
+			{"Gusset, before", colBefore, beforeVals},
+			{"Gusset", colGus, gusVals},
 		},
 		false, func(v float64) string { return fmt.Sprintf("%.0f", v) })
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // pressureName finds the ThreadPressure benchmark for a transport. The name
@@ -302,16 +319,57 @@ func galleryCharts() map[string]string {
 	mainBefore, mainAfter := vm("main-before.txt"), vm("main-after.txt")
 	scRaw, scBefore, scAfter := vm("scaling-rawcgo.txt"), vm("scaling-gusset-before.txt"), vm("scaling-gusset-after.txt")
 	thRaw, thBefore, thAfter := vm("threads-rawcgo.txt"), vm("threads-gusset-before.txt"), vm("threads-gusset-after.txt")
+	vmTransport := vm("transport-after.txt")
+	if err := checkCalibrationAgreement(vmTransport); err != nil {
+		fatal(err)
+	}
+	vmWorks := discoverWorks(vmTransport)
+	if err := checkTransportOrdering(vmTransport, vmWorks); err != nil {
+		fatal(err)
+	}
+
+	var winRaw, winGus map[string][]benchfile.Sample
+	winThRawPath := filepath.Join(windowsResultsDir, "threads-rawcgo.txt")
+	winThGusPath := filepath.Join(windowsResultsDir, "threads-gusset.txt")
+	if fileExists(winThRawPath) && fileExists(winThGusPath) {
+		winRaw = mustLoad(winThRawPath)
+		winGus = mustLoad(winThGusPath)
+	}
 
 	concs := discoverConcurrencies(scRaw)
-	return map[string]string{
+	out := map[string]string{
 		"darwin-suite.svg":    darwinSuiteChart(darwin),
 		"vm-suite.svg":        vmSuiteChart(mainBefore, mainAfter),
+		"vm-crossover.svg":    crossoverChart(vmTransport, vmWorks),
 		"vm-scaling-time.svg": scalingTimeChart(scRaw, scBefore, scAfter, concs),
 		"vm-threads.svg":      scalingThreadsChart(scRaw, scBefore, scAfter, concs),
 		"vm-memory.svg": memChart(scRaw, scAfter, concs,
 			"Peak resident memory under the same load (4 vCPU Linux VM)",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
-		"thread-pressure.svg": pressureChart(dRaw, dGus, thRaw, thBefore, thAfter),
+		"thread-pressure.svg": pressureChart(dRaw, dGus, thRaw, thBefore, thAfter, winRaw, winGus),
 	}
+
+	winTransportPath := filepath.Join(windowsResultsDir, "transport.txt")
+	if fileExists(winTransportPath) {
+		wt := mustLoad(winTransportPath)
+		if err := checkCalibrationAgreement(wt); err != nil {
+			fatal(err)
+		}
+		ww := discoverWorks(wt)
+		if err := checkTransportOrdering(wt, ww); err != nil {
+			fatal(err)
+		}
+		out["windows-crossover.svg"] = crossoverChart(wt, ww)
+	}
+	winScRawPath := filepath.Join(windowsResultsDir, "scaling-rawcgo.txt")
+	winScGusPath := filepath.Join(windowsResultsDir, "scaling-gusset.txt")
+	if fileExists(winScRawPath) && fileExists(winScGusPath) {
+		wr, wg := mustLoad(winScRawPath), mustLoad(winScGusPath)
+		wConcs := discoverConcurrencies(wr)
+		out["windows-threads.svg"] = threadChart(wr, wg, wConcs)
+		out["windows-memory.svg"] = memChart(wr, wg, wConcs,
+			"Peak resident memory under the same load (Windows x86-64)",
+			"Peak working set under concurrent blocking cgo vs Gusset.")
+	}
+	return out
 }

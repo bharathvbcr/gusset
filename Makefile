@@ -176,7 +176,7 @@ BENCH_RESULTS ?= bench/results/$(shell go env GOOS)-$(shell go env GOARCH)-go$(s
 bench: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
-	RECORD_DIR=. RECORD_PKG=./bench/... bench/record.sh $(BENCH_RESULTS) 1s $(BENCH_COUNT) .
+	go run ./tools/benchrecord -out $(BENCH_RESULTS) -dir . -pkg ./bench/... -benchtime 1s -count $(BENCH_COUNT) .
 
 # Raw blocking cgo versus Gusset on byte-identical work.
 #
@@ -208,21 +208,14 @@ bench-crossover: linked-target-dir
 	@#
 	@# One output file rather than four because benchplot and benchstat both take
 	@# a set of benchmarks; record.sh assembles the arms after they all pass.
-	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
+	go run ./tools/benchrecord -out bench/results/crossover/transport-$(CROSS_SUFFIX) -dir bench/seed/go -pkg . -benchtime 1s -count $(BENCH_COUNT) -interleave \
 		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
 		CrossoverParallel/RawCgo CrossoverParallel/Gusset
-	@# One transport per file, and count=1.
-	@#
-	@# This measures threads, not time, and Go never destroys an M — so every
-	@# thread a run creates is still there for the next one. Both transports in
-	@# one file would make the Gusset figure inherit the ~200 threads blocking
-	@# cgo just created, and count>1 would make every repetition after the first
-	@# read a delta of zero against threads its own predecessor made. Either way
-	@# the measurement reports that nothing happened. Isolation is the
-	@# measurement.
-	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
+	@# One transport per file, with -fresh-process and count >= 6 so each sample
+	@# runs in its own OS process without inheriting Ms from previous samples.
+	go run ./tools/benchrecord -out bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) -dir bench/seed/go -pkg . -benchtime 5x -count $(SCALING_COUNT) -fresh-process \
 		'ThreadPressure/10000000it/RawCgo'
-	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
+	go run ./tools/benchrecord -out bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) -dir bench/seed/go -pkg . -benchtime 5x -count $(SCALING_COUNT) -fresh-process \
 		'ThreadPressure/10000000it/Gusset'
 
 # The concurrency sweep the thread-cost chart is drawn from.
@@ -259,9 +252,9 @@ bench-scaling: linked-target-dir
 	@# "need >= 6 samples" for every row of this sweep. A median with no
 	@# dispersion behind it is the defect BENCH_COUNT already exists to prevent,
 	@# reintroduced in the target that was added later.
-	bench/record.sh bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	go run ./tools/benchrecord -out bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) -dir bench/seed/go -pkg . -benchtime 3x -count $(SCALING_COUNT) \
 		'ThreadScaling/RawCgo'
-	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	go run ./tools/benchrecord -out bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) -dir bench/seed/go -pkg . -benchtime 3x -count $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
@@ -273,7 +266,7 @@ bench-scaling: linked-target-dir
 # for the reason bench-crossover has one: benchdoc reads bench/results/*.txt as
 # one platform's copy of one measurement.
 bench-dispatch:
-	RECORD_DIR=. bench/record.sh bench/results/dispatch/$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
+	go run ./tools/benchrecord -out bench/results/dispatch/$(CROSS_SUFFIX) -dir . -benchtime 1s -count $(BENCH_COUNT) \
 		cargo:gusset/dispatch
 
 # The allocator accounting counters under parallel load,
@@ -284,7 +277,7 @@ bench-dispatch:
 # counters, record that one with RECORD_VARIANTS instead (a cargo arm cannot be a
 # variant arm).
 bench-alloc-counters:
-	RECORD_DIR=. bench/record.sh bench/results/alloc-counters/$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
+	go run ./tools/benchrecord -out bench/results/alloc-counters/$(CROSS_SUFFIX) -dir . -benchtime 1s -count $(BENCH_COUNT) \
 		cargo:gusset/alloc_counters
 
 # Supported platform set, compile-verified. Gusset is unix-only by construction
@@ -295,7 +288,7 @@ bench-alloc-counters:
 # call it supported; it was the one claim `make cross` never compiled. Adding a
 # target that cannot be installed is an error, not a skip: a platform that was
 # not compiled must not read as one that was.
-CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin
+CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnu
 cross:
 	@for t in $(CROSS_TARGETS); do \
 		echo "== cargo check --target $$t"; \

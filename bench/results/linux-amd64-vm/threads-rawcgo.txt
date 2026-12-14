@@ -1,19 +1,28 @@
 # gusset-bench: v1
-# gusset-bench-recorded: 2026-09-25T20:54:29Z
-# gusset-bench-host: vm
-# gusset-bench-uname: Linux 6.18.44-fc-v37 x86_64
-# gusset-bench-package: bench/seed/go .
-# gusset-bench-arms: ThreadPressure/10000000it/RawCgo
+# gusset-bench-date: 2026-12-14T20:29:00Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: linux amd64 (4 CPUs)
+# gusset-bench-go: go1.27.0
+# gusset-bench-rust: rustc 1.100.1 (20ddd0171 2026-11-25)
+# gusset-bench-dir: bench/seed/go
+# gusset-bench-pkg: .
 # gusset-bench-benchtime: 5x
-# gusset-bench-count: 1
-# gusset-bench-cpu-idle-before: 99.75
-# gusset-bench-cpu-idle-after: 99.75
+# gusset-bench-count: 6
 # gusset-bench-min-idle: 60
+# gusset-bench-cpu-idle-before: 100.00
+# gusset-bench-cpu-idle-after: 100.00
 # gusset-bench-exclusive: yes
+# gusset-bench-fresh-process: yes
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) Processor @ 2.80GHz
-BenchmarkThreadPressure/10000000it-10543us/RawCgo/conc512-4         	       5	1422321959 ns/op	         4.000 peakDthreads	        41.00 peakThreads	   40416 B/op	     641 allocs/op
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadPressure/10000000it-12440us/RawCgo/conc512-4         	       5	1635968537 ns/op	        10.00 peakDthreads	        61.00 peakThreads	   47916 B/op	     669 allocs/op
 PASS
-ok  	ffibench	8.711s
+ok  	ffibench	9.999s
+
+BenchmarkThreadPressure/10000000it-12440us/RawCgo/conc512-4         	       5	1642709810 ns/op	        10.00 peakDthreads	        67.00 peakThreads	   46172 B/op	     639 allocs/op
+BenchmarkThreadPressure/10000000it-12440us/RawCgo/conc512-4         	       5	1638912221 ns/op	         4.000 peakDthreads	        58.00 peakThreads	   42873 B/op	     666 allocs/op
+BenchmarkThreadPressure/10000000it-12440us/RawCgo/conc512-4         	       5	1638158350 ns/op	         0 peakDthreads	        62.00 peakThreads	   36368 B/op	     642 allocs/op
+BenchmarkThreadPressure/10000000it-12440us/RawCgo/conc512-4         	       5	1631144569 ns/op	         0 peakDthreads	        60.00 peakThreads	   38656 B/op	     649 allocs/op
+BenchmarkThreadPressure/10000000it-12440us/RawCgo/conc512-4         	       5	1631733237 ns/op	         9.000 peakDthreads	        64.00 peakThreads	   47838 B/op	     646 allocs/op

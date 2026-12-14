@@ -329,7 +329,7 @@ mod on {
     fn adoption_after_close() {
         let base = live();
         let (r, w) = make_pipe();
-        let h = Handle::open(2, w).must("open");
+        let h = Handle::open(2, w as isize).must("open");
         for _ in 0..4 {
             h.submit(header(OP_ALLOCATED), &input(64 * 1024, 1), 0)
                 .must("submit");
@@ -348,7 +348,7 @@ mod on {
         counting_as_local_allocator();
 
         let (r, w) = make_pipe();
-        let h = Handle::open(4, w).must("open");
+        let h = Handle::open(4, w as isize).must("open");
         zero_copy_adoption(&h, r);
         stress(&h, r);
         h.close().must("close");

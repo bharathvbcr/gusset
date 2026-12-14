@@ -164,6 +164,7 @@ impl Drop for RawBuffer {
 /// Thread-scoped on purpose: the process-wide disposition belongs to the host
 /// (Go's runtime owns it), and only writes from Gusset's own workers need the
 /// EPIPE-instead-of-signal behaviour.
+#[cfg(unix)]
 pub fn block_sigpipe_on_this_thread() -> bool {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -174,6 +175,7 @@ pub fn block_sigpipe_on_this_thread() -> bool {
 }
 
 /// RAII guard that disables sigaltstack and frees the allocated stack memory on thread exit (R8).
+#[cfg(unix)]
 pub struct SigAltStackGuard {
     /// Base of the mapping, guard page included.
     map_base: *mut libc::c_void,
@@ -181,6 +183,7 @@ pub struct SigAltStackGuard {
     map_len: usize,
 }
 
+#[cfg(unix)]
 impl Drop for SigAltStackGuard {
     fn drop(&mut self) {
         if !self.map_base.is_null() {
@@ -224,7 +227,7 @@ impl Drop for SigAltStackGuard {
 /// successfully. A test takes its verdict from the guard's own `munmap`, not
 /// from probing the freed address range afterwards, which a parallel test's
 /// `mmap` can reuse.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod unmapped_record {
     use std::sync::Mutex;
 
@@ -294,6 +297,14 @@ pub fn current_thread_stack_size() -> Option<usize> {
             Some(size)
         }
     }
+
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let mut low: usize = 0;
+        let mut high: usize = 0;
+        win32::GetCurrentThreadStackLimits(&mut low, &mut high);
+        high.checked_sub(low).filter(|&s| s > 0)
+    }
 }
 
 /// Floor for the alternate signal stack: twice Go's own 32 KiB gsignal stack.
@@ -323,9 +334,13 @@ pub fn sigaltstack_size() -> usize {
             .max(min.saturating_mul(4))
             .max(min.saturating_add(32 * 1024))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         SIGALTSTACK_MIN.max(libc::SIGSTKSZ)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        SIGALTSTACK_MIN
     }
 }
 
@@ -333,6 +348,7 @@ pub fn sigaltstack_size() -> usize {
 ///
 /// Go requires SA_ONSTACK handlers to have an alternate stack on threads it did
 /// not create; see [`sigaltstack_size`] for what that does and does not buy.
+#[cfg(unix)]
 pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
     unsafe {
         let page = match libc::sysconf(libc::_SC_PAGESIZE) {
@@ -394,6 +410,22 @@ pub(crate) const WRITE_TICKET_MAX_BACKOFF: std::time::Duration =
 /// is not (tests hand in a socketpair) so a stuck one cannot hang a worker.
 pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[cfg(unix)]
+fn unix_fd(handle: isize) -> Result<i32> {
+    if handle < 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid file descriptor",
+        ));
+    }
+    i32::try_from(handle).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "file descriptor exceeds int32 range",
+        )
+    })
+}
+
 /// One non-blocking attempt to write a whole completion record (a bare ticket,
 /// or an inline-result record of at most 64 bytes). Records are far below
 /// `PIPE_BUF`, so on a pipe the write is all-or-nothing; the short-write
@@ -404,13 +436,9 @@ pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration:
 /// exclusivity lock. A short write is finished inside this call: releasing the
 /// lock between the two halves would let another record interleave and break
 /// framing for every later completion.
-pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
-    if fd < 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "invalid file descriptor",
-        ));
-    }
+#[cfg(unix)]
+pub fn write_record_attempt(handle: isize, bytes: &[u8]) -> Result<()> {
+    let fd = unix_fd(handle)?;
 
     let mut remaining = bytes;
     let mut committed = false;
@@ -479,9 +507,11 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
 /// reader keeps draining during Close. A descriptor that is not a pipe reports EBADF/EINVAL from
 /// F_GETPIPE_SZ and is left alone — tests hand in other descriptor kinds, and
 /// the ownership contract for those is checked elsewhere.
-pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
+#[cfg(unix)]
+pub fn ensure_pipe_capacity(handle: isize, bytes: usize) -> std::result::Result<(), String> {
     #[cfg(target_os = "linux")]
     unsafe {
+        let fd = unix_fd(handle).map_err(|e| e.to_string())?;
         let cur = libc::fcntl(fd, libc::F_GETPIPE_SZ);
         if cur < 0 || cur as usize >= bytes {
             return Ok(());
@@ -507,11 +537,11 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (fd, bytes);
+    let _ = (handle, bytes);
     Ok(())
 }
 
-/// Checks that `fd` is the write end of a pipe, without changing anything
+/// Checks that `handle` is the write end of a pipe, without changing anything
 /// about it.
 ///
 /// `Handle::open` validates the completion descriptor with this before any
@@ -522,13 +552,9 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
 /// or socket is not what the reader polls. Sockets are refused as well: the
 /// contract and every caller is `pipe(2)`/`os.Pipe`, and
 /// `ensure_pipe_capacity` sizes it with `F_SETPIPE_SZ`.
-pub fn check_pipe_write_end(fd: i32) -> Result<()> {
-    if fd < 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "invalid file descriptor",
-        ));
-    }
+#[cfg(unix)]
+pub fn check_pipe_write_end(handle: isize) -> Result<()> {
+    let fd = unix_fd(handle)?;
     // SAFETY: F_GETFL only reads the descriptor's status flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -560,10 +586,13 @@ pub fn check_pipe_write_end(fd: i32) -> Result<()> {
 /// On Apple it then sets `F_SETNOSIGPIPE`. That second `fcntl` is compiled out
 /// elsewhere. A failure of it restores the status flags captured before this
 /// call, so a refused `open` leaves the caller's descriptor as it was handed in.
-pub fn set_nonblocking(fd: i32) -> Result<()> {
+#[cfg(unix)]
+pub fn set_nonblocking(handle: isize) -> Result<()> {
+    let fd = unix_fd(handle)?;
     set_nonblocking_with(fd, libc_fcntl)
 }
 
+#[cfg(unix)]
 fn libc_fcntl(fd: i32, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int {
     // SAFETY: the caller owns `fd` for this call. `F_GETFL` only reads;
     // `F_SETFL` and `F_SETNOSIGPIPE` only change that descriptor's flags.
@@ -573,6 +602,7 @@ fn libc_fcntl(fd: i32, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int {
 /// [`set_nonblocking`] with the `fcntl` supplied, so a test can fail the call
 /// after `O_NONBLOCK` is set without closing the descriptor. A negative return
 /// is an error, as from `libc::fcntl`, and this reads `errno`.
+#[cfg(unix)]
 pub(crate) fn set_nonblocking_with(
     fd: i32,
     mut fcntl: impl FnMut(i32, libc::c_int, libc::c_int) -> libc::c_int,
@@ -627,11 +657,16 @@ pub(crate) fn set_nonblocking_with(
 /// ownership rules elsewhere exist to prevent. (POSIX leaves the state after
 /// EINTR unspecified; not retrying can at worst leak one descriptor, which is
 /// the safe side.)
-pub fn close_fd(fd: i32) {
-    close_fd_with(fd, |fd| {
-        // SAFETY: closing a descriptor number the caller owns; see above for
-        // why the result is not retried.
-        unsafe { libc::close(fd) }
+#[cfg(unix)]
+pub fn close_fd(handle: isize) {
+    close_fd_with(handle, |fd| {
+        if let Ok(raw) = i32::try_from(fd) {
+            // SAFETY: closing a descriptor number the caller owns; see above for
+            // why the result is not retried.
+            unsafe { libc::close(raw) }
+        } else {
+            -1
+        }
     });
 }
 
@@ -639,13 +674,250 @@ pub fn close_fd(fd: i32) {
 /// a call makes. A second close of one number cannot be seen from outside: it
 /// returns EBADF, or, once another thread has been handed the number, closes
 /// that thread's file.
-pub(crate) fn close_fd_with(fd: i32, close: impl FnOnce(i32) -> i32) {
+#[cfg(unix)]
+pub(crate) fn close_fd_with(fd: isize, close: impl FnOnce(isize) -> i32) {
     if fd >= 0 {
         close(fd);
     }
 }
 
-#[cfg(test)]
+#[cfg(target_os = "windows")]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub type Bool = i32;
+    pub type Dword = u32;
+
+    pub const FILE_TYPE_PIPE: Dword = 3;
+    pub const PIPE_NOWAIT: Dword = 0x0000_0001;
+    pub const ERROR_BROKEN_PIPE: i32 = 109;
+    pub const ERROR_PIPE_BUSY: i32 = 231;
+    pub const ERROR_NO_DATA: i32 = 232;
+    pub const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    pub type VectoredExceptionHandler =
+        unsafe extern "system" fn(exception_info: *mut c_void) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+        pub fn SetThreadStackGuarantee(stack_size_in_bytes: *mut Dword) -> Bool;
+        pub fn AddVectoredExceptionHandler(
+            first: Dword,
+            handler: VectoredExceptionHandler,
+        ) -> *mut c_void;
+        pub fn GetHandleInformation(handle: Handle, flags: *mut Dword) -> Bool;
+        pub fn GetFileType(handle: Handle) -> Dword;
+        pub fn SetNamedPipeHandleState(
+            named_pipe: Handle,
+            mode: *const Dword,
+            max_collection_count: *const Dword,
+            collect_data_timeout: *const Dword,
+        ) -> Bool;
+        pub fn WriteFile(
+            file: Handle,
+            buffer: *const c_void,
+            number_of_bytes_to_write: Dword,
+            number_of_bytes_written: *mut Dword,
+            overlapped: *mut c_void,
+        ) -> Bool;
+        pub fn CloseHandle(object: Handle) -> Bool;
+    }
+}
+
+/// Windows has no SIGPIPE signal; writing to a broken pipe returns
+/// `ERROR_BROKEN_PIPE` / `ERROR_NO_DATA` directly.
+#[cfg(target_os = "windows")]
+pub fn block_sigpipe_on_this_thread() -> bool {
+    true
+}
+
+/// RAII guard for Windows worker stack-overflow protection (I5/R8).
+///
+/// Each worker reserves at least [`SIGALTSTACK_MIN`] bytes of guard-page-backed
+/// stack space via `SetThreadStackGuarantee` and ensures Gusset's Vectored
+/// Exception Handler is installed so `EXCEPTION_STACK_OVERFLOW` has guaranteed
+/// stack space to run without double-faulting.
+#[cfg(target_os = "windows")]
+pub struct SigAltStackGuard {
+    _guarantee_bytes: u32,
+}
+
+#[cfg(target_os = "windows")]
+static VEH_INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn gusset_veh_handler(_info: *mut std::ffi::c_void) -> i32 {
+    // Mirror Unix sigaltstack semantics: stack overflow remains fatal
+    // and is handed to the host/OS handler on the guaranteed guard stack.
+    win32::EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Installs Windows worker stack-overflow protection: a process-wide Vectored
+/// Exception Handler plus a per-thread 64 KiB `SetThreadStackGuarantee` guard
+/// region (I5/R8).
+#[cfg(target_os = "windows")]
+pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
+    let veh_ok = *VEH_INSTALLED.get_or_init(|| {
+        let h = unsafe { win32::AddVectoredExceptionHandler(1, gusset_veh_handler) };
+        !h.is_null()
+    });
+    if !veh_ok {
+        return None;
+    }
+    let mut guarantee = sigaltstack_size() as u32;
+    if unsafe { win32::SetThreadStackGuarantee(&mut guarantee) } == 0 {
+        return None;
+    }
+    Some(SigAltStackGuard {
+        _guarantee_bytes: guarantee,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn win_handle(handle: isize) -> Result<win32::Handle> {
+    if handle == 0 || handle == -1 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid Windows completion handle",
+        ));
+    }
+    Ok(handle as win32::Handle)
+}
+
+/// One non-blocking attempt to write a whole completion record to a Windows
+/// named-pipe handle.
+#[cfg(target_os = "windows")]
+pub fn write_record_attempt(handle: isize, bytes: &[u8]) -> Result<()> {
+    let h = win_handle(handle)?;
+    let mut remaining = bytes;
+    let mut committed = false;
+    let mut stalled_since: Option<std::time::Instant> = None;
+    let mut backoff = std::time::Duration::ZERO;
+
+    while !remaining.is_empty() {
+        let chunk_len = remaining.len().min(u32::MAX as usize) as u32;
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            win32::WriteFile(
+                h,
+                remaining.as_ptr() as *const std::ffi::c_void,
+                chunk_len,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = Error::last_os_error();
+            match err.raw_os_error() {
+                Some(win32::ERROR_PIPE_BUSY) => {
+                    if !committed {
+                        return Err(Error::new(ErrorKind::WouldBlock, "completion pipe full"));
+                    }
+                    let stalled_since = *stalled_since.get_or_insert_with(std::time::Instant::now);
+                    if stalled_since.elapsed() >= TORN_WRITE_DEADLINE {
+                        return Err(Error::new(
+                            ErrorKind::TimedOut,
+                            "torn completion write; pipe stayed full after a short write",
+                        ));
+                    }
+                    if backoff.is_zero() {
+                        std::thread::yield_now();
+                        backoff = std::time::Duration::from_micros(50);
+                    } else {
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(WRITE_TICKET_MAX_BACKOFF);
+                    }
+                    continue;
+                }
+                Some(win32::ERROR_BROKEN_PIPE | win32::ERROR_NO_DATA) => {
+                    return Err(Error::new(ErrorKind::BrokenPipe, err));
+                }
+                _ => return Err(err),
+            }
+        } else if written == 0 {
+            if !committed {
+                return Err(Error::new(ErrorKind::WouldBlock, "completion pipe full"));
+            }
+            let stalled_since = *stalled_since.get_or_insert_with(std::time::Instant::now);
+            if stalled_since.elapsed() >= TORN_WRITE_DEADLINE {
+                return Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "torn completion write; pipe stayed full after a short write",
+                ));
+            }
+            if backoff.is_zero() {
+                std::thread::yield_now();
+                backoff = std::time::Duration::from_micros(50);
+            } else {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(WRITE_TICKET_MAX_BACKOFF);
+            }
+        } else {
+            committed = true;
+            stalled_since = None;
+            backoff = std::time::Duration::ZERO;
+            remaining = &remaining[written as usize..];
+        }
+    }
+    Ok(())
+}
+
+/// On Windows, named-pipe buffer size is configured when `CreateNamedPipeW`
+/// creates the pipe; no post-open resize is required.
+#[cfg(target_os = "windows")]
+pub fn ensure_pipe_capacity(_handle: isize, _bytes: usize) -> std::result::Result<(), String> {
+    Ok(())
+}
+
+/// Verifies that `handle` is an open Win32 pipe handle.
+#[cfg(target_os = "windows")]
+pub fn check_pipe_write_end(handle: isize) -> Result<()> {
+    let h = win_handle(handle)?;
+    let mut flags: u32 = 0;
+    if unsafe { win32::GetHandleInformation(h, &mut flags) } == 0 {
+        return Err(Error::last_os_error());
+    }
+    if unsafe { win32::GetFileType(h) } != win32::FILE_TYPE_PIPE {
+        return Err(Error::new(ErrorKind::InvalidInput, "handle is not a pipe"));
+    }
+    Ok(())
+}
+
+/// Switches a Windows named-pipe write handle to non-blocking mode (`PIPE_NOWAIT`).
+#[cfg(target_os = "windows")]
+pub fn set_nonblocking(handle: isize) -> Result<()> {
+    let h = win_handle(handle)?;
+    let mode = win32::PIPE_NOWAIT;
+    if unsafe { win32::SetNamedPipeHandleState(h, &mode, std::ptr::null(), std::ptr::null()) } == 0
+    {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Closes a Windows completion handle once.
+#[cfg(target_os = "windows")]
+pub fn close_fd(handle: isize) {
+    close_fd_with(handle, |h| {
+        if h != 0 && h != -1 {
+            unsafe { win32::CloseHandle(h as win32::Handle) }
+        } else {
+            0
+        }
+    });
+}
+
+/// [`close_fd`] with the close operation supplied for testing.
+#[cfg(target_os = "windows")]
+pub(crate) fn close_fd_with(handle: isize, close: impl FnOnce(isize) -> i32) {
+    if handle != 0 && handle != -1 {
+        close(handle);
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -879,7 +1151,7 @@ mod tests {
         let (r, w) = pipe_ends();
         let before = status_flags(w);
         assert_eq!(before & libc::O_NONBLOCK, 0, "a fresh pipe is blocking");
-        match set_nonblocking(w) {
+        match set_nonblocking(w as isize) {
             Ok(()) => {}
             Err(e) => panic!("set_nonblocking: {e}"),
         }
@@ -1092,7 +1364,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn set_nonblocking_on_an_unopened_fd_reports_ebadf() {
-        match set_nonblocking(i32::MAX) {
+        match set_nonblocking(i32::MAX as isize) {
             Err(e) => assert_eq!(
                 e.raw_os_error(),
                 Some(libc::EBADF),
@@ -1288,7 +1560,7 @@ mod tests {
             target_os = "tvos"
         ))]
         assert_eq!(nosigpipe(w), 0, "NOSIGPIPE was already set");
-        match set_nonblocking(w) {
+        match set_nonblocking(w as isize) {
             Ok(()) => {}
             Err(e) => panic!("set_nonblocking: {e}"),
         }
@@ -1318,14 +1590,14 @@ mod tests {
     /// is not harmless on every platform's wrappers).
     #[test]
     fn close_fd_makes_exactly_one_close_and_none_for_a_released_descriptor() {
-        let mut calls: Vec<i32> = Vec::new();
+        let mut calls: Vec<isize> = Vec::new();
         close_fd_with(7, |fd| {
             calls.push(fd);
             0
         });
         assert_eq!(calls, vec![7], "exactly one close of the descriptor");
 
-        for released in [-1, i32::MIN] {
+        for released in [-1isize, isize::MIN] {
             close_fd_with(released, |fd| panic!("closed released descriptor {fd}"));
         }
     }
@@ -1359,7 +1631,7 @@ mod tests {
                 );
             }
         }
-        if let Err(e) = set_nonblocking(fds[0]) {
+        if let Err(e) = set_nonblocking(fds[0] as isize) {
             panic!("writer end non-blocking: {e}");
         }
         (fds[0], fds[1])
@@ -1383,11 +1655,11 @@ mod tests {
                 break;
             }
         }
-        let err =
-            write_record_attempt(w, &[1u8; 16]).expect_err("a full socket cannot take a record");
+        let err = write_record_attempt(w as isize, &[1u8; 16])
+            .expect_err("a full socket cannot take a record");
         assert_eq!(err.kind(), ErrorKind::WouldBlock, "got {err}");
-        close_fd(w);
-        close_fd(r);
+        close_fd(w as isize);
+        close_fd(r as isize);
     }
 
     /// A record larger than the buffer is split by the kernel. With the reader
@@ -1414,11 +1686,11 @@ mod tests {
                     break;
                 }
             }
-            close_fd(r);
+            close_fd(r as isize);
             got
         });
         let started = std::time::Instant::now();
-        if let Err(e) = write_record_attempt(w, &record) {
+        if let Err(e) = write_record_attempt(w as isize, &record) {
             panic!("the retry path must finish the record: {e}");
         }
         let waited = started.elapsed();
@@ -1426,7 +1698,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => panic!("reader thread panicked"),
         };
-        close_fd(w);
+        close_fd(w as isize);
         assert_eq!(got.len(), record.len(), "bytes lost or duplicated");
         assert!(got == record, "record bytes reordered or corrupted");
         // 256 reads at >=200us each: returning early (or never retrying)
@@ -1445,7 +1717,7 @@ mod tests {
     fn write_record_attempt_times_out_on_a_torn_write() {
         let (w, r) = tiny_socketpair();
         let record = pattern(1 << 20);
-        let err = write_record_attempt(w, &record)
+        let err = write_record_attempt(w as isize, &record)
             .expect_err("a stalled reader must not hang the writer");
         assert_eq!(err.kind(), ErrorKind::TimedOut, "got {err}");
         assert!(
@@ -1460,8 +1732,8 @@ mod tests {
             avail > 0,
             "no bytes were committed, so this was not a torn write"
         );
-        close_fd(w);
-        close_fd(r);
+        close_fd(w as isize);
+        close_fd(r as isize);
     }
 }
 

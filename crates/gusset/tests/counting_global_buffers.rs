@@ -42,7 +42,7 @@ fn a_go_visible_buffer_is_counted_once_under_a_counting_global_allocator() {
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let mut handle: *mut Handle = ptr::null_mut();
     assert_eq!(
-        unsafe { gusset_handle_open(1, fds[1], &mut handle, ptr::null_mut()) },
+        unsafe { gusset_handle_open(1, fds[1] as isize, &mut handle, ptr::null_mut()) },
         FFI_OK
     );
 

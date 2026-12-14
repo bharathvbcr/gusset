@@ -40,7 +40,7 @@ fn closing_a_handle_never_closes_a_reused_descriptor_number() {
     let (handle_r, handle_w) = make_pipe();
     let (other_r, other_w) = make_pipe();
 
-    let handle = Handle::open(2, handle_w).must("open");
+    let handle = Handle::open(2, handle_w as isize).must("open");
     handle.close().must("first close");
 
     // The handle has released `handle_w`. Give that exact number to the other

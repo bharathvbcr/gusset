@@ -1,72 +1,56 @@
 # gusset-bench: v1
-# gusset-bench-recorded: 2026-09-25T23:15:00Z
-# gusset-bench-host: vm
-# gusset-bench-uname: Linux 6.18.44-fc-v37 x86_64
-# gusset-bench-package: bench/seed/go
-# gusset-bench-arms: CgoRustNoop CgoCNoop CgoRustNoopParallel Batch BufferedChan Hop
-# gusset-bench-benchtime: 1s
+# gusset-bench-date: 2026-12-14T20:30:32Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: linux amd64 (4 CPUs)
+# gusset-bench-go: go1.27.0
+# gusset-bench-rust: rustc 1.100.1 (20ddd0171 2026-11-25)
+# gusset-bench-dir: bench/seed/go
+# gusset-bench-pkg: .
+# gusset-bench-benchtime: 250ms
 # gusset-bench-count: 6
-# gusset-bench-cpu-idle-before: 99.00
-# gusset-bench-cpu-idle-after: 99.00
 # gusset-bench-min-idle: 60
+# gusset-bench-cpu-idle-before: 100.00
+# gusset-bench-cpu-idle-after: 100.00
 # gusset-bench-exclusive: yes
 goos: linux
 goarch: amd64
 pkg: ffibench
-cpu: Intel(R) Xeon(R) Processor @ 2.80GHz
-BenchmarkCgoRustNoop-4           	30490869	        38.70 ns/op
-BenchmarkCgoRustNoop-4           	30268303	        39.49 ns/op
-BenchmarkCgoRustNoop-4           	30567387	        39.27 ns/op
-BenchmarkCgoRustNoop-4           	31050984	        39.64 ns/op
-BenchmarkCgoRustNoop-4           	31359921	        40.74 ns/op
-BenchmarkCgoRustNoop-4           	29840892	        38.44 ns/op
-BenchmarkCgoCNoop-4              	34607772	        36.81 ns/op
-BenchmarkCgoCNoop-4              	34806308	        37.00 ns/op
-BenchmarkCgoCNoop-4              	31626952	        36.62 ns/op
-BenchmarkCgoCNoop-4              	34309346	        35.93 ns/op
-BenchmarkCgoCNoop-4              	33250604	        37.52 ns/op
-BenchmarkCgoCNoop-4              	34045310	        35.68 ns/op
-BenchmarkCgoNoopParallel-4       	100000000	        11.16 ns/op
-BenchmarkCgoNoopParallel-4       	100000000	        11.30 ns/op
-BenchmarkCgoNoopParallel-4       	100000000	        10.97 ns/op
-BenchmarkCgoNoopParallel-4       	100000000	        11.78 ns/op
-BenchmarkCgoNoopParallel-4       	100000000	        11.36 ns/op
-BenchmarkCgoNoopParallel-4       	100000000	        11.80 ns/op
-BenchmarkBatch16-4               	28388596	        43.54 ns/op	         2.721 ns/item
-BenchmarkBatch16-4               	27824101	        44.84 ns/op	         2.802 ns/item
-BenchmarkBatch16-4               	28237086	        44.69 ns/op	         2.793 ns/item
-BenchmarkBatch16-4               	28284734	        44.49 ns/op	         2.781 ns/item
-BenchmarkBatch16-4               	27817015	        48.53 ns/op	         3.033 ns/item
-BenchmarkBatch16-4               	26015140	        47.69 ns/op	         2.980 ns/item
-BenchmarkBatch256-4              	 8342162	       147.0 ns/op	         0.5741 ns/item
-BenchmarkBatch256-4              	 8320033	       149.5 ns/op	         0.5841 ns/item
-BenchmarkBatch256-4              	 7388064	       148.4 ns/op	         0.5797 ns/item
-BenchmarkBatch256-4              	 7732934	       141.4 ns/op	         0.5524 ns/item
-BenchmarkBatch256-4              	 7915267	       149.5 ns/op	         0.5840 ns/item
-BenchmarkBatch256-4              	 8225168	       142.0 ns/op	         0.5548 ns/item
-BenchmarkBatch4096-4             	  696568	      1839 ns/op	         0.4490 ns/item
-BenchmarkBatch4096-4             	  688746	      1888 ns/op	         0.4610 ns/item
-BenchmarkBatch4096-4             	  647802	      1816 ns/op	         0.4435 ns/item
-BenchmarkBatch4096-4             	  688488	      1984 ns/op	         0.4843 ns/item
-BenchmarkBatch4096-4             	  685474	      2028 ns/op	         0.4951 ns/item
-BenchmarkBatch4096-4             	  566616	      1813 ns/op	         0.4427 ns/item
-BenchmarkChannelHop-4            	22216645	        56.03 ns/op
-BenchmarkChannelHop-4            	22636454	        54.32 ns/op
-BenchmarkChannelHop-4            	18676429	        59.63 ns/op
-BenchmarkChannelHop-4            	23025285	        55.87 ns/op
-BenchmarkChannelHop-4            	22299586	        53.75 ns/op
-BenchmarkChannelHop-4            	21664434	        58.45 ns/op
-BenchmarkUnbufferedRoundTrip-4   	 2869080	       423.5 ns/op
-BenchmarkUnbufferedRoundTrip-4   	 2801872	       409.9 ns/op
-BenchmarkUnbufferedRoundTrip-4   	 2508655	       442.3 ns/op
-BenchmarkUnbufferedRoundTrip-4   	 2858766	       431.4 ns/op
-BenchmarkUnbufferedRoundTrip-4   	 2827094	       422.1 ns/op
-BenchmarkUnbufferedRoundTrip-4   	 2851618	       417.1 ns/op
-BenchmarkPureGoLoopItem-4        	  466650	      2639 ns/op	         0.6442 ns/item
-BenchmarkPureGoLoopItem-4        	  460011	      2521 ns/op	         0.6156 ns/item
-BenchmarkPureGoLoopItem-4        	  476986	      2670 ns/op	         0.6518 ns/item
-BenchmarkPureGoLoopItem-4        	  432643	      2581 ns/op	         0.6302 ns/item
-BenchmarkPureGoLoopItem-4        	  476733	      2688 ns/op	         0.6562 ns/item
-BenchmarkPureGoLoopItem-4        	  394918	      3125 ns/op	         0.7630 ns/item
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCgoRustNoop-4       	 5217380	        56.57 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoRustNoop-4       	 5225434	        56.07 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoRustNoop-4       	 5345476	        55.99 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoRustNoop-4       	 5192091	        56.00 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoRustNoop-4       	 5361441	        55.50 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoRustNoop-4       	 5389486	        55.55 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoCNoop-4          	 5901931	        50.47 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoCNoop-4          	 5963959	        50.34 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoCNoop-4          	 5978158	        51.35 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoCNoop-4          	 5952294	        51.66 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoCNoop-4          	 5998540	        50.16 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoCNoop-4          	 5894773	        51.56 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoNoopParallel-4   	21249823	        16.23 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoNoopParallel-4   	18701442	        16.24 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoNoopParallel-4   	17967424	        16.10 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoNoopParallel-4   	21116500	        16.54 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoNoopParallel-4   	17889574	        16.63 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCgoNoopParallel-4   	18376293	        16.32 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBatch16-4           	 4551106	        66.09 ns/op	         4.131 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch16-4           	 4517860	        66.58 ns/op	         4.161 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch16-4           	 4547071	        65.51 ns/op	         4.094 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch16-4           	 4231828	        66.71 ns/op	         4.169 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch16-4           	 4569699	        65.96 ns/op	         4.122 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch16-4           	 4592514	        66.76 ns/op	         4.172 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch256-4          	 1493616	       203.4 ns/op	         0.7945 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch256-4          	 1497694	       203.6 ns/op	         0.7955 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch256-4          	 1433656	       199.3 ns/op	         0.7786 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch256-4          	 1500691	       200.4 ns/op	         0.7827 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch256-4          	 1486676	       201.0 ns/op	         0.7851 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch256-4          	 1439266	       201.5 ns/op	         0.7871 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch4096-4         	  119616	      2438 ns/op	         0.5952 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch4096-4         	  126999	      2475 ns/op	         0.6043 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch4096-4         	  120490	      2443 ns/op	         0.5964 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch4096-4         	  125510	      2425 ns/op	         0.5921 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch4096-4         	  124669	      2451 ns/op	         0.5983 ns/item	       0 B/op	       0 allocs/op
+BenchmarkBatch4096-4         	  122450	      2444 ns/op	         0.5966 ns/item	       0 B/op	       0 allocs/op
 PASS
-ok  	ffibench	71.252s
+ok  	ffibench	13.764s

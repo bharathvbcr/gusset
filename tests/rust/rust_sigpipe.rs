@@ -21,7 +21,7 @@ fn a_closed_completion_pipe_does_not_kill_the_process() {
     let mut fds = [0i32; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let (r, w) = (fds[0], fds[1]);
-    let h = match Handle::open(1, w) {
+    let h = match Handle::open(1, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };

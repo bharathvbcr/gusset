@@ -38,7 +38,7 @@ fn engine_returning_its_input_buffer_is_refused_not_freed_under_the_caller() {
     .must("register_engine");
 
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -121,7 +121,7 @@ fn engine_returning_buffer_id_zero_is_refused() {
     .must("register_engine");
 
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -171,7 +171,7 @@ const OPCODE_RETURN_NAMED: u32 = 9105;
 #[test]
 fn one_buffer_is_returned_as_an_output_at_most_once() {
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -271,7 +271,7 @@ fn a_buffer_in_use_as_another_units_input_is_refused_as_an_output() {
     .must("register_engine");
 
     let (r, w) = make_pipe();
-    let handle = match Handle::open(2, w) {
+    let handle = match Handle::open(2, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -351,7 +351,7 @@ fn engine_returning_a_caller_held_buffer_is_refused() {
     .must("register_engine");
 
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as isize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };

@@ -17,7 +17,7 @@ import (
 // A step inside an existing job, never a new job: main has name-pinned required
 // checks, and a new job name is a check nobody requires.
 
-const recorderTestCommand = "sh bench/record_test.sh"
+const recorderTestCommand = "go test -v ./tools/benchrecord/..."
 
 // jobRunsRecorderTest reports whether the named job of a workflow has a step
 // whose run is the recorder's self-test, and whether that step is guarded so a
@@ -62,7 +62,7 @@ func TestRecorderSelfTestRunsInTheUnitJob(t *testing.T) {
 	}
 	runs, guarded := jobRunsRecorderTest(strings.Split(string(b), "\n"), "unit")
 	if !runs {
-		t.Fatalf("the Matrix unit job has no step running %q: bench/record_test.sh runs nowhere", recorderTestCommand)
+		t.Fatalf("the Matrix unit job has no step running %q: benchrecord self-test runs nowhere", recorderTestCommand)
 	}
 	if !guarded {
 		t.Errorf("the recorder self-test step is not guarded with `if: success() || failure()`: a red step before it would skip it")
@@ -81,7 +81,7 @@ func TestRecorderSelfTestWiringCheckCanFail(t *testing.T) {
 
       - name: Benchmark recorder self-test
         if: success() || failure()
-        run: sh bench/record_test.sh
+        run: go test -v ./tools/benchrecord/...
   other:
     name: Other
     steps:
@@ -95,7 +95,7 @@ func TestRecorderSelfTestWiringCheckCanFail(t *testing.T) {
 	}{
 		"wired and guarded": {good, "unit", true, true},
 		"step dropped": {
-			strings.Replace(good, "        run: sh bench/record_test.sh\n", "        run: true\n", 1),
+			strings.Replace(good, "        run: go test -v ./tools/benchrecord/...\n", "        run: true\n", 1),
 			"unit", false, false,
 		},
 		"guard dropped": {

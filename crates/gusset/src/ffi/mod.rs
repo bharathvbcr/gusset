@@ -44,10 +44,12 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// Bumped to 3 when `gusset_handle_open` widened its completion handle parameter
+/// from `i32` (`int32_t`) to pointer-sized `isize` (`intptr_t`) so Windows
+/// `HANDLE`s can cross the boundary without truncation. A caller compiled against
+/// ABI v2 fails `gusset_abi_layout` at startup rather than passing a 32-bit fd
+/// into a pointer-sized slot.
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -413,9 +415,10 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 
 /// 4. Opens a new handle with a worker pool (I4).
 ///
-/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, a negative
-/// `pipe_write_fd` and a descriptor that is not the write end of an open pipe
-/// (`DECISIONS.md` 2026-10-24). A refusal leaves the descriptor untouched.
+/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, an invalid
+/// `completion_handle` (negative on Unix; null or `INVALID_HANDLE_VALUE` on
+/// Windows), and a handle that is not the write end of an open pipe
+/// (`DECISIONS.md` 2026-10-24). A refusal leaves the handle untouched.
 ///
 /// # Safety
 ///
@@ -423,7 +426,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_handle_open(
     pool_size: u32,
-    pipe_write_fd: i32,
+    completion_handle: isize,
     out_handle: *mut *mut Handle,
     status: *mut FfiStatus,
 ) -> i32 {
@@ -433,7 +436,7 @@ pub unsafe extern "C" fn gusset_handle_open(
 
     let res = unsafe {
         ffi_guard_code(status, || {
-            let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
+            let handle = Handle::open_classified(pool_size, completion_handle)?;
             let raw = Arc::into_raw(handle) as *mut Handle;
             ptr::write(out_handle, raw);
             Ok(())
@@ -1259,7 +1262,7 @@ mod export_panic_poisons_tests {
         let mut fds = [0i32; 2];
         // SAFETY: `fds` is a valid two-element array for pipe(2) to fill.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
-        match Handle::open(1, fds[1]) {
+        match Handle::open(1, fds[1] as isize) {
             Ok(h) => (h, fds[0]),
             Err(e) => panic!("open failed: {e}"),
         }
@@ -1478,7 +1481,7 @@ mod argument_refusal_tests {
         let mut handle: *mut Handle = ptr::null_mut();
         let mut st = FfiStatus::ok();
         // SAFETY: `handle` and `st` are valid locals.
-        let rc = unsafe { gusset_handle_open(pool_size, fd, &mut handle, &mut st) };
+        let rc = unsafe { gusset_handle_open(pool_size, fd as isize, &mut handle, &mut st) };
         let code = st.code;
         let msg = take_msg(&mut st);
         if rc == FFI_OK {
@@ -1568,7 +1571,7 @@ mod argument_refusal_tests {
     #[cfg_attr(miri, ignore)]
     fn submit_refuses_unknown_flag_bits_as_bad_arg() {
         let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
+        let handle = match Handle::open(1, w as isize) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {e}"),
         };
@@ -1601,7 +1604,7 @@ mod argument_refusal_tests {
     #[cfg_attr(miri, ignore)]
     fn buf_alloc_refuses_a_bad_length_as_bad_arg() {
         let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
+        let handle = match Handle::open(1, w as isize) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {e}"),
         };
@@ -1641,7 +1644,7 @@ mod argument_refusal_tests {
     #[cfg_attr(miri, ignore)]
     fn refusals_outside_the_argument_list_stay_ffi_err() {
         let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
+        let handle = match Handle::open(1, w as isize) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {e}"),
         };
