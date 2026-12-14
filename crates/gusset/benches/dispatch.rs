@@ -237,16 +237,6 @@ impl Arm {
     }
 }
 
-/// The arms in the order round `round` (1-based) runs them: as listed on odd
-/// rounds, reversed on even ones.
-fn round_order(round: u32) -> Vec<Arm> {
-    let mut order = ARMS.to_vec();
-    if round.is_multiple_of(2) {
-        order.reverse();
-    }
-    order
-}
-
 fn main() {
     let cfg = parse_args("dispatch", DEFAULT_ITERS);
     let (read_fd, write_fd) = open_pipe();
@@ -255,28 +245,15 @@ fn main() {
         Err(err) => fail(&err),
     };
 
-    // Round 0: every arm once, discarded. An idle machine is not yet at a steady
-    // clock, and the first arm to run would otherwise pay for the ramp.
-    for arm in ARMS {
-        arm.install();
-        let _ = time_roundtrips(&handle, read_fd, arm.header(), cfg.iters);
-    }
-
-    let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); ARMS.len()];
-    let mut orders: Vec<String> = Vec::new();
-    for round in 1..=cfg.rounds {
-        let order = round_order(round);
-        let names: Vec<&str> = order.iter().map(|arm| arm.name()).collect();
-        orders.push(format!(
-            "# gusset-bench-rust-round-{round}: {}",
-            names.join(" ")
-        ));
-        for arm in order {
+    let output = common::run_interleaved(
+        &cfg,
+        &ARMS,
+        |arm| arm.name(),
+        |arm, iters| {
             arm.install();
-            let elapsed = time_roundtrips(&handle, read_fd, arm.header(), cfg.iters);
-            samples[arm as usize].push(elapsed);
-        }
-    }
+            time_roundtrips(&handle, read_fd, arm.header(), iters)
+        },
+    );
     clear_engine_handlers();
 
     if let Err(err) = handle.close() {
@@ -287,22 +264,5 @@ fn main() {
         libc::close(read_fd);
     }
 
-    println!(
-        "# gusset-bench-rust-order: {} rounds after a discarded round 0; each round ran every \
-         arm once; order alternates (odd rounds as listed, even rounds reversed)",
-        cfg.rounds
-    );
-    for line in &orders {
-        println!("{line}");
-    }
-    for (arm, runs) in ARMS.iter().zip(&samples) {
-        for elapsed in runs {
-            let ns = elapsed.as_secs_f64() * 1e9 / f64::from(cfg.iters);
-            println!(
-                "BenchmarkDispatch/{}\t{}\t{ns:.1} ns/op",
-                arm.name(),
-                cfg.iters
-            );
-        }
-    }
+    output.print_results("BenchmarkDispatch");
 }
