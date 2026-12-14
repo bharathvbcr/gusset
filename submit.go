@@ -189,6 +189,10 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
 	// Trace carrier and opcode before the permit: the carrier is caller code,
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
 	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)

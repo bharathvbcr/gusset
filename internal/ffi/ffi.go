@@ -268,9 +268,12 @@ const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
 // Completion record layout (gusset.h).
 const (
-	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
-	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
-	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
+	InlineRecordFlag     uint64 = C.GUSSET_INLINE_RECORD_FLAG
+	InlineResultMax             = int(C.GUSSET_INLINE_RESULT_MAX)
+	InlineRecordMax             = int(C.GUSSET_INLINE_RECORD_MAX)
+	InlineCancelExplicit uint64 = C.GUSSET_INLINE_CANCEL_EXPLICIT
+	InlineCancelDeadline uint64 = C.GUSSET_INLINE_CANCEL_DEADLINE
+	InlineCancelShutdown uint64 = C.GUSSET_INLINE_CANCEL_SHUTDOWN
 )
 
 // TakeOwnedFlag marks a Take buffer id as the result's own buffer, which the

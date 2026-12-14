@@ -319,6 +319,22 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		return res, takeID, nil
 	}
 
+	// If the completion already arrived (e.g. ctx and ticketCh were both ready
+	// in the select above, or it landed right as ctx fired), skip ffi.Cancel.
+	select {
+	case res := <-ticketCh:
+		s.mu.Lock()
+		s.recycleWaitChanLocked(ticketCh)
+		takeID := s.collectLocked(ticket)
+		s.mu.Unlock()
+		s.discardTake(takeID)
+		if res.err != nil && errors.Is(res.err, ErrPanic) {
+			return callResult{}, 0, res.err
+		}
+		return callResult{}, 0, ctx.Err()
+	default:
+	}
+
 	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
 	// read by an engine that calls JobContext::check, and an engine that
 	// never does — a tokenizer, a regex scan, a proof verifier — runs to

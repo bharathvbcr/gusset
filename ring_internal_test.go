@@ -94,12 +94,12 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 	tr := newTicketReader(r)
 	tr.attachRing(ring)
 	for i, tk := range want {
-		got, data, inline, err := tr.next()
+		got, data, inline, cancelTag, err := tr.next()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got != tk || !inline || !bytes.Equal(data, []byte{0, byte(i)}) {
-			t.Fatalf("completion %d: got (%d, %v, %v), want (%d, [0 %d], true)", i, got, data, inline, tk, i)
+		if got != tk || !inline || cancelTag != 0 || !bytes.Equal(data, []byte{0, byte(i)}) {
+			t.Fatalf("completion %d: got (%d, %v, %v, %#x), want (%d, [0 %d], true, 0)", i, got, data, inline, cancelTag, tk, i)
 		}
 	}
 	if tr.overflowPending() {
@@ -122,7 +122,7 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 		done := make(chan res, 1)
 		tr.lastTicket = time.Time{} // idle: no spin, park at once
 		go func() {
-			tk, _, _, err := tr.next()
+			tk, _, _, _, err := tr.next()
 			done <- res{tk, err}
 		}()
 		waiting := (*uint32)(unsafe.Add(ring.Shared, ffi.RingOffWaiting))
@@ -146,7 +146,7 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _, err := tr.next(); err != nil || got != tk {
+	if got, _, _, _, err := tr.next(); err != nil || got != tk {
 		t.Fatalf("got (%d, %v), want %d", got, err, tk)
 	}
 	eventually(t, "tokens to be paid off", func() bool {
@@ -155,7 +155,7 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 		}
 		_ = tr.fillMode(readNow)
 		for {
-			tk, _, in, size, err := tr.parseBuffered()
+			tk, _, in, _, size, err := tr.parseBuffered()
 			if err != nil || size == 0 {
 				break
 			}

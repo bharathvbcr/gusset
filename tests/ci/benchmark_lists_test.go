@@ -33,6 +33,7 @@ import (
 // TestGatedBenchmarksAreWhatTheJobRuns checks against this list.
 var gatedBenchmarks = []string{
 	"bench:BenchmarkBufferAllocParallel",
+	"bench:BenchmarkCancelStorm",
 	"bench:BenchmarkChannelHop",
 	"bench:BenchmarkDeadlineExpiry",
 	"bench:BenchmarkDeadlineInFlight",
