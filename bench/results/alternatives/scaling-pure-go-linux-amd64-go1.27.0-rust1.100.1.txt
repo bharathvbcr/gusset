@@ -1,0 +1,45 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:20:54Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/alternatives .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 4
+# gusset-bench-arms: ^BenchmarkThreadScaling/PureGo/
+# gusset-bench-benchtime: 2x
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/alternatives
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadScaling/PureGo/conc32-4         	       2	 114588447 ns/op	        32.00 concurrency	         0 peakDthreads	        18.75 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	  137916 B/op	     431 allocs/op
+BenchmarkThreadScaling/PureGo/conc32-4         	       2	 117666996 ns/op	        32.00 concurrency	         0 peakDthreads	        19.02 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	   81928 B/op	     272 allocs/op
+BenchmarkThreadScaling/PureGo/conc32-4         	       2	 114273445 ns/op	        32.00 concurrency	         0 peakDthreads	        19.16 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	  107864 B/op	     348 allocs/op
+BenchmarkThreadScaling/PureGo/conc32-4         	       2	 113568570 ns/op	        32.00 concurrency	         0 peakDthreads	        19.20 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	  100540 B/op	     332 allocs/op
+BenchmarkThreadScaling/PureGo/conc32-4         	       2	 113619562 ns/op	        32.00 concurrency	         0 peakDthreads	        19.22 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	   76016 B/op	     261 allocs/op
+BenchmarkThreadScaling/PureGo/conc32-4         	       2	 116340726 ns/op	        32.00 concurrency	         0 peakDthreads	        19.27 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	   76248 B/op	     264 allocs/op
+BenchmarkThreadScaling/PureGo/conc128-4        	       2	 433336408 ns/op	       128.0 concurrency	         0 peakDthreads	        19.61 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	  164208 B/op	     619 allocs/op
+BenchmarkThreadScaling/PureGo/conc128-4        	       2	 439591146 ns/op	       128.0 concurrency	         0 peakDthreads	        19.78 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	  229024 B/op	     807 allocs/op
+BenchmarkThreadScaling/PureGo/conc128-4        	       2	 437791394 ns/op	       128.0 concurrency	         0 peakDthreads	        19.72 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	  154992 B/op	     584 allocs/op
+BenchmarkThreadScaling/PureGo/conc128-4        	       2	 430146906 ns/op	       128.0 concurrency	         0 peakDthreads	        19.56 peakRSSmib	         7.000 peakThreads	      1680 peakVSZmib	  131340 B/op	     527 allocs/op
+BenchmarkThreadScaling/PureGo/conc128-4        	       2	 435580475 ns/op	       128.0 concurrency	         0 peakDthreads	        19.72 peakRSSmib	         8.000 peakThreads	      1752 peakVSZmib	  154872 B/op	     582 allocs/op
+BenchmarkThreadScaling/PureGo/conc128-4        	       2	 430666972 ns/op	       128.0 concurrency	         0 peakDthreads	        19.74 peakRSSmib	         8.000 peakThreads	      1752 peakVSZmib	  106872 B/op	     451 allocs/op
+BenchmarkThreadScaling/PureGo/conc512-4        	       2	1704768977 ns/op	       512.0 concurrency	         0 peakDthreads	        20.95 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  281168 B/op	    1345 allocs/op
+BenchmarkThreadScaling/PureGo/conc512-4        	       2	1700092352 ns/op	       512.0 concurrency	         0 peakDthreads	        21.12 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  252720 B/op	    1256 allocs/op
+BenchmarkThreadScaling/PureGo/conc512-4        	       2	1716502072 ns/op	       512.0 concurrency	         0 peakDthreads	        21.52 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  330348 B/op	    1528 allocs/op
+BenchmarkThreadScaling/PureGo/conc512-4        	       2	1734785931 ns/op	       512.0 concurrency	         0 peakDthreads	        21.38 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  355808 B/op	    1580 allocs/op
+BenchmarkThreadScaling/PureGo/conc512-4        	       2	1676176320 ns/op	       512.0 concurrency	         0 peakDthreads	        21.21 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  323804 B/op	    1447 allocs/op
+BenchmarkThreadScaling/PureGo/conc512-4        	       2	1664422682 ns/op	       512.0 concurrency	         0 peakDthreads	        21.62 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  253208 B/op	    1262 allocs/op
+BenchmarkThreadScaling/PureGo/conc2048-4       	       2	6621565386 ns/op	      2048 concurrency	         0 peakDthreads	        25.79 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  424544 B/op	    3313 allocs/op
+BenchmarkThreadScaling/PureGo/conc2048-4       	       2	6677189314 ns/op	      2048 concurrency	         0 peakDthreads	        26.12 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  396832 B/op	    3398 allocs/op
+BenchmarkThreadScaling/PureGo/conc2048-4       	       2	6641309129 ns/op	      2048 concurrency	         0 peakDthreads	        26.32 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  330680 B/op	    3079 allocs/op
+BenchmarkThreadScaling/PureGo/conc2048-4       	       2	6608446615 ns/op	      2048 concurrency	         0 peakDthreads	        25.98 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  447624 B/op	    3370 allocs/op
+BenchmarkThreadScaling/PureGo/conc2048-4       	       2	6734753938 ns/op	      2048 concurrency	         0 peakDthreads	        26.21 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib	  465040 B/op	    3354 allocs/op
+BenchmarkThreadScaling/PureGo/conc2048-4       	       2	6682788394 ns/op	      2048 concurrency	         0 peakDthreads	        26.22 peakRSSmib	         8.000 peakThreads	      1754 peakVSZmib	  249496 B/op	    2767 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/alternatives	161.759s

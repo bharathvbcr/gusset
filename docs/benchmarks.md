@@ -44,6 +44,17 @@ read it.
 
 ![Serial and parallel cost against work size](img/crossover.svg)
 
+## Across all six boundary options
+
+The isolated `bench/alternatives` module runs the identical `rs_spin` loop across
+pure Go, raw cgo, `purego` (`dlopen`), WebAssembly (`wazero`), Gusset, gRPC over
+a Unix domain socket, and `internal/isolate` JSON pipes, each in its own OS
+process via `make bench-alternatives`. See
+[Should you adopt Gusset?](choosing.md#all-six-boundary-options-measured) for the
+full serial, parallel, and thread-scaling tables.
+
+![Serial latency per call across all six boundary options](img/alternatives.svg)
+
 ## Threads and memory under concurrency
 
 The failure the library exists to prevent: blocking cgo's thread count tracks
@@ -90,6 +101,7 @@ comparison.
 | `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin). **VM: refused, see below** |
 | `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
 | `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
+| `CrossoverSerial`, `CrossoverParallel`, `ThreadScaling` (`PureGo`, `RawCgo`, `Purego`, `Gusset`, `Wasm`, `GRPC`, `IsolateJSON`) | `bench/alternatives/alternatives_test.go` | alternatives (`docs/img/alternatives.svg` and `BENCHPLOT-ALTERNATIVES` in `docs/choosing.md`, recorded under `bench/results/alternatives/`) |
 | `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: only an uncertified VM file exists |
 | `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: only uncertified VM files exist |
 | `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | none: no committed results file |

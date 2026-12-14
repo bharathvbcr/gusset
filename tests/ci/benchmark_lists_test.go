@@ -79,6 +79,10 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip": "seed study; see BenchmarkBatch16.",
 	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
+
+	"bench/alternatives:BenchmarkCrossoverSerial":   "alternative-boundary comparison in its own isolated module (bench/alternatives/go.mod); recorded by `make bench-alternatives` into bench/results/alternatives/.",
+	"bench/alternatives:BenchmarkCrossoverParallel": "alternative-boundary comparison in its own isolated module (bench/alternatives/go.mod); recorded by `make bench-alternatives` into bench/results/alternatives/.",
+	"bench/alternatives:BenchmarkThreadScaling":     "measures threads and RSS per transport in separate OS processes (bench/alternatives/go.mod); recorded by `make bench-alternatives` into bench/results/alternatives/.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a

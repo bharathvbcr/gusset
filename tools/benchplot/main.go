@@ -685,12 +685,15 @@ func main() {
 		fatal(err)
 	}
 
+	alt := loadAlternatives()
+
 	files := map[string]string{
 		"crossover.svg": crossoverChart(tm, works),
 		"threads.svg":   threadChart(rm, gm, concs),
 		"memory.svg": memChart(rm, gm, concs,
 			"Peak resident memory under the same load",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
+		"alternatives.svg": alternativesChart(alt),
 	}
 	// The rest of the certified results: the main suite, the linux VM rounds,
 	// ThreadPressure. See gallery.go.
@@ -704,7 +707,7 @@ func main() {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+	stale := writeDocTables(tm, rm, gm, works, concs, parallel, alt, *check)
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
@@ -842,14 +845,19 @@ func resolveOne(dir, glob string) (string, error) {
 
 // writeDocTables regenerates the measured tables in docs/choosing.md, or in
 // -check mode reports whether they are stale. It returns true when stale.
-func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool) bool {
+func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, alt *altDataset, check bool) bool {
 	body := renderDocTables(tm, rm, gm, works, concs, parallel)
+	altBody := renderAlternativesDocBlock(alt)
 
 	doc, err := os.ReadFile(docPath)
 	if err != nil {
 		fatal(err)
 	}
 	updated, err := docblock.Replace(string(doc), docPath, docBlockName, body)
+	if err != nil {
+		fatal(err)
+	}
+	updated, err = docblock.Replace(updated, docPath, altDocBlockName, altBody)
 	if err != nil {
 		fatal(err)
 	}
