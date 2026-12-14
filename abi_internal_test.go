@@ -5,8 +5,8 @@ import (
 	"errors"
 	"math"
 	"os"
+	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -176,20 +176,23 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	}
 	defer r.Close()
 	defer w.Close()
-	wfd := int(w.Fd())
 
 	t.Run("pool size over the ceiling", func(t *testing.T) {
-		_, err := ffi.HandleOpen(MaxPoolSize+1, uintptr(wfd))
+		_, err := ffi.HandleOpen(MaxPoolSize+1, w.Fd())
 		wantBadArg(t, "HandleOpen(MaxPoolSize+1)", err, "exceeds maximum")
 		// A refusal leaves the descriptor the caller's.
-		if _, err := syscall.Write(wfd, []byte{0}); err != nil {
+		if _, err := w.Write([]byte{0}); err != nil {
 			t.Fatalf("a refused open took the caller's descriptor: %v", err)
 		}
 	})
 
 	t.Run("negative descriptor", func(t *testing.T) {
 		_, err := ffi.HandleOpen(1, ^uintptr(0))
-		wantBadArg(t, "HandleOpen(1, -1)", err, "non-negative")
+		wantMsg := "non-negative"
+		if runtime.GOOS == "windows" {
+			wantMsg = "valid Windows HANDLE"
+		}
+		wantBadArg(t, "HandleOpen(1, -1)", err, wantMsg)
 	})
 
 	t.Run("non-FIFO descriptor", func(t *testing.T) {
@@ -203,6 +206,9 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	})
 
 	t.Run("read end of a pipe", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows GetFileType does not distinguish pipe read vs write access mode")
+		}
 		_, err := ffi.HandleOpen(1, r.Fd())
 		wantBadArg(t, "HandleOpen on a read end", err, "not the write end")
 	})

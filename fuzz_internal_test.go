@@ -185,9 +185,7 @@ func newFuzzTicketReader(r *os.File, rawConn bool) *ticketReader {
 	if rawConn {
 		return newTicketReader(r)
 	}
-	tr := &ticketReader{f: r}
-	tr.readFn = tr.readOnce
-	return tr
+	return &ticketReader{f: r}
 }
 
 const readerWatchdog = 10 * time.Second
