@@ -1,0 +1,349 @@
+name: Gusset Leading-Edge Toolchains
+
+on:
+  schedule:
+    - cron: '0 8 * * 1' # Weekly on Monday
+  workflow_dispatch:
+
+# Read-only for every build and test job. Filing the tracking issue requires
+# issues: write and lives in the isolated report job below.
+permissions:
+  contents: read
+
+# Every job fails instead of skipping on host-load probes (internal/hostprobe).
+# Set here once and nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
+env:
+  GUSSET_REQUIRE_PROBES: '1'
+
+jobs:
+  go-rc:
+    name: Go Release Candidate (Rust stable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - name: Set up Go baseline
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      # Resolve the newest active Go release candidate (or prerelease newer than
+      # the installed stable minor) from go.dev/dl. When no release candidate
+      # window is active, log the inactive window and run on the baseline 1.27.x
+      # toolchain so scheduled runs stay green without false alerts.
+      - name: Resolve active Go release candidate
+        run: |
+          set -euo pipefail
+          cur="$(go env GOVERSION)"
+          echo "baseline Go toolchain: ${cur}"
+          rc=""
+          for attempt in 1 2 3; do
+            if rc="$(python3 -c '
+          import json, re, sys, urllib.request
+          cur = sys.argv[1]
+          m = re.match(r"^go(\d+)\.(\d+)", cur)
+          cur_mm = (int(m.group(1)), int(m.group(2))) if m else (1, 27)
+          req = urllib.request.Request("https://go.dev/dl/?mode=json&include=all", headers={"User-Agent": "gusset-leading-edge-ci"})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              releases = json.load(resp)
+          rcs, betas = [], []
+          for rel in releases:
+              if rel.get("stable"):
+                  continue
+              ver = rel.get("version", "")
+              rm = re.match(r"^go(\d+)\.(\d+)rc(\d+)$", ver)
+              if rm:
+                  mm = (int(rm.group(1)), int(rm.group(2)))
+                  if mm > cur_mm:
+                      rcs.append((mm[0], mm[1], int(rm.group(3)), ver))
+                  continue
+              bm = re.match(r"^go(\d+)\.(\d+)beta(\d+)$", ver)
+              if bm:
+                  mm = (int(bm.group(1)), int(bm.group(2)))
+                  if mm > cur_mm:
+                      betas.append((mm[0], mm[1], int(bm.group(3)), ver))
+          if rcs:
+              print(max(rcs)[3])
+          elif betas:
+              print(max(betas)[3])
+          ' "$cur")"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::failed to query go.dev/dl for active Go release candidates"
+              exit 1
+            fi
+            sleep 5
+          done
+          if [ -n "$rc" ]; then
+            echo "Resolved active Go prerelease: ${rc}"
+            echo "GOTOOLCHAIN=${rc}" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No active Go release candidate window newer than ${cur}; running on ${cur}"
+            echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          fi
+
+      - name: Confirm active Go toolchain
+        run: go version
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Run Go test suite
+        run: go test -v -timeout 30m ./...
+
+      - name: Go tests under cgocheck2
+        run: GOEXPERIMENT=cgocheck2 go test -timeout 15m ./...
+
+      - name: Run Soak Tests
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
+
+  rust-beta:
+    name: Rust Beta (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installed first so beta below stays the default; bench/r14/run.sh builds
+      # engine B with `cargo +1.97` for the older-compiler skew scenario.
+      - name: Set up Rust 1.97 (older-compiler skew scenario)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.97'
+
+      - name: Set up Rust Beta
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: beta
+          components: clippy, llvm-tools
+
+      # asan-rust in bench/r14/run.sh reads RUST_NIGHTLY from matrix.yml;
+      # installing it here keeps the pin in one place and leaves beta default.
+      - name: Install pinned nightly for R14 asan-rust scenario
+        if: runner.os == 'Linux'
+        run: |
+          nightly="$(sed -n 's/^  RUST_NIGHTLY: *//p' .github/workflows/matrix.yml)"
+          if [ -z "$nightly" ]; then
+            echo "::error::could not read RUST_NIGHTLY from .github/workflows/matrix.yml"
+            exit 1
+          fi
+          rustup toolchain install "$nightly" --profile minimal
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          go version
+
+      - name: Clippy on Rust Beta
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Run Rust tests (release)
+        run: cargo test --locked --workspace --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Run Go test suite
+        run: go test -v -timeout 20m ./...
+
+      - name: R14 harness
+        run: |
+          set -o pipefail
+          bench/r14/run.sh | tee r14.txt
+          if grep -q '^SKIPPED' r14.txt; then
+            echo "::error::an R14 scenario skipped"; exit 1
+          fi
+
+      - name: Keep the R14 harness stderr
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-beta-r14-stderr-${{ matrix.os }}
+          path: bench/r14/target/**/*.stderr
+          if-no-files-found: ignore
+
+  rust-nightly-floating:
+    name: Rust Nightly Floating (glibc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly (floating)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: nightly
+          components: llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          go version
+
+      - name: Run Rust tests
+        run: cargo test --locked --workspace
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Run Go test suite
+        run: go test -v -timeout 20m ./...
+
+  rust-nightly-musl:
+    name: Rust Nightly Floating (musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          . tools/ci/versions.env
+          apk add --no-cache build-base musl-dev
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain nightly --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          go version
+
+      - name: Build Rust release
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Deep recursion and worker stack sizing
+        run: |
+          go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
+            ./tests/pitfalls/
+
+      - name: Worker stack is explicitly sized
+        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+
+  report:
+    name: Open a toolchain issue on failure
+    needs: [go-rc, rust-beta, rust-nightly-floating, rust-nightly-musl]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update toolchain tracking issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const title = 'Leading-edge toolchain breaks Gusset';
+            const byResult = {};
+            for (const [name, job] of Object.entries(${{ toJSON(needs) }})) {
+              if (job.result !== 'success') {
+                (byResult[job.result] ??= []).push(name);
+              }
+            }
+            if (Object.keys(byResult).length === 0) {
+              return;
+            }
+            const label = { failure: 'Failed', cancelled: 'Cancelled or timed out', skipped: 'Skipped' };
+            const lines = Object.entries(byResult)
+              .map(([result, names]) => `${label[result] ?? `Result ${result}`} jobs: ${names.join(', ')}`);
+            const body = [
+              'The scheduled leading-edge toolchain workflow reported a failure or timeout.',
+              '',
+              ...lines,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              `Commit: ${context.sha}`,
+              '',
+              'This is an upstream-compatibility signal from Go RC, Rust beta, or floating Rust nightly.',
+            ].join('\n');
+
+            // Reuse the open tracking issue rather than filing one per week. The
+            // issues API lists pull requests too, so skip those, and match the
+            // title exactly. The listing is bounded to MAX_PAGES pages of 100.
+            const MAX_PAGES = 5;
+            let tracking;
+            let pages = 0;
+            for await (const page of github.paginate.iterator(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'toolchain',
+              per_page: 100,
+            })) {
+              tracking = page.data.find((i) => !i.pull_request && i.title === title);
+              pages += 1;
+              if (tracking || pages >= MAX_PAGES) break;
+            }
+            if (tracking) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: tracking.number,
+                body,
+              });
+              return;
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ['toolchain'],
+            });
