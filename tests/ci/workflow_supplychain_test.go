@@ -4,7 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -777,7 +777,7 @@ func independentStepMismatches(want map[string][]string, lines []string) []strin
 			}
 		}
 	}
-	sort.Strings(problems)
+	slices.Sort(problems)
 	return problems
 }
 
