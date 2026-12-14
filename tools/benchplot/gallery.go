@@ -51,19 +51,52 @@ type barSeries struct {
 	vals  []float64
 }
 
-// barChart draws grouped bars. A log axis is the default because the suites
-// span 56 ns to 45 µs on one chart; linear is for counts, where a log axis
-// would make 255 threads against 21 look like a modest gap.
+// barRange holds the lower and upper whisker bounds for a single bar.
+type barRange struct {
+	lo, hi float64
+}
+
+// barSeriesErr is a barSeries with optional per-bar whisker bounds.
+type barSeriesErr struct {
+	label  string
+	col    string
+	vals   []float64
+	ranges []barRange
+}
+
+// barChart draws grouped bars without error bars. Kept for single-sample
+// charts (such as thread-pressure.svg, n=1) and unit tests.
 func barChart(title, sub, yLabel string, groups []string, ss []barSeries, logY bool, vf func(float64) string) string {
+	es := make([]barSeriesErr, len(ss))
+	for i, s := range ss {
+		es[i] = barSeriesErr{label: s.label, col: s.col, vals: s.vals}
+	}
+	return barChartErr(title, sub, yLabel, groups, es, logY, vf)
+}
+
+// barChartErr draws grouped bars with optional dispersion whiskers. A log axis
+// is the default because the suites span 56 ns to 45 µs on one chart; linear
+// is for counts, where a log axis would make 255 threads against 21 look like
+// a modest gap.
+func barChartErr(title, sub, yLabel string, groups []string, ss []barSeriesErr, logY bool, vf func(float64) string) string {
 	var lo, hi float64
 	maxV, minV := 0.0, math.Inf(1)
 	for _, s := range ss {
-		for _, v := range s.vals {
+		for g, v := range s.vals {
 			if math.IsNaN(v) {
 				continue
 			}
 			maxV = math.Max(maxV, v)
 			minV = math.Min(minV, v)
+			if g < len(s.ranges) {
+				r := s.ranges[g]
+				if !math.IsNaN(r.hi) && r.hi > maxV {
+					maxV = r.hi
+				}
+				if !math.IsNaN(r.lo) && r.lo > 0 && r.lo < minV {
+					minV = r.lo
+				}
+			}
 		}
 	}
 	if maxV <= 0 {
@@ -73,7 +106,7 @@ func barChart(title, sub, yLabel string, groups []string, ss []barSeries, logY b
 	var ticks []float64
 	if logY {
 		// Headroom of at least 0.35 decades so the value label above the
-		// tallest bar stays inside the plot.
+		// tallest bar and its upper whisker stays inside the plot.
 		lo = math.Pow(10, math.Floor(math.Log10(minV)))
 		hi = math.Pow(10, math.Ceil(math.Log10(maxV)+0.35))
 		a, b := math.Log10(lo), math.Log10(hi)
@@ -101,7 +134,7 @@ func barChart(title, sub, yLabel string, groups []string, ss []barSeries, logY b
 		c.gridY(frac(math.Max(t, lo)), vf(t), false)
 	}
 	c.axes("", yLabel)
-	c.legendRow(ss)
+	c.legendRowErr(ss)
 
 	slot := float64(c.plotW()) / float64(len(groups))
 	// Capped so a lone series does not become a wall, but wide enough that three
@@ -121,8 +154,37 @@ func barChart(title, sub, yLabel string, groups []string, ss []barSeries, logY b
 			_, y := c.xy(0, frac(v))
 			fmt.Fprintf(&c.b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="%s" rx="2"/>`,
 				x+1, y, bw-2, yAxis-y, s.col)
+			labelY := y
+			if g < len(s.ranges) {
+				r := s.ranges[g]
+				if !math.IsNaN(r.lo) && !math.IsNaN(r.hi) && r.hi > r.lo {
+					rLo := r.lo
+					if logY && rLo < lo {
+						rLo = lo
+					}
+					_, yLo := c.xy(0, frac(rLo))
+					_, yHi := c.xy(0, frac(r.hi))
+					if yLo > yAxis {
+						yLo = yAxis
+					}
+					wx := x + bw/2
+					const capW = 4.0
+					fmt.Fprintf(&c.b, `<g class="whisker" stroke="%s" stroke-width="1.4" stroke-linecap="round">`+
+						`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f"/>`+
+						`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f"/>`+
+						`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f"/>`+
+						`</g>`,
+						colText,
+						wx, yHi, wx, yLo,
+						wx-capW, yHi, wx+capW, yHi,
+						wx-capW, yLo, wx+capW, yLo)
+					if yHi < labelY {
+						labelY = yHi
+					}
+				}
+			}
 			fmt.Fprintf(&c.b, `<text x="%.1f" y="%.1f" font-size="10.5" text-anchor="middle" fill="%s">%s</text>`,
-				x+bw/2, y-5, colText, esc(vf(v)))
+				x+bw/2, labelY-5, colText, esc(vf(v)))
 		}
 	}
 	return c.done()
@@ -139,9 +201,10 @@ func niceStep(raw float64) float64 {
 	return 10 * p
 }
 
-// legendRow puts a horizontal key at the right of the title strip. A box inside
-// the plot would sit on top of the tallest bars; there is nothing in this strip.
-func (c *chart) legendRow(ss []barSeries) {
+// legendRowErr puts a horizontal key at the right of the title strip. A box
+// inside the plot would sit on top of the tallest bars; there is nothing in
+// this strip.
+func (c *chart) legendRowErr(ss []barSeriesErr) {
 	if len(ss) < 2 {
 		return
 	}
@@ -179,31 +242,44 @@ func suiteLabels() []string {
 	return out
 }
 
-func suiteVals(m map[string][]benchfile.Sample) []float64 {
-	out := make([]float64, len(suiteGroups))
+func suiteSeriesData(m map[string][]benchfile.Sample) ([]float64, []barRange) {
+	vals := make([]float64, len(suiteGroups))
+	ranges := make([]barRange, len(suiteGroups))
 	for i, g := range suiteGroups {
-		out[i] = mustMedian(m, g.bench, "ns/op")
+		st := mustStats(m, g.bench, "ns/op")
+		vals[i] = st.Median
+		if lo, hi, ok := st.whiskerBounds(); ok {
+			ranges[i] = barRange{lo: lo, hi: hi}
+		} else {
+			ranges[i] = barRange{lo: nan(), hi: nan()}
+		}
 	}
-	return out
+	return vals, ranges
 }
 
 func darwinSuiteChart(m map[string][]benchfile.Sample) string {
-	return barChart(
+	vals, ranges := suiteSeriesData(m)
+	return barChartErr(
 		"Gusset's own suite: cost per operation",
-		"Median of the committed samples. Log scale. The channel hop is the pure-Go floor, not a Gusset call.",
+		"Median and 95% CI of committed samples (log scale). Channel hop is the pure-Go floor.",
 		"time per operation",
 		suiteLabels(),
-		[]barSeries{{"Gusset", colGus, suiteVals(m)}},
+		[]barSeriesErr{{label: "Gusset", col: colGus, vals: vals, ranges: ranges}},
 		true, fmtDur)
 }
 
 func vmSuiteChart(before, after map[string][]benchfile.Sample) string {
-	return barChart(
+	bv, br := suiteSeriesData(before)
+	av, ar := suiteSeriesData(after)
+	return barChartErr(
 		"Gusset's own suite on a 4 vCPU Linux VM: before and after",
-		"Same benchmark file, same host. Before = original main; after = spin-then-park completion path. Log scale.",
+		"Median and 95% CI (log scale). Before = original main; after = spin-then-park completion path.",
 		"time per operation",
 		suiteLabels(),
-		[]barSeries{{"before", colBefore, suiteVals(before)}, {"after", colGus, suiteVals(after)}},
+		[]barSeriesErr{
+			{label: "before", col: colBefore, vals: bv, ranges: br},
+			{label: "after", col: colGus, vals: av, ranges: ar},
+		},
 		true, fmtDur)
 }
 
@@ -217,18 +293,32 @@ func vmSuiteChart(before, after map[string][]benchfile.Sample) string {
 func scalingTimeChart(raw, before, after map[string][]benchfile.Sample, concs []int) string {
 	groups := make([]string, len(concs))
 	var rv, bv, av []float64
+	var rr, br, ar []barRange
+	add := func(m map[string][]benchfile.Sample, bench string, vals *[]float64, ranges *[]barRange) {
+		st := mustStats(m, bench, "ns/op")
+		*vals = append(*vals, st.Median)
+		if lo, hi, ok := st.whiskerBounds(); ok {
+			*ranges = append(*ranges, barRange{lo: lo, hi: hi})
+		} else {
+			*ranges = append(*ranges, barRange{lo: nan(), hi: nan()})
+		}
+	}
 	for i, n := range concs {
 		groups[i] = strconv.Itoa(n) + " in flight"
-		rv = append(rv, mustMedian(raw, fmt.Sprintf("BenchmarkThreadScaling/RawCgo/conc%d", n), "ns/op"))
-		bv = append(bv, mustMedian(before, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "ns/op"))
-		av = append(av, mustMedian(after, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "ns/op"))
+		add(raw, fmt.Sprintf("BenchmarkThreadScaling/RawCgo/conc%d", n), &rv, &rr)
+		add(before, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), &bv, &br)
+		add(after, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), &av, &ar)
 	}
-	return barChart(
+	return barChartErr(
 		"Wall time for a batch of concurrent calls (Linux VM)",
-		"Each call does one 10M-iteration Rust loop. The thread bound should cost little wall time; before and after should match.",
+		"Each call does one 10M-iteration Rust loop. Error bars: 95% CI of median (n=6).",
 		"wall time per batch",
 		groups,
-		[]barSeries{{"blocking cgo", colRaw, rv}, {"Gusset, before", colBefore, bv}, {"Gusset, after", colGus, av}},
+		[]barSeriesErr{
+			{label: "blocking cgo", col: colRaw, vals: rv, ranges: rr},
+			{label: "Gusset, before", col: colBefore, vals: bv, ranges: br},
+			{label: "Gusset, after", col: colGus, vals: av, ranges: ar},
+		},
 		true, fmtDur)
 }
 
@@ -239,23 +329,38 @@ func scalingTimeChart(raw, before, after map[string][]benchfile.Sample, concs []
 func scalingThreadsChart(raw, before, after map[string][]benchfile.Sample, concs []int) string {
 	groups := make([]string, len(concs))
 	var rv, bv, av []float64
+	var rr, br, ar []barRange
+	add := func(m map[string][]benchfile.Sample, bench string, vals *[]float64, ranges *[]barRange) {
+		st := mustStats(m, bench, "peakThreads")
+		*vals = append(*vals, st.Median)
+		if lo, hi, ok := st.whiskerBounds(); ok {
+			*ranges = append(*ranges, barRange{lo: lo, hi: hi})
+		} else {
+			*ranges = append(*ranges, barRange{lo: nan(), hi: nan()})
+		}
+	}
 	for i, n := range concs {
 		groups[i] = strconv.Itoa(n) + " in flight"
-		rv = append(rv, mustMedian(raw, fmt.Sprintf("BenchmarkThreadScaling/RawCgo/conc%d", n), "peakThreads"))
-		bv = append(bv, mustMedian(before, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "peakThreads"))
-		av = append(av, mustMedian(after, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "peakThreads"))
+		add(raw, fmt.Sprintf("BenchmarkThreadScaling/RawCgo/conc%d", n), &rv, &rr)
+		add(before, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), &bv, &br)
+		add(after, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), &av, &ar)
 	}
-	return barChart(
+	return barChartErr(
 		"OS threads under concurrent in-flight calls (Linux VM)",
-		"Each call does one 10M-iteration Rust loop. One transport per process — Go never destroys a thread.",
+		"Each call does one 10M-iteration Rust loop. Error bars: 95% CI of median (n=6).",
 		"peak OS threads",
 		groups,
-		[]barSeries{{"blocking cgo", colRaw, rv}, {"Gusset, before", colBefore, bv}, {"Gusset, after", colGus, av}},
+		[]barSeriesErr{
+			{label: "blocking cgo", col: colRaw, vals: rv, ranges: rr},
+			{label: "Gusset, before", col: colBefore, vals: bv, ranges: br},
+			{label: "Gusset, after", col: colGus, vals: av, ranges: ar},
+		},
 		false, func(v float64) string { return fmt.Sprintf("%.0f", v) })
 }
 
 // pressureChart compares peak OS threads at 512 in-flight calls, one group per
-// recorded platform. Linear, because the point is 255 against 21.
+// recorded platform. Linear, because the point is 255 against 21. Single sample
+// per bar (n=1), so no error bars are drawn.
 func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]benchfile.Sample) string {
 	peak := func(m map[string][]benchfile.Sample, transport string) float64 {
 		name, ok := pressureName(m, transport)
@@ -266,7 +371,7 @@ func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]b
 	}
 	return barChart(
 		"Peak OS threads with 512 calls in flight",
-		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. A single run per bar, so a gap of a few threads is not resolved.",
+		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. Single run per bar (n=1); no error bars.",
 		"peak OS threads",
 		[]string{"darwin arm64, 18 cores", "linux amd64 VM, 4 vCPU"},
 		[]barSeries{
