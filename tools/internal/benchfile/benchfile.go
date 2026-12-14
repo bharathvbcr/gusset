@@ -72,11 +72,49 @@ type File struct {
 	ByName map[string][]Sample
 }
 
+// stripCalibration strips a calibrated duration suffix ("-7105us", "-708ns")
+// from any "<digits>it-<digits>(ns|us)" path segment. Isolated single-count
+// processes calibrate independently, so successive repetitions of the same
+// benchmark may differ by a few microseconds in their name.
+func stripCalibration(name string) string {
+	parts := strings.Split(name, "/")
+	changed := false
+	for i, seg := range parts {
+		countStr, durStr, ok := strings.Cut(seg, "it-")
+		if !ok || countStr == "" {
+			continue
+		}
+		if _, err := strconv.Atoi(countStr); err != nil {
+			continue
+		}
+		var num string
+		switch {
+		case strings.HasSuffix(durStr, "ns"):
+			num = strings.TrimSuffix(durStr, "ns")
+		case strings.HasSuffix(durStr, "us"):
+			num = strings.TrimSuffix(durStr, "us")
+		default:
+			continue
+		}
+		if _, err := strconv.Atoi(num); err != nil {
+			continue
+		}
+		parts[i] = countStr + "it"
+		changed = true
+	}
+	if !changed {
+		return name
+	}
+	return strings.Join(parts, "/")
+}
+
 // Arm reduces a benchmark name to the arm that produced it: the shape and
 // transport, without the work size. BenchmarkCrossoverSerial/Gusset/1000it-709ns
-// becomes BenchmarkCrossoverSerial/Gusset.
+// becomes BenchmarkCrossoverSerial/Gusset, and
+// BenchmarkThreadPressure/10000000it-7105us/RawCgo/conc512 becomes
+// BenchmarkThreadPressure/10000000it.
 func Arm(name string) string {
-	parts := strings.Split(name, "/")
+	parts := strings.Split(stripCalibration(name), "/")
 	if len(parts) < 2 {
 		return parts[0]
 	}
@@ -315,6 +353,17 @@ func (f *File) checkMetricShape() error {
 	return nil
 }
 
+func (f *File) isolatedReps() bool {
+	return f.Env != nil && f.Env.Raw["isolated-reps"] == "yes"
+}
+
+func (f *File) countKey(name string) string {
+	if f.isolatedReps() {
+		return stripCalibration(name)
+	}
+	return name
+}
+
 // checkSampleCounts rejects a file whose arm was cut short.
 //
 // Every sub-benchmark in one arm runs the same -count, so they finish with the
@@ -329,7 +378,7 @@ func (f *File) checkSampleCounts() error {
 	perArm := map[string]countRef{}
 	counts := map[string]int{}
 	for _, row := range f.Rows {
-		counts[row.Name]++
+		counts[f.countKey(row.Name)]++
 	}
 	// Sorted, so the error names the same pair on every run.
 	names := make([]string, 0, len(counts))
@@ -476,13 +525,17 @@ func (f *File) checkRecordedCount() error {
 	}
 	want := count * max(variants, 1)
 
-	names := make([]string, 0, len(f.ByName))
-	for name := range f.ByName {
+	counts := map[string]int{}
+	for _, row := range f.Rows {
+		counts[f.countKey(row.Name)]++
+	}
+	names := make([]string, 0, len(counts))
+	for name := range counts {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if got := len(f.ByName[name]); got != want {
+		if got := counts[name]; got != want {
 			return fmt.Errorf("%s: %q has %d row(s) but gusset-bench-count %d with %d variant(s) "+
 				"promises %d. The recording lost samples, or a sub-benchmark did not run in "+
 				"every round, so its median is not the one the header describes. Re-record it",

@@ -329,6 +329,36 @@ func TestRequireProvenanceRejectsASubBenchmarkMissingFromARound(t *testing.T) {
 	}
 }
 
+func TestIsolatedRepsAggregatesVaryingCalibratedThreadPressureNames(t *testing.T) {
+	header := strings.Replace(goodHeader, "count: 2", "count: 6\n# gusset-bench-isolated-reps: yes", 1)
+	rows := strings.Join([]string{
+		"BenchmarkThreadPressure/10000000it-7105us/RawCgo/conc512-18\t5\t246000000 ns/op\t6.0 peakDthreads\t120.0 peakThreads",
+		"BenchmarkThreadPressure/10000000it-7112us/RawCgo/conc512-18\t5\t247000000 ns/op\t7.0 peakDthreads\t123.0 peakThreads",
+		"BenchmarkThreadPressure/10000000it-7105us/RawCgo/conc512-18\t5\t245000000 ns/op\t5.0 peakDthreads\t122.0 peakThreads",
+		"BenchmarkThreadPressure/10000000it-7098us/RawCgo/conc512-18\t5\t248000000 ns/op\t8.0 peakDthreads\t125.0 peakThreads",
+		"BenchmarkThreadPressure/10000000it-7110us/RawCgo/conc512-18\t5\t246500000 ns/op\t6.0 peakDthreads\t121.0 peakThreads",
+		"BenchmarkThreadPressure/10000000it-7101us/RawCgo/conc512-18\t5\t247500000 ns/op\t6.0 peakDthreads\t124.0 peakThreads",
+	}, "\n") + "\n"
+
+	f, err := Parse(writeTemp(t, header+rows))
+	if err != nil {
+		t.Fatalf("isolated-reps ThreadPressure file failed Parse: %v", err)
+	}
+	if err := f.RequireProvenance(); err != nil {
+		t.Fatalf("isolated-reps ThreadPressure file failed RequireProvenance: %v", err)
+	}
+
+	// Dropping one repetition must still fail RequireProvenance.
+	shortRows := strings.Join(strings.Split(strings.TrimSpace(rows), "\n")[:5], "\n") + "\n"
+	fShort, err := Parse(writeTemp(t, header+shortRows))
+	if err != nil {
+		t.Fatalf("short isolated-reps file failed Parse: %v", err)
+	}
+	if err := fShort.RequireProvenance(); err == nil || !strings.Contains(err.Error(), "5 row(s)") {
+		t.Fatalf("short isolated-reps file was accepted or wrong error: %v", err)
+	}
+}
+
 // Variant mode runs every sub-benchmark COUNT times in each variant, so the
 // expected rows are COUNT times the number of variant header lines.
 func TestRequireProvenanceCountsVariants(t *testing.T) {

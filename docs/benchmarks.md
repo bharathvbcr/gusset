@@ -71,14 +71,16 @@ that difference is consistent across its six samples per level and does not move
 with concurrency. The recordings do not say why, and this page does not guess.
 
 `ThreadPressure` is the single-point version: 512 calls in flight at once, each
-transport in its own process. Each bar is **one run**, because a thread count is
-only attributable to the first transport sampled in a process, so these files are
-recorded at `-count=1`. On the VM the "before" run peaks lower than the current
-code. One run per bar cannot say whether that is a regression or noise, and
-blocking cgo's count is several times either, so read the chart as "bounded
-against unbounded", not as a ranking of the two Gusset builds. The scaling sweep
-above, with six samples per level, is the better evidence for the before/after
-comparison.
+transport in its own process. `make bench-crossover` runs `PRESSURE_COUNT`
+(default 6) isolated `-count=1` processes per transport via
+`RECORD_ISOLATE_REPS=1` so Go's non-shrinking OS thread pool never leaks threads
+between repetitions while still recording repeat-run spread. Pre-existing
+single-run recordings are labelled `(n=1)` on the chart until re-recorded. On
+the VM the committed "before" run peaks lower than the current code; one run per
+bar (`n=1`) cannot say whether that is a regression or noise, and blocking cgo's
+count is several times either, so read the chart as "bounded against unbounded",
+not as a ranking of the two Gusset builds. The scaling sweep above, with six
+samples per level, is the better evidence for the before/after comparison.
 
 ![Peak threads at 512 in flight](img/thread-pressure.svg)
 
