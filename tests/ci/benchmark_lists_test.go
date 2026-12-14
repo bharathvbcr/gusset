@@ -39,6 +39,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkDiscard",
 	"bench:BenchmarkGussetBufferLarge",
 	"bench:BenchmarkGussetBufferLargeZeroCopy",
+	"bench:BenchmarkGussetBufferLargeZeroCopyScoped",
 	"bench:BenchmarkGussetCallNoop",
 	"bench:BenchmarkGussetCallParallel",
 	"bench:BenchmarkGussetCallResult",

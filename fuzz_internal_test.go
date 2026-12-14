@@ -686,6 +686,9 @@ func FuzzTicketReaderRustRing(f *testing.F) {
 			delete(want, got.tk)
 			data := got.d
 			if !got.in {
+				// Results <= InlineResultMax (48 B) fit inline in both the ring
+				// and the pipe; 49..=256 B results fit inline in the ring and
+				// fall back to bare tickets only when they overflow to the pipe.
 				if len(exp) <= ffi.InlineResultMax {
 					t.Fatalf("ticket %#x: %d-byte result came back bare, want inline", got.tk, len(exp))
 				}
@@ -697,7 +700,7 @@ func FuzzTicketReaderRustRing(f *testing.F) {
 				if id != 0 {
 					_ = ffi.BufFree(h, id&^ffi.TakeOwnedFlag)
 				}
-			} else if len(exp) > ffi.InlineResultMax {
+			} else if len(exp) > ffi.RingInlineResultMax {
 				t.Fatalf("ticket %#x: %d-byte result came back inline", got.tk, len(exp))
 			}
 			if !bytes.Equal(data, exp) {
@@ -803,21 +806,21 @@ func fakeRing(capacity uint64) (ffi.Ring, []uint64, []uint64) {
 }
 
 // Arbitrary record words in a published ring slot: the reader returns the
-// ticket and at most InlineResultMax bytes, or a clean error for an
+// ticket and at most RingInlineResultMax bytes, or a clean error for an
 // impossible length, and hands a decoded slot back to the producers.
 func FuzzRingSlotDecode(f *testing.F) {
 	f.Add(uint64(9), uint64(0), []byte{})
 	f.Add(uint64(9)|ffi.InlineRecordFlag, uint64(5), []byte("hello"))
-	f.Add(uint64(9)|ffi.InlineRecordFlag, uint64(49), []byte{})
+	f.Add(uint64(9)|ffi.InlineRecordFlag, uint64(257), []byte{})
 	f.Add(^uint64(0), ^uint64(0), []byte{0xff})
 	f.Fuzz(func(t *testing.T, w0, n uint64, data []byte) {
 		ring, _, slots := fakeRing(2)
 		rec := uint64(ffi.RingSlotOffRecord) / 8
 		slots[rec] = w0
 		slots[rec+1] = n
-		payload := make([]byte, ffi.InlineResultMax)
+		payload := make([]byte, ffi.RingInlineResultMax)
 		copy(payload, data)
-		for i := 0; i < ffi.InlineResultMax/8; i++ {
+		for i := 0; i < ffi.RingInlineResultMax/8; i++ {
 			slots[rec+2+uint64(i)] = binary.NativeEndian.Uint64(payload[i*8:])
 		}
 		slots[0] = 1 // published for position 0
@@ -826,7 +829,7 @@ func FuzzRingSlotDecode(f *testing.F) {
 		tr.attachRing(ring)
 		ticket, got, inline, err := tr.next()
 		isInline := w0&ffi.InlineRecordFlag != 0
-		if isInline && n > uint64(ffi.InlineResultMax) {
+		if isInline && n > uint64(ffi.RingInlineResultMax) {
 			if err == nil {
 				t.Fatalf("length %d accepted", n)
 			}

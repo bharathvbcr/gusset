@@ -61,6 +61,32 @@ func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
 	return buf, err
 }
 
+// WaitBufferFunc waits for completion of an asynchronously submitted job ticket
+// and invokes fn with a 64-byte aligned view of the result bytes.
+//
+// For a Rust-backed result (over 4 KiB, or returned as JobOutput::Buffer /
+// JobOutput::Allocated), fn reads directly from Rust-owned memory without
+// allocating a *Buffer or registering a runtime.AddCleanup, and the Rust buffer
+// is released immediately after fn returns (including if fn panics).
+//
+// The slice passed to fn is valid only for the duration of the callback; callers
+// must not retain it after fn returns, and must not call Handle.Close from
+// inside fn.
+func (h *Handle) WaitBufferFunc(ctx context.Context, ticket uint64, fn func([]byte) error) error {
+	if h == nil || h.state == nil {
+		return ErrNilHandle
+	}
+	if ctx == nil {
+		return ErrNilContext
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "WaitBufferFunc callback must not be nil"}
+	}
+	err := h.state.waitBufferFunc(ctx, ticket, fn)
+	runtime.KeepAlive(h)
+	return err
+}
+
 func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	res, takeID, err := s.waitInternal(ctx, ticket)
 	if err != nil {
@@ -171,6 +197,42 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	//   - Wait already returns res.data to its caller with no copy, so this
 	//     hands WaitBuffer's caller the same ownership Wait's caller has.
 	return adoptHeapBuffer(s, res.data), nil
+}
+
+func (s *handleState) waitBufferFunc(ctx context.Context, ticket uint64, fn func([]byte) error) error {
+	res, takeID, err := s.waitInternal(ctx, ticket)
+	if err != nil {
+		return shutdownCause(ctx, err)
+	}
+
+	if takeID != 0 {
+		// Hold cgoMu while fn reads the Rust slice so Close cannot HandleClose
+		// the backing memory underneath it, and free the buffer before unlocking
+		// (including if fn panics).
+		if !s.enterCgo() {
+			s.discardTake(takeID)
+			return ErrClosed
+		}
+		if hook := testHookBeforeTakeView.Load(); hook != nil {
+			(*hook)(s)
+		}
+		defer func() {
+			_ = ffi.BufFree(s.ptr, takeID)
+			s.cgoMu.RUnlock()
+		}()
+		return fn(res.data)
+	}
+
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if len(res.data) == 0 {
+		return fn(nil)
+	}
+	if hook := testHookBeforeResultFill.Load(); hook != nil {
+		(*hook)(s)
+	}
+	return fn(alignedHeapSlice(res.data))
 }
 
 // claimLocked is the front half of Wait and Discard, the two ways a ticket's

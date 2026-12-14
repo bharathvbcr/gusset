@@ -81,7 +81,7 @@ type ticketReader struct {
 	mask uint64
 	// ringData holds the last inline result taken from the ring: the slot
 	// is handed back to the producers before next returns.
-	ringData [ffi.InlineResultMax]byte
+	ringData [ffi.RingInlineResultMax]byte
 	// overflowSeen counts records read from the pipe while a ring is attached,
 	// to compare with the ring's overflow counter.
 	overflowSeen uint64
@@ -179,7 +179,7 @@ func (tr *ticketReader) popRing() (uint64, []byte, bool, error) {
 	inline := w&ffi.InlineRecordFlag != 0
 	if inline {
 		n := atomic.LoadUint64((*uint64)(unsafe.Add(rec, 8)))
-		if n > uint64(ffi.InlineResultMax) {
+		if n > uint64(ffi.RingInlineResultMax) {
 			return 0, nil, false, fmt.Errorf("gusset: corrupt ring record (length %d)", n)
 		}
 		// Ordered after the acquire load of the sequence in ringReady.

@@ -259,6 +259,7 @@ impl Handle {
     /// while it is closed and possibly reused.
     fn release_pipe(&self) {
         self.release_pipe_with(sys::close_fd);
+        self.drain_buffer_pool();
     }
 
     /// [`release_pipe`](Self::release_pipe) with the close supplied; see

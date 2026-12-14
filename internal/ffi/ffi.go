@@ -498,12 +498,14 @@ type Ring struct {
 
 // Completion ring layout (gusset.h).
 const (
-	RingOffCapacity   = uintptr(C.GUSSET_RING_OFF_CAPACITY)
-	RingOffSlotBytes  = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
-	RingOffWaiting    = uintptr(C.GUSSET_RING_OFF_WAITING)
-	RingOffOverflow   = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
-	RingSlotBytes     = uintptr(C.GUSSET_RING_SLOT_BYTES)
-	RingSlotOffRecord = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingOffCapacity     = uintptr(C.GUSSET_RING_OFF_CAPACITY)
+	RingOffSlotBytes    = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
+	RingOffWaiting      = uintptr(C.GUSSET_RING_OFF_WAITING)
+	RingOffOverflow     = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
+	RingSlotBytes       = uintptr(C.GUSSET_RING_SLOT_BYTES)
+	RingSlotOffRecord   = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingInlineResultMax = int(C.GUSSET_RING_INLINE_RESULT_MAX)
+	RingInlineRecordMax = int(C.GUSSET_RING_INLINE_RECORD_MAX)
 )
 
 // HandleRing attaches a completion ring to the handle.

@@ -174,6 +174,27 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Bu
 // heapBufferAlign is the alignment of every Buffer, Rust-owned or Go-owned (R16).
 const heapBufferAlign = 64
 
+// alignedHeapSlice returns a 64-byte aligned view of data with cap == len.
+// When data is already 64-byte aligned it is returned in place with no copy;
+// otherwise data is copied into a fresh 64-byte aligned backing slice.
+func alignedHeapSlice(data []byte) []byte {
+	n := len(data)
+	if n == 0 {
+		return nil
+	}
+	if uintptr(unsafe.Pointer(unsafe.SliceData(data)))%heapBufferAlign == 0 {
+		return data[:n:n]
+	}
+	backing := make([]byte, n+heapBufferAlign-1)
+	off := 0
+	if rem := int(uintptr(unsafe.Pointer(unsafe.SliceData(backing))) % heapBufferAlign); rem != 0 {
+		off = heapBufferAlign - rem
+	}
+	view := backing[off : off+n : off+n]
+	copy(view, data)
+	return view
+}
+
 // newHeapBuffer copies an inline result into 64-byte aligned Go memory.
 //
 // Id 0: nothing to free in Rust, and submit sends its bytes inline. A result
@@ -205,11 +226,7 @@ func newHeapBuffer(s *handleState, data []byte) *Buffer {
 // The view is data[:n:n]. Bytes returns it as is, so a caller's append
 // reallocates rather than writing past the result.
 func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
-	n := len(data)
-	if n > 0 && uintptr(unsafe.Pointer(unsafe.SliceData(data)))%heapBufferAlign == 0 {
-		return &Buffer{state: s, data: data[:n:n]}
-	}
-	return newHeapBuffer(s, data)
+	return &Buffer{state: s, data: alignedHeapSlice(data)}
 }
 
 // releaseForgottenBuffer frees a buffer whose Go owner became unreachable

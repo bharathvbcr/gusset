@@ -151,8 +151,10 @@ typedef struct GussetRing GussetRing;
 #define GUSSET_RING_OFF_SLOT_BYTES 8u
 #define GUSSET_RING_OFF_WAITING 64u
 #define GUSSET_RING_OFF_OVERFLOW 128u
-#define GUSSET_RING_SLOT_BYTES 128u
+#define GUSSET_RING_SLOT_BYTES 320u
 #define GUSSET_RING_SLOT_OFF_RECORD 8u
+#define GUSSET_RING_INLINE_RESULT_MAX 256u
+#define GUSSET_RING_INLINE_RECORD_MAX 272u
 
 void gusset_abi_layout(AbiLayout* out);
 /* Named-field offsets and sizes of the four structs above, in declaration
