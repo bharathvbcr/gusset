@@ -114,6 +114,21 @@ jobs:
         if: success() || failure()
         run: make test-uniffi-link
 
+      - name: Test contrib UniFFI transport & backend codegen compatibility
+        if: success() || failure()
+        run: |
+          (cd contrib/uniffi-bindgen-go-gusset && go test -race -count=1 ./...)
+          (cd contrib/uniffi-bindgen-go-gusset && go run . \
+            --check \
+            --udl ../../examples/uniffi_bindgen_go/rust/src/math_service.udl \
+            --out ../../examples/uniffi_bindgen_go \
+            --pkg uniffi_bindgen_go \
+            --init-fn init_uniffi_engine \
+            --reset-fn reset_uniffi_engine \
+            --build-tag gusset_uniffi_engine)
+          (cd contrib/uniffi-transport && go test -race -count=1 ./...)
+          (cd contrib/uniffi-transport && GOEXPERIMENT=cgocheck2 go test -count=1 ./...)
+
       # 1.27 has the goroutineleak profile, so the leak gate must run here,
       # never skip.
       - name: Run Go test suite (Panic Zoo & Pitfalls)

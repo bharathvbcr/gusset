@@ -19,6 +19,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gusset-uniffi-bridge"
+version = "0.0.3"
+dependencies = [
+ "gusset",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

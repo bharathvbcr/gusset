@@ -1,0 +1,101 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:16:14Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . ./examples/uniffi_bindgen_go
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 12
+# gusset-bench-arms: ^Benchmark(RawCall|ManualCallBuffer|UniFFIGusset)_(64B|4KiB|64KiB|1MiB)$
+# gusset-bench-benchtime: 500ms
+# gusset-bench-count: 10
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.01
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkRawCall_64B-4              	  119803	      5176 ns/op	  12.36 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	  105580	      4882 ns/op	  13.11 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	  114616	      5357 ns/op	  11.95 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	   95937	      5567 ns/op	  11.50 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	  119815	      5915 ns/op	  10.82 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	  106150	      4992 ns/op	  12.82 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	  109335	      4863 ns/op	  13.16 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	   99591	      5125 ns/op	  12.49 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	  120019	      5145 ns/op	  12.44 MB/s	      64 B/op	       1 allocs/op
+BenchmarkRawCall_64B-4              	  113452	      4726 ns/op	  13.54 MB/s	      64 B/op	       1 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   85152	      6287 ns/op	  10.18 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   93530	      6849 ns/op	   9.34 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   67573	      7497 ns/op	   8.54 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	  105109	      6246 ns/op	  10.25 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   98526	      5639 ns/op	  11.35 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   97664	      6585 ns/op	   9.72 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   90447	      6144 ns/op	  10.42 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   90345	      6804 ns/op	   9.41 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   92272	      6546 ns/op	   9.78 MB/s	     248 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_64B-4         	   89272	      6323 ns/op	  10.12 MB/s	     248 B/op	       4 allocs/op
+BenchmarkRawCall_4KiB-4             	   49375	     12088 ns/op	 338.86 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   43522	     12682 ns/op	 322.97 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   40894	     12888 ns/op	 317.82 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   49149	     12975 ns/op	 315.69 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   50395	     12276 ns/op	 333.66 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   51727	     13460 ns/op	 304.30 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   49400	     13618 ns/op	 300.78 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   51506	     12025 ns/op	 340.62 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   53368	     10665 ns/op	 384.06 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkRawCall_4KiB-4             	   48712	     12394 ns/op	 330.47 MB/s	    4096 B/op	       1 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   19748	     26067 ns/op	 157.13 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   30352	     27499 ns/op	 148.95 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   23312	     29041 ns/op	 141.04 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   21327	     26691 ns/op	 153.46 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   24056	     25823 ns/op	 158.62 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   21883	     26920 ns/op	 152.15 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   26514	     24817 ns/op	 165.05 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   25472	     27042 ns/op	 151.47 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   25812	     27330 ns/op	 149.87 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkUniFFIGusset_4KiB-4        	   23127	     24069 ns/op	 170.18 MB/s	   13848 B/op	       4 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   41758	     17436 ns/op	3758.63 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   29932	     18598 ns/op	3523.90 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   34742	     15906 ns/op	4120.14 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   32515	     16575 ns/op	3953.99 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   40428	     16074 ns/op	4077.24 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   32173	     16268 ns/op	4028.44 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   29977	     16831 ns/op	3893.67 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   37141	     16226 ns/op	4038.91 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   40910	     14827 ns/op	4420.11 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_64KiB-4   	   39925	     16542 ns/op	3961.70 MB/s	     136 B/op	       3 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    2803	    198566 ns/op	 330.05 MB/s	  213288 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    2692	    192070 ns/op	 341.21 MB/s	  213288 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    3265	    202012 ns/op	 324.42 MB/s	  213288 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    2709	    202985 ns/op	 322.86 MB/s	  213289 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    2868	    195571 ns/op	 335.10 MB/s	  213288 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    3109	    198630 ns/op	 329.94 MB/s	  213288 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    2733	    192775 ns/op	 339.96 MB/s	  213288 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    3070	    193836 ns/op	 338.10 MB/s	  213288 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    3132	    205431 ns/op	 319.02 MB/s	  213289 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_64KiB-4       	    2650	    199391 ns/op	 328.68 MB/s	  213289 B/op	      10 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    2162	    266664 ns/op	3932.20 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    1944	    274872 ns/op	3814.78 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    2064	    275949 ns/op	3799.90 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    2284	    304250 ns/op	3446.43 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    1976	    272089 ns/op	3853.80 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    1821	    286876 ns/op	3655.16 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    1878	    298793 ns/op	3509.37 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    2242	    274446 ns/op	3820.70 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    1886	    309279 ns/op	3390.39 MB/s	     136 B/op	       3 allocs/op
+BenchmarkManualCallBuffer_1MiB-4    	    2382	    271610 ns/op	3860.60 MB/s	     136 B/op	       3 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	      93	   6296596 ns/op	 166.53 MB/s	 3162438 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	      99	   5851199 ns/op	 179.21 MB/s	 3162429 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	     100	   7227719 ns/op	 145.08 MB/s	 3162430 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	     184	   6519917 ns/op	 160.83 MB/s	 3162422 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	      75	   7772976 ns/op	 134.90 MB/s	 3162437 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	     122	   6777306 ns/op	 154.72 MB/s	 3162421 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	     205	   4754914 ns/op	 220.52 MB/s	 3162430 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	      98	   7084673 ns/op	 148.01 MB/s	 3162432 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	     180	   3018647 ns/op	 347.37 MB/s	 3162436 B/op	      10 allocs/op
+BenchmarkUniFFIGusset_1MiB-4        	     100	   7015255 ns/op	 149.47 MB/s	 3162430 B/op	      10 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go	67.608s

@@ -17,5 +17,6 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 # Renamed, because this crate's lib is itself called `gusset`.
 gusset_core = { package = "gusset", path = "../../../crates/gusset" }
+gusset-uniffi-bridge = { path = "../../../crates/gusset-uniffi-bridge" }
 
 [workspace]

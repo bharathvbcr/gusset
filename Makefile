@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link generate-uniffi-example bench bench-uniffi bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -145,6 +145,24 @@ test-uniffi-link:
 	umbrella_sha=$$( { sha256sum $(UNIFFI_UMBRELLA) 2>/dev/null || shasum -a 256 $(UNIFFI_UMBRELLA); } | cut -d' ' -f1 ); \
 	test $${#umbrella_sha} -eq 64 || { echo "cannot hash $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
 	CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/debug" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
+
+generate-uniffi-example:
+	cd contrib/uniffi-bindgen-go-gusset && go run . \
+		--udl ../../examples/uniffi_bindgen_go/rust/src/math_service.udl \
+		--out ../../examples/uniffi_bindgen_go \
+		--pkg uniffi_bindgen_go \
+		--init-fn init_uniffi_engine \
+		--reset-fn reset_uniffi_engine \
+		--build-tag gusset_uniffi_engine
+
+bench-uniffi:
+	cargo build --locked --release --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
+	mkdir -p bench/results/uniffi
+	RECORD_DIR=. RECORD_PKG=./examples/uniffi_bindgen_go \
+		GOFLAGS="-tags=gusset_uniffi_engine" \
+		CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/release" \
+		bench/record.sh bench/results/uniffi/$(CROSS_SUFFIX) 500ms $(BENCH_COUNT) \
+		'^Benchmark(RawCall|ManualCallBuffer|UniFFIGusset)_(64B|4KiB|64KiB|1MiB)$$'
 
 # -count=10: benchstat refuses to quote a confidence interval below 6 samples, and
 # the committed data used to have 5 — so every README figure was a point estimate

@@ -79,6 +79,15 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip": "seed study; see BenchmarkBatch16.",
 	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
+
+	"examples/uniffi_bindgen_go:BenchmarkRawCall_64B":            "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
+	"examples/uniffi_bindgen_go:BenchmarkUniFFIGusset_64B":       "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
+	"examples/uniffi_bindgen_go:BenchmarkRawCall_4KiB":           "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
+	"examples/uniffi_bindgen_go:BenchmarkUniFFIGusset_4KiB":      "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
+	"examples/uniffi_bindgen_go:BenchmarkManualCallBuffer_64KiB": "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
+	"examples/uniffi_bindgen_go:BenchmarkUniFFIGusset_64KiB":     "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
+	"examples/uniffi_bindgen_go:BenchmarkManualCallBuffer_1MiB":  "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
+	"examples/uniffi_bindgen_go:BenchmarkUniFFIGusset_1MiB":      "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a

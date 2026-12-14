@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +23,15 @@ const compiledEngineOpcode = 0x55
 
 // compiledEngineRegistered guards the one registration this process may make.
 var compiledEngineRegistered atomic.Bool
+
+func ensureCompiledEngineRegistered(t *testing.T) {
+	t.Helper()
+	if compiledEngineRegistered.CompareAndSwap(false, true) {
+		if err := uniffi.RegisterCompiledEngine(compiledEngineOpcode); err != nil {
+			t.Fatalf("RegisterCompiledEngine: %v", err)
+		}
+	}
+}
 
 // The typed client against the compiled Rust engine, through a real Gusset
 // handle with no diagnostic engine: Go -> Client -> GussetTransport ->
@@ -85,9 +95,139 @@ func TestCompiledEngine_TypedClientMatchesGolden(t *testing.T) {
 		t.Fatalf("Open after the panic: %v", err)
 	}
 	defer h2.Close()
-	calc, err := uniffi.NewClient(uniffi.NewGussetTransport(h2)).Calculate(ctx,
-		uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 2, B: 3})
+	c2 := uniffi.NewClient(uniffi.NewGussetTransport(h2))
+	calc, err := c2.Calculate(ctx, uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 2, B: 3})
 	if err != nil || calc.Result != 5 || calc.OperationsTotal != 6 {
 		t.Fatalf("Calculate on a fresh handle: got %+v, %v; want 5 with OperationsTotal 6", calc, err)
+	}
+
+	// ResetCompiledEngine resets engine-scoped state (OPERATIONS_COUNTER -> 0).
+	if err := uniffi.ResetCompiledEngine(); err != nil {
+		t.Fatalf("ResetCompiledEngine: %v", err)
+	}
+	calcAfterReset, err := c2.Calculate(ctx, uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 1, B: 1})
+	if err != nil || calcAfterReset.Result != 2 || calcAfterReset.OperationsTotal != 1 {
+		t.Fatalf("Calculate after reset: got %+v, %v; want 2 with OperationsTotal 1", calcAfterReset, err)
+	}
+}
+
+// Verifies typed UniFFI calls at 4096 B, 4097 B, 64 KiB, and 1 MiB wire sizes
+// succeed transparently without ErrInputTooLarge and leave Stats().LiveBytes == 0.
+func TestCompiledEngine_LargePayloadsThresholdAndZeroLeaks(t *testing.T) {
+	ensureCompiledEngineRegistered(t)
+
+	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithOpcode(compiledEngineOpcode))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	// TransformText wire framing overhead is 7 bytes:
+	// 1 (fn_id) + 4 (string length) + 1 (to_uppercase) + 1 (reverse).
+	const wireOverhead = 7
+	wireSizes := []int{
+		4096,        // exact inline ceiling (Handle.Call)
+		4097,        // 1 byte over ceiling (Handle.NewBuffer + Handle.CallBuffer)
+		64 * 1024,   // 64 KiB
+		1024 * 1024, // 1 MiB
+	}
+
+	for _, wireSize := range wireSizes {
+		t.Run(fmt.Sprintf("wire_%dB", wireSize), func(t *testing.T) {
+			textLen := wireSize - wireOverhead
+			input := strings.Repeat("a", textLen)
+			want := strings.Repeat("A", textLen)
+
+			resp, err := client.TransformText(ctx, uniffi.TextTransformRequest{
+				Text:        input,
+				ToUppercase: true,
+				Reverse:     false,
+			})
+			if err != nil {
+				t.Fatalf("TransformText(wire=%dB): %v", wireSize, err)
+			}
+			if errors.Is(err, gusset.ErrInputTooLarge) {
+				t.Fatalf("TransformText(wire=%dB) unexpectedly returned ErrInputTooLarge", wireSize)
+			}
+			if resp.Length != int32(textLen) || resp.Transformed != want {
+				t.Fatalf("TransformText(wire=%dB): length=%d (want %d), match=%v",
+					wireSize, resp.Length, textLen, resp.Transformed == want)
+			}
+			if live := gusset.Stats().LiveBytes; live != 0 {
+				t.Fatalf("after TransformText(wire=%dB): Stats().LiveBytes = %d, want 0", wireSize, live)
+			}
+		})
+	}
+}
+
+// Verifies cooperative cancellation (I3, R9) through DispatchContext in the
+// compiled Rust engine.
+func TestCompiledEngine_CooperativeCancellation(t *testing.T) {
+	ensureCompiledEngineRegistered(t)
+
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithOpcode(compiledEngineOpcode))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+
+	_, err = client.ExecuteSlowJob(ctx, 5*time.Second)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ExecuteSlowJob with 30ms deadline: got %v, want context.DeadlineExceeded", err)
+	}
+}
+
+// Verifies concurrent 64 KiB typed calls under bounded pool concurrency with
+// zero leaked Rust buffers.
+func TestCompiledEngine_ConcurrentLargeTypedCalls(t *testing.T) {
+	ensureCompiledEngineRegistered(t)
+
+	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithOpcode(compiledEngineOpcode))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	client := uniffi.NewClient(uniffi.NewGussetTransport(h))
+	const goroutines = 32
+	const textLen = 64*1024 - 7
+	input := strings.Repeat("b", textLen)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines)
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			resp, err := client.TransformText(ctx, uniffi.TextTransformRequest{
+				Text:        input,
+				ToUppercase: true,
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if resp.Length != int32(textLen) || resp.Transformed[0] != 'B' || resp.Transformed[textLen-1] != 'B' {
+				errCh <- fmt.Errorf("unexpected response length=%d", resp.Length)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if live := gusset.Stats().LiveBytes; live != 0 {
+		t.Fatalf("after concurrent 64KiB typed calls: Stats().LiveBytes = %d, want 0", live)
 	}
 }

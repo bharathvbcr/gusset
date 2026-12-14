@@ -1,0 +1,63 @@
+// UniFFI UDL schema for the Gusset MathService reference engine.
+//
+// Regenerate Go bindings, client, wire codecs, cgo shims, and exports.txt with:
+//   make generate-uniffi-example
+namespace math_service {
+    [Throws=MathError]
+    CalculateResponse calculate(CalculateRequest req);
+
+    TextTransformResponse transform_text(TextTransformRequest req);
+
+    [GussetContext]
+    SlowJobResponse execute_slow_job([DurationMillis] i32 delay);
+
+    void trigger_panic();
+};
+
+enum MathOperation {
+    "Add",
+    "Subtract",
+    "Multiply",
+    "Divide",
+    "Power",
+    "Sqrt",
+};
+
+dictionary CalculateRequest {
+    MathOperation op;
+    f64 a;
+    f64 b;
+};
+
+dictionary CalculateResponse {
+    f64 result;
+    i64 operations_total;
+};
+
+[Error]
+enum MathError {
+    "UnknownOp",
+    "DivisionByZero",
+    "NegativeRoot",
+    "Overflow",
+};
+
+dictionary TextTransformRequest {
+    string text;
+    boolean to_uppercase;
+    boolean reverse;
+};
+
+dictionary TextTransformResponse {
+    string transformed;
+    i32 length;
+};
+
+dictionary SlowJobRequest {
+    i32 duration_millis;
+};
+
+dictionary SlowJobResponse {
+    i64 elapsed_millis;
+    string status;
+};
