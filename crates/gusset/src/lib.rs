@@ -18,6 +18,12 @@
     improper_ctypes_definitions,
     missing_docs
 )]
+// Rust 1.100's `clippy::disallowed_macros` evaluates `std::thread_local!` at the
+// crate root, ignoring module- and item-level `#[allow]`. The sole permitted
+// `thread_local!` in this crate is `LAST_PANIC_LOCATION` in `ffi/guard.rs`,
+// which is written by the panic hook and consumed synchronously on the same OS
+// thread (exempt from R7's goroutine-migration hazard).
+#![allow(clippy::disallowed_macros)]
 
 // Supported platform set, enforced rather than described.
 //

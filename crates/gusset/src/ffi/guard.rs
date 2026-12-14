@@ -3,6 +3,7 @@
 
 use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
 use crate::pool::PoolError;
+use std::cell::Cell;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
 
@@ -42,34 +43,28 @@ pub fn intern_file_string(file: &str) -> &'static str {
     leaked
 }
 
-use std::thread::{self, ThreadId};
+use std::thread;
 
-/// Upper bound on remembered panic locations.
-///
-/// An entry is added by the hook and removed by `take_panic_location` on the same
-/// thread, immediately after `catch_unwind` returns. Panics that nobody takes —
-/// adopter code, threads Gusset does not own, a worker dying outside its
-/// `catch_unwind` — leave an entry behind, and `ThreadId`s are never reused, so an
-/// unbounded list grew forever and made every panic an O(n) scan of it.
-///
-/// Overflow evicts the oldest entry. Losing a location degrades one error message to
-/// "unknown", never to a wrong location: entries are keyed by thread id, so an
-/// evicted entry can only ever be missing, not mismatched.
-const MAX_PANIC_LOCATIONS: usize = 256;
-
-static PANIC_LOCATIONS: Mutex<Vec<(ThreadId, PanicLocation)>> = Mutex::new(Vec::new());
+// R7 forbids `thread_local!` in `ffi/` and `pool/` because goroutines migrate
+// across OS threads between cgo calls. Panic location storage is exempt from
+// that hazard: the panic hook and the enclosing `catch_unwind` run synchronously
+// on the same OS thread, and both `ffi_guard_code` and `execute_unit` clear any
+// prior location before entering user code.
+//
+// `const { Cell::new(None) }` avoids lazy initialization checks and registers
+// no TLS destructor on Go-owned OS threads (`Option<PanicLocation>` is `Copy`).
+thread_local! {
+    static LAST_PANIC_LOCATION: Cell<Option<PanicLocation>> = const { Cell::new(None) };
+}
 
 /// Takes the last recorded panic location on the current thread.
 pub fn take_panic_location() -> Option<PanicLocation> {
-    let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let id = thread::current().id();
-    let pos = list.iter().position(|(t, _)| *t == id)?;
-    Some(list.swap_remove(pos).1)
+    LAST_PANIC_LOCATION.try_with(|c| c.take()).ok().flatten()
 }
 
 /// Installs the Gusset global panic hook once (R2).
 ///
-/// Records source location keyed by thread id for the firewall to read.
+/// Records source location in thread-local storage for the firewall to read.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
     // second caller (another handle opening, gusset_init) returned while the
@@ -89,16 +84,7 @@ pub fn install_panic_hook() {
                     file: intern_file_string(l.file()),
                     line: l.line(),
                 };
-                let id = thread::current().id();
-                let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = list.iter().position(|(t, _)| *t == id) {
-                    list[pos].1 = loc;
-                } else {
-                    if list.len() >= MAX_PANIC_LOCATIONS {
-                        list.remove(0);
-                    }
-                    list.push((id, loc));
-                }
+                let _ = LAST_PANIC_LOCATION.try_with(|c| c.set(Some(loc)));
             }
             if !thread::current()
                 .name()
@@ -110,12 +96,14 @@ pub fn install_panic_hook() {
     });
 }
 
-/// Number of panic locations currently remembered. Test and diagnostic use.
+/// Number of panic locations currently remembered on this thread (`0` or `1`).
+/// Test and diagnostic use.
 pub fn panic_location_count() -> usize {
-    PANIC_LOCATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
+    usize::from(
+        LAST_PANIC_LOCATION
+            .try_with(|c| c.get().is_some())
+            .unwrap_or(false),
+    )
 }
 
 const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
@@ -524,6 +512,72 @@ mod tests {
             })
         };
         assert_eq!(st.code, FFI_PANIC);
+        unsafe { gusset_status_free(&mut st) };
+    }
+
+    #[test]
+    fn panic_locations_are_thread_isolated_and_cleared_before_resume_unwind() {
+        install_panic_hook();
+        let _ = take_panic_location();
+        assert_eq!(panic_location_count(), 0);
+
+        // 1. Cross-thread isolation: a panic recorded on another thread does not
+        // appear on, or overwrite, this thread's slot.
+        let expected_line = line!() + 1;
+        let _ = catch_unwind(|| panic!("main-thread panic"));
+        assert_eq!(panic_location_count(), 1);
+
+        let worker = thread::spawn(|| {
+            assert_eq!(panic_location_count(), 0);
+            let worker_line = line!() + 1;
+            let _ = catch_unwind(|| panic!("worker-thread panic"));
+            assert_eq!(panic_location_count(), 1);
+            let loc = take_panic_location();
+            assert!(loc.is_some(), "worker thread must observe its own location");
+            if let Some(l) = loc {
+                assert!(l.file.ends_with("ffi/guard.rs"));
+                assert_eq!(l.line, worker_line);
+            }
+            assert_eq!(panic_location_count(), 0);
+        });
+        assert!(worker.join().is_ok());
+
+        // This thread's recorded location must still be intact.
+        assert_eq!(panic_location_count(), 1);
+        let main_loc = take_panic_location();
+        assert!(
+            main_loc.is_some(),
+            "current thread must keep its own location"
+        );
+        if let Some(l) = main_loc {
+            assert!(l.file.ends_with("ffi/guard.rs"));
+            assert_eq!(l.line, expected_line);
+        }
+        assert_eq!(panic_location_count(), 0);
+
+        // 2. Stale-location clearing: leave an unclaimed panic location on this
+        // thread, then propagate an already-caught payload via `resume_unwind`
+        // (which does not invoke the panic hook). `ffi_guard_code` clears the
+        // thread-local slot at entry, so the stale location must not be reported.
+        let _ = catch_unwind(|| panic!("prior unclaimed panic"));
+        assert_eq!(panic_location_count(), 1);
+
+        let mut st = FfiStatus::ok();
+        let res: Result<(), i32> = unsafe {
+            ffi_guard_code(&mut st, || -> Result<(), FfiError> {
+                std::panic::resume_unwind(Box::new("resumed panic"))
+            })
+        };
+        assert_eq!(res, Err(FFI_PANIC));
+        assert_eq!(st.code, FFI_PANIC);
+        assert_eq!(msg_of(&st), "resumed panic");
+        assert!(
+            st.file.is_null(),
+            "stale panic location must be cleared before resume_unwind"
+        );
+        assert_eq!(st.file_len, 0);
+        assert_eq!(st.line, 0);
+        assert_eq!(panic_location_count(), 0);
         unsafe { gusset_status_free(&mut st) };
     }
 }
