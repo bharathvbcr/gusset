@@ -25,11 +25,11 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 }
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
-	ticket, err := s.submitInput(ctx, in, nil)
-	if err != nil {
+	res, takeID, fromWait, err := s.submitAndWait(ctx, in, nil)
+	if !fromWait {
 		return nil, err
 	}
-	return s.wait(ctx, ticket)
+	return s.finishWait(ctx, res, takeID, err)
 }
 
 // CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
@@ -60,12 +60,12 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 		return nil, errors.New("gusset: buffer is not initialized")
 	}
 	defer runtime.KeepAlive(in)
-	ticket, err := h.state.submitInput(ctx, nil, in)
-	if err != nil {
+	res, takeID, fromWait, err := h.state.submitAndWait(ctx, nil, in)
+	if !fromWait {
 		runtime.KeepAlive(h)
 		return nil, err
 	}
-	out, err := h.state.waitBuffer(ctx, ticket)
+	out, err := h.state.finishWaitBuffer(ctx, res, takeID, err)
 	if out != nil {
 		out.owner = h
 	}
@@ -132,16 +132,50 @@ func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 	}
 }
 
-// submitInput submits either inline bytes (buf == nil) or a Buffer.
-func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) (uint64, error) {
+// waitUncollected blocks until uncollected completed results drop below
+// maxUncollected, ctx ends, or the handle closes. Only entered on the slow path
+// when uncollectedCount >= maxUncollected.
+func (s *handleState) waitUncollected(ctx context.Context) error {
+	s.mu.Lock()
+	for len(s.completed) >= s.maxUncollected && !s.closed.Load() && !s.drainExited.Load() {
+		s.uncollectedWaiters.Add(1)
+		s.mu.Unlock()
+		select {
+		case <-s.uncollectedCh:
+			s.mu.Lock()
+			s.uncollectedWaiters.Add(-1)
+		case <-ctx.Done():
+			s.uncollectedWaiters.Add(-1)
+			return fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
+		case <-s.drainDone:
+			s.uncollectedWaiters.Add(-1)
+			return s.closedErr()
+		}
+	}
+	if s.closed.Load() || s.drainExited.Load() {
+		s.mu.Unlock()
+		return s.closedErr()
+	}
+	if len(s.completed)+1 < s.maxUncollected {
+		s.notifyUncollectedLocked()
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// submitRaw performs validation, semaphore acquisition, uncollected ceiling
+// enforcement, and ffi.Submit. On nil error it returns with both a semaphore
+// permit and the cgoMu stripe read lock held; the caller must call leaveCgo
+// and register or release the permit.
+func (s *handleState) submitRaw(ctx context.Context, raw []byte, buf *Buffer) (uint64, int, error) {
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
 	if s.closed.Load() || s.drainExited.Load() {
-		return 0, s.closedErr()
+		return 0, 0, s.closedErr()
 	}
 	if s.poisoned.Load() {
-		return 0, errHandlePoisoned
+		return 0, 0, errHandlePoisoned
 	}
 
 	var rawInput []byte
@@ -149,25 +183,25 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 
 	if buf == nil {
 		if len(raw) > inlineResultBytes {
-			return 0, ErrInputTooLarge
+			return 0, 0, ErrInputTooLarge
 		}
 		rawInput = raw
 	} else {
 		v := buf
 		if v.state == nil {
-			return 0, errors.New("gusset: buffer is not initialized")
+			return 0, 0, errors.New("gusset: buffer is not initialized")
 		}
 		if v.freed.Load() || v.state.closed.Load() {
 			// This handle closed since the check above: that is ErrClosed. A
 			// freed buffer, or one from another closed handle, is not: the
 			// handle being called is still open.
 			if v.state == s && s.closed.Load() {
-				return 0, errBufferClosed
+				return 0, 0, errBufferClosed
 			}
-			return 0, errors.New("gusset: buffer is freed or closed")
+			return 0, 0, errors.New("gusset: buffer is freed or closed")
 		}
 		if v.state != s {
-			return 0, errors.New("gusset: buffer belongs to a different handle")
+			return 0, 0, errors.New("gusset: buffer belongs to a different handle")
 		}
 		bufferID = v.id
 		if bufferID == 0 {
@@ -183,7 +217,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 			// (SubmitWait 2 -> 3 allocs/op).
 			data := v.data
 			if len(data) > inlineResultBytes {
-				return 0, errBufferInputTooLarge
+				return 0, 0, errBufferInputTooLarge
 			}
 			rawInput = data
 		}
@@ -193,7 +227,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
 	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	// Acquire semaphore slot. drainDone closes when the reader stops for good;
@@ -203,16 +237,16 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	select {
 	case s.sem <- struct{}{}:
 	case <-ctx.Done():
-		return 0, ctx.Err()
+		return 0, 0, ctx.Err()
 	case <-s.drainDone:
-		return 0, s.closedErr()
+		return 0, 0, s.closedErr()
 	}
 
 	// In Go, select chooses pseudo-randomly when multiple channels are ready.
 	// If the context is already cancelled or expired, fail fast and release permit.
 	if err := ctx.Err(); err != nil {
 		<-s.sem
-		return 0, err
+		return 0, 0, err
 	}
 
 	// drainExited again: a permit returned by a waiter told "handle closed"
@@ -220,56 +254,47 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// a job whose completion nobody would ever read.
 	if s.closed.Load() || s.drainExited.Load() {
 		<-s.sem
-		return 0, s.closedErr()
+		return 0, 0, s.closedErr()
 	}
 	if s.poisoned.Load() {
 		<-s.sem
-		return 0, errHandlePoisoned
+		return 0, 0, errHandlePoisoned
 	}
 
-	if s.maxUncollected > 0 {
-		s.mu.Lock()
-		for len(s.completed) >= s.maxUncollected && !s.closed.Load() && !s.drainExited.Load() {
-			s.mu.Unlock()
-			select {
-			case <-s.uncollectedCh:
-				s.mu.Lock()
-			case <-ctx.Done():
-				<-s.sem
-				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
-			case <-s.drainDone:
-				<-s.sem
-				return 0, s.closedErr()
-			}
-		}
-		if s.closed.Load() || s.drainExited.Load() {
-			s.mu.Unlock()
+	if s.maxUncollected > 0 && s.uncollectedCount.Load() >= int64(s.maxUncollected) {
+		if err := s.waitUncollected(ctx); err != nil {
 			<-s.sem
-			return 0, s.closedErr()
+			return 0, 0, err
 		}
-		if len(s.completed)+1 < s.maxUncollected {
-			s.notifyUncollectedLocked()
-		}
-		s.mu.Unlock()
 	}
 
 	stampTimeout(ctx, &header)
-	if !s.enterCgo() {
+	stripe, ok := s.enterCgo()
+	if !ok {
 		<-s.sem
-		return 0, ErrClosed
+		return 0, 0, ErrClosed
 	}
 	if s.poisoned.Load() {
-		s.cgoMu.RUnlock()
+		s.leaveCgo(stripe)
 		<-s.sem
-		return 0, errHandlePoisoned
+		return 0, 0, errHandlePoisoned
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
-		s.cgoMu.RUnlock()
+		s.leaveCgo(stripe)
 		<-s.sem
 		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
 			s.poisoned.Store(true)
 		}
+		return 0, 0, err
+	}
+	return ticket, stripe, nil
+}
+
+// submitInput submits either inline bytes (buf == nil) or a Buffer asynchronously.
+func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) (uint64, error) {
+	ticket, stripe, err := s.submitRaw(ctx, raw, buf)
+	if err != nil {
 		return 0, err
 	}
 
@@ -286,10 +311,52 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		releaseNow = true
 	}
 	s.mu.Unlock()
-	s.cgoMu.RUnlock()
+	s.leaveCgo(stripe)
 	if releaseNow {
 		<-s.sem
 	}
 
 	return ticket, nil
+}
+
+// submitAndWait submits and registers as the synchronous waiter under a single
+// handleState.mu acquisition, coalescing submitInput's semTickets insert with
+// waitInternal's completed check and pending registration.
+func (s *handleState) submitAndWait(ctx context.Context, raw []byte, buf *Buffer) (callResult, uint64, bool, error) {
+	ticket, stripe, err := s.submitRaw(ctx, raw, buf)
+	if err != nil {
+		return callResult{}, 0, false, err
+	}
+
+	s.mu.Lock()
+	if res, done := s.completed[ticket]; done {
+		// The worker finished and deliver stored the result before we took mu.
+		// Our permit was never added to semTickets, so we release it directly.
+		delete(s.completed, ticket)
+		s.uncollectedCount.Store(int64(len(s.completed)))
+		s.notifyUncollectedLocked()
+		takeID := s.popTakeIDLocked(ticket)
+		s.mu.Unlock()
+		s.leaveCgo(stripe)
+		<-s.sem
+		if res.err != nil {
+			s.discardTake(takeID)
+			return callResult{}, 0, true, res.err
+		}
+		return res, takeID, true, nil
+	}
+	if s.closed.Load() || s.drainExited.Load() {
+		s.semTickets[ticket] = struct{}{}
+		s.mu.Unlock()
+		s.leaveCgo(stripe)
+		return callResult{}, 0, true, s.closedErr()
+	}
+	s.semTickets[ticket] = struct{}{}
+	ticketCh := s.waitChanLocked()
+	s.pending[ticket] = ticketCh
+	s.mu.Unlock()
+	s.leaveCgo(stripe)
+
+	res, takeID, waitErr := s.awaitTicket(ctx, ticket, ticketCh)
+	return res, takeID, true, waitErr
 }

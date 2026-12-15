@@ -666,10 +666,11 @@ func TestWaiterHandoff_DeliveredResultKeepsItsTakeBufferAcrossTeardown(t *testin
 			// Without Close the buffer must still be live and intact.
 			if tc.name == "drain-exit" {
 				out, err := func() ([]byte, error) {
-					if !s.enterCgo() {
+					stripe, ok := s.enterCgo()
+					if !ok {
 						return nil, errors.New("closed")
 					}
-					defer s.cgoMu.RUnlock()
+					defer s.leaveCgo(stripe)
 					return append([]byte(nil), res.data...), nil
 				}()
 				if err != nil || !bytes.Equal(out, want) {

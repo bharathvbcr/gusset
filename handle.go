@@ -27,6 +27,15 @@ type callResult struct {
 	err  error
 }
 
+// cgoMuStripes is the number of cache-line-padded RWMutex stripes guarding
+// s.ptr against concurrent Close. Power of two for cheap masking.
+const cgoMuStripes = 16
+
+type cgoMuStripe struct {
+	mu sync.RWMutex
+	_  [128 - unsafe.Sizeof(sync.RWMutex{})%128]byte
+}
+
 // handleState owns the active Gusset runtime session resources (I4).
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
@@ -60,7 +69,7 @@ type handleState struct {
 	// still open. Stored before drainExited; see closedErr.
 	drainErr atomic.Pointer[drainExitError]
 	mu       sync.Mutex
-	cgoMu    sync.RWMutex
+	cgoMu    [cgoMuStripes]cgoMuStripe
 	// pending maps a ticket to its waiter's channel. deliver, and drainPipe's
 	// exit when it sends "handle closed", set the entry to nil as they send;
 	// the waiter deletes it once it has collected (see collectLocked), so a
@@ -94,6 +103,12 @@ type handleState struct {
 	takeIDs map[uint64]uint64
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
+	// uncollectedCount mirrors len(completed) so submit can skip taking mu on
+	// the common path where len(completed) < maxUncollected.
+	uncollectedCount atomic.Int64
+	// uncollectedWaiters counts submitters currently parked on uncollectedCh,
+	// so notifyUncollectedLocked skips channel ops when nobody is waiting.
+	uncollectedWaiters atomic.Int32
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
 }
@@ -285,19 +300,21 @@ func (s *handleState) close() error {
 	}()
 
 	// 1. Cancel in-flight jobs in Rust memory (R9, I3)
-	s.cgoMu.RLock()
+	s.cgoMu[0].mu.RLock()
 	if s.ptr != nil {
 		_ = ffi.CancelAll(s.ptr)
 	}
-	s.cgoMu.RUnlock()
+	s.cgoMu[0].mu.RUnlock()
 
 	// 2. Wait for all active CGO operations to finish, free any unclaimed take
 	// buffers while s.ptr is still valid, and close the Rust handle.
-	// Once cgoMu.Lock() is acquired after s.closed is true, no enterCgo() can
-	// succeed: every in-flight submitInput has already inserted into semTickets
-	// and released cgoMu, and drainPipe cannot call ffi.Take to create any new
-	// non-zero takeID.
-	s.cgoMu.Lock()
+	// Once every cgoMu stripe is locked exclusively after s.closed is true, no
+	// enterCgo() can succeed: every in-flight submit has already inserted into
+	// semTickets and released its stripe, and drainPipe cannot call ffi.Take to
+	// create any new non-zero takeID.
+	for i := range s.cgoMu {
+		s.cgoMu[i].mu.Lock()
+	}
 	s.mu.Lock()
 	toFree := s.takeUnclaimedLocked()
 	s.mu.Unlock()
@@ -308,7 +325,9 @@ func (s *handleState) close() error {
 	}
 	err = ffi.HandleClose(s.ptr)
 	s.ptr = nil
-	s.cgoMu.Unlock()
+	for i := len(s.cgoMu) - 1; i >= 0; i-- {
+		s.cgoMu[i].mu.Unlock()
+	}
 
 	// 3. Stop the drain reader. It used to wait for EOF, which needs every
 	// copy of the write end closed: a child forked outside Go's ForkLock (from
@@ -350,21 +369,44 @@ func shutdownCause(ctx context.Context, err error) error {
 	return err
 }
 
-// enterCgo takes cgoMu for reading without ever blocking, and only while the
-// handle is open. On true the caller holds the read lock and must RUnlock.
+// pickCgoStripe spreads concurrent goroutines across the 16 cgoMu stripes
+// using the caller's stack address (each goroutine has its own stack at least
+// 2 KiB apart) with zero shared atomic traffic and zero heap allocation.
+func pickCgoStripe() int {
+	var local byte
+	return int((uintptr(unsafe.Pointer(&local)) >> 11) & (cgoMuStripes - 1))
+}
+
+// enterCgo takes one cgoMu stripe for reading without ever blocking, and only
+// while the handle is open. On ok == true the caller holds that stripe's read
+// lock and must call leaveCgo(stripe).
 //
-// Only close takes cgoMu exclusively, and it sets closed first. A reader that
-// passed an earlier closed check and then called RLock parked behind close's
-// worker join (up to the 30s budget), ignoring its own context. TryRLock
-// fails exactly when that writer is holding or waiting, which is exactly
-// "closing".
-func (s *handleState) enterCgo() bool {
-	if s.closed.Load() || !s.cgoMu.TryRLock() {
-		return false
+// Only close takes the stripes exclusively, and it sets closed first. A reader
+// that passed an earlier closed check and then called RLock parked behind
+// close's worker join (up to the 30s budget), ignoring its own context.
+// TryRLock fails exactly when that writer is holding or waiting, which is
+// exactly "closing".
+func (s *handleState) enterCgo() (int, bool) {
+	return s.enterCgoStripe(pickCgoStripe())
+}
+
+// enterCgoHint is enterCgo selecting a stripe from a caller-provided id (such
+// as a ticket or buffer id).
+func (s *handleState) enterCgoHint(hint uint64) (int, bool) {
+	return s.enterCgoStripe(int(hint & (cgoMuStripes - 1)))
+}
+
+func (s *handleState) enterCgoStripe(idx int) (int, bool) {
+	if s.closed.Load() || !s.cgoMu[idx].mu.TryRLock() {
+		return 0, false
 	}
 	if s.closed.Load() || s.ptr == nil {
-		s.cgoMu.RUnlock()
-		return false
+		s.cgoMu[idx].mu.RUnlock()
+		return 0, false
 	}
-	return true
+	return idx, true
+}
+
+func (s *handleState) leaveCgo(stripe int) {
+	s.cgoMu[stripe].mu.RUnlock()
 }
