@@ -213,50 +213,67 @@ func vmSuiteChart(before, after map[string][]benchfile.Sample) string {
 
 // scalingTimeChart plots wall-clock for one batch of N in-flight calls. The
 // claim it supports is "the bound costs a few percent", so it needs the raw
-// times side by side, not a derived percentage that hides the scale.
-func scalingTimeChart(raw, before, after map[string][]benchfile.Sample, concs []int) string {
+// times side by side, not a derived percentage that hides the scale. bounded
+// may be nil when the committed Linux VM recording predates RawCgoBounded.
+func scalingTimeChart(raw, bounded, before, after map[string][]benchfile.Sample, concs []int) string {
 	groups := make([]string, len(concs))
-	var rv, bv, av []float64
+	var rv, bdv, bv, av []float64
 	for i, n := range concs {
 		groups[i] = strconv.Itoa(n) + " in flight"
 		rv = append(rv, mustMedian(raw, fmt.Sprintf("BenchmarkThreadScaling/RawCgo/conc%d", n), "ns/op"))
+		if bounded != nil {
+			bdv = append(bdv, mustMedian(bounded, fmt.Sprintf("BenchmarkThreadScaling/RawCgoBounded/conc%d", n), "ns/op"))
+		}
 		bv = append(bv, mustMedian(before, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "ns/op"))
 		av = append(av, mustMedian(after, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "ns/op"))
 	}
+	ss := []barSeries{{"blocking cgo", colRaw, rv}}
+	if bounded != nil {
+		ss = append(ss, barSeries{"bounded cgo", colBounded, bdv})
+	}
+	ss = append(ss, barSeries{"Gusset, before", colBefore, bv}, barSeries{"Gusset, after", colGus, av})
 	return barChart(
 		"Wall time for a batch of concurrent calls (Linux VM)",
 		"Each call does one 10M-iteration Rust loop. The thread bound should cost little wall time; before and after should match.",
 		"wall time per batch",
 		groups,
-		[]barSeries{{"blocking cgo", colRaw, rv}, {"Gusset, before", colBefore, bv}, {"Gusset, after", colGus, av}},
+		ss,
 		true, fmtDur)
 }
 
 // scalingThreadsChart plots peak OS threads per concurrency level for the VM,
-// with both Gusset recordings. Bars rather than lines: before and after differ
-// by about one thread, and two near-coincident lines would hide one of them
-// and collide their labels.
-func scalingThreadsChart(raw, before, after map[string][]benchfile.Sample, concs []int) string {
+// with both Gusset recordings and optional bounded cgo. Bars rather than lines:
+// before and after differ by about one thread, and two near-coincident lines
+// would hide one of them and collide their labels.
+func scalingThreadsChart(raw, bounded, before, after map[string][]benchfile.Sample, concs []int) string {
 	groups := make([]string, len(concs))
-	var rv, bv, av []float64
+	var rv, bdv, bv, av []float64
 	for i, n := range concs {
 		groups[i] = strconv.Itoa(n) + " in flight"
 		rv = append(rv, mustMedian(raw, fmt.Sprintf("BenchmarkThreadScaling/RawCgo/conc%d", n), "peakThreads"))
+		if bounded != nil {
+			bdv = append(bdv, mustMedian(bounded, fmt.Sprintf("BenchmarkThreadScaling/RawCgoBounded/conc%d", n), "peakThreads"))
+		}
 		bv = append(bv, mustMedian(before, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "peakThreads"))
 		av = append(av, mustMedian(after, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "peakThreads"))
 	}
+	ss := []barSeries{{"blocking cgo", colRaw, rv}}
+	if bounded != nil {
+		ss = append(ss, barSeries{"bounded cgo", colBounded, bdv})
+	}
+	ss = append(ss, barSeries{"Gusset, before", colBefore, bv}, barSeries{"Gusset, after", colGus, av})
 	return barChart(
 		"OS threads under concurrent in-flight calls (Linux VM)",
 		"Each call does one 10M-iteration Rust loop. One transport per process — Go never destroys a thread.",
 		"peak OS threads",
 		groups,
-		[]barSeries{{"blocking cgo", colRaw, rv}, {"Gusset, before", colBefore, bv}, {"Gusset, after", colGus, av}},
+		ss,
 		false, func(v float64) string { return fmt.Sprintf("%.0f", v) })
 }
 
 // pressureChart compares peak OS threads at 512 in-flight calls, one group per
 // recorded platform. Linear, because the point is 255 against 21.
-func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]benchfile.Sample) string {
+func pressureChart(darwinRaw, darwinBounded, darwinGus, vmRaw, vmBounded, vmBefore, vmAfter map[string][]benchfile.Sample) string {
 	peak := func(m map[string][]benchfile.Sample, transport string) float64 {
 		name, ok := pressureName(m, transport)
 		if !ok {
@@ -264,16 +281,30 @@ func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]b
 		}
 		return mustMedian(m, name, "peakThreads")
 	}
+	optPeak := func(m map[string][]benchfile.Sample, transport string) float64 {
+		if m == nil {
+			return nan()
+		}
+		return peak(m, transport)
+	}
+	ss := []barSeries{
+		{"blocking cgo", colRaw, []float64{peak(darwinRaw, "RawCgo"), peak(vmRaw, "RawCgo")}},
+	}
+	if darwinBounded != nil || vmBounded != nil {
+		ss = append(ss, barSeries{
+			"bounded cgo", colBounded, []float64{optPeak(darwinBounded, "RawCgoBounded"), optPeak(vmBounded, "RawCgoBounded")},
+		})
+	}
+	ss = append(ss,
+		barSeries{"Gusset, before", colBefore, []float64{nan(), peak(vmBefore, "Gusset")}},
+		barSeries{"Gusset", colGus, []float64{peak(darwinGus, "Gusset"), peak(vmAfter, "Gusset")}},
+	)
 	return barChart(
 		"Peak OS threads with 512 calls in flight",
 		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. A single run per bar, so a gap of a few threads is not resolved.",
 		"peak OS threads",
 		[]string{"darwin arm64, 18 cores", "linux amd64 VM, 4 vCPU"},
-		[]barSeries{
-			{"blocking cgo", colRaw, []float64{peak(darwinRaw, "RawCgo"), peak(vmRaw, "RawCgo")}},
-			{"Gusset, before", colBefore, []float64{nan(), peak(vmBefore, "Gusset")}},
-			{"Gusset", colGus, []float64{peak(darwinGus, "Gusset"), peak(vmAfter, "Gusset")}},
-		},
+		ss,
 		false, func(v float64) string { return fmt.Sprintf("%.0f", v) })
 }
 
@@ -296,22 +327,28 @@ func pressureName(m map[string][]benchfile.Sample, transport string) (string, bo
 func galleryCharts() map[string]string {
 	darwin := mustLoad(mustOne(darwinResultsDir, "darwin-*.txt"))
 	dRaw := mustLoad(mustOne(resultsDir, "threads-rawcgo-*.txt"))
+	var dBounded map[string][]benchfile.Sample
+	if f := loadOptionalFile(resultsDir, "threads-rawcgobounded-*.txt"); f != nil {
+		dBounded = f.ByName
+	}
 	dGus := mustLoad(mustOne(resultsDir, "threads-gusset-*.txt"))
 
 	vm := func(name string) map[string][]benchfile.Sample { return mustLoad(filepath.Join(vmResultsDir, name)) }
 	mainBefore, mainAfter := vm("main-before.txt"), vm("main-after.txt")
 	scRaw, scBefore, scAfter := vm("scaling-rawcgo.txt"), vm("scaling-gusset-before.txt"), vm("scaling-gusset-after.txt")
+	scBounded := loadOptionalPath(filepath.Join(vmResultsDir, "scaling-rawcgobounded.txt"))
 	thRaw, thBefore, thAfter := vm("threads-rawcgo.txt"), vm("threads-gusset-before.txt"), vm("threads-gusset-after.txt")
+	thBounded := loadOptionalPath(filepath.Join(vmResultsDir, "threads-rawcgobounded.txt"))
 
 	concs := discoverConcurrencies(scRaw)
 	return map[string]string{
 		"darwin-suite.svg":    darwinSuiteChart(darwin),
 		"vm-suite.svg":        vmSuiteChart(mainBefore, mainAfter),
-		"vm-scaling-time.svg": scalingTimeChart(scRaw, scBefore, scAfter, concs),
-		"vm-threads.svg":      scalingThreadsChart(scRaw, scBefore, scAfter, concs),
-		"vm-memory.svg": memChart(scRaw, scAfter, concs,
+		"vm-scaling-time.svg": scalingTimeChart(scRaw, scBounded, scBefore, scAfter, concs),
+		"vm-threads.svg":      scalingThreadsChart(scRaw, scBounded, scBefore, scAfter, concs),
+		"vm-memory.svg": memChart(scRaw, scBounded, scAfter, concs,
 			"Peak resident memory under the same load (4 vCPU Linux VM)",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
-		"thread-pressure.svg": pressureChart(dRaw, dGus, thRaw, thBefore, thAfter),
+		"thread-pressure.svg": pressureChart(dRaw, dBounded, dGus, thRaw, thBounded, thBefore, thAfter),
 	}
 }

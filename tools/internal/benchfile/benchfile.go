@@ -57,6 +57,7 @@ type Env struct {
 	Recorded   string
 	Host       string
 	Uname      string
+	Isolation  string
 	IdleBefore float64
 	IdleAfter  float64
 	MinIdle    float64
@@ -391,6 +392,8 @@ func (f *File) readProvenance(line string) {
 		f.Env.Host = value
 	case "uname":
 		f.Env.Uname = value
+	case "isolation":
+		f.Env.Isolation = value
 	case "cpu-idle-before":
 		f.Env.IdleBefore = num(value)
 	case "cpu-idle-after":
@@ -446,6 +449,10 @@ func (f *File) RequireProvenance() error {
 				"recording claims to enforce; the numbers describe the load, not the code",
 				f.Path, c.value, c.when, floor)
 		}
+	}
+	if rawIso, ok := f.Env.Raw["isolation"]; ok && rawIso != "per-cell" {
+		return fmt.Errorf("%s: provenance header has unsupported gusset-bench-isolation %q (want %q)",
+			f.Path, rawIso, "per-cell")
 	}
 	return f.checkRecordedCount()
 }

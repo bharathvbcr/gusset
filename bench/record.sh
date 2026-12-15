@@ -79,11 +79,20 @@
 #   nothing) would otherwise be assembled as an empty section behind a header
 #   that says it ran.
 #
-# Two optional environment variables, both off by default:
+# Three optional environment variables, all off by default:
 #
-#   RECORD_CPU       passed to -cpu (e.g. 2,3,4,8). Each benchmark runs once per
-#                    GOMAXPROCS value and carries it as its -N name suffix.
-#   RECORD_VARIANTS  space-separated NAME=DIR pairs: builds of the same
+#   RECORD_CPU              passed to -cpu (e.g. 2,3,4,8). Each benchmark runs
+#                           once per GOMAXPROCS value and carries it as its -N
+#                           name suffix.
+#   RECORD_ISOLATE_SAMPLES  when set to 1, runs every (ARM, sample) cell in its
+#                           own `-count=1` process rather than passing
+#                           `-count=COUNT` to one process per arm. Rows are
+#                           assembled grouped by arm so benchfile's
+#                           single-writer check validates the file, and the
+#                           provenance header carries
+#                           `# gusset-bench-isolation: per-cell`. Cannot be
+#                           combined with RECORD_VARIANTS or cargo: arms.
+#   RECORD_VARIANTS         space-separated NAME=DIR pairs: builds of the same
 #                    benchmarks to compare, one checkout each, with DIR in place
 #                    of RECORD_DIR. COUNT becomes a number of rounds, and each
 #                    round runs every arm once (-count=1) in every variant.
@@ -114,6 +123,19 @@ RECORD_DIR=${RECORD_DIR:-bench/seed/go}
 RECORD_PKG=${RECORD_PKG:-.}
 RECORD_CPU=${RECORD_CPU:-}
 RECORD_VARIANTS=${RECORD_VARIANTS:-}
+RECORD_ISOLATE_SAMPLES=${RECORD_ISOLATE_SAMPLES:-}
+
+case $RECORD_ISOLATE_SAMPLES in
+'' | 0 | 1) ;;
+*)
+	echo "record: RECORD_ISOLATE_SAMPLES '$RECORD_ISOLATE_SAMPLES' must be empty, 0, or 1" >&2
+	exit 2
+	;;
+esac
+if [ "$RECORD_ISOLATE_SAMPLES" = "1" ] && [ -n "$RECORD_VARIANTS" ]; then
+	echo "record: RECORD_ISOLATE_SAMPLES=1 cannot be combined with RECORD_VARIANTS (variant mode already runs -count=1 per round)" >&2
+	exit 2
+fi
 
 # Checked before the lock is taken, so a typo costs nothing and the previous
 # results file is never at risk. A COUNT of 0 or a non-number used to skip the
@@ -135,6 +157,10 @@ for a in "$@"; do
 		# it compares; comparing two builds of it is two recordings.
 		if [ -n "$RECORD_VARIANTS" ]; then
 			echo "record: arm '$a': a cargo arm cannot be a RECORD_VARIANTS arm (variant mode runs one round per arm, below the bench's floor)" >&2
+			exit 2
+		fi
+		if [ "$RECORD_ISOLATE_SAMPLES" = "1" ]; then
+			echo "record: arm '$a': a cargo arm cannot be used with RECORD_ISOLATE_SAMPLES=1 (per-cell mode runs one round per process, below the bench's floor)" >&2
 			exit 2
 		fi
 		;;
@@ -769,7 +795,26 @@ run_arm() {
 
 : > "$TMP/parts"
 n=0
-if [ -z "$RECORD_VARIANTS" ]; then
+if [ -z "$RECORD_VARIANTS" ] && [ "$RECORD_ISOLATE_SAMPLES" = "1" ]; then
+	runs=0
+	for arm in "$@"; do
+		n=$((n + 1))
+		part="$TMP/arm.$n"
+		: > "$part"
+		echo "$part" >> "$TMP/parts"
+		sample=0
+		while [ "$sample" -lt "$COUNT" ]; do
+			sample=$((sample + 1))
+			runs=$((runs + 1))
+			if [ "$runs" -gt 1 ]; then
+				require_exclusive "between samples, before sample $sample/$COUNT of $arm"
+			fi
+			echo "record: arm $n/$# sample $sample/$COUNT — $arm"
+			run_arm "$RECORD_DIR" "$arm" 1
+			cat "$TMP/run" >> "$part"
+		done
+	done
+elif [ -z "$RECORD_VARIANTS" ]; then
 	for arm in "$@"; do
 		n=$((n + 1))
 		if [ "$n" -gt 1 ]; then
@@ -877,6 +922,9 @@ require_idle "after the last arm" "$IDLE_AFTER"
 	echo "# gusset-bench-benchtime: $BENCHTIME"
 	echo "# gusset-bench-count: $COUNT"
 	echo "# gusset-bench-cpu: ${RECORD_CPU:-default}"
+	if [ "$RECORD_ISOLATE_SAMPLES" = "1" ]; then
+		echo "# gusset-bench-isolation: per-cell"
+	fi
 	if [ -n "$RECORD_VARIANTS" ]; then
 		echo "# gusset-bench-order: $COUNT rounds; each round ran every arm once (-count=1); variant order alternates (odd rounds listed, even rounds reversed)"
 		cat "$TMP/roundorder"

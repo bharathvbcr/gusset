@@ -88,8 +88,9 @@ comparison.
 | --- | --- | --- |
 | `GussetCallNoop`, `GussetCallParallel`, `GussetSubmitWait`, `GussetBufferLarge`, `GussetBufferLargeZeroCopy`, `ChannelHop` | `bench/bench_test.go` | darwin suite, VM suite. `GussetCallNoop` at GOMAXPROCS 2-8 across three builds: tables only, see below |
 | `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin). **VM: refused, see below** |
-| `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
-| `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
+| `ThreadScaling` (`RawCgo`, `RawCgoBounded`, `Gusset`) | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
+| `ThreadPressure` (`RawCgo`, `RawCgoBounded`, `Gusset`) | `bench/seed/go/crossover_test.go` | peak threads at 512 |
+| `CancelUnderLoad` (`RawCgoBounded`, `Gusset`) | `bench/seed/go/crossover_test.go` | cancellation latency (`docs/img/cancel.svg`, in `docs/choosing.md`) |
 | `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: only an uncertified VM file exists |
 | `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: only uncertified VM files exist |
 | `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | none: no committed results file |

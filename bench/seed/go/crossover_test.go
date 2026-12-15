@@ -321,6 +321,24 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
+		b.Run("RawCgoBounded/"+name, func(b *testing.B) {
+			sem := make(chan struct{}, poolSize())
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var acc uint64
+				for pb.Next() {
+					sem <- struct{}{}
+					acc += Spin(uint64(iters))
+					<-sem
+				}
+				runtime.KeepAlive(acc)
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+
 		b.Run("Gusset/"+name, func(b *testing.B) {
 			h, err := gusset.Open(gusset.WithPoolSize(poolSize()), gusset.WithDiagnosticEngine())
 			if err != nil {
@@ -546,6 +564,35 @@ func threadPressure(b *testing.B, iters uint32) {
 		reportPeakThreads(b, "RawCgo", peak.Load(), base)
 	})
 
+	b.Run(fmt.Sprintf("RawCgoBounded/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		sem := make(chan struct{}, poolSize())
+		base := gusset.Threads()
+		var peak atomic.Int64
+		peak.Store(base)
+		stop := make(chan struct{})
+		sampler := sampleThreads(stop, &peak)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < threadPressureConcurrency; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					runtime.KeepAlive(Spin(uint64(iters)))
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		close(stop)
+		sampler.Wait()
+		reportPeakThreads(b, "RawCgoBounded", peak.Load(), base)
+	})
+
 	b.Run(fmt.Sprintf("Gusset/conc%d", threadPressureConcurrency), func(b *testing.B) {
 		h, err := gusset.Open(gusset.WithPoolSize(poolSize()), gusset.WithDiagnosticEngine())
 		if err != nil {
@@ -642,6 +689,40 @@ func BenchmarkThreadScaling(b *testing.B) {
 			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
 		})
 
+		b.Run(fmt.Sprintf("RawCgoBounded/conc%d", conc), func(b *testing.B) {
+			sem := make(chan struct{}, poolSize())
+			base := gusset.Threads()
+			var peak atomic.Int64
+			peak.Store(base)
+			stop := make(chan struct{})
+			sampler := sampleThreads(stop, &peak)
+			var peakRSS, peakVSZ atomic.Int64
+			memSampler := sampleMemory(stop, &peakRSS, &peakVSZ)
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				for j := 0; j < conc; j++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						runtime.KeepAlive(Spin(uint64(iters)))
+					}()
+				}
+				wg.Wait()
+			}
+			b.StopTimer()
+			close(stop)
+			sampler.Wait()
+			memSampler.Wait()
+			b.ReportMetric(float64(conc), "concurrency")
+			reportPeakThreads(b, "RawCgoBounded", peak.Load(), base)
+			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
+			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
+		})
+
 		b.Run(fmt.Sprintf("Gusset/conc%d", conc), func(b *testing.B) {
 			h, err := gusset.Open(gusset.WithPoolSize(poolSize()), gusset.WithDiagnosticEngine())
 			if err != nil {
@@ -686,4 +767,105 @@ func BenchmarkThreadScaling(b *testing.B) {
 			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
 		})
 	}
+}
+
+// BenchmarkCancelUnderLoad compares caller return latency under
+// context.WithTimeout for semaphore-bounded raw cgo versus Gusset during a
+// ~7 ms Rust spin.
+//
+// Both RawCgoBounded and Gusset cap OS threads via a Go-side semaphore, so a
+// thread-count chart alone cannot separate them. The sharp differentiator is
+// cancellation: a goroutine already inside a blocking cgo call cannot be
+// interrupted by a context deadline and blocks until Rust returns, whereas
+// Gusset parks the caller on a Go channel and returns context.DeadlineExceeded
+// on deadline.
+//
+//	go test -C bench/seed/go -run '^$' -bench 'CancelUnderLoad' -benchtime=3x -count=1 .
+func BenchmarkCancelUnderLoad(b *testing.B) {
+	const (
+		iters         = 10_000_000 // ~7 ms Rust spin, well past cancelTimeout
+		cancelTimeout = 1 * time.Millisecond
+	)
+	conc := poolSize()
+
+	b.Run("RawCgoBounded", func(b *testing.B) {
+		sem := make(chan struct{}, conc)
+		var totalCallerNs atomic.Int64
+
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < conc; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
+					defer cancel()
+					start := time.Now()
+					select {
+					case sem <- struct{}{}:
+						runtime.KeepAlive(Spin(uint64(iters)))
+						<-sem
+					case <-ctx.Done():
+					}
+					totalCallerNs.Add(time.Since(start).Nanoseconds())
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(totalCallerNs.Load())/float64(b.N*conc), "caller-ns/op")
+		b.ReportMetric(float64(cancelTimeout.Nanoseconds()), "timeout-ns")
+	})
+
+	b.Run("Gusset", func(b *testing.B) {
+		h, err := gusset.Open(gusset.WithPoolSize(conc), gusset.WithDiagnosticEngine())
+		if err != nil {
+			b.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+		payload := spinPayload(iters)
+		noop := spinPayload(0)
+		if _, err := h.Call(context.Background(), noop); err != nil {
+			b.Fatalf("warm-up Call failed: %v", err)
+		}
+
+		var totalCallerNs atomic.Int64
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < conc; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
+					defer cancel()
+					start := time.Now()
+					_, err := h.Call(ctx, payload)
+					totalCallerNs.Add(time.Since(start).Nanoseconds())
+					if err == nil {
+						b.Errorf("Call completed before %v timeout; expected deadline expiry", cancelTimeout)
+					}
+				}()
+			}
+			wg.Wait()
+			// Drain in-flight Rust workers outside the timed region so every
+			// iteration starts with an idle pool and cancels in-flight work
+			// rather than semaphore-queued callers.
+			b.StopTimer()
+			var drain sync.WaitGroup
+			for j := 0; j < conc; j++ {
+				drain.Add(1)
+				go func() {
+					defer drain.Done()
+					_, _ = h.Call(context.Background(), noop)
+				}()
+			}
+			drain.Wait()
+			b.StartTimer()
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(totalCallerNs.Load())/float64(b.N*conc), "caller-ns/op")
+		b.ReportMetric(float64(cancelTimeout.Nanoseconds()), "timeout-ns")
+	})
 }

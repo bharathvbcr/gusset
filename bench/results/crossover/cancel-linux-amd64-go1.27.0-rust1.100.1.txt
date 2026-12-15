@@ -1,0 +1,39 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T21:11:58Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 7
+# gusset-bench-arms: CancelUnderLoad/^RawCgoBounded$ CancelUnderLoad/^Gusset$
+# gusset-bench-benchtime: 3x
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.26
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCancelUnderLoad/RawCgoBounded-4         	       3	  16601881 ns/op	  13800306 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/RawCgoBounded-4         	       3	  17518235 ns/op	  14969425 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/RawCgoBounded-4         	       3	  19212876 ns/op	  15465867 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/RawCgoBounded-4         	       3	  17596471 ns/op	  14201586 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/RawCgoBounded-4         	       3	  16486141 ns/op	  13890564 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/RawCgoBounded-4         	       3	  16424796 ns/op	  13679931 caller-ns/op	   1000000 timeout-ns
+PASS
+ok  	ffibench	0.442s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCancelUnderLoad/Gusset-4         	       3	   2967839 ns/op	   1589807 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/Gusset-4         	       3	   2032864 ns/op	   1977947 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/Gusset-4         	       3	   1776069 ns/op	   1325422 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/Gusset-4         	       3	   2386040 ns/op	   2316174 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/Gusset-4         	       3	   2828699 ns/op	   2770040 caller-ns/op	   1000000 timeout-ns
+BenchmarkCancelUnderLoad/Gusset-4         	       3	   2348292 ns/op	   2237318 caller-ns/op	   1000000 timeout-ns
+PASS
+ok  	ffibench	0.327s
