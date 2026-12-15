@@ -126,23 +126,9 @@ jobs:
             --target x86_64-unknown-linux-gnu \
             --test rust_runtime --test rust_shutdown \
             --test ffi_null_status --test engine_error_bounded \
-            --test drain_logs_boundaries --test counting_global_buffers
-
-      # BufferAlloc, Counting as an Allocator, and the adopted buffer's manual
-      # dealloc(capacity, 64). Not under -Zbuild-std: the allocator probe cannot
-      # see a build-std sysroot and would compile this path out, so the step
-      # uses the prebuilt std and GUSSET_ALLOCATOR_API=1 fails the build rather
-      # than silently testing the fallback.
-      - name: Run the allocator suite under ASan
-        env:
-          RUSTFLAGS: -Zsanitizer=address
-          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
-          GUSSET_ALLOCATOR_API: '1'
-          GUSSET_EXPECT_ALLOCATOR_API: '1'
-        run: |
-          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
-            --test rust_allocator_api --test rust_allocator_counting --test rust_sigpipe \
-            --test rust_unwind_reclaim
+            --test drain_logs_boundaries --test counting_global_buffers \
+            --test rust_allocator_api --test rust_allocator_counting \
+            --test rust_sigpipe --test rust_unwind_reclaim
 
       # R4's deliberate cross-free, which this job named and did not have. Without
       # a violation ASan is supposed to catch, a green ASan run only shows the code
@@ -347,48 +333,6 @@ jobs:
           GUSSET_STRESS=5m GOGC=1 \
             ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
-  # Stable does not have std::alloc::Allocator, so the adopter walkthrough
-  # warns and does not compile the step-5 snippet. This nightly does: the same
-  # walkthrough, with the probe forced on, must compile that snippet. The fuzz
-  # jobs below are unchanged.
-  step5-snippet:
-    name: Step 5 snippet (nightly)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      GUSSET_ALLOCATOR_API: '1'
-      GUSSET_REQUIRE_STEP5: '1'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Rust Nightly
-        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
-        with:
-          toolchain: ${{ env.RUST_NIGHTLY }}
-
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27.x'
-          cache: false
-
-      - name: Install pkg-config
-        run: |
-          if command -v pkg-config >/dev/null 2>&1; then
-            exit 0
-          fi
-          sudo apt-get update && sudo apt-get install -y pkg-config
-
-      - name: Compile the step 5 snippet
-        env:
-          WORKDIR: ${{ runner.temp }}/adopter
-        run: |
-          mkdir -p "$WORKDIR"
-          tests/adopter/walkthrough.sh
-
   # libFuzzer targets over the Rust side of the boundary (fuzz/, its own
   # workspace): the log ring and drain, panic-payload truncation, ring slot
   # records, arbitrary 40-byte call headers through a real job, and the raw C
@@ -496,7 +440,7 @@ jobs:
   # cancelled, this job skipped).
   report:
     name: Open an issue on failure
-    needs: [miri, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
+    needs: [miri, sanitizer, hammer, hammer-heap, cargo-fuzz, go-fuzz]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))

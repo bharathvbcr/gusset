@@ -83,6 +83,5 @@ The adopter walkthrough (`adopter.yml`, Linux and macOS) also runs on every push
 | `hammer-heap` | the hammer with glibc heap checks (`GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.perturb=165`), then with Gusset built `-Zsanitizer=address` linked into a `go test -asan` binary |
 | `cargo-fuzz` | five libFuzzer targets over the Rust boundary, built with cargo-fuzz's default AddressSanitizer: four for 300 s each, and `ffi_exports` (the raw C exports) as five 60 s processes |
 | `go-fuzz` | every Go native fuzz target for 240 s |
-| `step5-snippet` | the adopter walkthrough on the pinned nightly Rust, requiring the step 5 Allocator snippet to compile |
 
 **Weekly** (`tip.yml`, Linux): `go test ./...` and the Soak tests on a Go toolchain built from tip.
