@@ -576,8 +576,8 @@ pub unsafe extern "C" fn gusset_take(
         ffi_guard_code(status, || -> Result<(), FfiError> {
             #[cfg(test)]
             fault::trip();
-            let job_result = h.take(ticket).map_err(FfiError::from)?;
-            match job_result {
+            let stored = h.take_stored(ticket).map_err(FfiError::from)?;
+            match stored.result {
                 JobResult::Ok(data) => {
                     if data.is_empty() {
                         ptr::write(out_buf_id, 0);
@@ -585,6 +585,19 @@ pub unsafe extern "C" fn gusset_take(
                         ptr::write(out_len, 0);
                     } else {
                         let len = data.len();
+                        // Only read *out_ptr and *out_len when the ticket opted
+                        // into GUSSET_FLAG_TAKE_COPY_OUT: C hosts that omit the
+                        // flag may pass uninitialized out parameters.
+                        if stored.take_copy_out {
+                            let dst = ptr::read(out_ptr);
+                            let cap = ptr::read(out_len);
+                            if !dst.is_null() && cap >= len {
+                                ptr::copy_nonoverlapping(data.as_ptr(), dst, len);
+                                ptr::write(out_buf_id, 0);
+                                ptr::write(out_len, len);
+                                return Ok(());
+                            }
+                        }
                         // Not buf_alloc: that refuses a poisoned handle, and this
                         // result already exists — a sibling's panic must not
                         // turn it into an error (I2 refuses new work only).
@@ -1741,5 +1754,314 @@ mod lifecycle_panic_tests {
             text.lines().any(|l| l.contains("gusset: init panicked: ")),
             "the init panic text never reached the log ring: {text:?}"
         );
+    }
+}
+
+/// Tests for `GUSSET_FLAG_TAKE_COPY_OUT` in `gusset_take`:
+/// - direct copy-out when the flag is set and `*out_ptr` / `*out_len` fit;
+/// - fallback to `RawBuffer` when `dst` is NULL or too small;
+/// - empty result encoding (`out_buf_id == 0`, `out_ptr == NULL`, `out_len == 0`);
+/// - C-host compatibility when the flag is omitted (never reads `*out_ptr`/`*out_len`);
+/// - promoted `JobResult::Buffer` (> 4096 B) still returns `TAKE_OWNED_FLAG`.
+#[cfg(test)]
+mod take_copy_out_tests {
+    use super::*;
+    use crate::header::{GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_TAKE_COPY_OUT};
+    use crate::pool::TAKE_OWNED_FLAG;
+
+    fn make_pipe() -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-int array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    fn read_ticket(fd: i32) -> u64 {
+        let mut buf = [0u8; 8];
+        let mut got = 0;
+        while got < 8 {
+            // SAFETY: `buf[got..]` is writable for `8 - got` bytes.
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf[got..].as_mut_ptr() as *mut libc::c_void,
+                    buf.len() - got,
+                )
+            };
+            assert!(n > 0, "pipe read returned {n}");
+            got += n as usize;
+        }
+        u64::from_ne_bytes(buf)
+    }
+
+    fn submit_echo(raw: *mut Handle, r: i32, flags: u32, payload: &[u8]) -> u64 {
+        let header = CallHeader {
+            flags,
+            ..Default::default()
+        };
+        let mut ticket = 0u64;
+        let rc = if payload.len() <= crate::pool::MAX_INLINE_INPUT {
+            // SAFETY: `raw` is live; `header` and `ticket` are local.
+            unsafe {
+                gusset_submit(
+                    raw,
+                    &header,
+                    payload.as_ptr(),
+                    payload.len(),
+                    0,
+                    &mut ticket,
+                    ptr::null_mut(),
+                )
+            }
+        } else {
+            let mut in_id = 0u64;
+            let mut in_ptr = ptr::null_mut();
+            // SAFETY: `raw` is live; `in_id` and `in_ptr` are local.
+            assert_eq!(
+                unsafe {
+                    gusset_buf_alloc(raw, payload.len(), &mut in_id, &mut in_ptr, ptr::null_mut())
+                },
+                FFI_OK
+            );
+            // SAFETY: `in_ptr` is valid for `payload.len()` bytes.
+            unsafe { ptr::copy_nonoverlapping(payload.as_ptr(), in_ptr, payload.len()) };
+            // SAFETY: `raw` is live; `header` and `ticket` are local.
+            let rc = unsafe {
+                gusset_submit(
+                    raw,
+                    &header,
+                    ptr::null(),
+                    0,
+                    in_id,
+                    &mut ticket,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, FFI_OK);
+            assert_eq!(read_ticket(r), ticket);
+            // SAFETY: `raw` is live and `in_id` was allocated on it.
+            assert_eq!(
+                unsafe { gusset_buf_free(raw, in_id, ptr::null_mut()) },
+                FFI_OK
+            );
+            return ticket;
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(read_ticket(r), ticket);
+        ticket
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn copy_out_flag_copies_directly_falls_back_when_small_and_ignores_unflagged() {
+        let (r, w) = make_pipe();
+        let mut raw: *mut Handle = ptr::null_mut();
+        // SAFETY: `w` is a valid pipe write end; `raw` is a valid out pointer.
+        assert_eq!(
+            unsafe { gusset_handle_open(1, w, &mut raw, ptr::null_mut()) },
+            FFI_OK
+        );
+
+        let copy_flags = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_TAKE_COPY_OUT;
+
+        // 1. Flag set + destination fits: copies directly, buf_id == 0, out_ptr unchanged.
+        let payload: Vec<u8> = (0..256)
+            .map(|i| if i == 0 { 0 } else { (i & 0xff) as u8 })
+            .collect();
+        let ticket = submit_echo(raw, r, copy_flags, &payload);
+        let mut dst = [0xAAu8; 512];
+        let dst_addr = dst.as_mut_ptr();
+        let mut buf_id = 999u64;
+        let mut out_ptr = dst_addr;
+        let mut out_len = dst.len();
+        // SAFETY: `raw` is live; `dst` is writable for `out_len` bytes.
+        assert_eq!(
+            unsafe {
+                gusset_take(
+                    raw,
+                    ticket,
+                    &mut buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    ptr::null_mut(),
+                )
+            },
+            FFI_OK
+        );
+        assert_eq!(buf_id, 0, "copy-out must not allocate a registry buffer");
+        assert_eq!(out_ptr, dst_addr, "out_ptr stays pointing at caller buffer");
+        assert_eq!(out_len, payload.len());
+        assert_eq!(&dst[..payload.len()], payload.as_slice());
+        assert_eq!(dst[payload.len()], 0xAA, "must not overwrite past payload");
+
+        // 2. Flag set + destination too small: falls back to RawBuffer without touching dst.
+        let ticket = submit_echo(raw, r, copy_flags, &payload);
+        let mut small_dst = [0x55u8; 64];
+        let mut buf_id = 0u64;
+        let mut out_ptr = small_dst.as_mut_ptr();
+        let mut out_len = small_dst.len();
+        // SAFETY: `raw` is live; `small_dst` is writable for `out_len` bytes.
+        assert_eq!(
+            unsafe {
+                gusset_take(
+                    raw,
+                    ticket,
+                    &mut buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    ptr::null_mut(),
+                )
+            },
+            FFI_OK
+        );
+        assert_ne!(buf_id, 0, "short dst must fall back to registry buffer");
+        assert_eq!(buf_id & TAKE_OWNED_FLAG, 0);
+        assert_eq!(out_len, payload.len());
+        assert_eq!(small_dst, [0x55u8; 64], "short dst must not be modified");
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until `gusset_buf_free`.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(out_ptr, out_len) },
+            payload.as_slice()
+        );
+        // SAFETY: `raw` is live and `buf_id` is a valid buffer id.
+        assert_eq!(
+            unsafe { gusset_buf_free(raw, buf_id, ptr::null_mut()) },
+            FFI_OK
+        );
+
+        // 3. Flag set + NULL dst: falls back to RawBuffer.
+        let ticket = submit_echo(raw, r, copy_flags, &payload);
+        let mut buf_id = 0u64;
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len = 4096usize;
+        // SAFETY: `raw` is live; out params are valid.
+        assert_eq!(
+            unsafe {
+                gusset_take(
+                    raw,
+                    ticket,
+                    &mut buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    ptr::null_mut(),
+                )
+            },
+            FFI_OK
+        );
+        assert_ne!(buf_id, 0, "null dst must fall back to registry buffer");
+        assert_eq!(out_len, payload.len());
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until `gusset_buf_free`.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(out_ptr, out_len) },
+            payload.as_slice()
+        );
+        // SAFETY: `raw` is live and `buf_id` is a valid buffer id.
+        assert_eq!(
+            unsafe { gusset_buf_free(raw, buf_id, ptr::null_mut()) },
+            FFI_OK
+        );
+
+        // 4. Flag set + empty result: out_buf_id == 0, out_ptr == NULL, out_len == 0.
+        let ticket = submit_echo(raw, r, copy_flags, &[]);
+        let mut buf_id = 999u64;
+        let mut out_ptr = dst.as_mut_ptr();
+        let mut out_len = dst.len();
+        // SAFETY: `raw` is live; out params are valid.
+        assert_eq!(
+            unsafe {
+                gusset_take(
+                    raw,
+                    ticket,
+                    &mut buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    ptr::null_mut(),
+                )
+            },
+            FFI_OK
+        );
+        assert_eq!(buf_id, 0);
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+
+        // 5. Flag NOT set + sentinel non-null dangling pointer: gusset_take must
+        //    never dereference *out_ptr or read *out_len, and must allocate a buffer.
+        let ticket = submit_echo(raw, r, GUSSET_FLAG_DIAGNOSTIC_ENGINE, &payload);
+        let mut buf_id = 0u64;
+        let mut out_ptr = std::ptr::dangling_mut::<u8>();
+        let mut out_len = usize::MAX;
+        // SAFETY: `raw` is live; without GUSSET_FLAG_TAKE_COPY_OUT, gusset_take only writes out params.
+        assert_eq!(
+            unsafe {
+                gusset_take(
+                    raw,
+                    ticket,
+                    &mut buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    ptr::null_mut(),
+                )
+            },
+            FFI_OK
+        );
+        assert_ne!(
+            buf_id, 0,
+            "unflagged ticket must allocate a registry buffer"
+        );
+        assert_eq!(out_len, payload.len());
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until `gusset_buf_free`.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(out_ptr, out_len) },
+            payload.as_slice()
+        );
+        // SAFETY: `raw` is live and `buf_id` is a valid buffer id.
+        assert_eq!(
+            unsafe { gusset_buf_free(raw, buf_id, ptr::null_mut()) },
+            FFI_OK
+        );
+
+        // 6. Flag set + promoted > 4096 B result: returns TAKE_OWNED_FLAG buffer.
+        let big: Vec<u8> = (0..4097)
+            .map(|i| if i == 0 { 0 } else { (i & 0xff) as u8 })
+            .collect();
+        let ticket = submit_echo(raw, r, copy_flags, &big);
+        let mut buf_id = 0u64;
+        let mut out_ptr = dst.as_mut_ptr();
+        let mut out_len = dst.len();
+        // SAFETY: `raw` is live; out params are valid.
+        assert_eq!(
+            unsafe {
+                gusset_take(
+                    raw,
+                    ticket,
+                    &mut buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    ptr::null_mut(),
+                )
+            },
+            FFI_OK
+        );
+        assert_ne!(
+            buf_id & TAKE_OWNED_FLAG,
+            0,
+            "promoted result keeps TAKE_OWNED_FLAG"
+        );
+        assert_eq!(out_len, big.len());
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until `gusset_buf_free`.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(out_ptr, out_len) },
+            big.as_slice()
+        );
+        // SAFETY: `raw` is live and `buf_id & !TAKE_OWNED_FLAG` is a valid buffer id.
+        assert_eq!(
+            unsafe { gusset_buf_free(raw, buf_id & !TAKE_OWNED_FLAG, ptr::null_mut()) },
+            FFI_OK
+        );
+
+        // SAFETY: `raw` is live and owned by this test.
+        assert_eq!(unsafe { gusset_handle_close(raw, ptr::null_mut()) }, FFI_OK);
+        // SAFETY: `r` is owned by this test.
+        unsafe { libc::close(r) };
     }
 }

@@ -927,3 +927,106 @@ func sizeName(n int) string {
 	}
 	return "16KiB"
 }
+
+// TestResultSizeBoundaries verifies every egress boundary (48, 49, 104, 105,
+// 4096, and 4097 bytes) across Call, Submit+Wait, and Submit+WaitBuffer:
+//   - 48 B, 49 B, 104 B travel inline in the 128-byte ring slot;
+//   - 105 B, 4096 B copy directly out of gusset_take with zero Rust buffer
+//     allocations;
+//   - 4097 B is promoted to a Rust-owned Buffer by the worker.
+func TestResultSizeBoundaries(t *testing.T) {
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	ctx := context.Background()
+	boundaries := []int{48, 49, 104, 105, 4096, 4097}
+
+	makePayload := func(n int) []byte {
+		b := make([]byte, n)
+		for i := 1; i < n; i++ {
+			b[i] = byte(i*31 + 7)
+		}
+		return b
+	}
+
+	for _, n := range boundaries {
+		t.Run(fmt.Sprintf("%dB", n), func(t *testing.T) {
+			want := makePayload(n)
+
+			// Call (valid up to inlineResultBytes = 4096).
+			if n <= inlineResultBytes {
+				before := Stats().AllocCount
+				got, err := h.Call(ctx, want)
+				if err != nil {
+					t.Fatalf("Call(%dB): %v", n, err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("Call(%dB): got %d bytes, content mismatch", n, len(got))
+				}
+				if delta := Stats().AllocCount - before; delta != 0 {
+					t.Fatalf("Call(%dB): Rust buffer AllocCount increased by %d, want 0", n, delta)
+				}
+			}
+
+			// Submit + Wait.
+			var in any = want
+			var cleanup func()
+			if n > inlineResultBytes {
+				buf, err := h.NewBuffer(n)
+				if err != nil {
+					t.Fatalf("NewBuffer(%dB): %v", n, err)
+				}
+				copy(buf.Bytes(), want)
+				in = buf
+				cleanup = func() { _ = buf.Free() }
+			}
+			if cleanup != nil {
+				defer cleanup()
+			}
+
+			beforeWait := Stats().AllocCount
+			tk, err := h.Submit(ctx, in)
+			if err != nil {
+				t.Fatalf("Submit(%dB): %v", n, err)
+			}
+			gotWait, err := h.Wait(ctx, tk)
+			if err != nil {
+				t.Fatalf("Wait(%dB): %v", n, err)
+			}
+			if !bytes.Equal(gotWait, want) {
+				t.Fatalf("Wait(%dB): got %d bytes, content mismatch", n, len(gotWait))
+			}
+			if n <= inlineResultBytes {
+				if delta := Stats().AllocCount - beforeWait; delta != 0 {
+					t.Fatalf("Wait(%dB): Rust buffer AllocCount increased by %d, want 0", n, delta)
+				}
+			}
+
+			// Submit + WaitBuffer.
+			tk, err = h.Submit(ctx, in)
+			if err != nil {
+				t.Fatalf("Submit(%dB) for WaitBuffer: %v", n, err)
+			}
+			outBuf, err := h.WaitBuffer(ctx, tk)
+			if err != nil {
+				t.Fatalf("WaitBuffer(%dB): %v", n, err)
+			}
+			defer outBuf.Free()
+			if !bytes.Equal(outBuf.Bytes(), want) {
+				t.Fatalf("WaitBuffer(%dB): got %d bytes, content mismatch", n, len(outBuf.Bytes()))
+			}
+			if n <= inlineResultBytes {
+				if outBuf.ID() != 0 {
+					t.Fatalf("WaitBuffer(%dB): ID() = %d, want 0 (Go-memory buffer)", n, outBuf.ID())
+				}
+			} else {
+				if outBuf.ID() == 0 {
+					t.Fatalf("WaitBuffer(%dB): ID() = 0, want nonzero (Rust-owned buffer)", n)
+				}
+			}
+		})
+	}
+}

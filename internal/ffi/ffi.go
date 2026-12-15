@@ -69,7 +69,33 @@ package ffi
 #cgo nocallback gusset_handle_ring
 #cgo noescape gusset_ring_release
 #cgo nocallback gusset_ring_release
+#cgo noescape gusset_take_copy
+#cgo nocallback gusset_take_copy
 #include "gusset.h"
+
+// gusset_take_copy forwards a Go-owned destination slice to gusset_take without
+// passing a Go pointer to a Go pointer across cgo (cgocheck=1 / cgocheck2).
+// When gusset_take copies into dst (*out_buf_id == 0), *out_ptr is set to NULL
+// so a Go pointer is never written back through out_ptr.
+static inline int32_t gusset_take_copy(
+    GussetHandle* handle,
+    uint64_t ticket,
+    uint64_t* out_buf_id,
+    uint8_t* dst,
+    size_t dst_cap,
+    uint8_t** out_ptr,
+    size_t* out_len,
+    FfiStatus* status
+) {
+    uint8_t* ptr = dst;
+    size_t len = dst_cap;
+    int32_t rc = gusset_take(handle, ticket, out_buf_id, &ptr, &len, status);
+    if (rc == FFI_OK) {
+        *out_ptr = (*out_buf_id == 0) ? NULL : ptr;
+        *out_len = len;
+    }
+    return rc;
+}
 */
 import "C"
 import (
@@ -265,6 +291,11 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // FlagInlineCompletion asks for small successful results inside the
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
+
+// FlagTakeCopyOut opts a ticket into direct copy-out during gusset_take when
+// the caller provides a large enough destination buffer.
+// See GUSSET_FLAG_TAKE_COPY_OUT in gusset.h.
+const FlagTakeCopyOut uint32 = C.GUSSET_FLAG_TAKE_COPY_OUT
 
 // Completion record layout (gusset.h).
 const (
@@ -584,6 +615,55 @@ func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
 	)
 	if code != C.FFI_OK {
 		return 0, nil, statusToError(&st)
+	}
+
+	var slice []byte
+	if outLen > 0 && outPtr != nil {
+		slice = unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(outLen))
+	}
+
+	return uint64(bufID), slice, nil
+}
+
+// TakeCopy retrieves a job result, copying a non-empty JobResult::Ok directly
+// into dst when the ticket set FlagTakeCopyOut and len(dst) is large enough.
+//
+// When err == nil:
+//   - bufID != 0: the result lives in a Rust buffer (outBytes aliases Rust
+//     memory and must be freed with BufFree(h, bufID &^ TakeOwnedFlag)).
+//   - bufID == 0 && len(outBytes) > 0: the result was copied directly into dst
+//     (outBytes is dst[:n]) and no Rust buffer was allocated.
+//   - bufID == 0 && len(outBytes) == 0: empty result.
+func TakeCopy(h unsafe.Pointer, ticket uint64, dst []byte) (uint64, []byte, error) {
+	var bufID C.uint64_t
+	var outPtr *C.uint8_t
+	var outLen C.size_t
+	var st C.FfiStatus
+
+	var dstPtr *C.uint8_t
+	if len(dst) > 0 {
+		dstPtr = (*C.uint8_t)(unsafe.Pointer(&dst[0]))
+	}
+
+	code := C.gusset_take_copy(
+		(*C.GussetHandle)(h),
+		C.uint64_t(ticket),
+		&bufID,
+		dstPtr,
+		C.size_t(len(dst)),
+		&outPtr,
+		&outLen,
+		&st,
+	)
+	if code != C.FFI_OK {
+		return 0, nil, statusToError(&st)
+	}
+
+	if bufID == 0 {
+		if outLen > 0 {
+			return 0, dst[:int(outLen)], nil
+		}
+		return 0, nil, nil
 	}
 
 	var slice []byte

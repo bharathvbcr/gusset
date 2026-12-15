@@ -1,6 +1,6 @@
 //! Completion records: building, writing and publishing them (I4).
 
-use super::{lock_recover, ring, sys, Handle, JobResult};
+use super::{lock_recover, ring, sys, Handle, JobResult, StoredResult};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -75,7 +75,7 @@ pub(super) fn write_completion(
 /// (see `GUSSET_FLAG_INLINE_COMPLETION`). With the ticket and length words a
 /// record is at most [`INLINE_RECORD_MAX`] bytes, far below `PIPE_BUF`, so a
 /// record is written atomically and records never interleave.
-pub const INLINE_RESULT_MAX: usize = 48;
+pub const INLINE_RESULT_MAX: usize = 104;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
 /// below 2^63 (`ID_CEILING`), so the bit never collides with a ticket.
@@ -140,7 +140,13 @@ impl Handle {
     /// for a caller that asked for inline records, travels in the record and
     /// is never stored; anything else is stored for `take` and announced by
     /// a bare ticket.
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        take_copy_out: bool,
+    ) {
         let ring = self.ring.get();
         let mut record = [0u8; INLINE_RECORD_MAX];
         let (len, stored) = match result {
@@ -154,7 +160,13 @@ impl Handle {
                 (inline_record(&mut record, ticket, data), Some(result))
             }
             other => {
-                lock_recover(&self.results).insert(ticket, other);
+                lock_recover(&self.results).insert(
+                    ticket,
+                    StoredResult {
+                        result: other,
+                        take_copy_out,
+                    },
+                );
                 record[..8].copy_from_slice(&ticket.to_ne_bytes());
                 (8, None)
             }
@@ -174,7 +186,13 @@ impl Handle {
         // An inline record the pipe was not sized for becomes a stored result.
         let landed = if len > 8 && !self.inline_ok {
             if let Some(res) = stored {
-                lock_recover(&self.results).insert(ticket, res);
+                lock_recover(&self.results).insert(
+                    ticket,
+                    StoredResult {
+                        result: res,
+                        take_copy_out,
+                    },
+                );
             }
             self.publish_completion(ticket, &ticket.to_ne_bytes())
         } else {

@@ -209,7 +209,7 @@ func Open(opts ...Option) (*Handle, error) {
 
 	state := &handleState{
 		ptr:           hPtr,
-		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
+		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion | ffi.FlagTakeCopyOut,
 		defaultOpcode: cfg.defaultOpcode,
 		bufBudget:     cfg.bufferBudget,
 		sem:           make(chan struct{}, cfg.poolSize),
