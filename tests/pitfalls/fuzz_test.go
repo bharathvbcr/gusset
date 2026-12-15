@@ -250,6 +250,7 @@ func (d *diagFuzzer) run(t fatalReporter, payload []byte) {
 		}
 		if !errors.Is(err, context.DeadlineExceeded) &&
 			!errors.Is(err, gusset.ErrGeneric) &&
+			!errors.Is(err, gusset.ErrDomain) &&
 			!strings.Contains(err.Error(), "cancel") {
 			t.Fatalf("payload of %d bytes produced an unexpected error: %v", len(payload), err)
 		}

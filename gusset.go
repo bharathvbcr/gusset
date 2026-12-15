@@ -36,10 +36,17 @@ import (
 // Re-exported error types and sentinels for errors.Is matching.
 type Error = ffi.Error
 
+// DomainError is a typed application error returned by a Rust engine across
+// FFI_DOMAIN_ERR without poisoning the handle.
+type DomainError = ffi.DomainError
+
 var (
 	// ErrGeneric matches an *Error with status FFI_ERR: the engine or the
 	// runtime returned an error without panicking.
 	ErrGeneric = ffi.ErrGeneric
+	// ErrDomain matches any *DomainError returned by a typed Rust engine
+	// handler across FFI_DOMAIN_ERR.
+	ErrDomain = ffi.ErrDomain
 	// ErrPanic matches an *Error with status FFI_PANIC: a panic was caught in
 	// Rust. The handle that ran the job is poisoned.
 	ErrPanic = ffi.ErrPanic

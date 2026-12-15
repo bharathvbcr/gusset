@@ -43,6 +43,7 @@ type AllocStats struct {
 type Buffer struct {
 	// contains filtered or unexported fields
 }
+type DomainError = ffi.DomainError
 type Error = ffi.Error
 type Handle struct {
 	// contains filtered or unexported fields
@@ -55,6 +56,7 @@ type TraceCarrier interface {
 var ErrBadArg
 var ErrBufferBudget
 var ErrClosed
+var ErrDomain
 var ErrGeneric
 var ErrInputTooLarge
 var ErrNilBuffer

@@ -101,38 +101,42 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 			w.WriteInt64(cnt)
 		case string(uniffi.OpDivide):
 			if b == 0.0 {
-				w.WriteUint8(uniffi.StatusError)
-				w.WriteInt32(int32(uniffi.MathErrDivisionByZero))
-				w.WriteString("division by zero")
-			} else {
-				t.mu.Lock()
-				t.opsCount++
-				cnt := t.opsCount
-				t.mu.Unlock()
-
-				w.WriteUint8(uniffi.StatusSuccess)
-				w.WriteFloat64(a / b)
-				w.WriteInt64(cnt)
+				return nil, &gusset.DomainError{
+					Code: uint32(uniffi.MathErrDivisionByZero),
+					Kind: "math.division_by_zero",
+					Msg:  "division by zero",
+				}
 			}
+			t.mu.Lock()
+			t.opsCount++
+			cnt := t.opsCount
+			t.mu.Unlock()
+
+			w.WriteUint8(uniffi.StatusSuccess)
+			w.WriteFloat64(a / b)
+			w.WriteInt64(cnt)
 		case string(uniffi.OpSqrt):
 			if a < 0.0 {
-				w.WriteUint8(uniffi.StatusError)
-				w.WriteInt32(int32(uniffi.MathErrNegativeRoot))
-				w.WriteString("cannot compute square root of negative number")
-			} else {
-				t.mu.Lock()
-				t.opsCount++
-				cnt := t.opsCount
-				t.mu.Unlock()
-
-				w.WriteUint8(uniffi.StatusSuccess)
-				w.WriteFloat64(math.Sqrt(a))
-				w.WriteInt64(cnt)
+				return nil, &gusset.DomainError{
+					Code: uint32(uniffi.MathErrNegativeRoot),
+					Kind: "math.negative_root",
+					Msg:  "cannot compute square root of negative number",
+				}
 			}
+			t.mu.Lock()
+			t.opsCount++
+			cnt := t.opsCount
+			t.mu.Unlock()
+
+			w.WriteUint8(uniffi.StatusSuccess)
+			w.WriteFloat64(math.Sqrt(a))
+			w.WriteInt64(cnt)
 		default:
-			w.WriteUint8(uniffi.StatusError)
-			w.WriteInt32(int32(uniffi.MathErrUnknownOp))
-			w.WriteString("unsupported operation: " + op)
+			return nil, &gusset.DomainError{
+				Code: uint32(uniffi.MathErrUnknownOp),
+				Kind: "math.unknown_op",
+				Msg:  "unsupported operation: " + op,
+			}
 		}
 		return w.Bytes(), nil
 

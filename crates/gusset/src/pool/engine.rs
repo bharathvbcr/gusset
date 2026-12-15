@@ -1,13 +1,16 @@
 //! The engine registry and dispatch order (R9).
 
-use super::diagnostic::{diagnostic_allocated, diagnostic_dispatch, DIAG_MODE_ALLOCATED};
-use super::{IdMap, JobOutput};
+use super::diagnostic::{
+    diagnostic_allocated, diagnostic_dispatch, diagnostic_domain_error, DIAG_MODE_ALLOCATED,
+    DIAG_MODE_DOMAIN_ERR,
+};
+use super::{EngineError, IdMap, JobOutput};
 use crate::header::{JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use std::sync::{Arc, RwLock};
 
 /// Engine handler function type.
 pub type EngineFn =
-    Arc<dyn Fn(&JobContext, &[u8]) -> Result<JobOutput, String> + Send + Sync + 'static>;
+    Arc<dyn Fn(&JobContext, &[u8]) -> Result<JobOutput, EngineError> + Send + Sync + 'static>;
 
 static GLOBAL_ENGINE: RwLock<Option<EngineFn>> = RwLock::new(None);
 static ENGINE_REGISTRY: RwLock<Option<IdMap<u32, EngineFn>>> = RwLock::new(None);
@@ -40,8 +43,30 @@ where
     F: Fn(&JobContext, &[u8]) -> Result<R, String> + Send + Sync + 'static,
     R: Into<JobOutput> + 'static,
 {
+    set_typed_engine_handler(f);
+}
+
+/// Sets the global typed engine execution handler for opcode 0.
+///
+/// Like [`set_engine_handler`], this replaces the global opcode-0 slot, but
+/// accepts closures returning `Result<R, E>` where `E: Into<EngineError>`.
+/// Returning [`EngineError::Domain`] delivers a typed `*gusset.DomainError` to
+/// Go across `FFI_DOMAIN_ERR` without poisoning the handle; returning
+/// [`EngineError::Runtime`] delivers `FFI_ERR` as before.
+///
+/// The `Into<EngineError>` conversion runs inside the worker's `catch_unwind`
+/// firewall (R2), so a panic in a custom `From<E> for EngineError` poisons the
+/// handle and returns `FFI_PANIC`.
+pub fn set_typed_engine_handler<F, R, E>(f: F)
+where
+    F: Fn(&JobContext, &[u8]) -> Result<R, E> + Send + Sync + 'static,
+    R: Into<JobOutput> + 'static,
+    E: Into<EngineError> + 'static,
+{
     let mut w = GLOBAL_ENGINE.write().unwrap_or_else(|e| e.into_inner());
-    *w = Some(Arc::new(move |ctx, input| f(ctx, input).map(Into::into)));
+    *w = Some(Arc::new(move |ctx, input| {
+        f(ctx, input).map(Into::into).map_err(Into::into)
+    }));
 }
 
 /// Registers an engine execution handler for a specific opcode (R9).
@@ -66,6 +91,25 @@ where
     F: Fn(&JobContext, &[u8]) -> Result<R, String> + Send + Sync + 'static,
     R: Into<JobOutput> + 'static,
 {
+    register_typed_engine(opcode, f)
+}
+
+/// Registers a typed engine execution handler for a specific opcode (R9).
+///
+/// Like [`register_engine`], refuses opcode 0 and duplicate registrations, but
+/// accepts closures returning `Result<R, E>` where `E: Into<EngineError>`.
+/// Returning [`EngineError::Domain`] delivers `*gusset.DomainError` across
+/// `FFI_DOMAIN_ERR` without poisoning the handle.
+///
+/// The `Into<EngineError>` conversion runs inside the worker's `catch_unwind`
+/// firewall (R2), so a panic in `Into<EngineError>` poisons the handle and
+/// returns `FFI_PANIC`.
+pub fn register_typed_engine<F, R, E>(opcode: u32, f: F) -> Result<(), String>
+where
+    F: Fn(&JobContext, &[u8]) -> Result<R, E> + Send + Sync + 'static,
+    R: Into<JobOutput> + 'static,
+    E: Into<EngineError> + 'static,
+{
     if opcode == 0 {
         return Err(
             "opcode 0 is the global engine; call set_engine_handler, not register_engine \
@@ -83,7 +127,7 @@ where
     }
     map.insert(
         opcode,
-        Arc::new(move |ctx, input| f(ctx, input).map(Into::into)),
+        Arc::new(move |ctx, input| f(ctx, input).map(Into::into).map_err(Into::into)),
     );
     Ok(())
 }
@@ -142,7 +186,7 @@ pub fn has_engine_handler() -> bool {
 /// 3. Otherwise fail closed. Running an implicit echo-or-panic engine because
 ///    registration was forgotten, or lost a startup race, is how a payload's
 ///    first byte comes to select `panic!` in a production process.
-pub fn default_dispatch(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
+pub fn default_dispatch(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, EngineError> {
     let opcode = ctx.opcode();
     if opcode != 0 {
         let engine = {
@@ -152,10 +196,10 @@ pub fn default_dispatch(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Str
         if let Some(engine) = engine {
             return engine(ctx, input);
         }
-        return Err(format!(
+        return Err(EngineError::Runtime(format!(
             "gusset: no engine handler registered for opcode {} (submission refused)",
             opcode
-        ));
+        )));
     }
 
     // 2. Opcode 0: Check global registration
@@ -170,14 +214,19 @@ pub fn default_dispatch(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Str
     // 3. Diagnostic engine fallback (only for opcode 0)
     if ctx.header().flags & GUSSET_FLAG_DIAGNOSTIC_ENGINE != 0 {
         if input.first() == Some(&DIAG_MODE_ALLOCATED) {
-            return diagnostic_allocated(ctx, input);
+            return diagnostic_allocated(ctx, input).map_err(EngineError::Runtime);
         }
-        return diagnostic_dispatch(ctx, input).map(JobOutput::Bytes);
+        if input.first() == Some(&DIAG_MODE_DOMAIN_ERR) {
+            return diagnostic_domain_error(ctx, input);
+        }
+        return diagnostic_dispatch(ctx, input)
+            .map(JobOutput::Bytes)
+            .map_err(EngineError::Runtime);
     }
 
-    Err(
+    Err(EngineError::Runtime(
         "gusset: no engine handler registered; call gusset::set_engine_handler() before \
          submitting work (submission refused rather than run against a built-in engine)"
             .to_string(),
-    )
+    ))
 }

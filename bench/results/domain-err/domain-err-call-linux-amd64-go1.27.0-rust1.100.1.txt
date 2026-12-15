@@ -1,0 +1,31 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:27:32Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . ./bench/...
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 26
+# gusset-bench-arms: ^BenchmarkDomainErrorCall$
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 10
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkDomainErrorCall-4   	  177145	      5813 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  211149	      6133 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  181368	      6913 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  179143	      6788 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  177835	      6721 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  184826	      6585 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  202798	      6659 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  191329	      6257 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  171032	      6850 ns/op	     192 B/op	       5 allocs/op
+BenchmarkDomainErrorCall-4   	  174260	      5951 ns/op	     192 B/op	       5 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	17.151s

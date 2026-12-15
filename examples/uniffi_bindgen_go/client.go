@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/bharathvbcr/gusset"
 )
 
 // ErrDelayOutOfRange is returned by ExecuteSlowJob for a delay whose millisecond
@@ -63,6 +65,10 @@ func (c *Client) Calculate(ctx context.Context, req CalculateRequest) (*Calculat
 
 	out, err := c.transport.Call(ctx, w.Bytes())
 	if err != nil {
+		var domErr *gusset.DomainError
+		if errors.As(err, &domErr) {
+			return nil, &MathError{Code: MathErrorCode(domErr.Code), Message: domErr.Msg}
+		}
 		return nil, err
 	}
 
@@ -72,16 +78,8 @@ func (c *Client) Calculate(ctx context.Context, req CalculateRequest) (*Calculat
 		return nil, err
 	}
 
-	if status == StatusError {
-		code, err := r.ReadInt32()
-		if err != nil {
-			return nil, err
-		}
-		msg, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		return nil, &MathError{Code: MathErrorCode(code), Message: msg}
+	if status != StatusSuccess {
+		return nil, fmt.Errorf("uniffi calculate: unexpected status %d", status)
 	}
 
 	result, err := r.ReadFloat64()

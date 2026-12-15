@@ -85,8 +85,17 @@ func TestCompiledEngine_TypedClientMatchesGolden(t *testing.T) {
 		t.Fatalf("Open after the panic: %v", err)
 	}
 	defer h2.Close()
-	calc, err := uniffi.NewClient(uniffi.NewGussetTransport(h2)).Calculate(ctx,
-		uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 2, B: 3})
+	c2 := uniffi.NewClient(uniffi.NewGussetTransport(h2))
+	// A domain error from the compiled Rust engine must not poison the handle.
+	if _, err := c2.Calculate(ctx, uniffi.CalculateRequest{Op: uniffi.OpDivide, A: 1, B: 0}); err == nil {
+		t.Fatal("expected division by zero error")
+	} else {
+		var me *uniffi.MathError
+		if !errors.As(err, &me) || me.Code != uniffi.MathErrDivisionByZero {
+			t.Fatalf("expected MathErrDivisionByZero, got %v", err)
+		}
+	}
+	calc, err := c2.Calculate(ctx, uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 2, B: 3})
 	if err != nil || calc.Result != 5 || calc.OperationsTotal != 6 {
 		t.Fatalf("Calculate on a fresh handle: got %+v, %v; want 5 with OperationsTotal 6", calc, err)
 	}
