@@ -93,6 +93,11 @@ jobs:
       - name: Run Rust tests (release)
         run: cargo test --locked --workspace --release
 
+      - name: Verify crates.io package dry-run
+        run: |
+          cargo package --locked --list -p gusset
+          cargo publish --locked --dry-run -p gusset
+
       # examples/uniffi_bindgen_go/rust declares its own [workspace], so the
       # `--workspace` runs above never build it. Without this step a change that
       # stopped lib.rs compiling against gusset, or altered the wire bytes in
