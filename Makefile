@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters bench-adversarial bench-adv-storm bench-adv-stream bench-adv-panic bench-adv-gc bench-adv-soak lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -286,6 +286,67 @@ bench-dispatch:
 bench-alloc-counters:
 	RECORD_DIR=. bench/record.sh bench/results/alloc-counters/$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		cargo:gusset/alloc_counters
+
+# Adversarial benchmark & soak CLI (bench/seed/go/cmd/advbench).
+# Each transport arm runs in its own fresh child process through bench/record.sh
+# so raw-cgo OS threads never contaminate Gusset measurements, while enforcing
+# the same single-recorder lock, CPU idle preflight, and provenance header.
+ADV_COUNT ?= 6
+ADV_SOAK_DURATION ?= 5m
+ADV_SOAK_INTERVAL ?= 5s
+ADV_DIR := bench/results/adversarial
+
+bench-adv-storm: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	go generate ./internal/ffi
+	mkdir -p $(ADV_DIR)
+	rm -f $(CURDIR)/$(ADV_DIR)/storm-gusset.jsonl $(CURDIR)/$(ADV_DIR)/storm-rawcgo.jsonl
+	bench/record.sh $(ADV_DIR)/storm-$(CROSS_SUFFIX) 1s $(ADV_COUNT) \
+		"advbench:storm --transport=gusset --rate=200 --duration=2s --deadline=30ms --slow-rate=0.25 --slow-ms=250 --jsonl=$(CURDIR)/$(ADV_DIR)/storm-gusset.jsonl" \
+		"advbench:storm --transport=rawcgo --rate=200 --duration=2s --deadline=30ms --slow-rate=0.25 --slow-ms=250 --jsonl=$(CURDIR)/$(ADV_DIR)/storm-rawcgo.jsonl"
+
+bench-adv-stream: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	go generate ./internal/ffi
+	mkdir -p $(ADV_DIR)
+	rm -f $(CURDIR)/$(ADV_DIR)/stream-gusset-waitbuffer.jsonl $(CURDIR)/$(ADV_DIR)/stream-gusset-wait.jsonl $(CURDIR)/$(ADV_DIR)/stream-rawcgo.jsonl
+	bench/record.sh $(ADV_DIR)/stream-$(CROSS_SUFFIX) 1s $(ADV_COUNT) \
+		"advbench:stream --transport=gusset-waitbuffer --mode=both --size=4194304 --chunk-size=262144 --iters=8 --jsonl=$(CURDIR)/$(ADV_DIR)/stream-gusset-waitbuffer.jsonl" \
+		"advbench:stream --transport=gusset-wait --mode=both --size=4194304 --chunk-size=262144 --iters=8 --jsonl=$(CURDIR)/$(ADV_DIR)/stream-gusset-wait.jsonl" \
+		"advbench:stream --transport=rawcgo --mode=both --size=4194304 --chunk-size=262144 --iters=8 --jsonl=$(CURDIR)/$(ADV_DIR)/stream-rawcgo.jsonl"
+
+bench-adv-panic: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	go generate ./internal/ffi
+	mkdir -p $(ADV_DIR)
+	rm -f $(CURDIR)/$(ADV_DIR)/panic-gusset.jsonl $(CURDIR)/$(ADV_DIR)/panic-rawcgo.jsonl
+	bench/record.sh $(ADV_DIR)/panic-$(CROSS_SUFFIX) 1s $(ADV_COUNT) \
+		"advbench:panic --transport=gusset --panic-rate=0.05 --ops=200 --jsonl=$(CURDIR)/$(ADV_DIR)/panic-gusset.jsonl" \
+		"advbench:panic --transport=rawcgo --panic-rate=0.05 --ops=200 --jsonl=$(CURDIR)/$(ADV_DIR)/panic-rawcgo.jsonl"
+
+bench-adv-gc: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	go generate ./internal/ffi
+	mkdir -p $(ADV_DIR)
+	rm -f $(CURDIR)/$(ADV_DIR)/gc-gusset.jsonl $(CURDIR)/$(ADV_DIR)/gc-rawcgo.jsonl
+	bench/record.sh $(ADV_DIR)/gc-$(CROSS_SUFFIX) 1s $(ADV_COUNT) \
+		"advbench:gc --transport=gusset --duration=2s --alloc-kb=64 --work-iters=100000 --jsonl=$(CURDIR)/$(ADV_DIR)/gc-gusset.jsonl" \
+		"advbench:gc --transport=rawcgo --duration=2s --alloc-kb=64 --work-iters=100000 --jsonl=$(CURDIR)/$(ADV_DIR)/gc-rawcgo.jsonl"
+
+bench-adv-soak: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	go generate ./internal/ffi
+	mkdir -p $(ADV_DIR)
+	rm -f $(CURDIR)/$(ADV_DIR)/soak-gusset.jsonl
+	bench/record.sh $(ADV_DIR)/soak-$(CROSS_SUFFIX) 1s 1 \
+		"advbench:soak --duration=$(ADV_SOAK_DURATION) --interval=$(ADV_SOAK_INTERVAL) --jsonl=$(CURDIR)/$(ADV_DIR)/soak-gusset.jsonl"
+
+bench-adversarial: bench-adv-storm bench-adv-stream bench-adv-panic bench-adv-gc bench-adv-soak
 
 # Supported platform set, compile-verified. Gusset is unix-only by construction
 # (POSIX pipe, sigaltstack, pthread stack accounting); lib.rs fails the build on a

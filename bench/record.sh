@@ -138,6 +138,12 @@ for a in "$@"; do
 			exit 2
 		fi
 		;;
+	advbench:*)
+		if [ -n "$RECORD_VARIANTS" ]; then
+			echo "record: arm '$a': an advbench arm cannot be a RECORD_VARIANTS arm" >&2
+			exit 2
+		fi
+		;;
 	esac
 done
 
@@ -391,7 +397,8 @@ foreign_benchmarks() {
 	ps -Ao pid,command |
 		grep -E -e '\.test( |$).*-test\.bench' \
 			-e '/(deps|out)/[^ /]+-[0-9a-f]{8,}( |$).*--bench( |$)' \
-			-e '(^|[ /])cargo( +\+[^ ]+)? +bench( |$)' |
+			-e '(^|[ /])cargo( +\+[^ ]+)? +bench( |$)' \
+			-e '(^|[ /])advbench( |$)' |
 		grep -v grep || true
 }
 
@@ -705,6 +712,22 @@ arm_exec() {
 		spawn_group cargo bench --locked --manifest-path "$1/Cargo.toml" \
 			-p "$pkg" --bench "$bench" -- --rounds "$4" > "$5" 2>> "$5.err"
 		;;
+	advbench:*)
+		spec=${2#advbench:}
+		: > "$5"
+		: > "$5.err"
+		if [ ! -x "$TMP/advbench" ]; then
+			if ! spawn_group go build -C "$1" -o "$TMP/advbench" ./cmd/advbench > /dev/null 2> "$5.err"; then
+				return 1
+			fi
+		fi
+		# shellcheck disable=SC2086
+		if [ "$5" = "$TMP/warmup" ]; then
+			spawn_group "$TMP/advbench" $spec --jsonl= --count="$4" > "$5" 2>> "$5.err"
+		else
+			spawn_group "$TMP/advbench" $spec --count="$4" > "$5" 2>> "$5.err"
+		fi
+		;;
 	*)
 		spawn_group go test -C "$1" -run '^$' -bench "$2" ${CPU_FLAG:+"$CPU_FLAG"} \
 			-benchtime="$3" -count="$4" "$RECORD_PKG" > "$5" 2>&1
@@ -724,8 +747,15 @@ case $1 in
 cargo:*) WARM_COUNT=10 ;;
 esac
 
-echo "record: warm-up (discarded) — $1"
-arm_exec "$WARM_DIR" "$1" 1s "$WARM_COUNT" "$TMP/warmup" || true
+case $1 in
+advbench:soak*)
+	echo "record: warm-up skipped for soak arm"
+	;;
+*)
+	echo "record: warm-up (discarded) — $1"
+	arm_exec "$WARM_DIR" "$1" 1s "$WARM_COUNT" "$TMP/warmup" || true
+	;;
+esac
 
 # ---------------------------------------------------------------------------
 # 4. One process per arm, into per-arm temporary files.

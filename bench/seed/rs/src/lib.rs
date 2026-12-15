@@ -61,3 +61,23 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
 
 #[no_mangle]
 pub unsafe extern "C" fn rs_free_string(p: *mut c_char) { if !p.is_null() { drop(CString::from_raw(p)); } }
+
+/// Blocking sleep in Rust, used as the raw-cgo twin of Gusset diagnostic mode 9
+/// during open-loop deadline storm benchmarks.
+#[no_mangle]
+pub extern "C" fn rs_sleep_ms(ms: u64) -> u64 {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+    ms
+}
+
+/// Byte-for-byte echo copy across cgo, used as the raw-cgo baseline for
+/// multi-MiB single-shot and chunked streaming pipelines.
+#[no_mangle]
+pub unsafe extern "C" fn rs_echo_copy(src: *const u8, len: usize, dst: *mut u8) -> usize {
+    if len == 0 || src.is_null() || dst.is_null() {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(src, dst, len);
+    len
+}
+

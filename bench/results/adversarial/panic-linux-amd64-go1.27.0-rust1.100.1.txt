@@ -1,0 +1,33 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:16:15Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 4
+# gusset-bench-arms: advbench:panic --transport=gusset --panic-rate=0.05 --ops=200 --jsonl=/app/gusset/bench/results/adversarial/panic-gusset.jsonl advbench:panic --transport=rawcgo --panic-rate=0.05 --ops=200 --jsonl=/app/gusset/bench/results/adversarial/panic-rawcgo.jsonl
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.75
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench/cmd/advbench
+BenchmarkAdvPanic/Gusset-4	200	8.359e+04 ns/op	2.608e+05 normal-p99-ns	1.436e+06 panic-p99-ns	13 panics	13 reopens
+BenchmarkAdvPanic/Gusset-4	200	5.41e+04 ns/op	1.291e+05 normal-p99-ns	1.117e+06 panic-p99-ns	11 panics	11 reopens
+BenchmarkAdvPanic/Gusset-4	200	7.592e+04 ns/op	2.552e+05 normal-p99-ns	8.53e+05 panic-p99-ns	12 panics	12 reopens
+BenchmarkAdvPanic/Gusset-4	200	8.448e+04 ns/op	2.588e+05 normal-p99-ns	1.132e+06 panic-p99-ns	11 panics	11 reopens
+BenchmarkAdvPanic/Gusset-4	200	6.742e+04 ns/op	2.356e+05 normal-p99-ns	1.071e+06 panic-p99-ns	12 panics	12 reopens
+BenchmarkAdvPanic/Gusset-4	200	7.3e+04 ns/op	2.073e+05 normal-p99-ns	1.981e+06 panic-p99-ns	13 panics	13 reopens
+goos: linux
+goarch: amd64
+pkg: ffibench/cmd/advbench
+BenchmarkAdvPanic/RawCgo-4	200	1390 ns/op	355 normal-p99-ns	1.298e+05 panic-p99-ns	13 panics	0 reopens
+BenchmarkAdvPanic/RawCgo-4	200	757.5 ns/op	372 normal-p99-ns	2.188e+04 panic-p99-ns	11 panics	0 reopens
+BenchmarkAdvPanic/RawCgo-4	200	1149 ns/op	293 normal-p99-ns	1.362e+04 panic-p99-ns	12 panics	0 reopens
+BenchmarkAdvPanic/RawCgo-4	200	1066 ns/op	454 normal-p99-ns	1.648e+04 panic-p99-ns	11 panics	0 reopens
+BenchmarkAdvPanic/RawCgo-4	200	902.3 ns/op	864 normal-p99-ns	1.745e+04 panic-p99-ns	12 panics	0 reopens
+BenchmarkAdvPanic/RawCgo-4	200	720.4 ns/op	331 normal-p99-ns	8449 panic-p99-ns	13 panics	0 reopens

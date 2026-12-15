@@ -1,0 +1,19 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:22:08Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 4
+# gusset-bench-arms: advbench:soak --duration=5m --interval=5s --jsonl=/app/gusset/bench/results/adversarial/soak-gusset.jsonl
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 1
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench/cmd/advbench
+BenchmarkAdvSoak/Gusset-4	1268646	1.891e+06 ns/op	9.757e+04 p50-ns/op	1.975e+07 p99-ns/op	12.14 peak-rss-mib	0.6914 rss-drift-mib	0 final-rust-live-B	9 peak-threads	1.005 p99-drift-ratio
