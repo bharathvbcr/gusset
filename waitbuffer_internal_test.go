@@ -943,6 +943,7 @@ func TestWaitBufferFunc_AlignmentAndContract(t *testing.T) {
 	}
 	defer h.Close()
 
+	//lint:ignore SA1012 a nil context is the input under test
 	if err := h.WaitBufferFunc(nil, 1, func([]byte) error { return nil }); !errors.Is(err, ErrNilContext) {
 		t.Fatalf("nil ctx: got %v, want ErrNilContext", err)
 	}

@@ -195,25 +195,13 @@ func alignedHeapSlice(data []byte) []byte {
 	return view
 }
 
-// newHeapBuffer copies an inline result into 64-byte aligned Go memory.
+// adoptHeapBuffer wraps an inline result in an id-0 Buffer over data itself
+// when its first byte is already 64-byte aligned, or a 64-byte aligned Go-heap
+// copy otherwise (via alignedHeapSlice).
 //
 // Id 0: nothing to free in Rust, and submit sends its bytes inline. A result
 // reaches here only within the 4 KiB inline limit, which is also all Submit
 // accepts back from an id-0 Buffer.
-func newHeapBuffer(s *handleState, data []byte) *Buffer {
-	backing := make([]byte, len(data)+heapBufferAlign-1)
-	off := 0
-	if rem := int(uintptr(unsafe.Pointer(unsafe.SliceData(backing))) % heapBufferAlign); rem != 0 {
-		off = heapBufferAlign - rem
-	}
-	view := backing[off : off+len(data) : off+len(data)]
-	copy(view, data)
-	return &Buffer{state: s, data: view}
-}
-
-// adoptHeapBuffer is newHeapBuffer without the copy when data can serve as the
-// Buffer's own backing: an id-0 Buffer over data itself when its first byte is
-// already 64-byte aligned, and newHeapBuffer's copy otherwise.
 //
 // The caller hands data over: after this returns, nothing else may read or
 // write it. waitBuffer is the one caller, and it holds that for the reasons
