@@ -498,17 +498,35 @@ jobs:
   # second staticlib does, or makes the COMDAT rename unnecessary, or breaks a
   # sealed engine beside libgusset.a, fails here instead of in an adopter.
   r14:
-    name: R14 sealed staticlibs (${{ matrix.os }})
+    name: R14 sealed staticlibs (${{ matrix.os }}, ${{ matrix.linker }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        include:
+          - os: ubuntu-latest
+            linker: gnu
+          - os: ubuntu-latest
+            linker: lld
+          - os: ubuntu-latest
+            linker: rust-lld
+          - os: ubuntu-24.04-arm
+            linker: gnu
+          - os: ubuntu-24.04-arm
+            linker: lld
+          - os: macos-latest
+            linker: ld64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install system LLD
+        if: matrix.linker == 'lld'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
 
       # Installed first so stable below stays the default; run.sh builds engine B
       # with `cargo +1.97` for the toolchain-skew scenario. Engine B is a
@@ -526,8 +544,8 @@ jobs:
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
-          # llvm-tools: the gussetseal tests below include -strip-lto, which
-          # needs an objcopy; darwin has none but this component's.
+          # llvm-tools: the gussetseal tests below include -strip-lto and -stage,
+          # which need an objcopy; darwin has none but this component's.
           components: llvm-tools
 
       # asan-rust builds libgusset.a and both engines with -Zsanitizer=address.
@@ -557,12 +575,12 @@ jobs:
       # a runner that has cc and ar; a skip means a check did not run, which is
       # not a pass. pipefail because an unset `shell:` is `bash -e` alone, and
       # tee would hide a failure.
-      - name: gussetseal tests
+      - name: ltostrip and gussetseal tests
         run: |
           set -o pipefail
-          go test -count=1 -v ./tools/gussetseal | tee seal.txt
+          go test -count=1 -v ./internal/ltostrip ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
-            echo "::error::a gussetseal test skipped"; exit 1
+            echo "::error::an ltostrip or gussetseal test skipped"; exit 1
           fi
 
       # The host is its own module, so the lint job's `go vet ./...` never sees it.
@@ -570,6 +588,8 @@ jobs:
         run: cd bench/r14/host && go vet .
 
       - name: R14 harness
+        env:
+          R14_LINKER: ${{ matrix.linker }}
         run: |
           set -o pipefail
           bench/r14/run.sh | tee r14.txt
@@ -581,6 +601,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           R14_TARGET: x86_64-apple-darwin
+          R14_LINKER: ${{ matrix.linker }}
           GOARCH: amd64
         run: |
           set -o pipefail
@@ -597,7 +618,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: r14-stderr-${{ matrix.os }}
+          name: r14-stderr-${{ matrix.os }}-${{ matrix.linker }}
           path: bench/r14/target/**/*.stderr
           if-no-files-found: ignore
 
@@ -605,12 +626,11 @@ jobs:
   # toolchain setup as the musl job below.
   #
   # The image is pinned by the digest of the multi-arch index that
-  # golang:1.27-alpine resolved to on 2026-10-24 (Go 1.27.3 on Alpine 3.24.3,
-  # built 2026-10-21; its linux/amd64 manifest is sha256:bff16a94...). A tag
-  # can be moved under a required check; a digest cannot. The cost is that this
-  # job no longer floats with the Go 1.27.x patch the other jobs get from
-  # setup-go: it tests Go 1.27.3 until the digest is bumped. Bump both musl jobs
-  # together (tests/ci fails if they differ):
+  # golang:1.27-alpine resolved to on 2026-12-14 (Go 1.27.5 on Alpine,
+  # built 2026-12-08). A tag can be moved under a required check; a digest
+  # cannot. Go 1.27.4+ enforces GO-2026-6853 LTO IR checks on local -L
+  # directories, so bumping to Go 1.27.5 exercises that gate on musl too.
+  # Bump both musl jobs together (tests/ci fails if they differ):
   #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
   #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
   #     https://registry-1.docker.io/v2/library/golang/manifests/1.27-alpine
@@ -624,10 +644,23 @@ jobs:
   # pinned image, and apk verifies every package against them. The step prints
   # the installed set so a run's toolchain is on record.
   r14-musl:
-    name: R14 sealed staticlibs (musl)
+    name: R14 sealed staticlibs (musl, ${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    timeout-minutes: 25
+    container: golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 # golang:1.27-alpine, Go 1.27.5, Alpine, 2026-12-08
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: stable-gnu
+            rust: stable
+            linker: gnu
+          - name: stable-lld
+            rust: stable
+            linker: lld
+          - name: rust-1.102-static-pie
+            rust: '1.102'
+            linker: gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -636,14 +669,20 @@ jobs:
       # rustup-init is the pinned download from tools/ci/versions.env, checked
       # against its published sha256, not Alpine's `rustup` package.
       - name: Install toolchain
+        env:
+          RUST_TOOLCHAIN: ${{ matrix.rust }}
+          R14_LINKER: ${{ matrix.linker }}
         run: |
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils
+          if [ "$R14_LINKER" = "lld" ]; then
+            apk add --no-cache lld
+          fi
           apk info -v | sort
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
-          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          /tmp/rustup-init -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal
           for attempt in 1 2 3; do
             if "$HOME/.cargo/bin/rustup" toolchain install 1.97 --profile minimal; then
               break
@@ -655,15 +694,17 @@ jobs:
           done
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: gussetseal tests
+      - name: ltostrip and gussetseal tests
         run: |
           set -o pipefail
-          go test -count=1 -v ./tools/gussetseal | tee seal.txt
+          go test -count=1 -v ./internal/ltostrip ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
-            echo "::error::a gussetseal test skipped"; exit 1
+            echo "::error::an ltostrip or gussetseal test skipped"; exit 1
           fi
 
       - name: R14 harness
+        env:
+          R14_LINKER: ${{ matrix.linker }}
         run: |
           set -o pipefail
           bench/r14/run.sh | tee r14.txt
@@ -678,7 +719,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: r14-musl-stderr
+          name: r14-musl-stderr-${{ matrix.name }}
           path: bench/r14/target/**/*.stderr
           if-no-files-found: ignore
 
@@ -686,7 +727,7 @@ jobs:
     name: musl (I5, R8)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 # golang:1.27-alpine, Go 1.27.5, Alpine, 2026-12-08
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

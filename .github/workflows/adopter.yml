@@ -47,6 +47,9 @@ jobs:
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
+          # llvm-tools: make install stages the archive through gussetseal -stage
+          # to strip LTO sections, and darwin relies on rust-objcopy.
+          components: llvm-tools
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
