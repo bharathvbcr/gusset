@@ -1,5 +1,7 @@
 package pitfalls_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backwards-compatibility coverage
+
 // Fuzz targets for the FFI boundary.
 //
 // AGENTS.md listed a `fuzz` job naming `cargo fuzz run header` and a Go

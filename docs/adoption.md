@@ -570,11 +570,20 @@ Things worth knowing before you hit them:
 - **A ticket has exactly one waiter.** `Wait` on an unknown ticket returns
   `ErrUnknownTicket`; a second concurrent `Wait` on the same ticket returns
   `ErrTicketBusy`. Both used to park the caller forever, ignoring its context.
-- **`Buffer.Bytes()` returns Rust memory.** The Go garbage collector does not trace
-  it, and holding the slice does not keep the `Buffer` alive. Keep the `*Buffer`
-  reachable for as long as you use its bytes, and do not use a slice after `Free`
-  or `Handle.Close`. A `*Buffer` keeps its `*Handle` reachable, so a
-  handle cannot be collected, and closed, while one of its buffers is still in use.
+- **Use `Buffer.Read` and `Buffer.Write` for buffer access.** Both methods borrow
+  the buffer's bytes for the duration of a callback, call `runtime.KeepAlive` so
+  the garbage collector cannot reclaim the `*Buffer` underneath the slice,
+  synchronize with `Handle.Close`, and block `Buffer.Free` with
+  `ErrBufferBorrowed` until the callback returns. `Buffer.Write` also returns
+  `ErrBufferInFlight` while any submitted job is still reading that Rust-owned
+  buffer (including abandoned tickets after a timed-out `Wait`, until the worker
+  finishes and the completion is delivered or `Handle.Close` completes);
+  `Buffer.Read` remains allowed concurrently, and `Buffer.InFlight()` reports
+  whether an active job still reads it. `Buffer.Bytes()` is deprecated and kept
+  for backwards compatibility: holding its slice does not keep the `*Buffer`
+  alive, and callers must not use it after `Free` or `Handle.Close`. A `*Buffer`
+  keeps its `*Handle` reachable, so a handle cannot be collected, and closed,
+  while one of its buffers is still in use.
 - **Buffers are 64-byte aligned on every path.** That includes a `WaitBuffer`
   result of 4 KiB or less that the engine returned as bytes, which is carried in
   aligned Go memory (`ID() == 0`): it owns nothing in Rust, so

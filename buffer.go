@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+	"weak"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -40,11 +41,26 @@ type Buffer struct {
 	// budgeted is the bytes this buffer holds against WithBufferBudget,
 	// returned exactly once by Free or the cleanup backstop.
 	budgeted int64
+	// borrows counts active scoped Read and Write callbacks. Free refuses
+	// with ErrBufferBorrowed while borrows > 0.
+	borrows atomic.Int32
+	// inFlight counts active Rust jobs reading this Rust-owned buffer as input.
+	// Write refuses with ErrBufferInFlight while inFlight > 0.
+	inFlight atomic.Int32
 }
 
 // ErrBufferBudget is returned by NewBuffer when the handle's live
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
+
+// ErrBufferInFlight is returned by [Buffer.Write] when one or more submitted
+// jobs are still reading this buffer in Rust (including abandoned tickets until
+// the worker completes and the completion reader delivers or the handle closes).
+var ErrBufferInFlight = errors.New("gusset: buffer is in flight with a running job")
+
+// ErrBufferBorrowed is returned by [Buffer.Free] while a scoped [Buffer.Read]
+// or [Buffer.Write] callback is still active on this buffer.
+var ErrBufferBorrowed = errors.New("gusset: buffer is currently borrowed by Read or Write")
 
 type bufferCleanupInfo struct {
 	state *handleState
@@ -162,6 +178,13 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Bu
 	}
 
 	if id > 0 {
+		s.mu.Lock()
+		if s.liveBufs == nil {
+			s.liveBufs = make(map[uint64]weak.Pointer[Buffer])
+		}
+		s.liveBufs[id] = weak.Make(buf)
+		s.mu.Unlock()
+
 		// AddCleanup backstop if caller forgets to explicitly Free.
 		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
 			releaseForgottenBuffer(info)
@@ -215,6 +238,7 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 // releaseForgottenBuffer frees a buffer whose Go owner became unreachable
 // without an explicit Free.
 func releaseForgottenBuffer(info bufferCleanupInfo) {
+	info.state.unregisterLiveBuf(info.id)
 	_ = info.state.bufFreeCleanup(info.id)
 	info.state.releaseBudget(info.budgeted)
 }
@@ -261,6 +285,11 @@ func (s *handleState) bufFree(id uint64) error {
 // &[u8], and a concurrent write is a data race on both sides of the boundary —
 // an engine that validates its input and then re-reads it can act on bytes it
 // never validated. Reading is always fine.
+//
+// Deprecated: Use [Buffer.Read] or [Buffer.Write] instead. Those methods keep
+// the Buffer alive for the duration of the callback, block [Buffer.Free] with
+// [ErrBufferBorrowed], synchronize with [Handle.Close], and reject writes with
+// [ErrBufferInFlight] while a job is reading the buffer.
 func (b *Buffer) Bytes() []byte {
 	if b == nil || b.state == nil {
 		return nil
@@ -289,6 +318,84 @@ func (b *Buffer) Bytes() []byte {
 	return b.data
 }
 
+// Read invokes fn with a view of the buffer's bytes while keeping b reachable
+// and preventing [Buffer.Free] (returning [ErrBufferBorrowed]) and
+// [Handle.Close] from releasing the underlying memory until fn returns.
+//
+// Concurrent Read calls are permitted, including while the buffer is in flight
+// with one or more Rust jobs (matching Rust &[u8] shared-read aliasing rules).
+// Callers must not retain the slice past the return of fn.
+func (b *Buffer) Read(fn func([]byte) error) error {
+	return b.borrow(false, fn)
+}
+
+// Write invokes fn with a mutable view of the buffer's bytes while keeping b
+// reachable and preventing [Buffer.Free] (returning [ErrBufferBorrowed]) and
+// [Handle.Close] from releasing the underlying memory until fn returns.
+//
+// Write returns [ErrBufferInFlight] while any submitted job is still reading
+// this buffer in Rust, including abandoned tickets after a timed-out [Handle.Wait],
+// until the worker finishes and the completion is delivered or the handle closes.
+// Callers must not retain the slice past the return of fn.
+func (b *Buffer) Write(fn func([]byte) error) error {
+	return b.borrow(true, fn)
+}
+
+func (b *Buffer) borrow(write bool, fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "callback must not be nil"}
+	}
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+
+	b.mu.Lock()
+	if b.state.closed.Load() {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		b.mu.Unlock()
+		return errors.New("gusset: buffer is freed")
+	}
+	if write && b.inFlight.Load() > 0 {
+		b.mu.Unlock()
+		return ErrBufferInFlight
+	}
+	b.borrows.Add(1)
+	data := b.data
+	b.mu.Unlock()
+
+	defer func() {
+		runtime.KeepAlive(b)
+		b.borrows.Add(-1)
+	}()
+
+	err := fn(data)
+	runtime.KeepAlive(b)
+	return err
+}
+
+// InFlight reports whether one or more submitted jobs are still reading this
+// Rust-owned buffer in Rust. It remains true for an abandoned ticket until the
+// worker completes and its completion is delivered, or until [Handle.Close]
+// finishes.
+func (b *Buffer) InFlight() bool {
+	if b == nil {
+		return false
+	}
+	return b.inFlight.Load() > 0
+}
+
 // ID returns the Rust buffer id, or 0 for a buffer that owns no Rust memory: an
 // empty result, or a small result carried in Go memory (see WaitBuffer). A
 // 0-id Buffer passed to Submit or CallBuffer sends its bytes inline.
@@ -300,12 +407,18 @@ func (b *Buffer) ID() uint64 {
 }
 
 // Free explicitly releases the Rust-owned buffer memory (R4).
+// Returns [ErrBufferBorrowed] if a scoped [Buffer.Read] or [Buffer.Write]
+// callback is currently active on this buffer.
 // If the parent handle is already closed, safely returns nil without use-after-free.
 func (b *Buffer) Free() error {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
+	if b.borrows.Load() > 0 {
+		b.mu.Unlock()
+		return ErrBufferBorrowed
+	}
 	if b.freed.Swap(true) {
 		b.mu.Unlock()
 		return nil
@@ -330,6 +443,9 @@ func (b *Buffer) Free() error {
 	// and then b.mu, and the opposite order deadlocks.
 	var err error
 	if state != nil {
+		if id > 0 {
+			state.unregisterLiveBuf(id)
+		}
 		err = state.bufFree(id)
 		state.releaseBudget(charge)
 	}
