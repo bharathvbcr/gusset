@@ -29,6 +29,9 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	maxInFlight       int
+	maxInFlightSet    bool
+	maxInFlightErr    error
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.
@@ -37,6 +40,9 @@ type handleConfig struct {
 // resource request, not a free dial. Rust refuses anything larger; this constant
 // lets callers check before they ask.
 const MaxPoolSize = 1024
+
+// MaxInFlight is the upper bound for [WithMaxInFlight].
+const MaxInFlight = 4096
 
 // WithPoolSize sets the worker thread pool size for this handle.
 //
@@ -134,5 +140,33 @@ func WithMaxUncollected(n int) Option {
 		c.maxUncollectedErr = nil
 		c.maxUncollected = n
 		c.maxUncollectedSet = true
+	}
+}
+
+// WithMaxInFlight sets the Go-side concurrency bulkhead (semaphore capacity)
+// independently of [WithPoolSize].
+//
+// By default, the semaphore capacity equals the pool size, which bounds
+// synchronous CPU-bound jobs to one per OS worker thread (I4). When running
+// non-blocking async engines or streams (where an 8 MiB worker thread spawns
+// futures onto an external AsyncSpawner without blocking), setting
+// WithMaxInFlight higher than WithPoolSize allows high async concurrency (for
+// example 256 concurrent async I/O jobs on 4 OS workers) while keeping both the
+// OS thread count and in-flight work strictly bounded (I4, R11).
+//
+// Values below 1 or above [MaxInFlight] are refused by Open with an error
+// matching [ErrBadArg].
+func WithMaxInFlight(n int) Option {
+	return func(c *handleConfig) {
+		switch {
+		case n < 1:
+			c.maxInFlightErr = &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("max_in_flight must be at least 1 (got %d)", n)}
+		case n > MaxInFlight:
+			c.maxInFlightErr = &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("max_in_flight %d exceeds maximum %d", n, MaxInFlight)}
+		default:
+			c.maxInFlightErr = nil
+			c.maxInFlight = n
+			c.maxInFlightSet = true
+		}
 	}
 }

@@ -11,6 +11,7 @@ const ExpectedStatusAlign
 const ExpectedStatusSize
 const MaxBufferBytes
 const MaxDrain
+const MaxInFlight
 const MaxPoolSize
 func (b *Buffer) Bytes() []byte
 func (b *Buffer) Free() error
@@ -20,9 +21,13 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) Close() error
 func (h *Handle) Discard(ticket uint64) error
 func (h *Handle) NewBuffer(n int) (*Buffer, error)
+func (h *Handle) Stream(ctx context.Context, in any) (*Stream, error)
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
 func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
+func (st *Stream) Close() error
+func (st *Stream) Next(ctx context.Context) ([]byte, error)
+func (st *Stream) NextBuffer(ctx context.Context) (*Buffer, error)
 func AdviseMemoryLimit(total int64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
@@ -32,6 +37,7 @@ func Stats() AllocStats
 func Threads() int64
 func WithBufferBudget(bytes int64) Option
 func WithDiagnosticEngine() Option
+func WithMaxInFlight(n int) Option
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
@@ -48,6 +54,9 @@ type Handle struct {
 	// contains filtered or unexported fields
 }
 type Option func(*handleConfig)
+type Stream struct {
+	// contains filtered or unexported fields
+}
 type TraceCarrier interface {
 	TraceID() [16]byte
 	SpanID() [8]byte

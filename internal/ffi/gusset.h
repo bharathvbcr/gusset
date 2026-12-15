@@ -197,6 +197,11 @@ void gusset_drain_logs(uint8_t* buf, size_t len, size_t* out_written);
  * itself. */
 int32_t gusset_buf_alloc(GussetHandle* handle, size_t len, uint64_t* out_id, uint8_t** out_ptr, FfiStatus* status);
 int32_t gusset_buf_free(GussetHandle* handle, uint64_t id, FfiStatus* status);
+/* Pull-based streaming exports (callback-free; chunks arrive on the handle's
+ * standard completion ring/pipe keyed by *out_ticket). */
+int32_t gusset_stream_open(GussetHandle* handle, const CallHeader* header, const uint8_t* input_ptr, size_t input_len, uint64_t buffer_id, uint64_t* out_stream_id, FfiStatus* status);
+int32_t gusset_stream_next(GussetHandle* handle, uint64_t stream_id, const CallHeader* header, uint64_t* out_ticket, FfiStatus* status);
+int32_t gusset_stream_close(GussetHandle* handle, uint64_t stream_id, FfiStatus* status);
 
 #ifdef __cplusplus
 }

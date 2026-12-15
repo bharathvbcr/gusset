@@ -198,6 +198,7 @@ fn evict_cut(ring: &[u8], needed: usize) -> usize {
 fn poison_on_panic(h: &Handle, code: i32) -> i32 {
     if code == FFI_PANIC {
         h.poison();
+        h.drop_all_streams();
     }
     code
 }
@@ -627,6 +628,7 @@ pub unsafe extern "C" fn gusset_take(
                         String::from(reason)
                     },
                 )),
+                JobResult::StreamEof => Err(FfiError::from("gusset: stream EOF")),
             }
         })
     };
@@ -942,6 +944,132 @@ pub unsafe extern "C" fn gusset_buf_free(
             #[cfg(test)]
             fault::trip();
             h.buf_free(id).map_err(FfiError::from)
+        })
+    };
+
+    handle_outcome(h, res)
+}
+
+/// 15. Opens a pull-based stream backed by a registered stream engine (R1, R5, R16).
+///
+/// Returns `FFI_BAD_ARG` for null pointers, an inline input over the 4096-byte
+/// copy limit, or unknown `CallHeader` flag bits.
+///
+/// # Safety
+///
+/// `handle`, `header`, and `out_stream_id` must be valid non-null pointers.
+/// `input_ptr` must point to at least `input_len` readable bytes if `input_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_stream_open(
+    handle: *mut Handle,
+    header: *const CallHeader,
+    input_ptr: *const u8,
+    input_len: usize,
+    buffer_id: u64,
+    out_stream_id: *mut u64,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null() || header.is_null() || out_stream_id.is_null() {
+        return unsafe { refuse_arg(status, "null argument passed to stream_open") };
+    }
+
+    let h = unsafe { &*handle };
+    if h.is_poisoned() {
+        return unsafe { refuse_poisoned(status) };
+    }
+
+    let input_slice: &[u8] = if buffer_id != 0 || input_len == 0 {
+        &[]
+    } else if input_ptr.is_null() {
+        return unsafe { refuse_arg(status, "input_ptr is null with a nonzero input_len") };
+    } else if input_len > crate::pool::MAX_INLINE_INPUT {
+        return unsafe {
+            refuse_arg(
+                status,
+                "inline input exceeds the 4096-byte copy limit; use a Buffer",
+            )
+        };
+    } else {
+        unsafe { std::slice::from_raw_parts(input_ptr, input_len) }
+    };
+    let call_header = unsafe { *header };
+
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            #[cfg(test)]
+            fault::trip();
+            let stream_id = h.stream_open_classified(call_header, input_slice, buffer_id)?;
+            ptr::write(out_stream_id, stream_id);
+            Ok(())
+        })
+    };
+
+    unsafe { poison_checked_outcome(h, status, res) }
+}
+
+/// 16. Submits a non-blocking pull for the next chunk from an open stream.
+///
+/// The resulting chunk (or EOF / error / panic) is delivered over the handle's
+/// standard completion ring/pipe keyed by `*out_ticket`.
+///
+/// # Safety
+///
+/// `handle`, `header`, and `out_ticket` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_stream_next(
+    handle: *mut Handle,
+    stream_id: u64,
+    header: *const CallHeader,
+    out_ticket: *mut u64,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null() || header.is_null() || out_ticket.is_null() {
+        return unsafe { refuse_arg(status, "null argument passed to stream_next") };
+    }
+
+    let h = unsafe { &*handle };
+    if h.is_poisoned() {
+        return unsafe { refuse_poisoned(status) };
+    }
+
+    let call_header = unsafe { *header };
+
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            #[cfg(test)]
+            fault::trip();
+            let ticket = h.stream_next_classified(stream_id, call_header)?;
+            ptr::write(out_ticket, ticket);
+            Ok(())
+        })
+    };
+
+    unsafe { poison_checked_outcome(h, status, res) }
+}
+
+/// 17. Closes an open stream, cancelling any in-flight pull and releasing its state.
+///
+/// Idempotent: closing an unknown or already-closed stream id succeeds.
+///
+/// # Safety
+///
+/// `handle` must be a valid handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_stream_close(
+    handle: *mut Handle,
+    stream_id: u64,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null() {
+        return unsafe { refuse_arg(status, "handle is null") };
+    }
+
+    let h = unsafe { &*handle };
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            #[cfg(test)]
+            fault::trip();
+            h.stream_close(stream_id).map_err(FfiError::from)
         })
     };
 

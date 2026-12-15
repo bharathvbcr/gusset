@@ -1,8 +1,11 @@
 //! CallHeader and job context tracking trace context, timeout, and cancellation.
 
 use static_assertions::{assert_eq_align, assert_eq_size};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 /// 40-byte call header passed from Go to Rust across FFI.
@@ -90,26 +93,162 @@ impl From<CancelReason> for String {
     }
 }
 
-/// Context for a job executing in the worker pool.
+/// Backing flag for [`CancelState`]: either inline (one allocation for the
+/// entire state on the pool hot path) or an external `Arc<AtomicBool>` for
+/// backwards-compatible [`JobContext::new`] callers.
+#[derive(Debug)]
+enum CancelFlag {
+    Inline(AtomicBool),
+    Shared(Arc<AtomicBool>),
+}
+
+impl CancelFlag {
+    #[inline]
+    fn load(&self, ordering: Ordering) -> bool {
+        match self {
+            CancelFlag::Inline(f) => f.load(ordering),
+            CancelFlag::Shared(f) => f.load(ordering),
+        }
+    }
+
+    #[inline]
+    fn store(&self, val: bool, ordering: Ordering) {
+        match self {
+            CancelFlag::Inline(f) => f.store(val, ordering),
+            CancelFlag::Shared(f) => f.store(val, ordering),
+        }
+    }
+}
+
+/// Fast-path cancellation state shared between a handle and a running job or
+/// async future (I3, R9).
+///
+/// Synchronous jobs calling [`JobContext::check`] execute a single atomic load
+/// with zero mutex contention. Async futures awaiting [`JobContext::cancelled`]
+/// register their [`Waker`] lazily; calling [`CancelState::cancel`] wakes all
+/// registered waiters outside the lock using a Dekker memory-ordering pair so
+/// no wakeup can be lost.
+#[derive(Debug)]
+pub struct CancelState {
+    cancelled: CancelFlag,
+    has_waiters: AtomicBool,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl CancelState {
+    /// Creates a new uncancelled state with an inline atomic flag.
+    pub fn new() -> Self {
+        Self {
+            cancelled: CancelFlag::Inline(AtomicBool::new(false)),
+            has_waiters: AtomicBool::new(false),
+            wakers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Creates a state backed by an existing `Arc<AtomicBool>`.
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled: CancelFlag::Shared(flag),
+            has_waiters: AtomicBool::new(false),
+            wakers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns whether explicit cancellation has been signalled (fast path).
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Signals explicit cancellation and wakes any parked async waiters.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if self.has_waiters.swap(false, Ordering::SeqCst) {
+            let drained = {
+                let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for waker in drained {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Registers `waker` to be notified when [`cancel`](Self::cancel) is called.
+    ///
+    /// Returns `true` if cancellation was already observed after registration.
+    fn register_waker(&self, waker: &Waker) -> bool {
+        {
+            let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|w| w.will_wake(waker)) {
+                guard.push(waker.clone());
+            }
+            self.has_waiters.store(true, Ordering::SeqCst);
+        }
+        // Dekker re-check: either `cancel()` sees `has_waiters == true` and
+        // drains the waker we just pushed, or we see `cancelled == true` here.
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for CancelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Future returned by [`JobContext::cancelled`] that resolves when the job is
+/// explicitly cancelled or its deadline has elapsed.
+#[derive(Debug)]
+pub struct CancelledFuture<'a> {
+    ctx: &'a JobContext,
+}
+
+impl Future for CancelledFuture<'_> {
+    type Output = CancelReason;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Err(reason) = self.ctx.check() {
+            return Poll::Ready(reason);
+        }
+        if self.ctx.cancel_state.register_waker(cx.waker()) {
+            return Poll::Ready(CancelReason::Explicit);
+        }
+        if let Some(dl) = self.ctx.deadline {
+            if Instant::now() >= dl {
+                return Poll::Ready(CancelReason::DeadlineExceeded);
+            }
+        }
+        Poll::Pending
+    }
+}
+
+/// Context for a job executing in the worker pool or on an async runtime.
 #[derive(Debug, Clone)]
 pub struct JobContext {
     header: CallHeader,
     submit_instant: Instant,
     deadline: Option<Instant>,
-    cancel_flag: Arc<AtomicBool>,
+    cancel_state: Arc<CancelState>,
     dequeued_at: Option<Instant>,
 }
 
 impl JobContext {
     /// Creates a new job context with submit instant and cancel flag.
     pub fn new(header: CallHeader, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self::with_cancel_state(header, Arc::new(CancelState::from_flag(cancel_flag)))
+    }
+
+    /// Creates a new job context backed by a [`CancelState`] supporting both
+    /// synchronous [`check`](Self::check) and async [`cancelled`](Self::cancelled).
+    pub fn with_cancel_state(header: CallHeader, cancel_state: Arc<CancelState>) -> Self {
         let submit_instant = Instant::now();
         let deadline = resolve_deadline(submit_instant, header.timeout_ns);
         Self {
             header,
             submit_instant,
             deadline,
-            cancel_flag,
+            cancel_state,
             dequeued_at: None,
         }
     }
@@ -143,9 +282,29 @@ impl JobContext {
         Instant::now().saturating_duration_since(self.submit_instant)
     }
 
+    /// Returns the resolved monotonic deadline for this job, or `None` when
+    /// `timeout_ns == 0` (no deadline).
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Returns the time remaining until the job's deadline, or `None` when no
+    /// deadline was set. Returns `Some(Duration::ZERO)` once expired.
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|dl| dl.saturating_duration_since(Instant::now()))
+    }
+
+    /// Returns a future that resolves with the [`CancelReason`] when this job
+    /// is explicitly cancelled (via `gusset_cancel`, `gusset_cancel_all`,
+    /// `Handle::close`, or `gusset_shutdown`) or once its deadline has passed.
+    pub fn cancelled(&self) -> CancelledFuture<'_> {
+        CancelledFuture { ctx: self }
+    }
+
     /// Checks whether the job has been cancelled or exceeded its deadline (R9).
     pub fn check(&self) -> Result<(), CancelReason> {
-        if self.cancel_flag.load(Ordering::Acquire) {
+        if self.cancel_state.is_cancelled() {
             return Err(CancelReason::Explicit);
         }
         if let Some(dl) = self.deadline {
@@ -343,6 +502,67 @@ mod tests {
         assert!(
             ctx.deadline.is_some(),
             "JobContext must not drop a non-zero timeout_ns on Instant overflow"
+        );
+    }
+
+    #[test]
+    fn deadline_and_remaining_reflect_timeout_ns() {
+        let no_dl = JobContext::new(CallHeader::default(), Arc::new(AtomicBool::new(false)));
+        assert!(no_dl.deadline().is_none());
+        assert!(no_dl.remaining().is_none());
+
+        let header = CallHeader {
+            timeout_ns: 60_000_000_000,
+            ..Default::default()
+        };
+        let with_dl = JobContext::new(header, Arc::new(AtomicBool::new(false)));
+        assert!(with_dl.deadline().is_some());
+        let rem = with_dl.remaining();
+        assert!(rem.is_some());
+        if let Some(d) = rem {
+            assert!(d > Duration::ZERO && d <= Duration::from_secs(60));
+        }
+
+        let expired = JobContext::new(
+            CallHeader {
+                timeout_ns: 1,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        for _ in 0..1000 {
+            core::hint::black_box(());
+        }
+        assert_eq!(expired.remaining(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn cancelled_future_wakes_on_cancel_state() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::Wake;
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let cancel = Arc::new(CancelState::new());
+        let ctx = JobContext::with_cancel_state(CallHeader::default(), Arc::clone(&cancel));
+        let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut task_cx = Context::from_waker(&waker);
+
+        let mut fut = ctx.cancelled();
+        assert_eq!(Pin::new(&mut fut).poll(&mut task_cx), Poll::Pending);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        cancel.cancel();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            Pin::new(&mut fut).poll(&mut task_cx),
+            Poll::Ready(CancelReason::Explicit)
         );
     }
 }

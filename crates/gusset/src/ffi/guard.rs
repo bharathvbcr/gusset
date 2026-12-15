@@ -102,7 +102,7 @@ pub fn install_panic_hook() {
             }
             if !thread::current()
                 .name()
-                .is_some_and(|n| n.starts_with("gusset-w"))
+                .is_some_and(|n| n.starts_with("gusset-w") || n.starts_with("gusset-async"))
             {
                 previous(info);
             }
@@ -243,6 +243,12 @@ impl From<PoolError> for FfiError {
                 line: 0,
             },
             PoolError::Failed(msg) => Self::from(msg),
+            PoolError::Panic(msg) => Self {
+                code: FFI_PANIC,
+                msg: format!("PANIC: {}", msg),
+                file: None,
+                line: 0,
+            },
         }
     }
 }

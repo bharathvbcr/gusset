@@ -52,6 +52,10 @@ pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_PO
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use header::{CallHeader, CancelReason, JobContext};
+pub use header::{CallHeader, CancelReason, CancelState, CancelledFuture, JobContext};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use pool::{clear_engine_handlers, register_engine, set_engine_handler, Handle, JobOutput};
+pub use pool::{
+    clear_engine_handlers, register_async_engine, register_async_stream_engine, register_engine,
+    register_stream_engine, set_engine_handler, AsyncEngineFn, AsyncJobStream, AsyncSpawner,
+    Handle, JobOutput, JobStream,
+};

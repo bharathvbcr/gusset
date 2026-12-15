@@ -69,6 +69,12 @@ package ffi
 #cgo nocallback gusset_handle_ring
 #cgo noescape gusset_ring_release
 #cgo nocallback gusset_ring_release
+#cgo noescape gusset_stream_open
+#cgo nocallback gusset_stream_open
+#cgo noescape gusset_stream_next
+#cgo nocallback gusset_stream_next
+#cgo noescape gusset_stream_close
+#cgo nocallback gusset_stream_close
 #include "gusset.h"
 */
 import "C"
@@ -123,6 +129,8 @@ func (e *Error) Is(target error) bool {
 		return e.Msg == "cancelled: Shutdown" || e.Msg == "gusset runtime is shutting down"
 	case ErrShutdownIncomplete:
 		return e.Msg == shutdownIncompleteMsg
+	case ErrStreamEOF:
+		return e.Msg == streamEOFMsg
 	}
 	return false
 }
@@ -135,7 +143,11 @@ var ErrShutdown = errors.New("gusset: runtime is shutting down")
 // still running (an engine that does not call JobContext::check).
 var ErrShutdownIncomplete = errors.New("gusset: shutdown drain budget expired with work in flight")
 
+// ErrStreamEOF matches a clean end-of-stream completion from gusset_take.
+var ErrStreamEOF = errors.New("gusset: stream EOF")
+
 const shutdownIncompleteMsg = "shutdown drain budget expired with work in flight"
+const streamEOFMsg = "gusset: stream EOF"
 
 // Sentinel errors for matching with errors.Is.
 var (
@@ -647,4 +659,75 @@ func BufAlloc(h unsafe.Pointer, len int) (uint64, []byte, error) {
 func BufFree(h unsafe.Pointer, id uint64) error {
 	var st C.FfiStatus
 	return checkStatus(C.gusset_buf_free((*C.GussetHandle)(h), C.uint64_t(id), &st), &st)
+}
+
+// StreamOpen opens a pull-based stream on handle and returns its stream id.
+func StreamOpen(h unsafe.Pointer, header CallHeader, input []byte, bufferID uint64) (uint64, error) {
+	var cHeader C.CallHeader
+	for i := 0; i < 16; i++ {
+		cHeader.trace_id[i] = C.uint8_t(header.TraceID[i])
+	}
+	for i := 0; i < 8; i++ {
+		cHeader.span_id[i] = C.uint8_t(header.SpanID[i])
+	}
+	cHeader.timeout_ns = C.uint64_t(header.TimeoutNS)
+	cHeader.flags = C.uint32_t(header.Flags)
+	cHeader.reserved = C.uint32_t(header.Reserved)
+
+	var inPtr *C.uint8_t
+	var inLen C.size_t
+	if len(input) > 0 {
+		inPtr = (*C.uint8_t)(unsafe.Pointer(&input[0]))
+		inLen = C.size_t(len(input))
+	}
+
+	var streamID C.uint64_t
+	var st C.FfiStatus
+	code := C.gusset_stream_open(
+		(*C.GussetHandle)(h),
+		&cHeader,
+		inPtr,
+		inLen,
+		C.uint64_t(bufferID),
+		&streamID,
+		&st,
+	)
+	if code != C.FFI_OK {
+		return 0, statusToError(&st)
+	}
+	return uint64(streamID), nil
+}
+
+// StreamNext submits a non-blocking pull for the next chunk of streamID.
+func StreamNext(h unsafe.Pointer, streamID uint64, header CallHeader) (uint64, error) {
+	var cHeader C.CallHeader
+	for i := 0; i < 16; i++ {
+		cHeader.trace_id[i] = C.uint8_t(header.TraceID[i])
+	}
+	for i := 0; i < 8; i++ {
+		cHeader.span_id[i] = C.uint8_t(header.SpanID[i])
+	}
+	cHeader.timeout_ns = C.uint64_t(header.TimeoutNS)
+	cHeader.flags = C.uint32_t(header.Flags)
+	cHeader.reserved = C.uint32_t(header.Reserved)
+
+	var ticket C.uint64_t
+	var st C.FfiStatus
+	code := C.gusset_stream_next(
+		(*C.GussetHandle)(h),
+		C.uint64_t(streamID),
+		&cHeader,
+		&ticket,
+		&st,
+	)
+	if code != C.FFI_OK {
+		return 0, statusToError(&st)
+	}
+	return uint64(ticket), nil
+}
+
+// StreamClose closes an open stream on handle. Idempotent.
+func StreamClose(h unsafe.Pointer, streamID uint64) error {
+	var st C.FfiStatus
+	return checkStatus(C.gusset_stream_close((*C.GussetHandle)(h), C.uint64_t(streamID), &st), &st)
 }

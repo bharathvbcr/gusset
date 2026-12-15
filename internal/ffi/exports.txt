@@ -13,5 +13,8 @@ gusset_init
 gusset_ring_release
 gusset_shutdown
 gusset_status_free
+gusset_stream_close
+gusset_stream_next
+gusset_stream_open
 gusset_submit
 gusset_take
