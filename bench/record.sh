@@ -79,11 +79,18 @@
 #   nothing) would otherwise be assembled as an empty section behind a header
 #   that says it ran.
 #
-# Two optional environment variables, both off by default:
+# Optional environment variables, all off by default:
 #
-#   RECORD_CPU       passed to -cpu (e.g. 2,3,4,8). Each benchmark runs once per
-#                    GOMAXPROCS value and carries it as its -N name suffix.
-#   RECORD_VARIANTS  space-separated NAME=DIR pairs: builds of the same
+#   RECORD_CPU              passed to -cpu (e.g. 2,3,4,8). Each benchmark runs
+#                           once per GOMAXPROCS value and carries it as its -N
+#                           name suffix.
+#   RECORD_ISOLATE_SAMPLES  set to 1 in non-variant mode to run each arm COUNT
+#                           times with -count=1 in separate processes instead of
+#                           one -count=COUNT process. Prevents retained Go OS
+#                           threads from freezing peakThreads and zeroing
+#                           peakDthreads across repetitions. Records
+#                           `# gusset-bench-isolate-samples: yes` in provenance.
+#   RECORD_VARIANTS         space-separated NAME=DIR pairs: builds of the same
 #                    benchmarks to compare, one checkout each, with DIR in place
 #                    of RECORD_DIR. COUNT becomes a number of rounds, and each
 #                    round runs every arm once (-count=1) in every variant.
@@ -113,7 +120,16 @@ shift 3
 RECORD_DIR=${RECORD_DIR:-bench/seed/go}
 RECORD_PKG=${RECORD_PKG:-.}
 RECORD_CPU=${RECORD_CPU:-}
+RECORD_ISOLATE_SAMPLES=${RECORD_ISOLATE_SAMPLES:-}
 RECORD_VARIANTS=${RECORD_VARIANTS:-}
+
+case $RECORD_ISOLATE_SAMPLES in
+""|0|1) ;;
+*)
+	echo "record: RECORD_ISOLATE_SAMPLES '$RECORD_ISOLATE_SAMPLES' must be empty, 0, or 1" >&2
+	exit 2
+	;;
+esac
 
 # Checked before the lock is taken, so a typo costs nothing and the previous
 # results file is never at risk. A COUNT of 0 or a non-number used to skip the
@@ -135,6 +151,10 @@ for a in "$@"; do
 		# it compares; comparing two builds of it is two recordings.
 		if [ -n "$RECORD_VARIANTS" ]; then
 			echo "record: arm '$a': a cargo arm cannot be a RECORD_VARIANTS arm (variant mode runs one round per arm, below the bench's floor)" >&2
+			exit 2
+		fi
+		if [ "$RECORD_ISOLATE_SAMPLES" = "1" ]; then
+			echo "record: arm '$a': a cargo arm cannot be used with RECORD_ISOLATE_SAMPLES=1 (isolated sample mode runs -count=1, below the bench's floor)" >&2
 			exit 2
 		fi
 		;;
@@ -775,9 +795,23 @@ if [ -z "$RECORD_VARIANTS" ]; then
 		if [ "$n" -gt 1 ]; then
 			require_exclusive "between arms, before $arm"
 		fi
-		echo "record: arm $n/$# — $arm"
-		run_arm "$RECORD_DIR" "$arm" "$COUNT"
-		mv "$TMP/run" "$TMP/arm.$n"
+		if [ "$RECORD_ISOLATE_SAMPLES" = "1" ]; then
+			: > "$TMP/arm.$n"
+			s=0
+			while [ "$s" -lt "$COUNT" ]; do
+				s=$((s + 1))
+				if [ "$s" -gt 1 ]; then
+					require_exclusive "between samples, before sample $s/$COUNT of $arm"
+				fi
+				echo "record: arm $n/$# sample $s/$COUNT — $arm"
+				run_arm "$RECORD_DIR" "$arm" 1
+				cat "$TMP/run" >> "$TMP/arm.$n"
+			done
+		else
+			echo "record: arm $n/$# — $arm"
+			run_arm "$RECORD_DIR" "$arm" "$COUNT"
+			mv "$TMP/run" "$TMP/arm.$n"
+		fi
 		echo "$TMP/arm.$n" >> "$TMP/parts"
 	done
 else
@@ -877,6 +911,9 @@ require_idle "after the last arm" "$IDLE_AFTER"
 	echo "# gusset-bench-benchtime: $BENCHTIME"
 	echo "# gusset-bench-count: $COUNT"
 	echo "# gusset-bench-cpu: ${RECORD_CPU:-default}"
+	if [ "$RECORD_ISOLATE_SAMPLES" = "1" ] && [ -z "$RECORD_VARIANTS" ]; then
+		echo "# gusset-bench-isolate-samples: yes"
+	fi
 	if [ -n "$RECORD_VARIANTS" ]; then
 		echo "# gusset-bench-order: $COUNT rounds; each round ran every arm once (-count=1); variant order alternates (odd rounds listed, even rounds reversed)"
 		cat "$TMP/roundorder"

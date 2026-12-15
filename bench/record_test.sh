@@ -1475,7 +1475,50 @@ run_case() {
 	"$@"
 }
 
+# --- RECORD_ISOLATE_SAMPLES=1 runs COUNT separate -count=1 processes ---
+isolate_samples_case() {
+	new_case isolate fast
+	out=$D/run/bench/results/out.txt
+
+	# Invalid value refused before lock.
+	rec "$D" RECORD_ISOLATE_SAMPLES=2 -- "$out" 1s 3 ArmA
+	[ "$REC_RC" = 2 ] || fail "isolate: invalid value exited $REC_RC, want 2"
+
+	# Cargo arm refused with RECORD_ISOLATE_SAMPLES=1.
+	rec "$D" RECORD_ISOLATE_SAMPLES=1 RECORD_DIR=. -- "$out" 1s 10 cargo:gusset/dispatch
+	[ "$REC_RC" = 2 ] || fail "isolate: cargo arm exited $REC_RC, want 2"
+
+	# Isolated mode: 1 warm-up + 3 samples = 4 invocations, provenance header set, 3 rows.
+	: >"$D/order.log"
+	rec "$D" RECORD_ISOLATE_SAMPLES=1 -- "$out" 1s 3 ArmA
+	[ "$REC_RC" = 0 ] || {
+		cat "$D/stderr" >&2
+		fail "isolate: RECORD_ISOLATE_SAMPLES=1 exited $REC_RC, want 0"
+	}
+	calls=$(wc -l <"$D/order.log" | tr -d ' ')
+	[ "$calls" = 4 ] || fail "isolate: expected 4 go invocations (1 warmup + 3 samples), got $calls"
+	grep -q '^# gusset-bench-isolate-samples: yes$' "$out" || fail "isolate: missing provenance header"
+	rows=$(grep -c '^BenchmarkDispatch ' "$out" || true)
+	[ "$rows" = 3 ] || fail "isolate: expected 3 benchmark rows, got $rows"
+
+	# Default (unset): 1 warm-up + 1 invocation = 2 invocations, no isolate header.
+	: >"$D/order.log"
+	rec "$D" -- "$out" 1s 3 ArmA
+	[ "$REC_RC" = 0 ] || {
+		cat "$D/stderr" >&2
+		fail "isolate: default mode exited $REC_RC, want 0"
+	}
+	calls=$(wc -l <"$D/order.log" | tr -d ' ')
+	[ "$calls" = 2 ] || fail "isolate: default mode expected 2 go invocations (1 warmup + 1 arm), got $calls"
+	if grep -q '^# gusset-bench-isolate-samples:' "$out"; then
+		fail "isolate: default mode unexpectedly wrote isolate-samples header"
+	fi
+	assert_no_lock "$D" "isolate"
+	echo "ok RECORD_ISOLATE_SAMPLES=1 isolates samples per process"
+}
+
 run_case count_case
+run_case isolate_samples_case
 run_case dup_variant_case
 run_case norows_case
 run_case order_case
