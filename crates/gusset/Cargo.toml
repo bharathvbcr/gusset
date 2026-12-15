@@ -20,9 +20,13 @@ links = "gusset"
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+tracing = ["dep:tracing"]
+
 [dependencies]
 static_assertions = "1.1"
 libc = "0.2"
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 
 [build-dependencies]
 
@@ -104,6 +108,14 @@ path = "../../tests/rust/rust_counting_flip.rs"
 [[test]]
 name = "rust_unwind_reclaim"
 path = "../../tests/rust/rust_unwind_reclaim.rs"
+
+# Separate binary: installs a process-global tracing subscriber to verify the
+# opt-in `tracing` feature enters a `gusset.job` span on worker threads and
+# contains subscriber panics inside the worker firewall (I2, I4, R2).
+[[test]]
+name = "rust_tracing"
+path = "../../tests/rust/rust_tracing.rs"
+required-features = ["tracing"]
 
 # In-process dispatch comparisons. A bench binary, not a second staticlib:
 # the package still builds one libgusset and this target does not export a C ABI.

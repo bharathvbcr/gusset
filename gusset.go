@@ -422,6 +422,19 @@ type TraceCarrier interface {
 	SpanID() [8]byte
 }
 
+// TraceFlagsCarrier is an optional extension of TraceCarrier that also carries
+// the W3C Trace Context 8-bit trace-flags byte (bit 0 = sampled, 0x01) packed
+// into CallHeader.flags bits 8 through 15 (R9).
+//
+// Callers that only implement TraceCarrier continue to work unchanged and
+// transmit 0x00 unless they also implement IsSampled() bool (as OpenTelemetry's
+// trace.SpanContext does), in which case bit 0x01 is set when IsSampled() is true.
+type TraceFlagsCarrier interface {
+	TraceCarrier
+	// TraceFlags returns the W3C trace-flags byte packed into CallHeader.flags.
+	TraceFlags() byte
+}
+
 // OpcodeContextKey is the context key for attaching an engine dispatch opcode (R9).
 var OpcodeContextKey = opcodeContextKey{}
 
@@ -511,6 +524,13 @@ func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) (err error) {
 	}()
 	header.TraceID = sc.TraceID()
 	header.SpanID = sc.SpanID()
+	var flags byte
+	if fc, ok := sc.(TraceFlagsCarrier); ok {
+		flags = fc.TraceFlags()
+	} else if s, ok := sc.(interface{ IsSampled() bool }); ok && s.IsSampled() {
+		flags = 0x01
+	}
+	header.Flags = (header.Flags &^ ffi.FlagTraceFlagsMask) | (uint32(flags) << ffi.FlagTraceFlagsShift)
 	return nil
 }
 
