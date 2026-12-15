@@ -257,6 +257,7 @@ func TestVersionParityFailsOnEachMismatch(t *testing.T) {
 		"install.sh default ref":      {edits: []edit{{"install.sh", `GUSSET_DEFAULT_REF="v1.2.3"`, `GUSSET_DEFAULT_REF="v1.2.2"`}}, want: "install.sh"},
 		"install.sh ref without v":    {edits: []edit{{"install.sh", `GUSSET_DEFAULT_REF="v1.2.3"`, `GUSSET_DEFAULT_REF="1.2.3"`}}, want: "install.sh"},
 		"adoption.md tag":             {edits: []edit{{"docs/adoption.md", `tag = "v1.2.3"`, `tag = "v1.2.2"`}}, want: "docs/adoption.md"},
+		"adoption.md crates.io":       {edits: []edit{{"docs/adoption.md", `git = "https://github.com/bharathvbcr/gusset", tag = "v1.2.3"`, `version = "1.2.2"`}}, want: "docs/adoption.md"},
 		"adoption.md rev, not a tag":  {edits: []edit{{"docs/adoption.md", `tag = "v1.2.3"`, `rev = "abc123"`}}, want: "docs/adoption.md"},
 		"cargo version not x.y.z":     {edits: []edit{{"Cargo.toml", `version = "1.2.3"`, `version = "1.2"`}}, want: "Cargo.toml"},
 		"cargo version outside table": {edits: []edit{{"Cargo.toml", "[workspace.package]\nversion = \"1.2.3\"\n", "[workspace.package]\n"}}, want: "Cargo.toml"},

@@ -47,12 +47,18 @@ jobs:
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
+          components: llvm-tools
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
           cache: false
+
+      - name: Verify crates.io packaging (dry-run)
+        run: |
+          cargo publish --dry-run --locked -p gusset
+          cargo publish --dry-run --locked -p gusset-build
 
       # The walkthrough refuses to run without pkg-config rather than skipping the
       # -tags gusset_pkgconfig leg, so a runner image that loses it fails loudly.

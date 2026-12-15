@@ -65,15 +65,20 @@ func main() {
 	out := flag.String("o", "", "output archive (seal mode)")
 	verify := flag.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
 	stripLTO := flag.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
+	checkLTO := flag.Bool("check-lto", false, "verify an archive carries zero disallowed LTO IR sections")
 	tree := flag.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: gussetseal -prefix PREFIX -o OUT.a IN.a")
 		fmt.Fprintln(os.Stderr, "       gussetseal -prefix PREFIX -verify OBJ.o")
 		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -o OUT.a IN.a")
 		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -tree DIR")
+		fmt.Fprintln(os.Stderr, "       gussetseal -check-lto IN.a")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *checkLTO {
+		os.Exit(checkLTOMain(flag.Args()))
+	}
 	if *stripLTO {
 		os.Exit(stripLTOMain(*out, *tree, flag.Args()))
 	}

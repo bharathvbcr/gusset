@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/gusset",
+    "crates/gusset-build",
     "crates/gusset-example",
 ]
 resolver = "2"

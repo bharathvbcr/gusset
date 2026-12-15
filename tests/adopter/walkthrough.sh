@@ -114,10 +114,11 @@ pub fn run(text: &str) -> String {
     text.to_uppercase()
 }
 EOF
-# The dependency line names a release tag; point it at the module copy so the
-# walkthrough tests this commit. The line must exist: that is what we replace.
-printf '%s\n' "$CARGO_TOML" | grep -E '^gusset_core = \{ package = "gusset", git = ' >/dev/null ||
-	fail "docs/adoption.md step 1 no longer has the gusset_core git dependency line this script substitutes"
+# The dependency line names a crates.io version (or release tag); point it at the
+# module copy so the walkthrough tests this commit. The line must exist: that is
+# what we replace.
+printf '%s\n' "$CARGO_TOML" | grep -E '^gusset_core = \{ package = "gusset", (version|git) = ' >/dev/null ||
+	fail "docs/adoption.md step 1 no longer has the gusset_core dependency line this script substitutes"
 printf '%s\n' "$CARGO_TOML" |
 	sed "s|^gusset_core = .*|gusset_core = { package = \"gusset\", path = \"$W/module/crates/gusset\" }|" >"$UMB/Cargo.toml"
 # Standalone: cargo refuses a package under another workspace's root that the
@@ -299,10 +300,12 @@ want_files="./bin/gussetvet
 ./lib/libgusset.a
 ./lib/pkgconfig/gusset.pc"
 
-step "make install into a temp prefix: artifacts, version, pkg-config paths"
+step "make install into a temp prefix: artifacts, version, pkg-config paths, zero LTO bitcode"
 PM="$W/prefix-make"
 make -C "$CHECKOUT" install PREFIX="$PM" >/dev/null
 [ "$(fileset "$PM")" = "$want_files" ] || { fileset "$PM" >&2; fail "make install installed the wrong set of files"; }
+(cd "$CHECKOUT" && go run ./tools/gussetseal -check-lto "$PM/lib/libgusset.a") ||
+	fail "make install left disallowed LTO bitcode sections in $PM/lib/libgusset.a"
 [ "$(PKG_CONFIG_PATH="$PM/lib/pkgconfig" pkg-config --modversion gusset)" = "$EXPECT_VERSION" ] ||
 	fail "gusset.pc version is not Cargo.toml's $EXPECT_VERSION"
 [ "$(PKG_CONFIG_PATH="$PM/lib/pkgconfig" pkg-config --variable=libdir gusset)" = "$PM/lib" ] || fail "gusset.pc libdir is not $PM/lib"
@@ -335,15 +338,172 @@ grep -E "myservice_engine_init" "$W/expect_fail.out" >/dev/null || { cat "$W/exp
 
 # --- step 3, Option A --------------------------------------------------------
 
-step "step 3, Option A: install the umbrella archive, build with -tags gusset_pkgconfig"
+step "step 3, Option A: install the umbrella archive (stripped), build with -tags gusset_pkgconfig"
 PA="$W/prefix-umbrella"
 make -C "$CHECKOUT" install ARCHIVE="$UMB/target/release/libgusset.a" PREFIX="$PA" >/dev/null
-cmp "$UMB/target/release/libgusset.a" "$PA/lib/libgusset.a" || fail "the installed archive is not the umbrella's"
+(cd "$CHECKOUT" && go run ./tools/gussetseal -check-lto "$PA/lib/libgusset.a") ||
+	fail "make install ARCHIVE=... left disallowed LTO bitcode sections in $PA/lib/libgusset.a"
 # Go caches the cgo flags pkg-config printed, keyed without PKG_CONFIG_PATH, so an
 # earlier pkg-config build against another prefix would link that prefix's -L. Each
 # pkg-config build therefore gets its own GOCACHE.
 (cd "$APP" && GOCACHE="$W/gocache-a" PKG_CONFIG_PATH="$PA/lib/pkgconfig" go build -tags gusset_pkgconfig -o "$W/toy-a" .)
 check_toy "$W/toy-a"
+
+# --- gusset-build + cargo-gusset-build end-to-end ---------------------------
+
+step "gusset-build + cargo-gusset-build: codegen, gussetvet, stripped stage, and auto-relink"
+GB_BIN="$W/cargo-gusset-build-target"
+(cd "$CHECKOUT" && CARGO_TARGET_DIR="$GB_BIN" cargo build --locked --release -p gusset-build --bin cargo-gusset-build >/dev/null)
+CARGO_GUSSET_BUILD="$GB_BIN/release/cargo-gusset-build"
+[ -x "$CARGO_GUSSET_BUILD" ] || fail "cargo-gusset-build binary was not built"
+
+GB_UMB="$W/adopter/gb-umbrella"
+GB_APP="$W/adopter/gb-app"
+GB_STAGE="$GB_APP/native"
+mkdir -p "$GB_UMB/src" "$GB_APP"
+
+cat >"$GB_UMB/Cargo.toml" <<EOF
+[package]
+name = "gb-umbrella"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "gusset"
+crate-type = ["staticlib"]
+
+[dependencies]
+gusset_core = { package = "gusset", path = "$W/module/crates/gusset" }
+
+[build-dependencies]
+gusset-build = { path = "$W/module/crates/gusset-build" }
+
+[profile.release]
+codegen-units = 1
+panic = "unwind"
+
+[workspace]
+EOF
+
+cat >"$GB_UMB/build.rs" <<EOF
+fn main() {
+    if let Err(err) = gusset_build::Builder::new("walkthrough")
+        .global_engine("crate::make_engine()")
+        .go_package("main")
+        .go_out("$GB_APP/zz_gusset_shim.go")
+        .exports_out("$GB_APP/exports.txt")
+        .generate()
+    {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+EOF
+
+cat >"$GB_UMB/src/lib.rs" <<'EOF'
+use gusset_core::JobContext;
+
+pub fn make_engine() -> impl Fn(&JobContext, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static {
+    |ctx: &JobContext, input: &[u8]| {
+        ctx.check()?;
+        let s = std::str::from_utf8(input).map_err(|e| e.to_string())?;
+        Ok(format!("v1:{}", s.to_uppercase()).into_bytes())
+    }
+}
+
+include!(concat!(env!("OUT_DIR"), "/gusset_exports.rs"));
+EOF
+
+cat >"$GB_APP/go.mod" <<EOF
+module example.com/gbtoy
+
+go 1.27
+
+require github.com/bharathvbcr/gusset v0.0.0
+
+replace github.com/bharathvbcr/gusset => $W/module
+EOF
+
+cat >"$GB_APP/main.go" <<'EOF'
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/bharathvbcr/gusset"
+)
+
+func main() {
+	if err := InitEngines(); err != nil {
+		fmt.Fprintln(os.Stderr, "init:", err)
+		os.Exit(1)
+	}
+	if err := ResetEngines(); err != nil {
+		fmt.Fprintln(os.Stderr, "reset:", err)
+		os.Exit(1)
+	}
+	h, err := gusset.Open(gusset.WithPoolSize(2))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "open:", err)
+		os.Exit(1)
+	}
+	defer h.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := h.Call(ctx, []byte("hello"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "call:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("%s\n", out)
+}
+EOF
+
+"$CARGO_GUSSET_BUILD" \
+	--manifest-path "$GB_UMB/Cargo.toml" \
+	--target-dir "$GB_UMB/target" \
+	--stage-dir "$GB_STAGE" \
+	--go-package main \
+	--hash-out "$GB_APP/zz_gusset_archive_hash.go"
+
+[ -f "$GB_APP/zz_gusset_shim.go" ] || fail "gusset-build did not generate zz_gusset_shim.go"
+[ -f "$GB_APP/exports.txt" ] || fail "gusset-build did not generate exports.txt"
+[ -f "$GB_APP/zz_gusset_archive_hash.go" ] || fail "cargo-gusset-build did not generate zz_gusset_archive_hash.go"
+[ -f "$GB_STAGE/libgusset.a" ] || fail "cargo-gusset-build did not stage libgusset.a"
+
+(cd "$CHECKOUT" && go run ./tools/gussetseal -check-lto "$GB_STAGE/libgusset.a") ||
+	fail "cargo-gusset-build staged archive still carries disallowed LTO sections"
+"$PA/bin/gussetvet" "$GB_APP" ||
+	fail "gussetvet failed on gusset-build generated shim and exports.txt"
+
+GB_GOCACHE="$W/gocache-gb"
+(cd "$GB_APP" && GOCACHE="$GB_GOCACHE" CGO_LDFLAGS="-L$GB_STAGE" go build -o "$W/gb-toy" .)
+got_v1="$("$W/gb-toy")" || fail "gb-toy v1 exited non-zero"
+[ "$got_v1" = "v1:HELLO" ] || fail "gb-toy v1 printed '$got_v1', want 'v1:HELLO'"
+echo "  ran v1: $got_v1"
+
+HASH_V1="$(cksum <"$GB_APP/zz_gusset_archive_hash.go")"
+sed 's/v1:/v2:/' "$GB_UMB/src/lib.rs" >"$GB_UMB/src/lib.rs.new"
+mv "$GB_UMB/src/lib.rs.new" "$GB_UMB/src/lib.rs"
+
+"$CARGO_GUSSET_BUILD" \
+	--manifest-path "$GB_UMB/Cargo.toml" \
+	--target-dir "$GB_UMB/target" \
+	--stage-dir "$GB_STAGE" \
+	--go-package main \
+	--hash-out "$GB_APP/zz_gusset_archive_hash.go"
+
+HASH_V2="$(cksum <"$GB_APP/zz_gusset_archive_hash.go")"
+[ "$HASH_V1" != "$HASH_V2" ] || fail "zz_gusset_archive_hash.go did not change after Rust edit"
+
+# Rebuild WITHOUT `go build -a` against the same GOCACHE: Go must relink automatically.
+(cd "$GB_APP" && GOCACHE="$GB_GOCACHE" CGO_LDFLAGS="-L$GB_STAGE" go build -o "$W/gb-toy" .)
+got_v2="$("$W/gb-toy")" || fail "gb-toy v2 exited non-zero"
+[ "$got_v2" = "v2:HELLO" ] || fail "gb-toy v2 printed '$got_v2', want 'v2:HELLO' (cache busting failed)"
+echo "  ran v2: $got_v2 (auto-relinked without go build -a)"
 
 # --- gussetvet from the install ---------------------------------------------
 

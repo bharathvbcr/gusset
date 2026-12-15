@@ -1,10 +1,26 @@
-# Gusset in the other apps: DevCouncil, Manvi, GitPulse
+# Gusset in the other apps: DevCouncil, Manvi, GitPulse, Waylode, and ojas
 
 [Documentation Hub](README.md) · [Adoption Guide](adoption.md) · [Benchmarks, Plotted](benchmarks.md)
 
-Status as of 2026-09-27 for DevCouncil and the timings. The Manvi and GitPulse
-sections were surveyed on 2026-10-26, by reading source only. The numbers were
-measured on a Linux VM and are listed at the end.
+Status as of 2026-12-14 for the consumer release-pin tracker below; DevCouncil
+timings are from 2026-09-27 and the Manvi/GitPulse source surveys from
+2026-10-26. The numbers were measured on a Linux VM and are listed at the end.
+
+## Consumer release pins and check status
+
+All five downstream repositories migrate to standard crates.io (`gusset` +
+`gusset-build`) and Go module (`github.com/bharathvbcr/gusset`) release tags
+rather than sibling-checkout `replace` directives or hand-maintained `cgo-env.sh`
+scripts. Target release for lockstep crates.io + Go module upgrades: `v0.0.3`
+(next tag published via `.github/workflows/release.yml`).
+
+| Consumer | Current Gusset Pin | Packaging / Link Path | Verified Check Status | Notes / Upgrade Path |
+| :--- | :--- | :--- | :--- | :--- |
+| **DevCouncil** | Sibling checkout (`rust/gusset-engine`, `v0.0.3` target) | Umbrella `libgusset.a` + `gussetfn` + `cgo-env.sh` | `devcouncil gusset-check` & `go test ./gussetfn` verified on 17-export ring ABI (2026-09-27) | Replace manual `devcouncil_gusset_init` shim and `cgo-env.sh` hash flag with `gusset-build` + `cargo-gusset-build` |
+| **Manvi** | `320c56c` (`scripts/module-pins.txt`, 142 commits behind) | `manvi gusset-check` via DevCouncil `gussetfn.SelfTest` | Source-audited (2026-10-26); live run pending pin bump to `v0.0.3` | Bump `scripts/module-pins.txt` to release tag `v0.0.3` and re-run `verify.sh` + `manvi gusset-check` |
+| **GitPulse** | `92c2056` (`GUSSET_PIN`, 309 commits behind) | Standalone `go/cmd/gusset-check` (`-tags gusset`) via `gussetfn.SelfTest` | Source-audited (2026-10-26); CI `gusset` job pending pin bump to `v0.0.3` | Bump `GUSSET_PIN` to release tag `v0.0.3` and verify CI `gusset` job (`go test -race -tags gusset` + `bun run gusset:check`) |
+| **Waylode** | `v0.0.3` target (crates.io onboarding) | Umbrella crate via `gusset` + `gusset-build` + `cargo-gusset-build` | Pending initial crates.io release (`v0.0.3`) and CI check | Adopt `gusset-build` in `build.rs` and `cargo-gusset-build` for stripped staging + `zz_gusset_archive_hash.go` |
+| **ojas** | `v0.0.3` target (previously untracked) | Umbrella crate via `gusset` + `gusset-build` + `cargo-gusset-build` | Tracked; pending initial crates.io release (`v0.0.3`) and CI check | Adopt `gusset-build` in `build.rs` and `cargo-gusset-build` so Go 1.27.4+ local builds link stripped `libgusset.a` |
 
 ## What exists today
 
