@@ -52,7 +52,7 @@ output file must be `libgusset.a` no matter what the package is called. That is
 [package]
 name = "myservice-gusset-engine"   # any name you like
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "gusset"                    # <- the output must be libgusset.a
@@ -129,7 +129,7 @@ use gusset_core::{set_engine_handler, JobContext};
 
 /// # Safety
 /// Call once, before the first submission. Safe to call across FFI.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn myservice_engine_init() {
     set_engine_handler(|ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
         // Cooperative cancellation between work units (I3, R9). `?` converts
@@ -272,7 +272,7 @@ fn install_engines() -> Result<(), String> {
 }
 
 /// Call after Close on a poisoned handle and before the next Open.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn myservice_reset_engines() -> i32 {
     clear_engine_handlers(); // the global engine AND every opcode entry
     if install_engines().is_ok() { 0 } else { 1 }

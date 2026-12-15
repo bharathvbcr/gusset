@@ -13,13 +13,13 @@ mod common;
 
 mod on {
     use gusset::header::CallHeader;
-    use gusset::pool::{register_engine, Handle, JobOutput, JobResult};
-    use gusset::{get_alloc_stats, BufferAlloc, Counting, BUFFER_ALIGN};
+    use gusset::pool::{Handle, JobOutput, JobResult, register_engine};
+    use gusset::{BUFFER_ALIGN, BufferAlloc, Counting, get_alloc_stats};
     use std::alloc::{Allocator, Global, Layout, System};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::common::{make_pipe, read_ticket, Must};
+    use super::common::{Must, make_pipe, read_ticket};
 
     fn live() -> usize {
         get_alloc_stats().live_bytes

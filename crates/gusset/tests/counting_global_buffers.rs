@@ -14,7 +14,7 @@
 
 use gusset::ffi::status::FFI_OK;
 use gusset::ffi::{gusset_buf_alloc, gusset_buf_free, gusset_handle_close, gusset_handle_open};
-use gusset::{get_alloc_stats, Counting, Handle};
+use gusset::{Counting, Handle, get_alloc_stats};
 use std::alloc::System;
 use std::ptr;
 

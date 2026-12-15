@@ -1,6 +1,6 @@
 //! Process-wide shutdown, the live-handle registry, and closing a handle (I4).
 
-use super::{lock_recover, sys, Handle};
+use super::{Handle, lock_recover, sys};
 use crate::ffi::guard::drop_panic_payload;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -181,7 +181,8 @@ impl Handle {
         // never arrives through Drop: it holds the Arc across the call.
         let Some(keeper) = lock_recover(&self.self_weak).upgrade() else {
             for handle in foreign {
-                if let Err(payload) = handle.join() {
+                let res = handle.join();
+                if let Err(payload) = res {
                     drop_panic_payload(payload);
                 }
             }
@@ -204,7 +205,8 @@ impl Handle {
                     // close runs under ffi_guard_code inside an extern "C" export: a
                     // payload whose destructor panics must not unwind out of the
                     // joiner into the process.
-                    if let Err(payload) = handle.join() {
+                    let res = handle.join();
+                    if let Err(payload) = res {
                         drop_panic_payload(payload);
                     }
                 }
@@ -218,7 +220,8 @@ impl Handle {
                 // alive, and the JoinHandles are still in `slots`.
                 let handles = std::mem::take(&mut *lock_recover(&slots));
                 for handle in handles {
-                    if let Err(payload) = handle.join() {
+                    let res = handle.join();
+                    if let Err(payload) = res {
                         drop_panic_payload(payload);
                     }
                 }

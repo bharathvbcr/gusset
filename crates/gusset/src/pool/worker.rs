@@ -2,9 +2,9 @@
 
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
-use super::{lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
+use super::{Handle, JobOutput, JobResult, TaskPayload, WorkUnit, lock_recover, sys};
 use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
@@ -175,14 +175,13 @@ fn deliver(
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         h.complete(ticket, result, wants_inline)
-    })) {
-        if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
-            crate::ffi::log_event(&format!(
-                "gusset: panic while publishing the completion for ticket {}: {}; \
-                 the handle is poisoned and the ticket may have no completion",
-                ticket, msg
-            ));
-        }
+    })) && let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg)
+    {
+        crate::ffi::log_event(&format!(
+            "gusset: panic while publishing the completion for ticket {}: {}; \
+             the handle is poisoned and the ticket may have no completion",
+            ticket, msg
+        ));
     }
     // Test-only: a fault in `deliver` itself, past both inner guards.
     #[cfg(test)]
@@ -461,8 +460,11 @@ impl Handle {
                                 ));
                             }
                             // `deliver` may not have reached its own removal.
-                            if let Some(h) = weak_clone.upgrade() {
-                                lock_recover(&h.cancel_flags).remove(&ticket);
+                            let upgraded = weak_clone.upgrade();
+                            if let Some(h) = upgraded {
+                                let mut flags = lock_recover(&h.cancel_flags);
+                                flags.remove(&ticket);
+                                drop(flags);
                             }
                         }
                         // Test-only worker death (see tests::KILL_TRACE):
@@ -530,7 +532,8 @@ impl Handle {
         // picked up by the next submit.
         self.exited.fetch_sub(done.len(), Ordering::AcqRel);
         for h in done {
-            if let Err(payload) = h.join() {
+            let res = h.join();
+            if let Err(payload) = res {
                 drop_panic_payload(payload);
             }
         }

@@ -8,8 +8,8 @@ mod engine;
 mod respawn;
 mod submit;
 pub(super) use respawn::{
-    injected_delay, injected_delay_ms, DELAY_AFTER_EXIT, DELAY_BEFORE_CLEAR, DELAY_BEFORE_REMOVE,
-    FAILING_WORKER_MS,
+    DELAY_AFTER_EXIT, DELAY_BEFORE_CLEAR, DELAY_BEFORE_REMOVE, FAILING_WORKER_MS, injected_delay,
+    injected_delay_ms,
 };
 
 use super::*;
@@ -19,7 +19,7 @@ use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
 // outside this crate's `src`.
 #[path = "../../../../../tests/rust/common/mod.rs"]
 mod common;
-use common::{make_pipe, read_ticket, Must};
+use common::{Must, make_pipe, read_ticket};
 
 /// Number of further worker spawns to allow before failing, or -1 to disable.
 ///

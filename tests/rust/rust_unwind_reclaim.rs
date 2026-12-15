@@ -23,12 +23,12 @@
 use std::ptr;
 
 use gusset::ffi::alloc::counting_is_active;
-use gusset::ffi::guard::{ffi_guard_code, FfiError};
+use gusset::ffi::guard::{FfiError, ffi_guard_code};
 use gusset::ffi::gusset_status_free;
 use gusset::ffi::status::{FFI_OK, FFI_PANIC};
 use gusset::ffi::{gusset_buf_alloc, gusset_buf_free, gusset_handle_close, gusset_handle_open};
 use gusset::pool::sys::RawBuffer;
-use gusset::{get_alloc_stats, FfiStatus, Handle};
+use gusset::{FfiStatus, Handle, get_alloc_stats};
 
 #[path = "common/mod.rs"]
 mod common;

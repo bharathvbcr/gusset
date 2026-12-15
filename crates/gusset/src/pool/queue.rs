@@ -145,21 +145,22 @@ impl<T> JobQueue<T> {
             // another worker taking a unit right now is fine: poll again
             // rather than queue behind it.
             if self.queued.load(Ordering::Acquire) > 0 {
-                if let Ok(mut st) = self.state.try_lock() {
-                    if let Some(item) = st.items.pop_front() {
-                        self.queued.store(st.items.len(), Ordering::Release);
-                        // Stop counting as a poller before unlocking. `push`
-                        // reads `spinning` under this lock to decide whether a
-                        // sleeper must be woken; decremented after the unlock,
-                        // a push in between counted this worker as free to take
-                        // the new unit, skipped the wake, and the unit waited
-                        // out this worker's whole job beside an idle sleeper.
-                        self.spinning.fetch_sub(1, Ordering::SeqCst);
-                        drop(st);
-                        #[cfg(test)]
-                        self.pause_after_fast_take();
-                        return Some(item);
-                    }
+                let locked = self.state.try_lock();
+                if let Ok(mut st) = locked
+                    && let Some(item) = st.items.pop_front()
+                {
+                    self.queued.store(st.items.len(), Ordering::Release);
+                    // Stop counting as a poller before unlocking. `push`
+                    // reads `spinning` under this lock to decide whether a
+                    // sleeper must be woken; decremented after the unlock,
+                    // a push in between counted this worker as free to take
+                    // the new unit, skipped the wake, and the unit waited
+                    // out this worker's whole job beside an idle sleeper.
+                    self.spinning.fetch_sub(1, Ordering::SeqCst);
+                    drop(st);
+                    #[cfg(test)]
+                    self.pause_after_fast_take();
+                    return Some(item);
                 }
             } else if self.closed.load(Ordering::Acquire) {
                 // Closed and (as far as the load shows) empty: confirm under

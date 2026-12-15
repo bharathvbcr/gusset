@@ -8,7 +8,7 @@
 //! Own binary: registers engines, which are process-global.
 
 use gusset::header::CallHeader;
-use gusset::pool::{register_engine, Handle, JobResult};
+use gusset::pool::{Handle, JobResult, register_engine};
 
 #[path = "../../../tests/rust/common/mod.rs"]
 mod common;
@@ -19,20 +19,24 @@ const OP_RESUMED: u32 = 0x7A02;
 
 #[test]
 fn a_resumed_panic_does_not_inherit_a_handled_panics_location() {
-    assert!(register_engine(OP_HANDLED, |_ctx, _input: &[u8]| {
-        // Panics and recovers internally: the hook records this line.
-        let _ = std::panic::catch_unwind(|| panic!("handled inside the engine"));
-        Ok(Vec::new())
-    })
-    .is_ok());
-    assert!(register_engine(
-        OP_RESUMED,
-        |_ctx, _input: &[u8]| -> Result<Vec<u8>, String> {
-            // Propagated without running the hook.
-            std::panic::resume_unwind(Box::new("real failure"))
-        },
-    )
-    .is_ok());
+    assert!(
+        register_engine(OP_HANDLED, |_ctx, _input: &[u8]| {
+            // Panics and recovers internally: the hook records this line.
+            let _ = std::panic::catch_unwind(|| panic!("handled inside the engine"));
+            Ok(Vec::new())
+        })
+        .is_ok()
+    );
+    assert!(
+        register_engine(
+            OP_RESUMED,
+            |_ctx, _input: &[u8]| -> Result<Vec<u8>, String> {
+                // Propagated without running the hook.
+                std::panic::resume_unwind(Box::new("real failure"))
+            },
+        )
+        .is_ok()
+    );
 
     let (r, w) = make_pipe();
     let h = match Handle::open(1, w) {
