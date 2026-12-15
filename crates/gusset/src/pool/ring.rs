@@ -271,11 +271,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn concurrent_producers_lose_and_duplicate_nothing() {
         let r = Arc::new(Ring::new(8));
-        let per = 20_000u64;
-        let producers: Vec<_> = (0..4u64)
+        let producer_count = if cfg!(miri) { 2u64 } else { 4u64 };
+        let per = if cfg!(miri) { 16u64 } else { 20_000u64 };
+        let producers: Vec<_> = (0..producer_count)
             .map(|p| {
                 let r = Arc::clone(&r);
                 std::thread::spawn(move || {
@@ -291,9 +291,10 @@ mod tests {
                 })
             })
             .collect();
+        let total = (producer_count * per) as usize;
         let mut head = 0u64;
-        let mut seen = Vec::with_capacity((4 * per) as usize);
-        while seen.len() < (4 * per) as usize {
+        let mut seen = Vec::with_capacity(total);
+        while seen.len() < total {
             if let Some(w) = r.pop_for_test(&mut head) {
                 assert_eq!(w[1], !w[0], "a record was torn");
                 seen.push(w[0]);
@@ -307,6 +308,6 @@ mod tests {
             }
         }
         seen.sort_unstable();
-        assert!(seen.iter().copied().eq(1..=4 * per));
+        assert!(seen.iter().copied().eq(1..=producer_count * per));
     }
 }

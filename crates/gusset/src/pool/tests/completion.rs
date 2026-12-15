@@ -91,7 +91,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(sock >= 0, "socket: {}", std::io::Error::last_os_error());
     sys::set_nonblocking(sock).must("set_nonblocking");
-    let pipe_end = handle.pipe_write_fd.swap(sock, Ordering::AcqRel);
+    let pipe_end = handle.completion.swap_fd(sock);
     assert_eq!(pipe_end, w);
     assert!(!handle.is_poisoned());
 
@@ -122,7 +122,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
         "no log line for the failed write: {text:?}"
     );
 
-    handle.pipe_write_fd.store(pipe_end, Ordering::Release);
+    handle.completion.store_fd(pipe_end);
     handle.close().must("close");
     // SAFETY: the read end and the socket are owned by this test.
     unsafe {

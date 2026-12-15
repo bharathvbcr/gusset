@@ -630,6 +630,21 @@ fn tiny() -> (i32, i32) { unsafe { libc::socketpair(1, 1, 0, p) }; (0, 0) }
 #[test]
 fn via_socketpair_helper() { let (w, r) = tiny(); }
 `, "via_socketpair,via_unix_stream,via_socketpair_helper"},
+		{"in-memory test handle is permitted while OS constructors stay flagged", `
+fn open_mem() { let _ = Handle::open_in_memory(1); }
+#[test]
+fn pure_in_memory_direct() { let _ = Handle::open_in_memory(1); }
+#[test]
+fn pure_in_memory_helper() { open_mem(); }
+#[test]
+fn os_handle_open() { let _ = Handle::open(1, 0); }
+#[test]
+fn os_handle_open_classified() { let _ = Handle::open_classified(1, 0); }
+#[test]
+fn os_c_open() { let _ = unsafe { gusset_handle_open(1, 0, out, st) }; }
+#[test]
+fn os_pipe() { let _ = unsafe { libc::pipe(fds) }; }
+`, "os_handle_open,os_handle_open_classified,os_c_open,os_pipe"},
 	}
 	for _, r := range rows {
 		got, a, p := flagged(r.src)
