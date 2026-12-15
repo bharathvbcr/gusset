@@ -13,14 +13,19 @@ and after. `benchplot` refuses a file without one, and refuses a recording whose
 arms disagree about how long the same Rust loop takes. This page lists what that
 leaves out at the end.
 
-Two hosts are recorded, and charts from different hosts are not comparable:
+Three hosts are recorded, and charts from different hosts are not comparable:
 
-- **darwin/arm64** — Apple M5 Pro, 18 cores. The suite and the crossover and
-  thread-pressure files are Go 1.27.2, Rust 1.99.0; the concurrency sweep is
-  Go 1.27.1, Rust 1.98.0.
-- **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Its "before" files
-  are the original `main`; its "after" files are the spin-then-park completion
-  path. Compare a before bar with its after bar, never a VM bar with a darwin one.
+- **linux/amd64 (4 cores)** — Intel Xeon @ 2.30 GHz, Go 1.27.0, Rust 1.100.1.
+  The unified six-transport crossover, thread-pressure, and concurrency sweeps
+  (`Pure Go`, `blocking cgo`, `purego`, `Gusset`, `Wasm`, `gRPC`) in
+  `bench/results/crossover/`.
+- **darwin/arm64** — Apple M5 Pro, 18 cores, Go 1.27.2, Rust 1.99.0 (suite).
+- **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Historical
+  two-transport (`RawCgo` and `Gusset`) recordings kept under
+  `bench/results/linux-amd64-vm/`, which `tools/benchplot` continues to parse
+  and chart alongside the six-transport recordings. Its "before" files are the
+  original `main`; its "after" files are the spin-then-park completion path.
+  Compare a before bar with its after bar, never a VM bar with another host.
 
 ## Gusset's own suite
 
@@ -36,25 +41,29 @@ serial rows moved the most.
 
 ![Gusset's suite on the Linux VM, before and after](img/vm-suite.svg)
 
-## Against one blocking cgo call per request
+## Six-transport crossover against blocking cgo
 
-The crossover sweep: the same Rust loop behind both transports, so the only
-difference is transport. See [Should you adopt Gusset?](choosing.md) for how to
-read it.
+The crossover sweep: the identical integer loop behind six transports (`Pure Go`,
+`blocking cgo`, `purego`, `Gusset`, `Wasm`, and `gRPC` over a Unix-domain
+socket), so the only difference is transport and runtime. See
+[Should you adopt Gusset?](choosing.md) for how to read it.
 
 ![Serial and parallel cost against work size](img/crossover.svg)
 
 ## Threads and memory under concurrency
 
-The failure the library exists to prevent: blocking cgo's thread count tracks
-concurrency, Gusset's tracks the pool.
+The failure the library exists to prevent: blocking cgo's and `purego`'s thread
+counts track concurrency, while Gusset, Pure Go, Wasm, and gRPC stay bounded.
 
-![OS threads on darwin](img/threads.svg)
+![OS threads under concurrent load](img/threads.svg)
 
-![Peak resident memory on darwin](img/memory.svg)
+![Peak resident memory under concurrent load](img/memory.svg)
 
-The same sweep on the Linux VM. The thread bound is there too, and its cost in
-wall time is the next chart.
+The historical two-transport sweep on the Linux VM (`bench/results/linux-amd64-vm/`).
+`tools/benchplot` detects two-transport vs six-transport files automatically, so
+these historical VM recordings continue to chart cleanly alongside the unified
+six-transport sweep. The thread bound is there too, and its cost in wall time is
+the next chart.
 
 ![OS threads on the Linux VM](img/vm-threads.svg)
 

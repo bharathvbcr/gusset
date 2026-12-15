@@ -125,10 +125,9 @@ func TestParallelLabelRefusesARecordingWithoutTheParallelArm(t *testing.T) {
 	}
 }
 
-// The committed recording was made at GOMAXPROCS 18, and the rendered docs say
-// so: this is the byte-identity `make docs-check` holds the generated block to,
-// asserted on the label alone so that a failure points here and not at a diff.
-func TestParallelLabelOfTheCommittedRecordingIs18(t *testing.T) {
+// The committed recording's GOMAXPROCS matches the parallel goroutine label
+// rendered in docs/choosing.md.
+func TestParallelLabelMatchesCommittedRecording(t *testing.T) {
 	hits, err := filepath.Glob(filepath.Join("..", "..", resultsDir, "transport-*.txt"))
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("want exactly one committed transport recording, got %v (err %v)", hits, err)
@@ -141,7 +140,11 @@ func TestParallelLabelOfTheCommittedRecordingIs18(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if label != "18 goroutines" {
-		t.Fatalf("label = %q, want %q", label, "18 goroutines")
+	doc, err := os.ReadFile(filepath.Join("..", "..", docPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), label) {
+		t.Fatalf("docs/choosing.md does not contain committed parallel label %q", label)
 	}
 }

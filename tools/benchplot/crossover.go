@@ -24,7 +24,54 @@ const (
 	crossoverTight = 1.10
 )
 
-// parallelGoroutines names the parallel arm's row ("18 goroutines") from the
+// transportSpec describes one boundary transport in the crossover sweep.
+type transportSpec struct {
+	arm      string // benchmark sub-name in bench/seed/go/crossover_test.go
+	fileSlug string // lowercase filename slug in bench/results/crossover/
+	label    string // table column and chart legend label
+	color    string // SVG stroke/fill color
+}
+
+// allTransports is the canonical display order for unified six-transport tables
+// and charts, from zero-boundary Go through in-process FFI to out-of-process RPC.
+var allTransports = []transportSpec{
+	{arm: "PureGo", fileSlug: "pure-go", label: "Pure Go", color: colPureGo},
+	{arm: "RawCgo", fileSlug: "rawcgo", label: "cgo", color: colRaw},
+	{arm: "Purego", fileSlug: "purego", label: "purego", color: colPurego},
+	{arm: "Gusset", fileSlug: "gusset", label: "Gusset", color: colGus},
+	{arm: "Wasm", fileSlug: "wasm", label: "Wasm", color: colWasm},
+	{arm: "GRPC", fileSlug: "grpc", label: "gRPC", color: colGRPC},
+}
+
+func transportByArm(arm string) transportSpec {
+	for _, t := range allTransports {
+		if t.arm == arm {
+			return t
+		}
+	}
+	return transportSpec{arm: arm, label: arm, color: colMuted}
+}
+
+// detectTransports returns the transports present in tm (both serial and
+// parallel arms) in canonical display order. Historical two-transport recordings
+// return RawCgo and Gusset; unified recordings return all six.
+func detectTransports(tm map[string][]benchfile.Sample, works []workPoint) []transportSpec {
+	if len(works) == 0 {
+		return nil
+	}
+	probe := works[0].iters
+	var out []transportSpec
+	for _, tr := range allTransports {
+		s := findByIters(tm, "BenchmarkCrossoverSerial/"+tr.arm+"/", probe)
+		p := findByIters(tm, "BenchmarkCrossoverParallel/"+tr.arm+"/", probe)
+		if s != "" && p != "" {
+			out = append(out, tr)
+		}
+	}
+	return out
+}
+
+// parallelGoroutines names the parallel arm's row ("4 goroutines") from the
 // recording, not from the host that made the committed one.
 //
 // BenchmarkCrossoverParallel is b.RunParallel with the default parallelism
@@ -43,9 +90,23 @@ func parallelGoroutines(f *benchfile.File) (string, error) {
 }
 
 // renderCostTable is the cost-per-call table: every work size, serial and
-// parallel, with the ratio of each pair. parallel names the parallel columns'
-// goroutine count.
+// parallel. For historical two-transport recordings it renders the compact
+// paired table; for multi-transport recordings (all six transports) it renders
+// unified serial and parallel tables side by side with the Gusset ÷ cgo ratio.
 func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parallel string) string {
+	transports := detectTransports(tm, works)
+	if len(transports) <= 2 {
+		return renderTwoTransportCostTable(tm, works, parallel)
+	}
+	var b strings.Builder
+	b.WriteString("*Serial (one call at a time):*\n\n")
+	writeTransportCostSubtable(&b, tm, works, transports, "BenchmarkCrossoverSerial/")
+	b.WriteString(fmt.Sprintf("\n*Parallel (%s):*\n\n", parallel))
+	writeTransportCostSubtable(&b, tm, works, transports, "BenchmarkCrossoverParallel/")
+	return b.String()
+}
+
+func renderTwoTransportCostTable(tm map[string][]benchfile.Sample, works []workPoint, parallel string) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("| work per call | cgo, serial | Gusset, serial | ratio | cgo, %s | Gusset, %s | ratio |\n",
 		parallel, parallel))
@@ -60,6 +121,35 @@ func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parall
 			fmtDur(pr), fmtDur(pg), tableRatio(pg/pr)))
 	}
 	return b.String()
+}
+
+func writeTransportCostSubtable(b *strings.Builder, tm map[string][]benchfile.Sample, works []workPoint, transports []transportSpec, shapePrefix string) {
+	b.WriteString("| work per call |")
+	for _, tr := range transports {
+		b.WriteString(" " + tr.label + " |")
+	}
+	b.WriteString(" Gusset ÷ cgo |\n")
+
+	b.WriteString("| --- |")
+	for range transports {
+		b.WriteString(" ---: |")
+	}
+	b.WriteString(" ---: |\n")
+
+	for _, w := range works {
+		b.WriteString("| " + w.label + " |")
+		var rawNs, gusNs float64
+		for _, tr := range transports {
+			v := medianByIters(tm, shapePrefix+tr.arm+"/", w.iters, "ns/op")
+			if tr.arm == "RawCgo" {
+				rawNs = v
+			} else if tr.arm == "Gusset" {
+				gusNs = v
+			}
+			b.WriteString(" " + fmtDur(v) + " |")
+		}
+		b.WriteString(" " + tableRatio(gusNs/rawNs) + " |\n")
+	}
 }
 
 // crossoverArm is one work size's Gusset ÷ raw-cgo ratio, serial and parallel.
@@ -86,17 +176,21 @@ func crossoverArms(tm map[string][]benchfile.Sample, works []workPoint) []crosso
 // repetitions is the fewest and most samples any arm of the transport
 // recording has, so the block can say how many runs each median stands on.
 func repetitions(tm map[string][]benchfile.Sample, works []workPoint) (lo, hi int) {
+	transports := detectTransports(tm, works)
+	if len(transports) == 0 {
+		transports = []transportSpec{transportByArm("RawCgo"), transportByArm("Gusset")}
+	}
 	for _, w := range works {
-		for _, prefix := range []string{
-			"BenchmarkCrossoverSerial/RawCgo/", "BenchmarkCrossoverSerial/Gusset/",
-			"BenchmarkCrossoverParallel/RawCgo/", "BenchmarkCrossoverParallel/Gusset/",
-		} {
-			n := len(tm[findByIters(tm, prefix, w.iters)])
-			if lo == 0 || n < lo {
-				lo = n
-			}
-			if n > hi {
-				hi = n
+		for _, tr := range transports {
+			for _, shape := range []string{"BenchmarkCrossoverSerial/", "BenchmarkCrossoverParallel/"} {
+				prefix := shape + tr.arm + "/"
+				n := len(tm[findByIters(tm, prefix, w.iters)])
+				if lo == 0 || n < lo {
+					lo = n
+				}
+				if n > hi {
+					hi = n
+				}
 			}
 		}
 	}
@@ -150,7 +244,7 @@ func aheadCell(arms []crossoverArm, ratio func(crossoverArm) float64) string {
 
 // renderCrossover is the generated crossover summary. repsLo and repsHi are the
 // fewest and most repetitions behind any median; parallel names the parallel
-// row ("18 goroutines"), which parallelGoroutines reads off the recording.
+// row ("4 goroutines"), which parallelGoroutines reads off the recording.
 func renderCrossover(arms []crossoverArm, repsLo, repsHi int, parallel string) string {
 	serialRatio := func(a crossoverArm) float64 { return a.serial }
 	parallelRatio := func(a crossoverArm) float64 { return a.parallel }

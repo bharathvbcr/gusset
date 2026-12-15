@@ -1,0 +1,45 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:59:10Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 14
+# gusset-bench-arms: ThreadScaling/GRPC
+# gusset-bench-benchtime: 3x
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.26
+# gusset-bench-cpu-idle-after: 99.01
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkThreadScaling/GRPC/conc32-4         	       3	 115244479 ns/op	        32.00 concurrency	         0 peakDthreads	        20.26 peakRSSmib	         7.000 peakThreads	      1681 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc32-4         	       3	 117498289 ns/op	        32.00 concurrency	         0 peakDthreads	        20.37 peakRSSmib	         7.000 peakThreads	      1681 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc32-4         	       3	 117442857 ns/op	        32.00 concurrency	         1.000 peakDthreads	        20.47 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc32-4         	       3	 121604504 ns/op	        32.00 concurrency	         0 peakDthreads	        20.50 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc32-4         	       3	 115316344 ns/op	        32.00 concurrency	         0 peakDthreads	        20.37 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc32-4         	       3	 114270107 ns/op	        32.00 concurrency	         0 peakDthreads	        20.58 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc128-4        	       3	 437882488 ns/op	       128.0 concurrency	         0 peakDthreads	        23.31 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc128-4        	       3	 430442835 ns/op	       128.0 concurrency	         0 peakDthreads	        23.45 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc128-4        	       3	 427223731 ns/op	       128.0 concurrency	         0 peakDthreads	        23.34 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc128-4        	       3	 426299764 ns/op	       128.0 concurrency	         0 peakDthreads	        23.49 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc128-4        	       3	 436639828 ns/op	       128.0 concurrency	         0 peakDthreads	        23.66 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc128-4        	       3	 430664125 ns/op	       128.0 concurrency	         0 peakDthreads	        23.30 peakRSSmib	         8.000 peakThreads	      1753 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc512-4        	       3	1721715333 ns/op	       512.0 concurrency	         1.000 peakDthreads	        28.71 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc512-4        	       3	1681782266 ns/op	       512.0 concurrency	         0 peakDthreads	        28.62 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc512-4        	       3	1694354352 ns/op	       512.0 concurrency	         0 peakDthreads	        28.95 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc512-4        	       3	1731492032 ns/op	       512.0 concurrency	         0 peakDthreads	        28.43 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc512-4        	       3	1729362702 ns/op	       512.0 concurrency	         0 peakDthreads	        27.71 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc512-4        	       3	2081665694 ns/op	       512.0 concurrency	         0 peakDthreads	        28.93 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc2048-4       	       3	6808211477 ns/op	      2048 concurrency	         0 peakDthreads	        47.85 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc2048-4       	       3	6893707654 ns/op	      2048 concurrency	         0 peakDthreads	        51.88 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc2048-4       	       3	6913340275 ns/op	      2048 concurrency	         0 peakDthreads	        47.26 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc2048-4       	       3	6910661477 ns/op	      2048 concurrency	         0 peakDthreads	        49.47 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc2048-4       	       3	6861247289 ns/op	      2048 concurrency	         0 peakDthreads	        52.49 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+BenchmarkThreadScaling/GRPC/conc2048-4       	       3	6843656799 ns/op	      2048 concurrency	         0 peakDthreads	        48.00 peakRSSmib	         9.000 peakThreads	      1825 peakVSZmib
+PASS
+ok  	ffibench	222.258s

@@ -81,7 +81,7 @@ var workSizes = []uint32{0, 1_000, 1_450, 10_000, 14_500, 100_000, 1_000_000}
 //
 // A millisecond is ~1400 repetitions of the smallest work size, which puts the
 // timer and a stray preemption several orders of magnitude below the signal.
-const calibrateBatch = time.Millisecond
+const calibrateBatch = 10 * time.Millisecond
 
 // calibrateMaxReps bounds the doubling, so a pathologically fast machine cannot
 // turn calibration into an unbounded loop.
@@ -154,8 +154,9 @@ func calibrate(iters uint32) time.Duration {
 		return 0
 	}
 	burnIn()
-	best := time.Duration(1<<63 - 1)
-	for i := 0; i < 5; i++ {
+	const samples = 25
+	var best time.Duration
+	for i := 0; i < samples; i++ {
 		reps := 1
 		var elapsed time.Duration
 		for {
@@ -180,7 +181,8 @@ func calibrate(iters uint32) time.Duration {
 			}
 			reps = next
 		}
-		if per := elapsed / time.Duration(reps); per < best {
+		per := elapsed / time.Duration(reps)
+		if best == 0 || per < best {
 			best = per
 		}
 	}
@@ -253,6 +255,70 @@ func poolSize() int {
 	return n
 }
 
+// TestAllTransportsMatch verifies that all six transports compute the exact
+// same uint64 result for every tested iteration count.
+func TestAllTransportsMatch(t *testing.T) {
+	ctx := context.Background()
+
+	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("gusset.Open failed: %v", err)
+	}
+	defer h.Close()
+
+	puregoSpin, err := PuregoSpinFunc()
+	if err != nil {
+		t.Fatalf("PuregoSpinFunc failed: %v", err)
+	}
+
+	wasmPool, err := NewWasmPool(ctx, 2)
+	if err != nil {
+		t.Fatalf("NewWasmPool failed: %v", err)
+	}
+	defer wasmPool.Close(ctx)
+
+	grpcH, err := StartGRPCHarness(ctx)
+	if err != nil {
+		t.Fatalf("StartGRPCHarness failed: %v", err)
+	}
+	defer grpcH.Close()
+
+	for _, iters := range []uint32{0, 1, 1_000, 1_450, 10_000, 100_000} {
+		want := Spin(uint64(iters))
+
+		out, err := h.Call(ctx, spinPayload(iters))
+		if err != nil {
+			t.Fatalf("Gusset(%d) failed: %v", iters, err)
+		}
+		if len(out) != 8 {
+			t.Fatalf("Gusset(%d) returned %d bytes, want 8", iters, len(out))
+		}
+		if got := binary.LittleEndian.Uint64(out); got != want {
+			t.Errorf("Gusset(%d) = %#x, want %#x (RawCgo)", iters, got, want)
+		}
+
+		if got := PureGoSpin(uint64(iters)); got != want {
+			t.Errorf("PureGo(%d) = %#x, want %#x (RawCgo)", iters, got, want)
+		}
+
+		if got := puregoSpin(uint64(iters)); got != want {
+			t.Errorf("Purego(%d) = %#x, want %#x (RawCgo)", iters, got, want)
+		}
+
+		if got, err := wasmPool.Spin(ctx, uint64(iters)); err != nil {
+			t.Fatalf("Wasm(%d) failed: %v", iters, err)
+		} else if got != want {
+			t.Errorf("Wasm(%d) = %#x, want %#x (RawCgo)", iters, got, want)
+		}
+
+		if got, err := grpcH.Spin(ctx, uint64(iters)); err != nil {
+			t.Fatalf("GRPC(%d) failed: %v", iters, err)
+		} else if got != want {
+			t.Errorf("GRPC(%d) = %#x, want %#x (RawCgo)", iters, got, want)
+		}
+	}
+}
+
 // BenchmarkCrossoverSerial is the fixed-overhead view: one goroutine, one call
 // at a time. Gusset is slower here by construction; the sweep shows how quickly
 // that gap stops mattering.
@@ -290,6 +356,77 @@ func BenchmarkCrossoverSerial(b *testing.B) {
 					b.Fatalf("Call failed: %v", err)
 				}
 			}
+		})
+
+		b.Run("PureGo/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			var acc uint64
+			for i := 0; i < b.N; i++ {
+				acc += PureGoSpin(uint64(iters))
+			}
+			runtime.KeepAlive(acc)
+		})
+
+		b.Run("Purego/"+name, func(b *testing.B) {
+			fn, err := PuregoSpinFunc()
+			if err != nil {
+				b.Fatalf("PuregoSpinFunc failed: %v", err)
+			}
+			runtime.KeepAlive(fn(uint64(iters)))
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			var acc uint64
+			for i := 0; i < b.N; i++ {
+				acc += fn(uint64(iters))
+			}
+			runtime.KeepAlive(acc)
+		})
+
+		b.Run("Wasm/"+name, func(b *testing.B) {
+			ctx := context.Background()
+			wp, err := NewWasmPool(ctx, 1)
+			if err != nil {
+				b.Fatalf("NewWasmPool failed: %v", err)
+			}
+			defer wp.Close(ctx)
+			if _, err := wp.Spin(ctx, uint64(iters)); err != nil {
+				b.Fatalf("warm-up Wasm Spin failed: %v", err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			var acc uint64
+			for i := 0; i < b.N; i++ {
+				v, err := wp.Spin(ctx, uint64(iters))
+				if err != nil {
+					b.Fatalf("Wasm Spin failed: %v", err)
+				}
+				acc += v
+			}
+			runtime.KeepAlive(acc)
+		})
+
+		b.Run("GRPC/"+name, func(b *testing.B) {
+			ctx := context.Background()
+			gh, err := StartGRPCHarness(ctx)
+			if err != nil {
+				b.Fatalf("StartGRPCHarness failed: %v", err)
+			}
+			defer gh.Close()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			var acc uint64
+			for i := 0; i < b.N; i++ {
+				v, err := gh.Spin(ctx, uint64(iters))
+				if err != nil {
+					b.Fatalf("GRPC Spin failed: %v", err)
+				}
+				acc += v
+			}
+			runtime.KeepAlive(acc)
 		})
 	}
 }
@@ -343,6 +480,99 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 						return
 					}
 				}
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+
+		b.Run("PureGo/"+name, func(b *testing.B) {
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var acc uint64
+				for pb.Next() {
+					acc += PureGoSpin(uint64(iters))
+				}
+				runtime.KeepAlive(acc)
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+
+		b.Run("Purego/"+name, func(b *testing.B) {
+			fn, err := PuregoSpinFunc()
+			if err != nil {
+				b.Fatalf("PuregoSpinFunc failed: %v", err)
+			}
+			runtime.KeepAlive(fn(uint64(iters)))
+
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var acc uint64
+				for pb.Next() {
+					acc += fn(uint64(iters))
+				}
+				runtime.KeepAlive(acc)
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+
+		b.Run("Wasm/"+name, func(b *testing.B) {
+			ctx := context.Background()
+			wp, err := NewWasmPool(ctx, poolSize())
+			if err != nil {
+				b.Fatalf("NewWasmPool failed: %v", err)
+			}
+			defer wp.Close(ctx)
+			if _, err := wp.Spin(ctx, uint64(iters)); err != nil {
+				b.Fatalf("warm-up Wasm Spin failed: %v", err)
+			}
+
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var acc uint64
+				for pb.Next() {
+					v, err := wp.Spin(ctx, uint64(iters))
+					if err != nil {
+						b.Errorf("Wasm Spin failed: %v", err)
+						return
+					}
+					acc += v
+				}
+				runtime.KeepAlive(acc)
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+
+		b.Run("GRPC/"+name, func(b *testing.B) {
+			ctx := context.Background()
+			gh, err := StartGRPCHarness(ctx)
+			if err != nil {
+				b.Fatalf("StartGRPCHarness failed: %v", err)
+			}
+			defer gh.Close()
+
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var acc uint64
+				for pb.Next() {
+					v, err := gh.Spin(ctx, uint64(iters))
+					if err != nil {
+						b.Errorf("GRPC Spin failed: %v", err)
+						return
+					}
+					acc += v
+				}
+				runtime.KeepAlive(acc)
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
@@ -584,6 +814,141 @@ func threadPressure(b *testing.B, iters uint32) {
 		sampler.Wait()
 		reportPeakThreads(b, "Gusset", peak.Load(), base)
 	})
+
+	b.Run(fmt.Sprintf("PureGo/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		base := gusset.Threads()
+		var peak atomic.Int64
+		peak.Store(base)
+		stop := make(chan struct{})
+		sampler := sampleThreads(stop, &peak)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < threadPressureConcurrency; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					runtime.KeepAlive(PureGoSpin(uint64(iters)))
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		close(stop)
+		sampler.Wait()
+		reportPeakThreads(b, "PureGo", peak.Load(), base)
+	})
+
+	b.Run(fmt.Sprintf("Purego/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		fn, err := PuregoSpinFunc()
+		if err != nil {
+			b.Fatalf("PuregoSpinFunc failed: %v", err)
+		}
+		runtime.KeepAlive(fn(uint64(iters)))
+
+		base := gusset.Threads()
+		var peak atomic.Int64
+		peak.Store(base)
+		stop := make(chan struct{})
+		sampler := sampleThreads(stop, &peak)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < threadPressureConcurrency; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					runtime.KeepAlive(fn(uint64(iters)))
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		close(stop)
+		sampler.Wait()
+		reportPeakThreads(b, "Purego", peak.Load(), base)
+	})
+
+	b.Run(fmt.Sprintf("Wasm/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		ctx := context.Background()
+		wp, err := NewWasmPool(ctx, poolSize())
+		if err != nil {
+			b.Fatalf("NewWasmPool failed: %v", err)
+		}
+		defer wp.Close(ctx)
+		if _, err := wp.Spin(ctx, uint64(iters)); err != nil {
+			b.Fatalf("warm-up Wasm Spin failed: %v", err)
+		}
+
+		base := gusset.Threads()
+		var peak atomic.Int64
+		peak.Store(base)
+		stop := make(chan struct{})
+		sampler := sampleThreads(stop, &peak)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < threadPressureConcurrency; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if v, err := wp.Spin(ctx, uint64(iters)); err != nil {
+						b.Errorf("Wasm Spin failed: %v", err)
+					} else {
+						runtime.KeepAlive(v)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		close(stop)
+		sampler.Wait()
+		reportPeakThreads(b, "Wasm", peak.Load(), base)
+	})
+
+	b.Run(fmt.Sprintf("GRPC/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		ctx := context.Background()
+		gh, err := StartGRPCHarness(ctx)
+		if err != nil {
+			b.Fatalf("StartGRPCHarness failed: %v", err)
+		}
+		defer gh.Close()
+
+		base := gusset.Threads()
+		var peak atomic.Int64
+		peak.Store(base)
+		stop := make(chan struct{})
+		sampler := sampleThreads(stop, &peak)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < threadPressureConcurrency; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if v, err := gh.Spin(ctx, uint64(iters)); err != nil {
+						b.Errorf("GRPC Spin failed: %v", err)
+					} else {
+						runtime.KeepAlive(v)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		close(stop)
+		sampler.Wait()
+		reportPeakThreads(b, "GRPC", peak.Load(), base)
+	})
 }
 
 // threadScalingConcurrency is the sweep the thread-cost plot is drawn from.
@@ -682,6 +1047,161 @@ func BenchmarkThreadScaling(b *testing.B) {
 			memSampler.Wait()
 			b.ReportMetric(float64(conc), "concurrency")
 			reportPeakThreads(b, "Gusset", peak.Load(), base)
+			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
+			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
+		})
+
+		b.Run(fmt.Sprintf("PureGo/conc%d", conc), func(b *testing.B) {
+			base := gusset.Threads()
+			var peak atomic.Int64
+			peak.Store(base)
+			stop := make(chan struct{})
+			sampler := sampleThreads(stop, &peak)
+			var peakRSS, peakVSZ atomic.Int64
+			memSampler := sampleMemory(stop, &peakRSS, &peakVSZ)
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				for j := 0; j < conc; j++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						runtime.KeepAlive(PureGoSpin(uint64(iters)))
+					}()
+				}
+				wg.Wait()
+			}
+			b.StopTimer()
+			close(stop)
+			sampler.Wait()
+			memSampler.Wait()
+			b.ReportMetric(float64(conc), "concurrency")
+			reportPeakThreads(b, "PureGo", peak.Load(), base)
+			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
+			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
+		})
+
+		b.Run(fmt.Sprintf("Purego/conc%d", conc), func(b *testing.B) {
+			fn, err := PuregoSpinFunc()
+			if err != nil {
+				b.Fatalf("PuregoSpinFunc failed: %v", err)
+			}
+			runtime.KeepAlive(fn(uint64(iters)))
+
+			base := gusset.Threads()
+			var peak atomic.Int64
+			peak.Store(base)
+			stop := make(chan struct{})
+			sampler := sampleThreads(stop, &peak)
+			var peakRSS, peakVSZ atomic.Int64
+			memSampler := sampleMemory(stop, &peakRSS, &peakVSZ)
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				for j := 0; j < conc; j++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						runtime.KeepAlive(fn(uint64(iters)))
+					}()
+				}
+				wg.Wait()
+			}
+			b.StopTimer()
+			close(stop)
+			sampler.Wait()
+			memSampler.Wait()
+			b.ReportMetric(float64(conc), "concurrency")
+			reportPeakThreads(b, "Purego", peak.Load(), base)
+			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
+			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
+		})
+
+		b.Run(fmt.Sprintf("Wasm/conc%d", conc), func(b *testing.B) {
+			ctx := context.Background()
+			wp, err := NewWasmPool(ctx, poolSize())
+			if err != nil {
+				b.Fatalf("NewWasmPool failed: %v", err)
+			}
+			defer wp.Close(ctx)
+			if _, err := wp.Spin(ctx, uint64(iters)); err != nil {
+				b.Fatalf("warm-up Wasm Spin failed: %v", err)
+			}
+
+			base := gusset.Threads()
+			var peak atomic.Int64
+			peak.Store(base)
+			stop := make(chan struct{})
+			sampler := sampleThreads(stop, &peak)
+			var peakRSS, peakVSZ atomic.Int64
+			memSampler := sampleMemory(stop, &peakRSS, &peakVSZ)
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				for j := 0; j < conc; j++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						if v, err := wp.Spin(ctx, uint64(iters)); err != nil {
+							b.Errorf("Wasm Spin failed: %v", err)
+						} else {
+							runtime.KeepAlive(v)
+						}
+					}()
+				}
+				wg.Wait()
+			}
+			b.StopTimer()
+			close(stop)
+			sampler.Wait()
+			memSampler.Wait()
+			b.ReportMetric(float64(conc), "concurrency")
+			reportPeakThreads(b, "Wasm", peak.Load(), base)
+			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
+			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
+		})
+
+		b.Run(fmt.Sprintf("GRPC/conc%d", conc), func(b *testing.B) {
+			ctx := context.Background()
+			gh, err := StartGRPCHarness(ctx)
+			if err != nil {
+				b.Fatalf("StartGRPCHarness failed: %v", err)
+			}
+			defer gh.Close()
+
+			base := gusset.Threads()
+			var peak atomic.Int64
+			peak.Store(base)
+			stop := make(chan struct{})
+			sampler := sampleThreads(stop, &peak)
+			var peakRSS, peakVSZ atomic.Int64
+			memSampler := sampleMemory(stop, &peakRSS, &peakVSZ)
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				for j := 0; j < conc; j++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						if v, err := gh.Spin(ctx, uint64(iters)); err != nil {
+							b.Errorf("GRPC Spin failed: %v", err)
+						} else {
+							runtime.KeepAlive(v)
+						}
+					}()
+				}
+				wg.Wait()
+			}
+			b.StopTimer()
+			close(stop)
+			sampler.Wait()
+			memSampler.Wait()
+			b.ReportMetric(float64(conc), "concurrency")
+			reportPeakThreads(b, "GRPC", peak.Load(), base)
 			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
 			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
 		})

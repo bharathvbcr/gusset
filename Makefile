@@ -195,7 +195,9 @@ CROSS_SUFFIX ?= $(shell go env GOOS)-$(shell go env GOARCH)-go$(shell go env GOV
 bench-crossover: linked-target-dir
 	cargo build --locked --release
 	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	cargo build --locked --release --target wasm32-unknown-unknown --manifest-path bench/seed/rs/Cargo.toml
 	go generate ./internal/ffi
+	go build -C bench/seed/go -o ../rs/target/release/grpchelper ./cmd/grpchelper
 	@# Each (shape, transport) arm in its own process.
 	@#
 	@# Not tidiness: a parallel blocking-cgo arm leaves a few hundred Ms behind,
@@ -206,11 +208,11 @@ bench-crossover: linked-target-dir
 	@# unattributable. The isolation stays because the cost is one process per
 	@# arm and the alternative is unfalsifiable.
 	@#
-	@# One output file rather than four because benchplot and benchstat both take
-	@# a set of benchmarks; record.sh assembles the arms after they all pass.
+	@# One output file rather than twelve because benchplot and benchstat both
+	@# take a set of benchmarks; record.sh assembles the arms after they all pass.
 	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
-		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
-		CrossoverParallel/RawCgo CrossoverParallel/Gusset
+		CrossoverSerial/RawCgo CrossoverSerial/Gusset CrossoverSerial/PureGo CrossoverSerial/Purego CrossoverSerial/Wasm CrossoverSerial/GRPC \
+		CrossoverParallel/RawCgo CrossoverParallel/Gusset CrossoverParallel/PureGo CrossoverParallel/Purego CrossoverParallel/Wasm CrossoverParallel/GRPC
 	@# One transport per file, and count=1.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
@@ -224,25 +226,36 @@ bench-crossover: linked-target-dir
 		'ThreadPressure/10000000it/RawCgo'
 	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
 		'ThreadPressure/10000000it/Gusset'
+	bench/record.sh bench/results/crossover/threads-pure-go-$(CROSS_SUFFIX) 5x 1 \
+		'ThreadPressure/10000000it/PureGo'
+	bench/record.sh bench/results/crossover/threads-purego-$(CROSS_SUFFIX) 5x 1 \
+		'ThreadPressure/10000000it/Purego'
+	bench/record.sh bench/results/crossover/threads-wasm-$(CROSS_SUFFIX) 5x 1 \
+		'ThreadPressure/10000000it/Wasm'
+	bench/record.sh bench/results/crossover/threads-grpc-$(CROSS_SUFFIX) 5x 1 \
+		'ThreadPressure/10000000it/GRPC'
 
 # The concurrency sweep the thread-cost chart is drawn from.
 #
 # bench-crossover answers "does blocking cgo grow the thread pool" at one
 # concurrency level. The curve is what tells the two shapes apart: blocking cgo
 # tracking concurrency against Gusset tracking the pool. `tools/benchplot` reads
-# exactly these two files, and named this target in three of its error messages
-# while the target did not exist — so the committed chart data had no documented
-# way to be regenerated.
+# these files, and named this target in three of its error messages while the
+# target did not exist — so the committed chart data had no documented way to be
+# regenerated.
 #
-# Isolation matters more here than anywhere else. Both transports in one process
-# makes every row report the same inherited high-water mark, and the chart then
-# draws two identical flat lines, which reads as "cgo is fine". The benchmark
-# withholds its absolute peak once it sees a second transport in the process, so
-# a contaminated run now fails benchplot rather than charting a false result.
+# Isolation matters more here than anywhere else. Multiple transports in one
+# process makes every row report the same inherited high-water mark, and the
+# chart then draws identical flat lines, which reads as "cgo is fine". The
+# benchmark withholds its absolute peak once it sees a second transport in the
+# process, so a contaminated run now fails benchplot rather than charting a
+# false result.
 bench-scaling: linked-target-dir
 	cargo build --locked --release
 	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	cargo build --locked --release --target wasm32-unknown-unknown --manifest-path bench/seed/rs/Cargo.toml
 	go generate ./internal/ffi
+	go build -C bench/seed/go -o ../rs/target/release/grpchelper ./cmd/grpchelper
 	@# Repeated, unlike the thread-pressure target's -count=1.
 	@#
 	@# Repetitions of the *same* transport in one process are safe here in a way
@@ -263,6 +276,14 @@ bench-scaling: linked-target-dir
 		'ThreadScaling/RawCgo'
 	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
+	bench/record.sh bench/results/crossover/scaling-pure-go-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/PureGo'
+	bench/record.sh bench/results/crossover/scaling-purego-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/Purego'
+	bench/record.sh bench/results/crossover/scaling-wasm-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/Wasm'
+	bench/record.sh bench/results/crossover/scaling-grpc-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/GRPC'
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo
