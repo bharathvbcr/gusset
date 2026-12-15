@@ -2,7 +2,9 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use std::alloc::{AllocError, Allocator, Global, System};
 use std::ptr::NonNull;
@@ -60,44 +62,198 @@ impl<T> std::ops::Deref for Padded<T> {
     }
 }
 
+/// Number of exclusive per-thread accounting slots before falling back to
+/// [`OverflowStripe`].
+const NUM_SLOTS: usize = 64;
+
+/// Sentinel `THREAD_SLOT` value: this OS thread has not yet attempted to claim
+/// a slot in [`COUNTERS`].
+const SLOT_UNINITIALIZED: u8 = u8::MAX;
+
+/// Sentinel `THREAD_SLOT` value: route updates to [`COUNTERS`]'s
+/// [`OverflowStripe`] (either all slots were occupied, we are inside slot-key
+/// initialization, or this thread has already flushed its slot on exit).
+const SLOT_OVERFLOW: u8 = u8::MAX - 1;
+
+const _: () = assert!(NUM_SLOTS < SLOT_OVERFLOW as usize);
+
+/// Exclusive single-writer counters owned by at most one live OS thread.
+///
+/// The owning thread updates `alloc_bytes`, `free_bytes`, and `alloc_count`
+/// with plain relaxed loads and stores (no atomic RMWs). Concurrent readers in
+/// [`Counters::snapshot`] perform relaxed loads; when the owning thread exits,
+/// [`slot_thread_exit`] flushes the net delta into [`OverflowStripe`], zeroes
+/// the fields, and releases `in_use` with `Ordering::Release`.
+struct ThreadSlot {
+    in_use: AtomicBool,
+    alloc_bytes: AtomicUsize,
+    free_bytes: AtomicUsize,
+    alloc_count: AtomicUsize,
+}
+
+impl ThreadSlot {
+    const fn new() -> Self {
+        Self {
+            in_use: AtomicBool::new(false),
+            alloc_bytes: AtomicUsize::new(0),
+            free_bytes: AtomicUsize::new(0),
+            alloc_count: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Shared fallback stripe used when all [`NUM_SLOTS`] thread slots are claimed,
+/// during thread teardown after a slot flushes, or to hold deltas flushed from
+/// exited threads.
+struct OverflowStripe {
+    alloc_bytes: AtomicUsize,
+    free_bytes: AtomicUsize,
+    alloc_count: AtomicUsize,
+}
+
+impl OverflowStripe {
+    const fn new() -> Self {
+        Self {
+            alloc_bytes: AtomicUsize::new(0),
+            free_bytes: AtomicUsize::new(0),
+            alloc_count: AtomicUsize::new(0),
+        }
+    }
+}
+
 /// The counters every allocation and free passes through, process-wide.
 ///
 /// # Layout
 ///
-/// `live` and `count` share one line on purpose: an allocation updates both, so
-/// one line moves between cores per allocation instead of two. `peak` is read on
-/// every allocation and written only when a new high is reached, so it has a line
-/// of its own: a core that reads it keeps it in cache until then.
+/// Each active OS thread claims one [`Padded<ThreadSlot>`] on first use and
+/// updates it with plain relaxed loads and stores, avoiding both cross-core
+/// cache-line bouncing and hot-path atomic RMWs. If all [`NUM_SLOTS`] slots are
+/// claimed, or after a thread flushes its slot during exit, updates fall back
+/// to [`OverflowStripe`] via [`add_saturating`]. `peak` sits on its own padded
+/// line and is updated only when [`Counters::snapshot`] observes a higher live
+/// total.
 ///
 /// # Saturation
 ///
-/// None of the three wraps, and none reads small after reaching the top. A
-/// wrapped live total would make `AdviseMemoryLimit` see a saturated Rust heap as
-/// nearly empty and raise the Go limit. See [`add_saturating`] for how adds
-/// avoid a compare-and-swap loop without giving that up.
+/// None of the counters wraps, and none reads small after reaching the top. A
+/// wrapped live total would make `AdviseMemoryLimit` see a saturated Rust heap
+/// as nearly empty and raise the Go limit. Each slot saturates with
+/// `saturating_add`, [`OverflowStripe`] uses [`add_saturating`], and
+/// [`Counters::snapshot`] sums all 65 stripes in `u128`, floors underflow at
+/// zero, and reports any total at or above [`SATURATED`] as `usize::MAX`.
 ///
 /// # Reading
 ///
-/// [`Counters::snapshot`] is three independent relaxed loads, live, then peak,
-/// then count. It is not an atomic snapshot of the three, and never was.
-/// `peak >= live` can fail in one window: an allocation has added to `live` but
-/// not yet raised `peak` (the peak is raised after the add, exactly as before).
-/// Once the allocating threads are quiescent, `peak` is at least every live total
-/// any of them published.
+/// [`Counters::snapshot`] sums all slots and the overflow stripe with relaxed
+/// loads. It is not an atomic snapshot across threads, and never was, but once
+/// allocating threads are quiescent it returns exact `live_bytes` and
+/// `alloc_count`, and `peak_bytes` is monotonically non-decreasing and always
+/// at least the reported `live_bytes`.
 struct Counters {
-    hot: Padded<Hot>,
+    slots: [Padded<ThreadSlot>; NUM_SLOTS],
+    overflow: Padded<OverflowStripe>,
     peak: Padded<AtomicUsize>,
-}
-
-struct Hot {
-    live: AtomicUsize,
-    count: AtomicUsize,
 }
 
 static COUNTERS: Counters = Counters::new();
 
+thread_local! {
+    /// Cached slot index into [`COUNTERS`] for the current OS thread:
+    /// - `0..NUM_SLOTS`: exclusive `ThreadSlot` owned by this thread.
+    /// - [`SLOT_UNINITIALIZED`]: thread has not yet attempted to claim a slot.
+    /// - [`SLOT_OVERFLOW`]: route directly to `COUNTERS.overflow`.
+    ///
+    /// R7 forbids `thread_local!` for cross-call FFI state because Go
+    /// goroutines migrate between OS threads. This is not FFI state: it is
+    /// purely a per-OS-thread accounting shard whose deltas are summed
+    /// process-wide in [`Counters::snapshot`], so goroutine migration is
+    /// transparent.
+    ///
+    /// `const { Cell::new(...) }` has no Rust TLS destructor (`Drop`), so
+    /// reading it inside `Counting as GlobalAlloc` never allocates or
+    /// deadlocks. Thread-exit reclamation uses POSIX `pthread_key_create`
+    /// instead.
+    static THREAD_SLOT: Cell<u8> = const { Cell::new(SLOT_UNINITIALIZED) };
+}
+
+static SLOT_EXIT_KEY: OnceLock<Option<libc::pthread_key_t>> = OnceLock::new();
+
+/// POSIX thread-exit destructor registered with `pthread_key_create`.
+///
+/// Flushes the exiting thread's slot into `COUNTERS.overflow`, releases the
+/// slot for future threads, and pins `THREAD_SLOT` to [`SLOT_OVERFLOW`] so any
+/// allocations occurring later in thread teardown route safely to overflow.
+unsafe extern "C" fn slot_thread_exit(arg: *mut libc::c_void) {
+    let raw = arg.addr();
+    if raw == 0 {
+        return;
+    }
+    let idx = raw - 1;
+    if idx < NUM_SLOTS {
+        THREAD_SLOT.with(|cell| cell.set(SLOT_OVERFLOW));
+        COUNTERS.flush_slot(idx);
+    }
+}
+
+fn slot_exit_key() -> Option<libc::pthread_key_t> {
+    *SLOT_EXIT_KEY.get_or_init(|| {
+        let mut key: libc::pthread_key_t = 0;
+        // SAFETY: `key` is a valid out-pointer and `slot_thread_exit` has the
+        // `unsafe extern "C" fn(*mut c_void)` signature required by POSIX.
+        let rc = unsafe { libc::pthread_key_create(&mut key, Some(slot_thread_exit)) };
+        if rc == 0 {
+            Some(key)
+        } else {
+            None
+        }
+    })
+}
+
+/// Claims a free slot in [`COUNTERS`] for the current OS thread and registers
+/// its POSIX thread-exit destructor.
+#[cold]
+#[inline(never)]
+fn claim_global_slot() -> Option<usize> {
+    // Re-entrancy guard: if `Counting` is the `#[global_allocator]` and
+    // `pthread_setspecific` allocates (e.g. glibc's 2nd-level TSD block when
+    // >32 keys exist), the re-entrant allocation sees `SLOT_OVERFLOW` and
+    // routes to `COUNTERS.overflow` instead of recursing.
+    THREAD_SLOT.with(|cell| cell.set(SLOT_OVERFLOW));
+
+    let key = slot_exit_key()?;
+    let idx = COUNTERS.claim_slot()?;
+
+    // Pass `idx + 1` as a non-null provenance-free sentinel so POSIX invokes
+    // `slot_thread_exit` on thread exit without ever dereferencing the pointer.
+    let tag = std::ptr::without_provenance::<libc::c_void>(idx + 1);
+    // SAFETY: `key` was created by `pthread_key_create` in `slot_exit_key`,
+    // and `slot_thread_exit` only recovers `tag.addr()`.
+    let rc = unsafe { libc::pthread_setspecific(key, tag) };
+    if rc != 0 {
+        COUNTERS.slots[idx].in_use.store(false, Ordering::Release);
+        return None;
+    }
+
+    THREAD_SLOT.with(|cell| cell.set(idx as u8));
+    Some(idx)
+}
+
+/// Returns the current OS thread's claimed slot index in [`COUNTERS`], or
+/// `None` if updates should go to `COUNTERS.overflow`.
+#[inline]
+fn current_global_slot() -> Option<usize> {
+    let state = THREAD_SLOT.with(Cell::get);
+    if (state as usize) < NUM_SLOTS {
+        return Some(state as usize);
+    }
+    if state == SLOT_OVERFLOW {
+        return None;
+    }
+    claim_global_slot()
+}
+
 /// Counters stop counting here: a stored value at or above this reads as
-/// `usize::MAX` (see [`reported`]), and a saturating add never writes a value
+/// `usize::MAX` (see [`reported_u128`]), and a saturating add never writes a value
 /// above it. `usize::MAX / 2` is `i64::MAX` on 64-bit, the same bound
 /// `AdviseMemoryLimit` clamps to, so no consumer can tell a saturated counter
 /// from one that reached the real `usize::MAX`.
@@ -116,13 +272,14 @@ const _: () = assert!(match (1usize << 25).checked_mul(FAST_ADD_MAX) {
     None => false,
 });
 
-/// What a reader sees for a stored value: `usize::MAX` once it has saturated.
+/// What a reader sees for an aggregated `u128` total: `usize::MAX` once it has
+/// reached [`SATURATED`], otherwise the exact `usize` value.
 #[inline]
-fn reported(stored: usize) -> usize {
-    if stored >= SATURATED {
+fn reported_u128(total: u128) -> usize {
+    if total >= SATURATED as u128 {
         usize::MAX
     } else {
-        stored
+        total as usize
     }
 }
 
@@ -177,73 +334,217 @@ fn add_saturating(cell: &AtomicUsize, n: usize) -> usize {
 impl Counters {
     const fn new() -> Self {
         Self {
-            hot: Padded::new(Hot {
-                live: AtomicUsize::new(0),
-                count: AtomicUsize::new(0),
-            }),
+            slots: [const { Padded::new(ThreadSlot::new()) }; NUM_SLOTS],
+            overflow: Padded::new(OverflowStripe::new()),
             peak: Padded::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Adds `size` to the live total and raises the peak to match. Returns the
-    /// live value stored after the add.
-    #[inline]
-    fn add_live(&self, size: usize) -> usize {
-        if size == 0 {
-            return self.hot.live.load(Ordering::Relaxed);
+    /// Claims one free [`ThreadSlot`] via `compare_exchange` with `Acquire`
+    /// ordering to synchronize with the previous owner's `Release` in
+    /// [`Self::flush_slot`].
+    fn claim_slot(&self) -> Option<usize> {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if !slot.in_use.load(Ordering::Relaxed)
+                && slot
+                    .in_use
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return Some(idx);
+            }
         }
-        let next = add_saturating(&self.hot.live, size);
-        self.raise_peak(next);
-        next
+        None
+    }
+
+    /// Flushes `self.slots[idx]` into `self.overflow`, zeroes the slot, and
+    /// releases `in_use` with `Ordering::Release`.
+    ///
+    /// Flushes the net `alloc_bytes` / `free_bytes` difference so balanced
+    /// short-lived threads do not drift `overflow` toward [`SATURATED`].
+    fn flush_slot(&self, idx: usize) {
+        let slot = &self.slots[idx];
+        let alloc_bytes = slot.alloc_bytes.load(Ordering::Relaxed);
+        let free_bytes = slot.free_bytes.load(Ordering::Relaxed);
+        let alloc_count = slot.alloc_count.load(Ordering::Relaxed);
+
+        if alloc_bytes >= free_bytes {
+            let net = alloc_bytes - free_bytes;
+            if net != 0 {
+                add_saturating(&self.overflow.alloc_bytes, net);
+            }
+        } else {
+            let net = free_bytes - alloc_bytes;
+            add_saturating(&self.overflow.free_bytes, net);
+        }
+        if alloc_count != 0 {
+            add_saturating(&self.overflow.alloc_count, alloc_count);
+        }
+
+        // Zero `free_bytes` before `alloc_bytes` so a concurrent `snapshot`
+        // never transiently under-reports live bytes while the slot clears.
+        slot.free_bytes.store(0, Ordering::Relaxed);
+        slot.alloc_bytes.store(0, Ordering::Relaxed);
+        slot.alloc_count.store(0, Ordering::Relaxed);
+        slot.in_use.store(false, Ordering::Release);
+    }
+
+    /// Resolves the slot index for `self`: the thread-local slot when `self`
+    /// is the process-wide [`COUNTERS`], or `None` for isolated test instances.
+    #[inline]
+    fn thread_slot(&self) -> Option<usize> {
+        if std::ptr::eq(self, &COUNTERS) {
+            current_global_slot()
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_live_overflow(&self, size: usize) {
+        add_saturating(&self.overflow.alloc_bytes, size);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_count_overflow(&self) {
+        add_saturating(&self.overflow.alloc_count, 1);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dec_live_overflow(&self, size: usize) {
+        add_saturating(&self.overflow.free_bytes, size);
+    }
+
+    /// Adds `size` to `alloc_bytes` in `slot`, or `self.overflow` when `None`.
+    #[inline]
+    fn add_live_in_slot(&self, slot: Option<usize>, size: usize) {
+        if size == 0 {
+            return;
+        }
+        match slot {
+            Some(idx) => {
+                let s = &self.slots[idx];
+                let cur = s.alloc_bytes.load(Ordering::Relaxed);
+                s.alloc_bytes
+                    .store(cur.saturating_add(size), Ordering::Relaxed);
+            }
+            None => self.add_live_overflow(size),
+        }
+    }
+
+    /// Advances `alloc_count` in `slot`, or `self.overflow` when `None`.
+    #[inline]
+    fn add_count_in_slot(&self, slot: Option<usize>) {
+        match slot {
+            Some(idx) => {
+                let s = &self.slots[idx];
+                let cur = s.alloc_count.load(Ordering::Relaxed);
+                s.alloc_count
+                    .store(cur.saturating_add(1), Ordering::Relaxed);
+            }
+            None => self.add_count_overflow(),
+        }
+    }
+
+    /// Adds `size` to `free_bytes` in `slot`, or `self.overflow` when `None`.
+    #[inline]
+    fn dec_live_in_slot(&self, slot: Option<usize>, size: usize) {
+        if size == 0 {
+            return;
+        }
+        match slot {
+            Some(idx) => {
+                let s = &self.slots[idx];
+                let cur = s.free_bytes.load(Ordering::Relaxed);
+                s.free_bytes
+                    .store(cur.saturating_add(size), Ordering::Relaxed);
+            }
+            None => self.dec_live_overflow(size),
+        }
+    }
+
+    /// Records an allocation of `size` bytes, advancing `alloc_bytes` (when
+    /// non-zero) and `alloc_count` in a single slot lookup.
+    #[inline]
+    fn add_alloc(&self, size: usize) {
+        match self.thread_slot() {
+            Some(idx) => {
+                let s = &self.slots[idx];
+                if size != 0 {
+                    let cur = s.alloc_bytes.load(Ordering::Relaxed);
+                    s.alloc_bytes
+                        .store(cur.saturating_add(size), Ordering::Relaxed);
+                }
+                let count = s.alloc_count.load(Ordering::Relaxed);
+                s.alloc_count
+                    .store(count.saturating_add(1), Ordering::Relaxed);
+            }
+            None => {
+                if size != 0 {
+                    self.add_live_overflow(size);
+                }
+                self.add_count_overflow();
+            }
+        }
+    }
+
+    /// Adds `size` to the live total.
+    #[inline]
+    fn add_live(&self, size: usize) {
+        self.add_live_in_slot(self.thread_slot(), size);
     }
 
     /// Advances the allocation count, saturating.
     #[inline]
     fn add_count(&self) {
-        add_saturating(&self.hot.count, 1);
+        self.add_count_in_slot(self.thread_slot());
     }
 
-    /// Takes `size` off the live total, flooring at zero.
-    ///
-    /// A compare-and-swap loop, not a `fetch_sub`: no headroom argument covers a
-    /// subtraction, because nothing bounds how many frees run at once or how large
-    /// one is (the `Allocator` contract lets a caller free with a size up to the
-    /// block's length, and `count_buffer_dealloc` takes any size). A `fetch_sub`
-    /// past zero would wrap to nearly `usize::MAX`, and `AdviseMemoryLimit` would
-    /// pin the Go limit at its floor.
+    /// Records `size` freed bytes. Underflow is floored at zero in
+    /// [`Self::snapshot`].
     #[inline]
     fn dec_live(&self, size: usize) {
-        if size == 0 {
-            return;
-        }
-        let mut current = self.hot.live.load(Ordering::Relaxed);
-        while let Err(actual) = self.hot.live.compare_exchange_weak(
-            current,
-            current.saturating_sub(size),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            current = actual;
+        self.dec_live_in_slot(self.thread_slot(), size);
+    }
+
+    /// Raises `self.peak` to `live` if it is higher and returns the resulting
+    /// peak (at least `live`).
+    #[inline]
+    fn raise_peak(&self, live: usize) -> usize {
+        let cur = self.peak.load(Ordering::Relaxed);
+        if live > cur {
+            self.peak.fetch_max(live, Ordering::Relaxed).max(live)
+        } else {
+            cur
         }
     }
 
-    /// Raises the peak to `live` if it is higher. Read-only in the common case,
-    /// where live oscillates below the peak, so it does not bounce the peak's line.
-    #[inline]
-    fn raise_peak(&self, live: usize) {
-        if live > self.peak.load(Ordering::Relaxed) {
-            self.peak.fetch_max(live, Ordering::Relaxed);
-        }
-    }
-
-    /// Three independent loads (see the type's docs on what that does and does
-    /// not promise), each reported as [`reported`] does.
-    #[inline]
+    /// Sums `alloc_bytes`, `free_bytes`, and `alloc_count` across all 64 slots
+    /// and [`OverflowStripe`] in `u128`, raises `peak` if `live_bytes` exceeds
+    /// it, saturates totals at or above [`SATURATED`] to `usize::MAX`, and
+    /// floors underflow at zero.
     fn snapshot(&self) -> AllocStats {
+        let mut total_alloc: u128 = self.overflow.alloc_bytes.load(Ordering::Relaxed) as u128;
+        let mut total_free: u128 = self.overflow.free_bytes.load(Ordering::Relaxed) as u128;
+        let mut total_count: u128 = self.overflow.alloc_count.load(Ordering::Relaxed) as u128;
+
+        for slot in &self.slots {
+            total_alloc += slot.alloc_bytes.load(Ordering::Relaxed) as u128;
+            total_free += slot.free_bytes.load(Ordering::Relaxed) as u128;
+            total_count += slot.alloc_count.load(Ordering::Relaxed) as u128;
+        }
+
+        let live_u128 = total_alloc.saturating_sub(total_free);
+        let live_bytes = reported_u128(live_u128);
+        let peak_bytes = self.raise_peak(live_bytes);
+        let alloc_count = reported_u128(total_count);
         AllocStats {
-            live_bytes: reported(self.hot.live.load(Ordering::Relaxed)),
-            peak_bytes: reported(self.peak.load(Ordering::Relaxed)),
-            alloc_count: reported(self.hot.count.load(Ordering::Relaxed)),
+            live_bytes,
+            peak_bytes,
+            alloc_count,
         }
     }
 }
@@ -282,8 +583,8 @@ pub fn counting_is_active() -> bool {
 /// Adds `size` to the live counter without wrapping (see [`Counters`] and
 /// [`add_saturating`]).
 #[inline]
-fn add_live_bytes(size: usize) -> usize {
-    COUNTERS.add_live(size)
+fn add_live_bytes(size: usize) {
+    COUNTERS.add_live(size);
 }
 
 /// Advances the allocation count, saturating.
@@ -306,8 +607,7 @@ fn dec_live_bytes(size: usize) {
 #[inline]
 fn count_alloc_always(size: usize) {
     if size != 0 {
-        add_live_bytes(size);
-        add_alloc_count();
+        COUNTERS.add_alloc(size);
     }
 }
 
@@ -340,8 +640,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         let size = layout.size();
         let ptr = unsafe { self.inner.alloc(layout) };
         if !ptr.is_null() {
-            add_live_bytes(size);
-            add_alloc_count();
+            COUNTERS.add_alloc(size);
         }
         ptr
     }
@@ -358,8 +657,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         let size = layout.size();
         let ptr = unsafe { self.inner.alloc_zeroed(layout) };
         if !ptr.is_null() {
-            add_live_bytes(size);
-            add_alloc_count();
+            COUNTERS.add_alloc(size);
         }
         ptr
     }
@@ -622,8 +920,7 @@ pub fn get_alloc_stats() -> AllocStats {
 #[inline]
 pub fn count_buffer_alloc(size: usize) {
     if size != 0 {
-        add_live_bytes(size);
-        add_alloc_count();
+        COUNTERS.add_alloc(size);
     }
 }
 
@@ -685,11 +982,28 @@ mod tests {
         // A free larger than the live total must saturate at zero rather than wrap.
         // `live_bytes` is a usize read by AdviseMemoryLimit as a signed budget; an
         // underflow there would subtract roughly 16 EiB from the Go heap limit.
+        // Restore the excess free_bytes afterward so later tests in this binary
+        // continue seeing exact deltas.
         let live_now = get_alloc_stats().live_bytes;
-        count_buffer_dealloc(live_now.saturating_add(1 << 20));
+        let over = live_now.saturating_add(1 << 20);
+        let my_slot = current_global_slot();
+        let saved_free = match my_slot {
+            Some(idx) => COUNTERS.slots[idx].free_bytes.load(Ordering::Relaxed),
+            None => COUNTERS.overflow.free_bytes.load(Ordering::Relaxed),
+        };
+        count_buffer_dealloc(over);
+        let floored = get_alloc_stats().live_bytes;
+        match my_slot {
+            Some(idx) => COUNTERS.slots[idx]
+                .free_bytes
+                .store(saved_free, Ordering::Relaxed),
+            None => COUNTERS
+                .overflow
+                .free_bytes
+                .store(saved_free, Ordering::Relaxed),
+        }
         assert_eq!(
-            get_alloc_stats().live_bytes,
-            0,
+            floored, 0,
             "over-release must saturate at zero, never wrap around"
         );
 
@@ -698,16 +1012,44 @@ mod tests {
         // as nearly empty and raises the Go limit. Saturation must stick at
         // the top, and this probe must restore the globals before it returns:
         // they are process-wide and a later test reads the delta.
-        let saved_live = COUNTERS.hot.live.swap(usize::MAX - 8, Ordering::Relaxed);
+        let saved_alloc = COUNTERS
+            .overflow
+            .alloc_bytes
+            .swap(usize::MAX - 8, Ordering::Relaxed);
         let saved_peak = COUNTERS.peak.swap(0, Ordering::Relaxed);
-        let saved_count = COUNTERS.hot.count.load(Ordering::Relaxed);
+        let saved_count = match my_slot {
+            Some(idx) => COUNTERS.slots[idx].alloc_count.load(Ordering::Relaxed),
+            None => COUNTERS.overflow.alloc_count.load(Ordering::Relaxed),
+        };
+        let saved_slot_alloc = match my_slot {
+            Some(idx) => COUNTERS.slots[idx].alloc_bytes.load(Ordering::Relaxed),
+            None => 0,
+        };
         count_buffer_alloc(64);
         let saturated = get_alloc_stats().live_bytes;
-        COUNTERS.hot.live.store(saved_live, Ordering::Relaxed);
+        COUNTERS
+            .overflow
+            .alloc_bytes
+            .store(saved_alloc, Ordering::Relaxed);
         COUNTERS
             .peak
-            .store(saved_peak.max(saved_live), Ordering::Relaxed);
-        COUNTERS.hot.count.store(saved_count, Ordering::Relaxed);
+            .store(saved_peak.max(live_now), Ordering::Relaxed);
+        match my_slot {
+            Some(idx) => {
+                COUNTERS.slots[idx]
+                    .alloc_bytes
+                    .store(saved_slot_alloc, Ordering::Relaxed);
+                COUNTERS.slots[idx]
+                    .alloc_count
+                    .store(saved_count, Ordering::Relaxed);
+            }
+            None => {
+                COUNTERS
+                    .overflow
+                    .alloc_count
+                    .store(saved_count, Ordering::Relaxed);
+            }
+        }
         assert_eq!(
             saturated,
             usize::MAX,
@@ -764,11 +1106,19 @@ mod tests {
     fn counters_do_not_share_a_cache_line() {
         assert_eq!(align_of::<Counters>(), 128);
         assert_eq!(align_of::<Padded<AtomicBool>>(), 128);
-        assert!(size_of::<Hot>() <= 128);
+        assert_eq!(align_of::<Padded<ThreadSlot>>(), 128);
+        assert_eq!(align_of::<Padded<OverflowStripe>>(), 128);
+        assert!(size_of::<ThreadSlot>() <= 128);
+        assert!(size_of::<OverflowStripe>() <= 128);
+        assert_eq!(size_of::<Padded<ThreadSlot>>(), 128);
         assert!(
-            std::mem::offset_of!(Counters, peak) - std::mem::offset_of!(Counters, hot) >= 128,
-            "peak is read on every allocation and must not sit on the line the \
-             live total and the count are written on"
+            std::mem::offset_of!(Counters, overflow) - std::mem::offset_of!(Counters, slots)
+                >= NUM_SLOTS * 128,
+            "overflow stripe must not share a cache line with any thread slot"
+        );
+        assert!(
+            std::mem::offset_of!(Counters, peak) - std::mem::offset_of!(Counters, overflow) >= 128,
+            "peak must not share a cache line with the overflow stripe"
         );
         // The C ABI struct is untouched by any of this.
         assert_eq!(size_of::<AllocStats>(), 3 * size_of::<usize>());
@@ -781,14 +1131,14 @@ mod tests {
         // which AdviseMemoryLimit reads as an empty heap.
         let start = usize::MAX - 10_000;
         let c = Counters::new();
-        c.hot.live.store(start, Ordering::Relaxed);
+        c.overflow.alloc_bytes.store(start, Ordering::Relaxed);
         let seen = race(
             |_| {
                 for _ in 0..ITERS {
                     c.add_live(64);
                 }
             },
-            || c.hot.live.load(Ordering::Relaxed),
+            || c.overflow.alloc_bytes.load(Ordering::Relaxed),
         );
         assert!(
             seen.iter().all(|&v| v >= start),
@@ -804,7 +1154,7 @@ mod tests {
         // path, with room for the adds already in flight when it is crossed.
         let start = SATURATED - 1_000;
         let c = Counters::new();
-        c.hot.live.store(start, Ordering::Relaxed);
+        c.overflow.alloc_bytes.store(start, Ordering::Relaxed);
         // Each thread has at most one 64-byte add in flight past the bound
         // (add_saturating's argument, with this test's add size for FAST_ADD_MAX).
         let ceiling = SATURATED + THREADS * 64;
@@ -814,7 +1164,7 @@ mod tests {
                     c.add_live(64);
                 }
             },
-            || c.hot.live.load(Ordering::Relaxed),
+            || c.overflow.alloc_bytes.load(Ordering::Relaxed),
         );
         assert!(
             seen.iter().all(|&v| v >= start),
@@ -824,7 +1174,7 @@ mod tests {
             seen.iter().all(|&v| v <= ceiling),
             "the live total passed the headroom add_saturating's argument allows"
         );
-        let stored = c.hot.live.load(Ordering::Relaxed);
+        let stored = c.overflow.alloc_bytes.load(Ordering::Relaxed);
         assert!(stored >= SATURATED, "adds past the bound must reach it");
         assert_eq!(c.snapshot().live_bytes, usize::MAX);
     }
@@ -835,11 +1185,10 @@ mod tests {
         // never writes above the bound, whatever the size it is given.
         for size in [usize::MAX, usize::MAX / 2, FAST_ADD_MAX + 1] {
             let c = Counters::new();
-            c.hot.live.store(100, Ordering::Relaxed);
-            let after = c.add_live(size);
-            let stored = c.hot.live.load(Ordering::Relaxed);
+            c.overflow.alloc_bytes.store(100, Ordering::Relaxed);
+            c.add_live(size);
+            let stored = c.overflow.alloc_bytes.load(Ordering::Relaxed);
             assert!(stored <= SATURATED, "size {size}: stored {stored}");
-            assert_eq!(after, stored);
             if size >= SATURATED {
                 assert_eq!(c.snapshot().live_bytes, usize::MAX, "size {size}");
             }
@@ -849,9 +1198,11 @@ mod tests {
     #[test]
     fn a_fast_add_is_exact_below_the_bound() {
         let c = Counters::new();
-        assert_eq!(c.add_live(64), 64);
-        assert_eq!(c.add_live(FAST_ADD_MAX), 64 + FAST_ADD_MAX);
-        assert_eq!(c.add_live(0), 64 + FAST_ADD_MAX);
+        c.add_live(64);
+        assert_eq!(c.snapshot().live_bytes, 64);
+        c.add_live(FAST_ADD_MAX);
+        assert_eq!(c.snapshot().live_bytes, 64 + FAST_ADD_MAX);
+        c.add_live(0);
         assert_eq!(c.snapshot().live_bytes, 64 + FAST_ADD_MAX);
     }
 
@@ -863,20 +1214,20 @@ mod tests {
         // floor.
         let start = 1_000;
         let c = Counters::new();
-        c.hot.live.store(start, Ordering::Relaxed);
+        c.overflow.alloc_bytes.store(start, Ordering::Relaxed);
         let seen = race(
             |_| {
                 for _ in 0..ITERS {
                     c.dec_live(64);
                 }
             },
-            || c.hot.live.load(Ordering::Relaxed),
+            || c.snapshot().live_bytes,
         );
         assert!(
             seen.iter().all(|&v| v <= start),
             "a reader saw the live total above where it started: a free wrapped it"
         );
-        assert_eq!(c.hot.live.load(Ordering::Relaxed), 0);
+        assert_eq!(c.snapshot().live_bytes, 0);
     }
 
     #[test]
@@ -884,10 +1235,14 @@ mod tests {
         let c = Counters::new();
         race(
             |_| {
+                let slot = c.claim_slot();
                 for _ in 0..ITERS {
-                    c.add_live(64);
-                    c.add_count();
-                    c.dec_live(64);
+                    c.add_live_in_slot(slot, 64);
+                    c.add_count_in_slot(slot);
+                    c.dec_live_in_slot(slot, 64);
+                }
+                if let Some(idx) = slot {
+                    c.flush_slot(idx);
                 }
             },
             || (),
@@ -898,42 +1253,57 @@ mod tests {
     }
 
     #[test]
-    fn peak_is_at_least_every_live_total_a_thread_published() {
-        // `add_live` returns the total its own add produced. Once the threads are
-        // done, the peak must cover the highest of those: it is raised after the
-        // add, so only a quiescent read can promise it.
+    fn peak_is_monotonic_and_covers_observed_live_bytes() {
         let c = Counters::new();
-        let highest: Vec<AtomicUsize> = (0..THREADS).map(|_| AtomicUsize::new(0)).collect();
-        race(
-            |t| {
+        let highest = AtomicUsize::new(0);
+        let samples = race(
+            |_| {
+                let slot = c.claim_slot();
                 for _ in 0..ITERS {
-                    let live = c.add_live(64);
-                    highest[t].fetch_max(live, Ordering::Relaxed);
-                    c.dec_live(64);
+                    c.add_live_in_slot(slot, 64);
+                    c.dec_live_in_slot(slot, 64);
+                }
+                if let Some(idx) = slot {
+                    c.flush_slot(idx);
                 }
             },
-            || (),
+            || {
+                let s = c.snapshot();
+                highest.fetch_max(s.live_bytes, Ordering::Relaxed);
+                s
+            },
         );
-        let peak = c.peak.load(Ordering::Relaxed);
-        for (t, h) in highest.iter().enumerate() {
-            let h = h.load(Ordering::Relaxed);
-            assert!(peak >= h, "thread {t} saw {h} live bytes, peak is {peak}");
+        let mut prev_peak = 0;
+        for s in &samples {
+            assert!(
+                s.peak_bytes >= s.live_bytes,
+                "snapshot peak {} trailed live {}",
+                s.peak_bytes,
+                s.live_bytes
+            );
+            assert!(
+                s.peak_bytes >= prev_peak,
+                "peak fell from {prev_peak} to {}",
+                s.peak_bytes
+            );
+            prev_peak = s.peak_bytes;
         }
-        assert!(peak >= 64, "peak must have moved off zero");
+        let final_peak = c.snapshot().peak_bytes;
+        assert!(final_peak >= highest.load(Ordering::Relaxed));
     }
 
     #[test]
     fn count_never_wraps_when_it_starts_above_the_saturation_bound() {
         let start = usize::MAX - 3;
         let c = Counters::new();
-        c.hot.count.store(start, Ordering::Relaxed);
+        c.overflow.alloc_count.store(start, Ordering::Relaxed);
         let seen = race(
             |_| {
                 for _ in 0..ITERS {
                     c.add_count();
                 }
             },
-            || c.hot.count.load(Ordering::Relaxed),
+            || c.overflow.alloc_count.load(Ordering::Relaxed),
         );
         assert!(
             seen.iter().all(|&v| v >= start),
@@ -946,21 +1316,139 @@ mod tests {
     fn count_saturates_across_the_bound_while_increments_race() {
         let start = SATURATED - 5;
         let c = Counters::new();
-        c.hot.count.store(start, Ordering::Relaxed);
+        c.overflow.alloc_count.store(start, Ordering::Relaxed);
         let seen = race(
             |_| {
                 for _ in 0..ITERS {
                     c.add_count();
                 }
             },
-            || c.hot.count.load(Ordering::Relaxed),
+            || c.overflow.alloc_count.load(Ordering::Relaxed),
         );
         assert!(seen.iter().all(|&v| v >= start));
-        let stored = c.hot.count.load(Ordering::Relaxed);
+        let stored = c.overflow.alloc_count.load(Ordering::Relaxed);
         assert!(
             (SATURATED..=SATURATED + THREADS).contains(&stored),
             "stored {stored}: must stop within the adds already in flight of the bound"
         );
         assert_eq!(c.snapshot().alloc_count, usize::MAX);
+    }
+
+    #[test]
+    fn slot_claim_overflow_fallback_and_flush_reuse() {
+        let c = Counters::new();
+        let mut claimed = Vec::with_capacity(NUM_SLOTS);
+        for _ in 0..NUM_SLOTS {
+            let Some(idx) = c.claim_slot() else {
+                panic!("expected a free slot while fewer than {NUM_SLOTS} are claimed");
+            };
+            claimed.push(idx);
+        }
+        // All 64 slots are claimed: the 65th claim must fall back to overflow.
+        assert_eq!(c.claim_slot(), None);
+
+        // Updates on the overflow fallback (`None`) are visible immediately in snapshot.
+        c.add_live_in_slot(None, 512);
+        c.add_count_in_slot(None);
+        assert_eq!(c.snapshot().live_bytes, 512);
+        assert_eq!(c.snapshot().alloc_count, 1);
+
+        // Updates on an owned slot are visible immediately in snapshot too.
+        let s0 = claimed[0];
+        c.add_live_in_slot(Some(s0), 1024);
+        c.add_count_in_slot(Some(s0));
+        c.dec_live_in_slot(Some(s0), 256);
+        assert_eq!(c.snapshot().live_bytes, 512 + 768);
+        assert_eq!(c.snapshot().alloc_count, 2);
+
+        // Flushing slot 0 transfers its net delta to overflow, zeroes it, and frees it for reuse.
+        c.flush_slot(s0);
+        assert!(!c.slots[s0].in_use.load(Ordering::Relaxed));
+        assert_eq!(c.slots[s0].alloc_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(c.slots[s0].free_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(c.slots[s0].alloc_count.load(Ordering::Relaxed), 0);
+        assert_eq!(c.snapshot().live_bytes, 512 + 768);
+        assert_eq!(c.snapshot().alloc_count, 2);
+
+        // The released slot can now be claimed again.
+        assert_eq!(c.claim_slot(), Some(s0));
+    }
+
+    #[test]
+    fn slot_saturation_and_zero_flooring_in_snapshot() {
+        let c = Counters::new();
+        let Some(s0) = c.claim_slot() else {
+            panic!("expected slot 0");
+        };
+        let Some(s1) = c.claim_slot() else {
+            panic!("expected slot 1");
+        };
+
+        // Combined total across two slots crossing SATURATED saturates to usize::MAX.
+        c.add_live_in_slot(Some(s0), SATURATED - 10);
+        c.add_live_in_slot(Some(s1), 20);
+        let snap = c.snapshot();
+        assert_eq!(snap.live_bytes, usize::MAX);
+        assert_eq!(snap.peak_bytes, usize::MAX);
+
+        // Single-slot add saturating at usize::MAX never wraps.
+        c.add_live_in_slot(Some(s0), usize::MAX);
+        assert_eq!(c.slots[s0].alloc_bytes.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(c.snapshot().live_bytes, usize::MAX);
+
+        // Underflow across slots floors at zero rather than wrapping.
+        let c2 = Counters::new();
+        let Some(a) = c2.claim_slot() else {
+            panic!("expected slot a");
+        };
+        let Some(b) = c2.claim_slot() else {
+            panic!("expected slot b");
+        };
+        c2.add_live_in_slot(Some(a), 100);
+        c2.dec_live_in_slot(Some(b), 500);
+        assert_eq!(c2.snapshot().live_bytes, 0);
+    }
+
+    #[test]
+    fn thread_exit_flushes_slot_via_pthread_key() {
+        // Spawn a fresh thread, verify it claims a global slot, records a net
+        // allocation, and releases the slot on exit while preserving the net
+        // bytes and count in `COUNTERS`.
+        let before = get_alloc_stats();
+        let handle = std::thread::spawn(|| {
+            count_buffer_alloc(8192);
+            count_buffer_dealloc(2048);
+            current_global_slot()
+        });
+        let Ok(claimed) = handle.join() else {
+            panic!("worker thread panicked");
+        };
+
+        let after_exit = get_alloc_stats();
+        assert!(
+            after_exit.live_bytes >= before.live_bytes + 6144,
+            "exited thread's net live bytes must survive thread exit: before={} after={}",
+            before.live_bytes,
+            after_exit.live_bytes
+        );
+        assert!(
+            after_exit.alloc_count > before.alloc_count,
+            "exited thread's alloc_count must survive thread exit"
+        );
+
+        // Release the 6144 net bytes we added so global counters stay balanced.
+        count_buffer_dealloc(6144);
+
+        if let Some(idx) = claimed {
+            // The slot was flushed and released on exit (unless another
+            // concurrent test thread immediately reclaimed it, in which case
+            // its old 8192/2048 values are still gone). Verify that if it is
+            // currently free, all its fields are zero.
+            if !COUNTERS.slots[idx].in_use.load(Ordering::Acquire) {
+                assert_eq!(COUNTERS.slots[idx].alloc_bytes.load(Ordering::Relaxed), 0);
+                assert_eq!(COUNTERS.slots[idx].free_bytes.load(Ordering::Relaxed), 0);
+                assert_eq!(COUNTERS.slots[idx].alloc_count.load(Ordering::Relaxed), 0);
+            }
+        }
     }
 }

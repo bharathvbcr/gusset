@@ -18,6 +18,12 @@
     improper_ctypes_definitions,
     missing_docs
 )]
+// R7 bans `thread_local!` for cross-call FFI state. `ffi::alloc` uses a single
+// `const` `thread_local!` (`Cell<u8>`) purely as a per-OS-thread accounting
+// slot cache whose deltas are summed process-wide in `Counters::snapshot`;
+// Clippy's `disallowed_macros` lint for `std::thread_local!` only honors a
+// crate-level allow.
+#![allow(clippy::disallowed_macros)]
 
 // Supported platform set, enforced rather than described.
 //
