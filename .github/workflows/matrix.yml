@@ -305,11 +305,14 @@ jobs:
           components: clippy, rustfmt, llvm-tools
 
       # Floats on the 1.27 line so govulncheck scans the newest standard
-      # library; staticcheck's version is pinned in tools/ci/versions.env.
+      # library; check-latest avoids picking a stale cached 1.27.x patch off
+      # the runner image when a newer security release is out. staticcheck's
+      # version is pinned in tools/ci/versions.env.
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
           cache: false
 
       - name: Install the pinned lint tools
