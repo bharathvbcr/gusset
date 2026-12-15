@@ -174,6 +174,12 @@ int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint
  * An out_buf_id of 0 with a NULL out_ptr means an empty result.
  * The out_ptr stays valid until that free. */
 int32_t gusset_take(GussetHandle* handle, uint64_t ticket, uint64_t* out_buf_id, uint8_t** out_ptr, size_t* out_len, FfiStatus* status);
+/* Takes the result of a completed ticket, copying directly into dst_ptr when
+ * it is a non-empty Ok payload of at most dst_cap bytes. On direct copy,
+ * *out_buf_id is 0, *out_ptr is dst_ptr, and *out_len is the copied length;
+ * no gusset_buf_free is needed. Larger payloads and Buffer outputs fall back
+ * to gusset_take's buffer-id protocol. */
+int32_t gusset_take_into(GussetHandle* handle, uint64_t ticket, uint8_t* dst_ptr, size_t dst_cap, uint64_t* out_buf_id, uint8_t** out_ptr, size_t* out_len, FfiStatus* status);
 /* FFI_OK whether or not the ticket still had a live job: whether it was
  * found is not reported. */
 int32_t gusset_cancel(GussetHandle* handle, uint64_t ticket, FfiStatus* status);

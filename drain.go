@@ -36,6 +36,7 @@ func drainPipe(s *handleState) {
 		}
 	}
 	var procsAt time.Time
+	scratch := make([]byte, inlineResultBytes)
 
 	for {
 		ticket, inlineData, inline, err := tr.next()
@@ -107,8 +108,9 @@ func drainPipe(s *handleState) {
 			continue
 		}
 
-		// Retrieve result from Rust
-		bufID, outBytes, takeErr := ffi.Take(s.ptr, ticket)
+		// Retrieve result from Rust, copying small payloads directly into scratch
+		// to avoid a RawBuffer allocation and a follow-up ffi.BufFree cgo call.
+		bufID, outBytes, takeErr := ffi.TakeInto(s.ptr, ticket, scratch)
 		var res callResult
 		var takeID uint64
 		switch {

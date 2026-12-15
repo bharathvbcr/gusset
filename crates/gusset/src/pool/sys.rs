@@ -39,6 +39,10 @@ pub struct RawBuffer {
     ptr: *mut u8,
     len: usize,
     layout: Layout,
+    /// Whether this buffer's bytes are currently included in `live_bytes`.
+    /// Cleared when parked in a handle's free list so `buf_free` restores
+    /// `live_bytes` immediately, and restored on reuse.
+    counted: bool,
 }
 
 unsafe impl Send for RawBuffer {}
@@ -53,12 +57,24 @@ impl RawBuffer {
     /// (a previous request's payload, a key) to a caller that never wrote it.
     /// Go's own `make` zeroes, so callers reasonably assumed this did too.
     pub fn allocate(len: usize) -> std::result::Result<Self, String> {
-        Self::allocate_with(len, true)
+        Self::allocate_with_cap(len, len, true)
     }
 
-    fn allocate_with(len: usize, zeroed: bool) -> std::result::Result<Self, String> {
+    /// Allocates 64-byte aligned memory with explicit backing capacity `cap >= len`.
+    pub(crate) fn allocate_with_cap(
+        len: usize,
+        cap: usize,
+        zeroed: bool,
+    ) -> std::result::Result<Self, String> {
         check_buffer_len(len)?;
-        let layout = Layout::from_size_align(len, BUFFER_ALIGN)
+        check_buffer_len(cap)?;
+        if cap < len {
+            return Err(format!(
+                "buffer capacity {} is smaller than length {}",
+                cap, len
+            ));
+        }
+        let layout = Layout::from_size_align(cap, BUFFER_ALIGN)
             .map_err(|e| format!("invalid layout: {}", e))?;
         // System, not the global allocator: buffer memory is counted by Gusset
         // alone (see count_buffer_alloc), so it must not also pass through an
@@ -73,8 +89,13 @@ impl RawBuffer {
         if ptr.is_null() {
             return Err("allocation failed".to_string());
         }
-        count_buffer_alloc(len);
-        Ok(Self { ptr, len, layout })
+        count_buffer_alloc(cap);
+        Ok(Self {
+            ptr,
+            len,
+            layout,
+            counted: true,
+        })
     }
 
     /// Copies `src` into a newly allocated buffer.
@@ -83,12 +104,75 @@ impl RawBuffer {
     /// thread so `gusset_take` is a pointer return rather than a memcpy on the
     /// cgo thread (R16 egress).
     pub fn from_bytes(src: &[u8]) -> std::result::Result<Self, String> {
+        Self::from_bytes_with_cap(src, src.len())
+    }
+
+    /// Copies `src` into a newly allocated buffer with backing capacity `cap >= src.len()`.
+    pub(crate) fn from_bytes_with_cap(src: &[u8], cap: usize) -> std::result::Result<Self, String> {
         // Every byte is overwritten below, so zeroing first would be waste.
-        let buf = Self::allocate_with(src.len(), false)?;
+        let buf = Self::allocate_with_cap(src.len(), cap, false)?;
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len());
         }
         Ok(buf)
+    }
+
+    /// Zeroes the active `self.len` bytes of this buffer.
+    pub fn zero_fill(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                std::ptr::write_bytes(self.ptr, 0, self.len);
+            }
+        }
+    }
+
+    /// Reuses this buffer's backing allocation to hold a copy of `src` without zeroing.
+    pub fn reuse_for_bytes(&mut self, src: &[u8]) -> std::result::Result<(), String> {
+        check_buffer_len(src.len())?;
+        if src.len() > self.layout.size() {
+            return Err(format!(
+                "reuse_for_bytes length {} exceeds capacity {}",
+                src.len(),
+                self.layout.size()
+            ));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len());
+        }
+        self.len = src.len();
+        if !self.counted {
+            count_buffer_alloc(self.layout.size());
+            self.counted = true;
+        }
+        Ok(())
+    }
+
+    /// Reuses this buffer's backing allocation for `len` zero-filled bytes.
+    pub(crate) fn reuse_zeroed(&mut self, len: usize) -> std::result::Result<(), String> {
+        check_buffer_len(len)?;
+        if len > self.layout.size() {
+            return Err(format!(
+                "reuse_zeroed length {} exceeds capacity {}",
+                len,
+                self.layout.size()
+            ));
+        }
+        self.len = len;
+        self.zero_fill();
+        if !self.counted {
+            count_buffer_alloc(self.layout.size());
+            self.counted = true;
+        }
+        Ok(())
+    }
+
+    /// Marks this buffer as parked in a handle-local free list, releasing its
+    /// bytes from `live_bytes` until reused or dropped.
+    pub(crate) fn park_in_pool(&mut self) {
+        if self.counted {
+            count_buffer_dealloc(self.layout.size());
+            self.counted = false;
+        }
     }
 
     /// Takes ownership of a `Vec<u8, BufferAlloc>` without copying its bytes.
@@ -124,6 +208,7 @@ impl RawBuffer {
             ptr: v.as_mut_ptr(),
             len: v.len(),
             layout,
+            counted: true,
         })
     }
 
@@ -142,6 +227,11 @@ impl RawBuffer {
         self.len
     }
 
+    /// Returns the allocated backing capacity in bytes.
+    pub fn capacity(&self) -> usize {
+        self.layout.size()
+    }
+
     /// Checks if the buffer is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -154,7 +244,9 @@ impl Drop for RawBuffer {
             unsafe {
                 System.dealloc(self.ptr, self.layout);
             }
-            count_buffer_dealloc(self.layout.size());
+            if self.counted {
+                count_buffer_dealloc(self.layout.size());
+            }
         }
     }
 }

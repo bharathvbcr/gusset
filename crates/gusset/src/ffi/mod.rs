@@ -552,15 +552,12 @@ pub unsafe extern "C" fn gusset_submit(
     unsafe { poison_checked_outcome(h, status, res) }
 }
 
-/// 7. Takes a completed job result (moves out exactly once).
-///
-/// # Safety
-///
-/// `handle`, `out_buf_id`, `out_ptr`, and `out_len` must be valid writable pointers.
-#[no_mangle]
-pub unsafe extern "C" fn gusset_take(
+#[allow(clippy::too_many_arguments)]
+unsafe fn take_inner(
     handle: *mut Handle,
     ticket: u64,
+    dst_ptr: *mut u8,
+    dst_cap: usize,
     out_buf_id: *mut u64,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
@@ -568,6 +565,9 @@ pub unsafe extern "C" fn gusset_take(
 ) -> i32 {
     if handle.is_null() || out_buf_id.is_null() || out_ptr.is_null() || out_len.is_null() {
         return unsafe { refuse_arg(status, "null argument passed to take") };
+    }
+    if dst_cap > 0 && dst_ptr.is_null() {
+        return unsafe { refuse_arg(status, "dst_ptr is null with a nonzero dst_cap") };
     }
 
     let h = unsafe { &*handle };
@@ -583,6 +583,15 @@ pub unsafe extern "C" fn gusset_take(
                         ptr::write(out_buf_id, 0);
                         ptr::write(out_ptr, ptr::null_mut());
                         ptr::write(out_len, 0);
+                    } else if !dst_ptr.is_null() && data.len() <= dst_cap {
+                        // Direct-copy fast path: copy into caller scratch without
+                        // allocating a RawBuffer or requiring a follow-up BufFree.
+                        // Not poison-checked: matches buf_from_bytes so a sibling's
+                        // panic does not lose an already-finished result (I2).
+                        ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, data.len());
+                        ptr::write(out_buf_id, 0);
+                        ptr::write(out_ptr, dst_ptr);
+                        ptr::write(out_len, data.len());
                     } else {
                         let len = data.len();
                         // Not buf_alloc: that refuses a poisoned handle, and this
@@ -632,6 +641,65 @@ pub unsafe extern "C" fn gusset_take(
     };
 
     handle_outcome(h, res)
+}
+
+/// 7. Takes a completed job result (moves out exactly once).
+///
+/// # Safety
+///
+/// `handle`, `out_buf_id`, `out_ptr`, and `out_len` must be valid writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_take(
+    handle: *mut Handle,
+    ticket: u64,
+    out_buf_id: *mut u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+    status: *mut FfiStatus,
+) -> i32 {
+    unsafe {
+        take_inner(
+            handle,
+            ticket,
+            ptr::null_mut(),
+            0,
+            out_buf_id,
+            out_ptr,
+            out_len,
+            status,
+        )
+    }
+}
+
+/// 7a. Takes a completed job result, copying directly into caller scratch when it fits.
+///
+/// When the result is `JobResult::Ok(data)` and `data.len() <= dst_cap`, copies
+/// directly into `dst_ptr`, sets `*out_buf_id = 0`, `*out_ptr = dst_ptr`, and
+/// `*out_len = data.len()`, avoiding a `RawBuffer` allocation and follow-up
+/// `gusset_buf_free`. Larger results and `JobResult::Buffer` fall back to the
+/// buffer-id protocol of [`gusset_take`].
+///
+/// # Safety
+///
+/// `handle`, `out_buf_id`, `out_ptr`, and `out_len` must be valid writable pointers.
+/// When `dst_cap > 0`, `dst_ptr` must be valid for writing `dst_cap` bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn gusset_take_into(
+    handle: *mut Handle,
+    ticket: u64,
+    dst_ptr: *mut u8,
+    dst_cap: usize,
+    out_buf_id: *mut u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+    status: *mut FfiStatus,
+) -> i32 {
+    unsafe {
+        take_inner(
+            handle, ticket, dst_ptr, dst_cap, out_buf_id, out_ptr, out_len, status,
+        )
+    }
 }
 
 /// 8. Cancels a specific job ticket (I3).
@@ -1741,5 +1809,263 @@ mod lifecycle_panic_tests {
             text.lines().any(|l| l.contains("gusset: init panicked: ")),
             "the init panic text never reached the log ring: {text:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod take_into_tests {
+    use super::*;
+    use crate::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
+
+    fn make_pipe() -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        // SAFETY: valid 2-element array for pipe(2).
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe failed");
+        (fds[0], fds[1])
+    }
+
+    fn read_ticket(fd: i32) -> u64 {
+        let mut buf = [0u8; 8];
+        let mut read_n = 0usize;
+        while read_n < 8 {
+            // SAFETY: valid fd and writable slice.
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf[read_n..].as_mut_ptr().cast::<libc::c_void>(),
+                    8 - read_n,
+                )
+            };
+            assert!(n > 0, "pipe read failed or EOF");
+            read_n += n as usize;
+        }
+        u64::from_ne_bytes(buf)
+    }
+
+    fn submit_echo(handle: &Handle, rfd: i32, payload: &[u8]) -> u64 {
+        let header = CallHeader {
+            flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+            ..Default::default()
+        };
+        let ticket = if payload.len() <= crate::pool::MAX_INLINE_INPUT {
+            match handle.submit(header, payload, 0) {
+                Ok(t) => t,
+                Err(e) => panic!("submit inline {} bytes: {e}", payload.len()),
+            }
+        } else {
+            let (buf_id, ptr) = match handle.buf_alloc(payload.len()) {
+                Ok(v) => v,
+                Err(e) => panic!("buf_alloc {} bytes: {e}", payload.len()),
+            };
+            // SAFETY: buf_alloc returned a valid buffer of payload.len() bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+            }
+            let t = match handle.submit(header, &[], buf_id) {
+                Ok(t) => t,
+                Err(e) => panic!("submit buffer {} bytes: {e}", payload.len()),
+            };
+            assert_eq!(read_ticket(rfd), t);
+            let _ = handle.buf_free(buf_id);
+            return t;
+        };
+        assert_eq!(read_ticket(rfd), ticket);
+        ticket
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn take_into_boundary_sizes_and_fallback() {
+        let (r, w) = make_pipe();
+        let handle = match Handle::open(2, w) {
+            Ok(h) => h,
+            Err(e) => panic!("Handle::open failed: {e}"),
+        };
+        let raw = Arc::as_ptr(&handle) as *mut Handle;
+
+        let mut scratch = vec![0u8; 4096];
+
+        // 0 B, 48 B, 49 B, 4096 B: all fit in scratch (4096 B) -> buf_id == 0.
+        for &size in &[0usize, 48, 49, 4096] {
+            let mut payload = vec![0u8; size];
+            for (i, b) in payload.iter_mut().enumerate().skip(1) {
+                *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+            }
+            let ticket = submit_echo(&handle, r, &payload);
+
+            let (mut out_buf_id, mut out_ptr, mut out_len) = (99u64, ptr::null_mut(), 99usize);
+            let mut st = FfiStatus::ok();
+            // SAFETY: `raw` is live and all out pointers and `scratch` are valid.
+            let rc = unsafe {
+                gusset_take_into(
+                    raw,
+                    ticket,
+                    scratch.as_mut_ptr(),
+                    scratch.len(),
+                    &mut out_buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    &mut st,
+                )
+            };
+            assert_eq!(rc, FFI_OK, "size {size}: expected FFI_OK");
+            assert_eq!(
+                out_buf_id, 0,
+                "size {size}: direct copy must set out_buf_id = 0"
+            );
+            assert_eq!(out_len, size, "size {size}: length mismatch");
+            if size == 0 {
+                assert!(out_ptr.is_null(), "size 0: out_ptr must be null");
+            } else {
+                assert_eq!(
+                    out_ptr,
+                    scratch.as_mut_ptr(),
+                    "size {size}: out_ptr must point to scratch"
+                );
+                assert_eq!(
+                    &scratch[..size],
+                    payload.as_slice(),
+                    "size {size}: payload mismatch"
+                );
+            }
+        }
+
+        // 4097 B: promoted on worker -> TAKE_OWNED_FLAG set, 64-byte aligned Rust buffer.
+        {
+            let size = 4097usize;
+            let mut payload = vec![0u8; size];
+            for (i, b) in payload.iter_mut().enumerate().skip(1) {
+                *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+            }
+            let ticket = submit_echo(&handle, r, &payload);
+
+            let (mut out_buf_id, mut out_ptr, mut out_len) = (0u64, ptr::null_mut(), 0usize);
+            let mut st = FfiStatus::ok();
+            // SAFETY: `raw` is live and all out pointers and `scratch` are valid.
+            let rc = unsafe {
+                gusset_take_into(
+                    raw,
+                    ticket,
+                    scratch.as_mut_ptr(),
+                    scratch.len(),
+                    &mut out_buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    &mut st,
+                )
+            };
+            assert_eq!(rc, FFI_OK, "4097B: expected FFI_OK");
+            assert_ne!(
+                out_buf_id & crate::pool::TAKE_OWNED_FLAG,
+                0,
+                "4097B: expected TAKE_OWNED_FLAG"
+            );
+            assert_eq!(out_len, size);
+            assert_eq!(
+                (out_ptr as usize) % crate::alloc::BUFFER_ALIGN,
+                0,
+                "4097B: must be 64-byte aligned"
+            );
+            // SAFETY: out_ptr is a live Rust buffer of out_len bytes.
+            let got = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+            assert_eq!(got, payload.as_slice());
+            let clean_id = out_buf_id & !crate::pool::TAKE_OWNED_FLAG;
+            assert!(handle.buf_free(clean_id).is_ok());
+        }
+
+        // Fallback when dst_cap < data.len() on an unpromoted JobResult::Ok (e.g. 64 B into 32 B scratch).
+        {
+            let mut payload = vec![0u8; 64];
+            for (i, b) in payload.iter_mut().enumerate().skip(1) {
+                *b = i as u8;
+            }
+            let ticket = submit_echo(&handle, r, &payload);
+
+            let (mut out_buf_id, mut out_ptr, mut out_len) = (0u64, ptr::null_mut(), 0usize);
+            let mut st = FfiStatus::ok();
+            // SAFETY: `raw` is live and `scratch` has at least 32 bytes.
+            let rc = unsafe {
+                gusset_take_into(
+                    raw,
+                    ticket,
+                    scratch.as_mut_ptr(),
+                    32,
+                    &mut out_buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    &mut st,
+                )
+            };
+            assert_eq!(rc, FFI_OK);
+            assert_ne!(
+                out_buf_id, 0,
+                "overflowing scratch must fall back to buf_from_bytes"
+            );
+            assert_eq!(out_buf_id & crate::pool::TAKE_OWNED_FLAG, 0);
+            assert_eq!(out_len, 64);
+            // SAFETY: out_ptr is a live Rust buffer of 64 bytes.
+            let got = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+            assert_eq!(got, payload.as_slice());
+            assert!(handle.buf_free(out_buf_id).is_ok());
+        }
+
+        // Null dst_ptr with nonzero dst_cap is refused with FFI_BAD_ARG.
+        {
+            let (mut out_buf_id, mut out_ptr, mut out_len) = (0u64, ptr::null_mut(), 0usize);
+            let mut st = FfiStatus::ok();
+            // SAFETY: testing null validation.
+            let rc = unsafe {
+                gusset_take_into(
+                    raw,
+                    1,
+                    ptr::null_mut(),
+                    64,
+                    &mut out_buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    &mut st,
+                )
+            };
+            assert_eq!(rc, FFI_BAD_ARG);
+            unsafe { gusset_status_free(&mut st) };
+        }
+
+        // Poisoned handle must still deliver a finished 49 B..4096 B result via gusset_take_into (I2).
+        {
+            let mut payload = vec![0u8; 128];
+            for (i, b) in payload.iter_mut().enumerate().skip(1) {
+                *b = (i as u8) ^ 0xA5;
+            }
+            let ticket = submit_echo(&handle, r, &payload);
+            handle.poison();
+
+            let (mut out_buf_id, mut out_ptr, mut out_len) = (99u64, ptr::null_mut(), 99usize);
+            let mut st = FfiStatus::ok();
+            // SAFETY: `raw` is live and `scratch` is valid.
+            let rc = unsafe {
+                gusset_take_into(
+                    raw,
+                    ticket,
+                    scratch.as_mut_ptr(),
+                    scratch.len(),
+                    &mut out_buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    &mut st,
+                )
+            };
+            assert_eq!(
+                rc, FFI_OK,
+                "poisoned handle must still deliver waiting result"
+            );
+            assert_eq!(out_buf_id, 0);
+            assert_eq!(out_len, payload.len());
+            assert_eq!(&scratch[..payload.len()], payload.as_slice());
+        }
+
+        assert!(handle.close().is_ok());
+        // SAFETY: test owns read end `r`.
+        unsafe { libc::close(r) };
     }
 }

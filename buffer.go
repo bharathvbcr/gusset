@@ -53,6 +53,11 @@ type bufferCleanupInfo struct {
 	budgeted int64
 }
 
+type unbudgetedCleanupInfo struct {
+	state *handleState
+	id    uint64
+}
+
 // NewBuffer allocates a 64-byte aligned buffer in Rust-owned memory (R16).
 // Suitable for inputs larger than 4 KiB to avoid double copying across FFI.
 //
@@ -163,9 +168,11 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Bu
 
 	if id > 0 {
 		// AddCleanup backstop if caller forgets to explicitly Free.
-		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
-			releaseForgottenBuffer(info)
-		}, bufferCleanupInfo{state: s, id: id, budgeted: charge})
+		if charge == 0 {
+			buf.cleanup = runtime.AddCleanup(buf, releaseForgottenUnbudgetedBuffer, unbudgetedCleanupInfo{state: s, id: id})
+		} else {
+			buf.cleanup = runtime.AddCleanup(buf, releaseForgottenBuffer, bufferCleanupInfo{state: s, id: id, budgeted: charge})
+		}
 	}
 
 	return buf
@@ -217,6 +224,10 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 func releaseForgottenBuffer(info bufferCleanupInfo) {
 	_ = info.state.bufFreeCleanup(info.id)
 	info.state.releaseBudget(info.budgeted)
+}
+
+func releaseForgottenUnbudgetedBuffer(info unbudgetedCleanupInfo) {
+	_ = info.state.bufFreeCleanup(info.id)
 }
 
 func (s *handleState) bufFreeCleanup(id uint64) error {

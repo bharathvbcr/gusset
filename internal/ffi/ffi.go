@@ -51,6 +51,8 @@ package ffi
 #cgo nocallback gusset_submit
 #cgo noescape gusset_take
 #cgo nocallback gusset_take
+#cgo noescape gusset_take_into
+#cgo nocallback gusset_take_into
 #cgo noescape gusset_cancel
 #cgo nocallback gusset_cancel
 #cgo noescape gusset_cancel_all
@@ -584,6 +586,49 @@ func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
 	)
 	if code != C.FFI_OK {
 		return 0, nil, statusToError(&st)
+	}
+
+	var slice []byte
+	if outLen > 0 && outPtr != nil {
+		slice = unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(outLen))
+	}
+
+	return uint64(bufID), slice, nil
+}
+
+// TakeInto retrieves a job result, copying directly into dst when it fits.
+// When bufID == 0 and len(slice) > 0, slice aliases dst[:n] and no BufFree is needed.
+func TakeInto(h unsafe.Pointer, ticket uint64, dst []byte) (uint64, []byte, error) {
+	var dstPtr *C.uint8_t
+	var dstCap C.size_t
+	if len(dst) > 0 {
+		dstPtr = (*C.uint8_t)(unsafe.Pointer(&dst[0]))
+		dstCap = C.size_t(len(dst))
+	}
+	var bufID C.uint64_t
+	var outPtr *C.uint8_t
+	var outLen C.size_t
+	var st C.FfiStatus
+
+	code := C.gusset_take_into(
+		(*C.GussetHandle)(h),
+		C.uint64_t(ticket),
+		dstPtr,
+		dstCap,
+		&bufID,
+		&outPtr,
+		&outLen,
+		&st,
+	)
+	if code != C.FFI_OK {
+		return 0, nil, statusToError(&st)
+	}
+
+	if bufID == 0 {
+		if outLen == 0 {
+			return 0, nil, nil
+		}
+		return 0, dst[:int(outLen)], nil
 	}
 
 	var slice []byte

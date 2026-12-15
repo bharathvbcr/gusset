@@ -8,6 +8,72 @@ use super::{
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+/// Smallest pooled buffer bucket (4 KiB = 1 << 12).
+const MIN_POOL_SHIFT: usize = 12;
+/// Largest pooled buffer bucket (1 MiB = 1 << 20).
+const MAX_POOL_SHIFT: usize = 20;
+const MIN_POOL_BYTES: usize = 1 << MIN_POOL_SHIFT;
+const MAX_POOL_BYTES: usize = 1 << MAX_POOL_SHIFT;
+const NUM_POOL_BUCKETS: usize = MAX_POOL_SHIFT - MIN_POOL_SHIFT + 1;
+/// Maximum total bytes retained in one handle's free list (4 MiB).
+const MAX_POOL_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bounded per-handle power-of-two free list for `RawBuffer` allocations.
+pub(super) struct BufferPool {
+    buckets: [Vec<RawBuffer>; NUM_POOL_BUCKETS],
+    pooled_bytes: usize,
+}
+
+impl BufferPool {
+    pub(super) fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Vec::new()),
+            pooled_bytes: 0,
+        }
+    }
+
+    /// Pops a pooled buffer with `capacity() >= len`, if one is available in the
+    /// matching power-of-two bucket (4 KiB..=1 MiB).
+    fn pop(&mut self, len: usize) -> Option<RawBuffer> {
+        if !(MIN_POOL_BYTES..=MAX_POOL_BYTES).contains(&len) {
+            return None;
+        }
+        let idx = len.next_power_of_two().trailing_zeros() as usize - MIN_POOL_SHIFT;
+        let buf = self.buckets[idx].pop()?;
+        self.pooled_bytes = self.pooled_bytes.saturating_sub(buf.capacity());
+        Some(buf)
+    }
+
+    /// Parks a uniquely owned buffer in its largest power-of-two bucket `<= capacity()`,
+    /// dropping it if out of range or over the per-handle byte cap.
+    fn put(&mut self, mut buf: RawBuffer) {
+        let cap = buf.capacity();
+        if !(MIN_POOL_BYTES..=MAX_POOL_BYTES).contains(&cap) {
+            return;
+        }
+        if self.pooled_bytes.saturating_add(cap) > MAX_POOL_TOTAL_BYTES {
+            return;
+        }
+        let idx = (usize::BITS - 1 - cap.leading_zeros()) as usize - MIN_POOL_SHIFT;
+        buf.park_in_pool();
+        self.pooled_bytes += cap;
+        self.buckets[idx].push(buf);
+    }
+
+    /// Drops all pooled buffers immediately, returning their memory to `System`.
+    pub(super) fn clear(&mut self) {
+        for bucket in &mut self.buckets {
+            bucket.clear();
+        }
+        self.pooled_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn pooled_bytes(&self) -> usize {
+        self.pooled_bytes
+    }
+}
+
 /// Registry entry for one Rust-owned buffer.
 pub(super) struct BufferSlot {
     pub(super) buf: Arc<RawBuffer>,
@@ -75,11 +141,16 @@ impl Handle {
             return Err("handle is poisoned".to_string());
         }
         self.register(|| {
-            Ok(BufferSlot::new(
-                RawBuffer::allocate(len)?,
-                false,
-                caller_held,
-            ))
+            sys::check_buffer_len(len)?;
+            let buf = if let Some(mut pooled) = lock_recover(&self.buffer_pool).pop(len) {
+                pooled.reuse_zeroed(len)?;
+                pooled
+            } else if (MIN_POOL_BYTES..=MAX_POOL_BYTES).contains(&len) {
+                RawBuffer::allocate_with_cap(len, len.next_power_of_two(), true)?
+            } else {
+                RawBuffer::allocate(len)?
+            };
+            Ok(BufferSlot::new(buf, false, caller_held))
         })
     }
 
@@ -112,7 +183,18 @@ impl Handle {
     /// check here lost a sibling's finished result the moment another job
     /// panicked, and only for results small enough not to have been promoted.
     pub(crate) fn buf_from_bytes(&self, data: &[u8]) -> Result<(u64, *mut u8), String> {
-        self.register(|| RawBuffer::from_bytes(data).map(BufferSlot::output))
+        self.register(|| {
+            sys::check_buffer_len(data.len())?;
+            let buf = if let Some(mut pooled) = lock_recover(&self.buffer_pool).pop(data.len()) {
+                pooled.reuse_for_bytes(data)?;
+                pooled
+            } else if (MIN_POOL_BYTES..=MAX_POOL_BYTES).contains(&data.len()) {
+                RawBuffer::from_bytes_with_cap(data, data.len().next_power_of_two())?
+            } else {
+                RawBuffer::from_bytes(data)?
+            };
+            Ok(BufferSlot::output(buf))
+        })
     }
 
     /// Registers an engine's `BufferAlloc` output as a result buffer, zero-copy.
@@ -206,8 +288,15 @@ impl Handle {
     /// treating a second free as an error turns a safety net into a user-visible
     /// failure on the path that already released the memory.
     pub fn buf_free(&self, id: u64) -> Result<(), String> {
-        let mut map = lock_recover(&self.buffers);
-        map.remove(&id);
+        let removed = lock_recover(&self.buffers).remove(&id);
+        if let Some(slot) = removed {
+            if let Ok(raw_buf) = Arc::try_unwrap(slot.buf) {
+                let mut pool = lock_recover(&self.buffer_pool);
+                if !self.closed.load(Ordering::Acquire) {
+                    pool.put(raw_buf);
+                }
+            }
+        }
         Ok(())
     }
 }

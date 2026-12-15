@@ -147,7 +147,11 @@ impl Handle {
             let mut workers = lock_recover(&self.workers);
             workers.drain(..).collect()
         };
-        self.join_workers(handles, budget)
+        let join_res = self.join_workers(handles, budget);
+        // Drain all recycled buffers so pooled System allocations are released
+        // immediately on close.
+        lock_recover(&self.buffer_pool).clear();
+        join_res
     }
 
     /// Joins `handles`, skipping this thread, within `budget` when a strong
