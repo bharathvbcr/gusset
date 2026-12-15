@@ -1,0 +1,303 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T18:50:03Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/alternatives .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 9
+# gusset-bench-arms: AlternativesSerial/PureGo AlternativesSerial/Wazero AlternativesSerial/Purego AlternativesParallel/PureGo AlternativesParallel/Wazero AlternativesParallel/Purego
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.75
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: altbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkAlternativesSerial/PureGo/noop-4         	972057612	         1.170 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/noop-4         	1000000000	         1.190 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/noop-4         	1000000000	         1.165 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/noop-4         	1000000000	         1.170 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/noop-4         	1000000000	         1.174 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/noop-4         	1000000000	         1.175 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000it-1us-4   	  925404	      1302 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000it-1us-4   	  919270	      1302 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000it-1us-4   	  929197	      1317 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000it-1us-4   	  924050	      1296 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000it-1us-4   	  917910	      1293 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000it-1us-4   	  905508	      1294 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1450it-2us-4   	  626235	      1888 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1450it-2us-4   	  643300	      1870 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1450it-2us-4   	  639187	      1914 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1450it-2us-4   	  599689	      1883 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1450it-2us-4   	  636327	      1901 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1450it-2us-4   	  631290	      1871 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/10000it-12us-4 	   92132	     12792 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/10000it-12us-4 	   93297	     12761 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/10000it-12us-4 	   93476	     12757 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/10000it-12us-4 	   93438	     12816 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/10000it-12us-4 	   94057	     12848 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/10000it-12us-4 	   93870	     12868 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/14500it-18us-4 	   63184	     18472 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/14500it-18us-4 	   63298	     18936 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/14500it-18us-4 	   64844	     18495 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/14500it-18us-4 	   64986	     18691 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/14500it-18us-4 	   64576	     18449 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/14500it-18us-4 	   65011	     19113 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/100000it-125us-4         	    9279	    127324 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/100000it-125us-4         	    9160	    127675 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/100000it-125us-4         	    9484	    130905 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/100000it-125us-4         	    9307	    127522 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/100000it-125us-4         	    9514	    127817 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/100000it-125us-4         	    9320	    127828 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000000it-1229us-4       	     932	   1274586 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000000it-1229us-4       	     944	   1272103 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000000it-1229us-4       	     901	   1316028 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000000it-1229us-4       	     915	   1289732 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000000it-1229us-4       	     937	   1281851 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesSerial/PureGo/1000000it-1229us-4       	     930	   1277499 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	altbench	53.963s
+goos: linux
+goarch: amd64
+pkg: altbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkAlternativesSerial/Wazero/noop-4         	16056966	        74.07 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/noop-4         	15649065	        74.30 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/noop-4         	15627912	        73.30 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/noop-4         	15209334	        75.77 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/noop-4         	15181071	        74.29 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/noop-4         	14783484	        75.53 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000it-1us-4   	  791718	      1391 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000it-1us-4   	  851131	      1374 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000it-1us-4   	  870801	      1390 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000it-1us-4   	  836224	      1391 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000it-1us-4   	  873372	      1393 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000it-1us-4   	  865198	      1403 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1450it-2us-4   	  610466	      1961 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1450it-2us-4   	  611988	      1975 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1450it-2us-4   	  585972	      1984 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1450it-2us-4   	  604582	      1980 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1450it-2us-4   	  606192	      1974 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1450it-2us-4   	  590803	      1985 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/10000it-12us-4 	   88101	     13381 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/10000it-12us-4 	   90091	     13311 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/10000it-12us-4 	   91224	     13173 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/10000it-12us-4 	   91246	     13141 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/10000it-12us-4 	   90460	     13229 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/10000it-12us-4 	   91724	     13341 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/14500it-18us-4 	   62558	     19048 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/14500it-18us-4 	   62287	     19030 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/14500it-18us-4 	   62251	     19119 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/14500it-18us-4 	   61340	     19161 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/14500it-18us-4 	   62766	     19071 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/14500it-18us-4 	   61777	     19551 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/100000it-124us-4         	    8990	    129860 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/100000it-124us-4         	    9144	    130872 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/100000it-124us-4         	    9001	    130613 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/100000it-124us-4         	    9070	    131272 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/100000it-124us-4         	    8952	    130001 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/100000it-124us-4         	    9000	    130696 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000000it-1242us-4       	     921	   1307091 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000000it-1242us-4       	     915	   1308199 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000000it-1242us-4       	     925	   1302476 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000000it-1242us-4       	     919	   1305562 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000000it-1242us-4       	     919	   1343306 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesSerial/Wazero/1000000it-1242us-4       	     859	   1298148 ns/op	      16 B/op	       2 allocs/op
+PASS
+ok  	altbench	53.936s
+goos: linux
+goarch: amd64
+pkg: altbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkAlternativesSerial/Purego/noop-4         	 2454139	       485.1 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/noop-4         	 2491114	       485.8 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/noop-4         	 2475817	       481.2 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/noop-4         	 2493478	       479.2 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/noop-4         	 2515856	       486.3 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/noop-4         	 2435806	       483.0 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000it-1us-4   	  647251	      1772 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000it-1us-4   	  626576	      1771 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000it-1us-4   	  627832	      1792 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000it-1us-4   	  662967	      1750 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000it-1us-4   	  675790	      1764 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000it-1us-4   	  666756	      1778 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1450it-2us-4   	  489030	      2330 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1450it-2us-4   	  510813	      2346 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1450it-2us-4   	  501730	      2381 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1450it-2us-4   	  482780	      2336 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1450it-2us-4   	  480193	      2349 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1450it-2us-4   	  508906	      2375 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/10000it-12us-4 	   89943	     13500 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/10000it-12us-4 	   90416	     13413 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/10000it-12us-4 	   89842	     13449 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/10000it-12us-4 	   90325	     13566 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/10000it-12us-4 	   89284	     13427 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/10000it-12us-4 	   90794	     13298 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/14500it-18us-4 	   63265	     19116 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/14500it-18us-4 	   62587	     19115 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/14500it-18us-4 	   62727	     19107 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/14500it-18us-4 	   61962	     19062 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/14500it-18us-4 	   62773	     19190 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/14500it-18us-4 	   59966	     19194 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/100000it-124us-4         	    8977	    129587 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/100000it-124us-4         	    9092	    131058 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/100000it-124us-4         	    9267	    132366 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/100000it-124us-4         	    9098	    130259 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/100000it-124us-4         	    9222	    129315 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/100000it-124us-4         	    9290	    131030 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000000it-1246us-4       	     916	   1276153 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000000it-1246us-4       	     940	   1277017 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000000it-1246us-4       	     939	   1286699 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000000it-1246us-4       	     921	   1290476 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000000it-1246us-4       	     939	   1282448 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesSerial/Purego/1000000it-1246us-4       	     944	   1285830 ns/op	      40 B/op	       3 allocs/op
+PASS
+ok  	altbench	56.220s
+goos: linux
+goarch: amd64
+pkg: altbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkAlternativesParallel/PureGo/noop-4         	1000000000	         0.5051 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/noop-4         	1000000000	         0.5214 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/noop-4         	1000000000	         0.5147 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/noop-4         	1000000000	         0.5046 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/noop-4         	1000000000	         0.5029 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/noop-4         	1000000000	         0.5047 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000it-1us-4   	 3822817	       310.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000it-1us-4   	 3857730	       320.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000it-1us-4   	 3828639	       311.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000it-1us-4   	 3848853	       312.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000it-1us-4   	 3848253	       314.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000it-1us-4   	 3844172	       312.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1450it-2us-4   	 2638183	       451.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1450it-2us-4   	 2631176	       455.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1450it-2us-4   	 2638706	       452.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1450it-2us-4   	 2646062	       451.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1450it-2us-4   	 2646398	       451.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1450it-2us-4   	 2637667	       458.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/10000it-12us-4 	  375889	      3147 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/10000it-12us-4 	  349070	      3141 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/10000it-12us-4 	  382402	      3136 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/10000it-12us-4 	  379734	      3128 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/10000it-12us-4 	  351615	      3127 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/10000it-12us-4 	  371884	      3130 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/14500it-18us-4 	  231631	      4545 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/14500it-18us-4 	  261117	      4560 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/14500it-18us-4 	  259282	      4606 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/14500it-18us-4 	  259576	      4567 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/14500it-18us-4 	  260733	      4554 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/14500it-18us-4 	  258562	      4568 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/100000it-127us-4         	   37455	     32032 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/100000it-127us-4         	   37701	     31852 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/100000it-127us-4         	   37741	     32104 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/100000it-127us-4         	   37861	     32094 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/100000it-127us-4         	   37214	     31910 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/100000it-127us-4         	   37494	     32119 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000000it-1228us-4       	    3741	    320559 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000000it-1228us-4       	    3444	    320086 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000000it-1228us-4       	    3706	    320621 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000000it-1228us-4       	    3710	    325991 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000000it-1228us-4       	    3669	    322369 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlternativesParallel/PureGo/1000000it-1228us-4       	    3739	    319956 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	altbench	53.530s
+goos: linux
+goarch: amd64
+pkg: altbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkAlternativesParallel/Wazero/noop-4         	30165882	        36.84 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/noop-4         	42280340	        36.54 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/noop-4         	37347844	        37.00 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/noop-4         	48925425	        36.55 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/noop-4         	39491697	        28.44 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/noop-4         	42327933	        37.08 ns/op	      16 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000it-1us-4   	 3267529	       364.5 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000it-1us-4   	 3333716	       358.9 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000it-1us-4   	 3218576	       364.2 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000it-1us-4   	 3167240	       366.3 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000it-1us-4   	 3273260	       368.2 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000it-1us-4   	 3272697	       349.2 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1450it-2us-4   	 2339540	       512.8 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1450it-2us-4   	 2401197	       507.2 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1450it-2us-4   	 2351424	       511.1 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1450it-2us-4   	 2346200	       513.3 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1450it-2us-4   	 2323624	       526.2 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1450it-2us-4   	 2320003	       509.7 ns/op	      17 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/10000it-12us-4 	  329370	      3334 ns/op	      28 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/10000it-12us-4 	  342580	      3318 ns/op	      28 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/10000it-12us-4 	  328479	      3322 ns/op	      29 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/10000it-12us-4 	  333447	      3322 ns/op	      28 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/10000it-12us-4 	  321748	      3321 ns/op	      29 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/10000it-12us-4 	  334894	      3318 ns/op	      28 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/14500it-18us-4 	  212618	      4888 ns/op	      36 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/14500it-18us-4 	  241202	      4831 ns/op	      33 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/14500it-18us-4 	  218960	      4811 ns/op	      35 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/14500it-18us-4 	  243574	      4782 ns/op	      33 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/14500it-18us-4 	  224922	      4785 ns/op	      35 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/14500it-18us-4 	  234795	      4777 ns/op	      34 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/100000it-125us-4         	   36532	     32551 ns/op	     133 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/100000it-125us-4         	   36188	     32960 ns/op	     134 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/100000it-125us-4         	   36781	     32554 ns/op	     132 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/100000it-125us-4         	   36686	     32486 ns/op	     132 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/100000it-125us-4         	   36445	     32644 ns/op	     133 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/100000it-125us-4         	   36452	     32496 ns/op	     133 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000000it-1237us-4       	    3676	    328932 ns/op	    1178 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000000it-1237us-4       	    3682	    326094 ns/op	    1176 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000000it-1237us-4       	    3666	    325713 ns/op	    1181 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000000it-1237us-4       	    3670	    326832 ns/op	    1180 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000000it-1237us-4       	    3673	    330708 ns/op	    1179 B/op	       2 allocs/op
+BenchmarkAlternativesParallel/Wazero/1000000it-1237us-4       	    3657	    331630 ns/op	    1184 B/op	       2 allocs/op
+PASS
+ok  	altbench	66.708s
+goos: linux
+goarch: amd64
+pkg: altbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkAlternativesParallel/Purego/noop-4         	 8441563	       142.8 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/noop-4         	 8733297	       141.6 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/noop-4         	 8843439	       148.2 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/noop-4         	 8575279	       145.8 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/noop-4         	 8360361	       147.4 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/noop-4         	 8238100	       144.7 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000it-1us-4   	 2119566	       548.8 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000it-1us-4   	 2252332	       577.1 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000it-1us-4   	 2232085	       554.3 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000it-1us-4   	 2254982	       546.5 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000it-1us-4   	 2221359	       550.2 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000it-1us-4   	 2198008	       547.8 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1450it-2us-4   	 1593409	       746.5 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1450it-2us-4   	 1650363	       765.3 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1450it-2us-4   	 1569775	       756.4 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1450it-2us-4   	 1624783	       744.6 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1450it-2us-4   	 1575602	       734.8 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1450it-2us-4   	 1579210	       740.4 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/10000it-12us-4 	  272008	      4178 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/10000it-12us-4 	  266985	      4327 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/10000it-12us-4 	  256993	      4351 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/10000it-12us-4 	  323361	      4373 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/10000it-12us-4 	  275886	      4481 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/10000it-12us-4 	  296877	      4290 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/14500it-18us-4 	  198145	      6513 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/14500it-18us-4 	  192979	      6219 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/14500it-18us-4 	  199606	      6187 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/14500it-18us-4 	  198538	      6232 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/14500it-18us-4 	  216146	      6171 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/14500it-18us-4 	  192668	      6183 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/100000it-125us-4         	   28995	     39035 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/100000it-125us-4         	   29086	     39388 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/100000it-125us-4         	   30147	     40112 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/100000it-125us-4         	   29799	     39632 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/100000it-125us-4         	   30201	     40230 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/100000it-125us-4         	   30262	     39214 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000000it-1229us-4       	    2930	    356334 ns/op	      41 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000000it-1229us-4       	    3222	    346699 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000000it-1229us-4       	    3091	    349047 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000000it-1229us-4       	    3584	    338521 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000000it-1229us-4       	    3043	    343497 ns/op	      40 B/op	       3 allocs/op
+BenchmarkAlternativesParallel/Purego/1000000it-1229us-4       	    3066	    354768 ns/op	      40 B/op	       3 allocs/op
+PASS
+ok  	altbench	64.724s
