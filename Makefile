@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-isolate bench-alternatives bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -150,6 +150,7 @@ test-uniffi-link:
 # the committed data used to have 5 — so every README figure was a point estimate
 # with no dispersion behind it.
 BENCH_COUNT ?= 10
+BENCHTIME ?= 1s
 
 # The sweep's own repetition count, lower than BENCH_COUNT because each of its
 # repetitions is four concurrency levels up to 2048 callers rather than a 1s
@@ -208,9 +209,9 @@ bench-crossover: linked-target-dir
 	@#
 	@# One output file rather than four because benchplot and benchstat both take
 	@# a set of benchmarks; record.sh assembles the arms after they all pass.
-	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
-		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
-		CrossoverParallel/RawCgo CrossoverParallel/Gusset
+	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+		CrossoverSerial/RawCgo CrossoverSerial/BoundedCgo CrossoverSerial/Gusset CrossoverSerial/PureGo \
+		CrossoverParallel/RawCgo CrossoverParallel/BoundedCgo CrossoverParallel/Gusset CrossoverParallel/PureGo
 	@# One transport per file, and count=1.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
@@ -222,6 +223,8 @@ bench-crossover: linked-target-dir
 	@# measurement.
 	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
 		'ThreadPressure/10000000it/RawCgo'
+	bench/record.sh bench/results/crossover/threads-boundedcgo-$(CROSS_SUFFIX) 5x 1 \
+		'ThreadPressure/10000000it/BoundedCgo'
 	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
 		'ThreadPressure/10000000it/Gusset'
 
@@ -261,8 +264,31 @@ bench-scaling: linked-target-dir
 	@# reintroduced in the target that was added later.
 	bench/record.sh bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/RawCgo'
+	bench/record.sh bench/results/crossover/scaling-boundedcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/BoundedCgo'
 	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
+
+# Out-of-process pipe IPC and supervisor restart benchmarks from
+# internal/isolate/bench_internal_test.go. Recorded via bench/record.sh into
+# bench/results/isolate/ so docs/choosing.md, docs/why.md, docs/benchmarks.md,
+# and docs/integrations.md cite generated figures rather than estimates.
+bench-isolate: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh bench/results/isolate/$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+		'^BenchmarkProcCallEcho$$' '^BenchmarkSupervisorCallEcho$$' '^BenchmarkSupervisorRestart$$'
+
+# Cross-transport CGO_ENABLED=0 and WebAssembly baselines (PureGo, wazero,
+# purego) in the isolated bench/alternatives/ sub-module. Builds the companion
+# Rust crate to both a native cdylib (for purego) and wasm32-unknown-unknown
+# (for wazero), then records at least 6 samples into bench/results/alternatives/.
+bench-alternatives:
+	cargo build --locked --release --manifest-path bench/alternatives/rs/Cargo.toml
+	cargo build --locked --release --target wasm32-unknown-unknown --manifest-path bench/alternatives/rs/Cargo.toml
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/transport-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+		AlternativesSerial/PureGo AlternativesSerial/Wazero AlternativesSerial/Purego \
+		AlternativesParallel/PureGo AlternativesParallel/Wazero AlternativesParallel/Purego
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo

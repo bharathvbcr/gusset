@@ -33,6 +33,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"os"
 	"os/exec"
 	"runtime"
@@ -45,6 +46,27 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 )
+
+// spinSink prevents the Go compiler from eliminating pure-Go spin calls.
+var spinSink uint64
+
+// goSpin is the pure-Go twin of rs_spin in bench/seed/rs/src/lib.rs and
+// diagnostic mode 11 in gusset::pool::diagnostic_dispatch.
+func goSpin(iters uint64) uint64 {
+	var acc uint64
+	for i := uint64(0); i < iters; i++ {
+		acc += (i * i) ^ bits.RotateLeft64(acc, 7)
+	}
+	return acc
+}
+
+func TestGoSpinMatchesRustSpin(t *testing.T) {
+	for _, n := range []uint64{0, 1, 10, 1000, 10_000} {
+		if got, want := goSpin(n), Spin(n); got != want {
+			t.Fatalf("goSpin(%d) = %#x, Spin(%d) = %#x", n, got, n, want)
+		}
+	}
+}
 
 // spinPayload encodes an iteration count for Gusset diagnostic mode 11.
 func spinPayload(iters uint32) []byte {
@@ -159,10 +181,11 @@ func calibrate(iters uint32) time.Duration {
 		reps := 1
 		var elapsed time.Duration
 		for {
+			// Run the whole batch in one Spin call so cgo's ~20 µs sysmon
+			// P-handoff fires at most once per millisecond batch rather than on
+			// every 100k-iteration call (~125 µs + ~17 µs = ~13% jitter).
 			start := time.Now()
-			for r := 0; r < reps; r++ {
-				Spin(uint64(iters))
-			}
+			runtime.KeepAlive(Spin(uint64(iters) * uint64(reps)))
 			elapsed = time.Since(start)
 			if elapsed >= calibrateBatch || reps >= calibrateMaxReps {
 				break
@@ -271,6 +294,29 @@ func BenchmarkCrossoverSerial(b *testing.B) {
 			runtime.KeepAlive(acc)
 		})
 
+		b.Run("BoundedCgo/"+name, func(b *testing.B) {
+			sem := make(chan struct{}, 4)
+			b.ReportAllocs()
+			b.ResetTimer()
+			var acc uint64
+			for i := 0; i < b.N; i++ {
+				sem <- struct{}{}
+				acc += Spin(uint64(iters))
+				<-sem
+			}
+			runtime.KeepAlive(acc)
+		})
+
+		b.Run("PureGo/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			var acc uint64
+			for i := 0; i < b.N; i++ {
+				acc += goSpin(uint64(iters))
+			}
+			spinSink = acc
+		})
+
 		b.Run("Gusset/"+name, func(b *testing.B) {
 			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 			if err != nil {
@@ -318,6 +364,41 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 				runtime.KeepAlive(acc)
 			})
 			b.StopTimer()
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+
+		b.Run("BoundedCgo/"+name, func(b *testing.B) {
+			sem := make(chan struct{}, poolSize())
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var acc uint64
+				for pb.Next() {
+					sem <- struct{}{}
+					acc += Spin(uint64(iters))
+					<-sem
+				}
+				runtime.KeepAlive(acc)
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+
+		b.Run("PureGo/"+name, func(b *testing.B) {
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			var sink atomic.Uint64
+			b.RunParallel(func(pb *testing.PB) {
+				var acc uint64
+				for pb.Next() {
+					acc += goSpin(uint64(iters))
+				}
+				sink.Add(acc)
+			})
+			b.StopTimer()
+			spinSink = sink.Load()
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
@@ -546,6 +627,35 @@ func threadPressure(b *testing.B, iters uint32) {
 		reportPeakThreads(b, "RawCgo", peak.Load(), base)
 	})
 
+	b.Run(fmt.Sprintf("BoundedCgo/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		sem := make(chan struct{}, poolSize())
+		base := gusset.Threads()
+		var peak atomic.Int64
+		peak.Store(base)
+		stop := make(chan struct{})
+		sampler := sampleThreads(stop, &peak)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < threadPressureConcurrency; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					runtime.KeepAlive(Spin(uint64(iters)))
+					<-sem
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		close(stop)
+		sampler.Wait()
+		reportPeakThreads(b, "BoundedCgo", peak.Load(), base)
+	})
+
 	b.Run(fmt.Sprintf("Gusset/conc%d", threadPressureConcurrency), func(b *testing.B) {
 		h, err := gusset.Open(gusset.WithPoolSize(poolSize()), gusset.WithDiagnosticEngine())
 		if err != nil {
@@ -638,6 +748,40 @@ func BenchmarkThreadScaling(b *testing.B) {
 			memSampler.Wait()
 			b.ReportMetric(float64(conc), "concurrency")
 			reportPeakThreads(b, "RawCgo", peak.Load(), base)
+			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
+			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
+		})
+
+		b.Run(fmt.Sprintf("BoundedCgo/conc%d", conc), func(b *testing.B) {
+			sem := make(chan struct{}, poolSize())
+			base := gusset.Threads()
+			var peak atomic.Int64
+			peak.Store(base)
+			stop := make(chan struct{})
+			sampler := sampleThreads(stop, &peak)
+			var peakRSS, peakVSZ atomic.Int64
+			memSampler := sampleMemory(stop, &peakRSS, &peakVSZ)
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				for j := 0; j < conc; j++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						sem <- struct{}{}
+						runtime.KeepAlive(Spin(uint64(iters)))
+						<-sem
+					}()
+				}
+				wg.Wait()
+			}
+			b.StopTimer()
+			close(stop)
+			sampler.Wait()
+			memSampler.Wait()
+			b.ReportMetric(float64(conc), "concurrency")
+			reportPeakThreads(b, "BoundedCgo", peak.Load(), base)
 			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
 			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
 		})

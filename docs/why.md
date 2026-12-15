@@ -220,12 +220,52 @@ Gusset is a **runtime contract**, not a binding generator. The languages and fra
 | **cgo (this process)** | `#cgo noescape`/`nocallback` (Go 1.22+); ~20 µs P-handoff; `KeepAlive`; `AddCleanup` | A cross-language memory model; cancelling a call already inside C | Submit-and-return keeps every cgo call under the hand-off. Historical seed figures, hand-recorded in September 2026 and not regenerated (no raw output was committed; `bench/seed/README.md` says so): the seed blocking no-op was **18.43 ns** on darwin/arm64 (Go 1.27.1 / Rust 1.98.0) and **64 ns** on an x86-64 Linux host (Go 1.24.7 / Rust 1.95), so the commonly quoted "~40 ns cgo call" brackets the range rather than describing it. Gusset's own no-op is the generated row in the README table on the darwin host. The linux VM comparison, including the completion ring, is in `bench/results/linux-amd64-vm/README.md`. The gap against raw cgo is the product: the work runs on a Rust worker, and the result comes back through the ring. The pipe only wakes a reader that has parked. `docs/img/crossover.svg` shows where real work amortises the cost of the transport on the darwin host; each file's `gusset-bench-recorded` header gives its date. |
 | **rust2go** | Rust-driving-Go async, generated bindings, optional ASM callbacks | Production cgocheck | README still tells callers to set `GODEBUG=invalidptr=0,cgocheck=0`. Issue #109 asked when that is required; the maintainers closed it on 2026-08-23 answering that it is "effectively required for any program using rust2go-generated bindings", because rust2go passes Rust-owned pointers that break cgo's pointer rules by design. Gusset refuses both flags in CI. |
 | **uniffi-bindgen-go** | Type marshalling, `RustBuffer` shape, generated Go | Panic firewall, pool, deadlines, poison | Sit *on top* of Gusset. Gusset links statically by default, which avoids UniFFI's default dynamic load and its `LD_LIBRARY_PATH` need; a complete worked example is provided in `examples/uniffi_bindgen_go/`. |
-| **purego / Stoolap `asmcgocall`** | `CGO_ENABLED=0` containers | A supported calling convention | `asmcgocall` skips `entersyscall`; P stays pinned; STW waits. R13. Stoolap is honest that a Go minor can break it. |
-| **Wasm sandboxes** (wazero, Wasmtime, Extism) | A real fault domain *inside* the process: a trap, an out-of-bounds access or an abort is contained by the runtime, with a capability-scoped host interface | Native speed; running an existing native library unmodified | The honest alternative to Gusset's fault-domain trade-off, and the reason it is a trade-off rather than a win. Compute-bound work runs slower than native, by an amount that depends on the runtime and the workload (this repository records no measurement of it), and every payload crosses a linear-memory copy. Gusset keeps native speed and gives up in-process fault isolation; Wasm takes the inverse trade. An engine that can genuinely fault — a GPU driver, an unaudited C dependency — wants one of these or Phase 4, not Gusset. |
+| **purego / Stoolap `asmcgocall`** | `CGO_ENABLED=0` containers | A supported calling convention | `asmcgocall` skips `entersyscall`; P stays pinned; STW waits. R13 forbids `purego` in Gusset's runtime; `bench/alternatives/` measures it in isolation on the same `rs_spin` loop (table below). Stoolap is honest that a Go minor can break it. |
+| **Wasm sandboxes** (wazero, Wasmtime, Extism) | A real fault domain *inside* the process: a trap, an out-of-bounds access or an abort is contained by the runtime, with a capability-scoped host interface | Native speed; running an existing native library unmodified | The honest alternative to Gusset's fault-domain trade-off, and the reason it is a trade-off rather than a win. Compute-bound work runs slower than native, by an amount that depends on the runtime and the workload (`wazero` is measured against native `rs_spin` in the table below), and every payload crosses a linear-memory copy. Gusset keeps native speed and gives up in-process fault isolation; Wasm takes the inverse trade. An engine that can genuinely fault — a GPU driver, an unaudited C dependency — wants one of these or Phase 4, not Gusset. |
 | **iceoryx2 v0.10.0** (PyPI 2026-09-18) | Lock-free zero-copy IPC, C/C++/C#/Python bindings, claimed sub-µs latency independent of payload | A Go binding | The upstream language table still listed **Go as planned** at v0.10.0. `eclipse-iceoryx/iceoryx2-go` was created on 2026-10-23 and, as of 2026-10-24, holds only its initial commit with its first pull request open. Phase 4 remains specified, with a spike in `internal/isolate`, not implemented. In-process Gusset cannot survive `SIGKILL` from a GPU driver reset. |
 | **Java FFM (JEP 454, Java 22+)** | Bounded off-heap `MemorySegment`, linker without JNI glue | Go services | The analogous *other-runtime* hardening: deterministic native lifetime, fail-loud bounds. Not a substitute. |
 | **Zig 0.15.1** (0.15.0 retracted) | First-class C ABI (`export fn`, `callconv(.C)`), `zig cc` for musl | A Go runtime contract | A Zig engine could sit behind Gusset's existing 17 C exports. It does not replace the Go-side semaphore, completion ring, or poison latch. |
 | **Swift C++ interop** | In-process Swift↔C++ | Go, cgo, POSIX completion | Irrelevant to this binary. Same C ABI lesson: callbacks must not run on the foreign thread that cannot hop the main actor — the Gusset dual of "Rust never calls Go" (R5). |
+
+### Measured cross-transport latency
+
+![All in-process transports on identical rs_spin work](img/alternatives.svg)
+
+<!-- BENCHPLOT-ALT:BEGIN -->
+<!-- Generated by `make docs` (tools/benchplot). Do not edit by hand. -->
+
+**All transports on identical `rs_spin` work (serial).** Medians from committed `bench/results/crossover/` and `bench/results/alternatives/` recordings on the same host.
+
+| work per call | PureGo | RawCgo | BoundedCgo | purego | wazero | Gusset |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| noop | 1.17 ns | 59.73 ns | 119.05 ns | 484.05 ns | 74.30 ns | 3.59 µs |
+| 1 µs | 1.30 µs | 1.32 µs | 1.38 µs | 1.77 µs | 1.39 µs | 4.86 µs |
+| 1 µs | 1.89 µs | 1.90 µs | 1.96 µs | 2.35 µs | 1.98 µs | 5.56 µs |
+| 12 µs | 12.80 µs | 12.78 µs | 12.83 µs | 13.44 µs | 13.27 µs | 17.94 µs |
+| 18 µs | 18.59 µs | 18.43 µs | 18.57 µs | 19.12 µs | 19.09 µs | 25.05 µs |
+| 126 µs | 127.75 µs | 134.20 µs | 133.57 µs | 130.64 µs | 130.65 µs | 154.22 µs |
+| 1.3 ms | 1.3 ms | 1.3 ms | 1.3 ms | 1.3 ms | 1.3 ms | 1.5 ms |
+
+**All transports on identical `rs_spin` work (4 goroutines, parallel).**
+
+| work per call | PureGo | RawCgo | BoundedCgo | purego | wazero | Gusset |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| noop | 0.50 ns | 16.54 ns | 191.75 ns | 145.25 ns | 36.70 ns | 2.79 µs |
+| 1 µs | 312.30 ns | 419.25 ns | 537.65 ns | 549.50 ns | 364.35 ns | 2.71 µs |
+| 1 µs | 452.00 ns | 601.95 ns | 682.35 ns | 745.55 ns | 511.95 ns | 2.99 µs |
+| 12 µs | 3.13 µs | 4.17 µs | 4.22 µs | 4.34 µs | 3.32 µs | 5.50 µs |
+| 18 µs | 4.56 µs | 6.00 µs | 6.06 µs | 6.20 µs | 4.80 µs | 7.50 µs |
+| 126 µs | 32.06 µs | 36.25 µs | 37.33 µs | 39.51 µs | 32.55 µs | 56.35 µs |
+| 1.3 ms | 320.59 µs | 328.57 µs | 330.69 µs | 347.87 µs | 327.88 µs | 363.77 µs |
+
+**Out-of-process pipe IPC (`internal/isolate`).** Medians from `bench/results/isolate/`, recorded via `make bench-isolate`.
+
+| operation | median | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| `Proc.Call` (pipe echo) | 268.05 µs | 1122 B | 14 |
+| `Supervisor.Call` (pipe echo) | 263.64 µs | 1120 B | 14 |
+| `SupervisorRestart` (SIGKILL + respawn) | 7.0 ms | 60166 B | 146 |
+<!-- BENCHPLOT-ALT:END -->
 
 Handle and communication, at the language level:
 
