@@ -2,10 +2,19 @@ package bench_test
 
 import (
 	"context"
+	"syscall"
 	"testing"
 
 	"github.com/bharathvbcr/gusset"
 )
+
+func cpuTimeNS() int64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0
+	}
+	return ru.Utime.Nano() + ru.Stime.Nano()
+}
 
 func BenchmarkGussetCallNoop(b *testing.B) {
 	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
@@ -19,6 +28,7 @@ func BenchmarkGussetCallNoop(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		res, err := h.Call(ctx, payload)
@@ -27,6 +37,8 @@ func BenchmarkGussetCallNoop(b *testing.B) {
 		}
 		_ = res
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkGussetCallParallel(b *testing.B) {
@@ -41,6 +53,7 @@ func BenchmarkGussetCallParallel(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
@@ -52,6 +65,8 @@ func BenchmarkGussetCallParallel(b *testing.B) {
 			_ = res
 		}
 	})
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkGussetSubmitWait(b *testing.B) {
@@ -66,6 +81,7 @@ func BenchmarkGussetSubmitWait(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, payload)
@@ -78,6 +94,8 @@ func BenchmarkGussetSubmitWait(b *testing.B) {
 		}
 		_ = res
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkGussetBufferLarge(b *testing.B) {
@@ -108,6 +126,7 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, buf)
@@ -120,6 +139,8 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 		}
 		_ = res
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
@@ -150,6 +171,7 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, buf)
@@ -163,6 +185,8 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 		_ = outBuf.Bytes()
 		_ = outBuf.Free()
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkChannelHop(b *testing.B) {
@@ -176,10 +200,13 @@ func BenchmarkChannelHop(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		ch <- uint64(i)
 	}
 	close(ch)
 	<-done
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }

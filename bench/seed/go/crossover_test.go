@@ -36,15 +36,25 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/gusset"
 )
+
+func cpuTimeNS() int64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0
+	}
+	return ru.Utime.Nano() + ru.Stime.Nano()
+}
 
 // spinPayload encodes an iteration count for Gusset diagnostic mode 11.
 func spinPayload(iters uint32) []byte {
@@ -264,10 +274,13 @@ func BenchmarkCrossoverSerial(b *testing.B) {
 		b.Run("RawCgo/"+name, func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			var acc uint64
 			for i := 0; i < b.N; i++ {
 				acc += Spin(uint64(iters))
 			}
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 			runtime.KeepAlive(acc)
 		})
 
@@ -285,11 +298,42 @@ func BenchmarkCrossoverSerial(b *testing.B) {
 
 			b.ReportAllocs()
 			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			for i := 0; i < b.N; i++ {
 				if _, err := h.Call(ctx, payload); err != nil {
 					b.Fatalf("Call failed: %v", err)
 				}
 			}
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
+		})
+
+		b.Run("LowCPU/"+name, func(b *testing.B) {
+			h, err := gusset.Open(
+				gusset.WithPoolSize(4),
+				gusset.WithSpinPolicy(gusset.SpinLowCPU),
+				gusset.WithDiagnosticEngine(),
+			)
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+			ctx := context.Background()
+			payload := spinPayload(iters)
+			if _, err := h.Call(ctx, payload); err != nil {
+				b.Fatalf("warm-up Call failed: %v", err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			startCPU := cpuTimeNS()
+			for i := 0; i < b.N; i++ {
+				if _, err := h.Call(ctx, payload); err != nil {
+					b.Fatalf("Call failed: %v", err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 		})
 	}
 }
@@ -310,6 +354,7 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 			before := gusset.Threads()
 			b.ReportAllocs()
 			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			b.RunParallel(func(pb *testing.PB) {
 				var acc uint64
 				for pb.Next() {
@@ -318,6 +363,7 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 				runtime.KeepAlive(acc)
 			})
 			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
@@ -336,6 +382,7 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 			before := gusset.Threads()
 			b.ReportAllocs()
 			b.ResetTimer()
+			startCPU := cpuTimeNS()
 			b.RunParallel(func(pb *testing.PB) {
 				for pb.Next() {
 					if _, err := h.Call(ctx, payload); err != nil {
@@ -345,7 +392,215 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 				}
 			})
 			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+
+		b.Run("LowCPU/"+name, func(b *testing.B) {
+			h, err := gusset.Open(
+				gusset.WithPoolSize(poolSize()),
+				gusset.WithSpinPolicy(gusset.SpinLowCPU),
+				gusset.WithDiagnosticEngine(),
+			)
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+			ctx := context.Background()
+			payload := spinPayload(iters)
+			if _, err := h.Call(ctx, payload); err != nil {
+				b.Fatalf("warm-up Call failed: %v", err)
+			}
+
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			startCPU := cpuTimeNS()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if _, err := h.Call(ctx, payload); err != nil {
+						b.Errorf("Call failed: %v", err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+	}
+}
+
+// concurrencyLevels returns the deduplicated, ascending sweep: 1, 2, 4, 8, and
+// GOMAXPROCS.
+func concurrencyLevels() []int {
+	seen := map[int]bool{1: true, 2: true, 4: true, 8: true}
+	if p := runtime.GOMAXPROCS(0); p > 0 {
+		seen[p] = true
+	}
+	levels := make([]int, 0, len(seen))
+	for c := range seen {
+		levels = append(levels, c)
+	}
+	sort.Ints(levels)
+	return levels
+}
+
+// concurrencyWorkSizes spans noop through ~100 µs for the multi-concurrency
+// spin-policy sweep.
+var concurrencyWorkSizes = []uint32{0, 1_000, 10_000, 100_000}
+
+// BenchmarkCrossoverConcurrency sweeps 1, 2, 4, 8, and GOMAXPROCS concurrent
+// callers across work sizes for RawCgo, default Gusset (SpinBalanced), and
+// SpinLowCPU, reporting both wall-clock ns/op and process cpu-ns/op.
+func BenchmarkCrossoverConcurrency(b *testing.B) {
+	names := labelsFor(concurrencyWorkSizes)
+	levels := concurrencyLevels()
+
+	runConc := func(b *testing.B, conc int, fn func()) {
+		if conc == 1 {
+			for i := 0; i < b.N; i++ {
+				fn()
+			}
+			return
+		}
+		var remaining atomic.Int64
+		remaining.Store(int64(b.N))
+		var wg sync.WaitGroup
+		wg.Add(conc)
+		for g := 0; g < conc; g++ {
+			go func() {
+				defer wg.Done()
+				for remaining.Add(-1) >= 0 {
+					fn()
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for _, conc := range levels {
+		for i, iters := range concurrencyWorkSizes {
+			name := names[i]
+
+			b.Run(fmt.Sprintf("RawCgo/conc%d/%s", conc, name), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				startCPU := cpuTimeNS()
+				runConc(b, conc, func() {
+					runtime.KeepAlive(Spin(uint64(iters)))
+				})
+				b.StopTimer()
+				b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
+			})
+
+			for _, arm := range []struct {
+				label  string
+				policy gusset.SpinPolicy
+			}{
+				{"Gusset", gusset.SpinBalanced},
+				{"LowCPU", gusset.SpinLowCPU},
+			} {
+				b.Run(fmt.Sprintf("%s/conc%d/%s", arm.label, conc, name), func(b *testing.B) {
+					ps := poolSize()
+					if conc > ps {
+						ps = conc
+					}
+					h, err := gusset.Open(
+						gusset.WithPoolSize(ps),
+						gusset.WithSpinPolicy(arm.policy),
+						gusset.WithDiagnosticEngine(),
+					)
+					if err != nil {
+						b.Fatalf("Open failed: %v", err)
+					}
+					defer h.Close()
+					ctx := context.Background()
+					payload := spinPayload(iters)
+					if _, err := h.Call(ctx, payload); err != nil {
+						b.Fatalf("warm-up Call failed: %v", err)
+					}
+
+					b.ReportAllocs()
+					b.ResetTimer()
+					startCPU := cpuTimeNS()
+					runConc(b, conc, func() {
+						if _, err := h.Call(ctx, payload); err != nil {
+							b.Errorf("Call failed: %v", err)
+						}
+					})
+					b.StopTimer()
+					b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
+				})
+			}
+		}
+	}
+}
+
+// BenchmarkCoLocatedWakeup measures wakeup overshoot for a co-located goroutine
+// sleeping 200 µs alongside a continuous serial Gusset caller, comparing
+// SpinBalanced and SpinLowCPU.
+func BenchmarkCoLocatedWakeup(b *testing.B) {
+	const sleepTarget = 200 * time.Microsecond
+	payload := spinPayload(10_000)
+
+	for _, arm := range []struct {
+		name   string
+		policy gusset.SpinPolicy
+	}{
+		{"SpinBalanced", gusset.SpinBalanced},
+		{"SpinLowCPU", gusset.SpinLowCPU},
+	} {
+		b.Run(arm.name, func(b *testing.B) {
+			h, err := gusset.Open(
+				gusset.WithPoolSize(4),
+				gusset.WithSpinPolicy(arm.policy),
+				gusset.WithDiagnosticEngine(),
+			)
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			ctx := context.Background()
+			if _, err := h.Call(ctx, payload); err != nil {
+				b.Fatalf("warm-up Call failed: %v", err)
+			}
+
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if _, err := h.Call(ctx, payload); err != nil {
+						return
+					}
+				}
+			}()
+
+			var totalOvershoot time.Duration
+			b.ResetTimer()
+			startCPU := cpuTimeNS()
+			for i := 0; i < b.N; i++ {
+				t0 := time.Now()
+				time.Sleep(sleepTarget)
+				if over := time.Since(t0) - sleepTarget; over > 0 {
+					totalOvershoot += over
+				}
+			}
+			b.StopTimer()
+			cpuDelta := cpuTimeNS() - startCPU
+			close(stop)
+			wg.Wait()
+
+			b.ReportMetric(float64(totalOvershoot.Nanoseconds())/float64(b.N), "wakeup-ns/op")
+			b.ReportMetric(float64(cpuDelta)/float64(b.N), "cpu-ns/op")
 		})
 	}
 }
