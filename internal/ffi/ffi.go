@@ -266,6 +266,10 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// OpenFlagNoSpin is ORed into HandleOpen's poolSize to disable the Rust worker
+// pool's spin-before-park polling loop. See GUSSET_OPEN_FLAG_NO_SPIN in gusset.h.
+const OpenFlagNoSpin uint32 = C.GUSSET_OPEN_FLAG_NO_SPIN
+
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG

@@ -152,6 +152,34 @@ The arms recorded are noop, 718 ns, 7 µs, 72 µs and 720 µs, 10 repetitions ea
 | 2048 | 255 | 21 | 33.4 MiB | 24.4 MiB | 874.5 ms | 962.2 ms |
 
 Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **14.2 GiB** for blocking cgo and **643 MiB** for Gusset, over 226 and 10 extra OS threads — **64 MiB and 64 MiB per thread** respectively.
+
+**Spin policy comparison (`SpinBalanced` vs `SpinLowCPU`).** Medians from the committed spin-policy recording (`make bench-spin-policy`), showing wall-clock `ns/op` and process CPU time `cpu-ns/op` (`CPU / wall` in parentheses is the average active core count per call).
+
+| work per call | SpinBalanced wall | SpinBalanced CPU (cores) | SpinLowCPU wall | SpinLowCPU CPU (cores) |
+| --- | ---: | ---: | ---: | ---: |
+| noop | 3.52 µs | 10.04 µs (2.85×) | 85.82 µs | 107.03 µs (1.25×) |
+| 1 µs | 5.14 µs | 14.38 µs (2.80×) | 87.00 µs | 109.82 µs (1.26×) |
+| 1 µs | 5.62 µs | 15.84 µs (2.82×) | 87.45 µs | 111.06 µs (1.27×) |
+| 12 µs | 18.88 µs | 52.69 µs (2.79×) | 103.46 µs | 128.81 µs (1.25×) |
+| 17 µs | 24.73 µs | 69.99 µs (2.83×) | 104.23 µs | 132.78 µs (1.27×) |
+| 124 µs | 155.46 µs | 350.72 µs (2.26×) | 269.16 µs | 296.68 µs (1.10×) |
+| 1.2 ms | 1.5 ms | 1.6 ms (1.10×) | 1.5 ms | 1.5 ms (1.00×) |
+
+**Concurrency sweep (`12 µs` work per call).** Wall-clock and CPU time per call across `1/2/4/8` concurrent callers.
+
+| callers | SpinBalanced wall | SpinBalanced CPU | SpinLowCPU wall | SpinLowCPU CPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 18.42 µs | 51.79 µs | 101.43 µs | 128.00 µs |
+| 2 | 9.21 µs | 25.96 µs | 43.42 µs | 79.55 µs |
+| 4 | 5.23 µs | 20.53 µs | 22.45 µs | 54.33 µs |
+| 8 | 4.85 µs | 18.95 µs | 13.14 µs | 38.82 µs |
+
+**Co-located goroutine wakeup latency.** Wakeup overshoot for a goroutine sleeping 200 µs alongside continuous serial Gusset calls.
+
+| policy | wakeup overshoot | CPU time / cycle |
+| --- | ---: | ---: |
+| `SpinBalanced` | 564.77 µs | 2.1 ms |
+| `SpinLowCPU` | 54.03 µs | 368.49 µs |
 <!-- BENCHPLOT:END -->
 
 Two things to read off the concurrency table. Blocking cgo's thread count tracks
@@ -389,6 +417,15 @@ Five things stop being defaults and become capacity decisions:
   and the pool stays allocated in the background until the worker exits. Pick
   the `Shutdown` budget for your own deadline; the 30 seconds in `Close` is a
   backstop, not a tuning knob.
+- **Pick the spin policy for your CPU quota.** By default (`gusset.SpinBalanced`),
+  Gusset polls briefly on both the Go handoff and Rust worker queues to avoid
+  OS wakeup latency on serial calls. Under tight Linux cgroup CPU quotas where
+  spin-wait cycles trigger throttling or delay co-located goroutines, pass
+  `gusset.WithSpinPolicy(gusset.SpinLowCPU)` so waiters, completion readers,
+  and Rust workers park immediately. Dedicated-core services prioritizing
+  low-concurrency wakeup latency can keep `SpinBalanced` or opt into
+  `gusset.SpinLowLatency`. Compare the generated `SpinBalanced` vs `SpinLowCPU`
+  wall-clock and `cpu-ns/op` tables above before choosing.
 
 Wire `gusset.AdviseMemoryLimit` to your container limit so Go's heap budget
 accounts for Rust's live bytes, and `gusset.Stats()` into your metrics.

@@ -57,6 +57,11 @@ pub struct JobQueue<T> {
     /// `closed`, readable without the lock, so an empty closed queue ends
     /// the poll at once instead of spinning out the window.
     closed: AtomicBool,
+    /// Per-queue worker spin budget before parking on the condvar.
+    /// Zero skips the polling loop completely and parks immediately.
+    worker_spin: Duration,
+    /// Per-queue non-yielding hot spin prefix within `worker_spin`.
+    worker_spin_hot: Duration,
     /// Test-only: how long a polling taker pauses after releasing the lock
     /// with a unit in hand, and how many times it did. Widens the window
     /// between the take and the return so the wake decision in `push` can be
@@ -77,8 +82,21 @@ pub enum PushError<T> {
 }
 
 impl<T> JobQueue<T> {
-    /// A queue holding at most `cap` units, and its sending half.
+    /// A queue holding at most `cap` units, and its sending half, using the
+    /// default [`WORKER_SPIN`] and [`WORKER_SPIN_HOT`] polling budgets.
     pub fn new(cap: usize) -> (QueueSender<T>, Arc<JobQueue<T>>) {
+        Self::with_spin(cap, WORKER_SPIN, WORKER_SPIN_HOT)
+    }
+
+    /// A queue holding at most `cap` units with explicit worker spin budgets.
+    ///
+    /// Passing `Duration::ZERO` for `worker_spin` disables the polling loop
+    /// in [`JobQueue::pop`] so idle workers park on the condvar immediately.
+    pub fn with_spin(
+        cap: usize,
+        worker_spin: Duration,
+        worker_spin_hot: Duration,
+    ) -> (QueueSender<T>, Arc<JobQueue<T>>) {
         let q = Arc::new(JobQueue {
             state: Mutex::new(State {
                 items: VecDeque::with_capacity(cap),
@@ -90,6 +108,8 @@ impl<T> JobQueue<T> {
             spinning: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            worker_spin,
+            worker_spin_hot: worker_spin_hot.min(worker_spin),
             #[cfg(test)]
             pause_after_fast_take: Mutex::new(None),
             #[cfg(test)]
@@ -135,57 +155,59 @@ impl<T> JobQueue<T> {
     /// Units queued before close are still handed out, as a disconnected
     /// channel drains its buffer before reporting the disconnect.
     pub fn pop(&self) -> Option<T> {
-        self.spinning.fetch_add(1, Ordering::SeqCst);
-        let start = Instant::now();
-        let mut hot = true;
-        let mut polls = 0u32;
-        loop {
-            // Test, then test-and-set: the lock is touched only when a load
-            // says there is something to take (see `queued`). try_lock, since
-            // another worker taking a unit right now is fine: poll again
-            // rather than queue behind it.
-            if self.queued.load(Ordering::Acquire) > 0 {
-                if let Ok(mut st) = self.state.try_lock() {
-                    if let Some(item) = st.items.pop_front() {
-                        self.queued.store(st.items.len(), Ordering::Release);
-                        // Stop counting as a poller before unlocking. `push`
-                        // reads `spinning` under this lock to decide whether a
-                        // sleeper must be woken; decremented after the unlock,
-                        // a push in between counted this worker as free to take
-                        // the new unit, skipped the wake, and the unit waited
-                        // out this worker's whole job beside an idle sleeper.
-                        self.spinning.fetch_sub(1, Ordering::SeqCst);
-                        drop(st);
-                        #[cfg(test)]
-                        self.pause_after_fast_take();
-                        return Some(item);
+        if !self.worker_spin.is_zero() {
+            self.spinning.fetch_add(1, Ordering::SeqCst);
+            let start = Instant::now();
+            let mut hot = !self.worker_spin_hot.is_zero();
+            let mut polls = 0u32;
+            loop {
+                // Test, then test-and-set: the lock is touched only when a load
+                // says there is something to take (see `queued`). try_lock, since
+                // another worker taking a unit right now is fine: poll again
+                // rather than queue behind it.
+                if self.queued.load(Ordering::Acquire) > 0 {
+                    if let Ok(mut st) = self.state.try_lock() {
+                        if let Some(item) = st.items.pop_front() {
+                            self.queued.store(st.items.len(), Ordering::Release);
+                            // Stop counting as a poller before unlocking. `push`
+                            // reads `spinning` under this lock to decide whether a
+                            // sleeper must be woken; decremented after the unlock,
+                            // a push in between counted this worker as free to take
+                            // the new unit, skipped the wake, and the unit waited
+                            // out this worker's whole job beside an idle sleeper.
+                            self.spinning.fetch_sub(1, Ordering::SeqCst);
+                            drop(st);
+                            #[cfg(test)]
+                            self.pause_after_fast_take();
+                            return Some(item);
+                        }
                     }
-                }
-            } else if self.closed.load(Ordering::Acquire) {
-                // Closed and (as far as the load shows) empty: confirm under
-                // the lock below, which also hands out a unit raced in.
-                break;
-            }
-            polls = polls.wrapping_add(1);
-            if polls.is_multiple_of(32) {
-                let spent = start.elapsed();
-                if spent >= WORKER_SPIN {
+                } else if self.closed.load(Ordering::Acquire) {
+                    // Closed and (as far as the load shows) empty: confirm under
+                    // the lock below, which also hands out a unit raced in.
                     break;
                 }
-                hot = spent < WORKER_SPIN_HOT;
+                polls = polls.wrapping_add(1);
+                if polls.is_multiple_of(32) {
+                    let spent = start.elapsed();
+                    if spent >= self.worker_spin {
+                        break;
+                    }
+                    hot = spent < self.worker_spin_hot;
+                }
+                // Past the hot window, yield rather than burn: under load, the
+                // core this poll would occupy belongs to a worker with a unit to
+                // run. Pure spinning cost ~6% on 1 ms parallel jobs on 4 vCPUs;
+                // sched_yield returns at once when nothing else is runnable, so
+                // an idle poll stays as fast as a spin.
+                if !hot && polls.is_multiple_of(4) {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
             }
-            // Past the hot window, yield rather than burn: under load, the
-            // core this poll would occupy belongs to a worker with a unit to
-            // run. Pure spinning cost ~6% on 1 ms parallel jobs on 4 vCPUs;
-            // sched_yield returns at once when nothing else is runnable, so
-            // an idle poll stays as fast as a spin.
-            if !hot && polls.is_multiple_of(4) {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
+            self.spinning.fetch_sub(1, Ordering::SeqCst);
         }
-        self.spinning.fetch_sub(1, Ordering::SeqCst);
 
         let mut st = lock_recover(&self.state);
         loop {
@@ -392,6 +414,57 @@ mod tests {
             // Bursts and gaps, so workers cross between polling and sleeping.
             if i % 997 == 0 {
                 std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        drop(tx);
+        let mut all: Vec<u64> = workers
+            .into_iter()
+            .flat_map(|w| match w.join() {
+                Ok(v) => v,
+                Err(_) => panic!("worker panicked"),
+            })
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all.len() as u64, total);
+        assert!(all.iter().copied().eq(0..total));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn zero_spin_queue_parks_directly_and_wakes_without_loss() {
+        let (tx, q) = JobQueue::with_spin(64, Duration::ZERO, Duration::ZERO);
+        let total = 5_000u64;
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let q = Arc::clone(&q);
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    while let Some(v) = q.pop() {
+                        assert_eq!(
+                            q.spinning.load(Ordering::SeqCst),
+                            0,
+                            "zero-spin queue must never enter polling loop"
+                        );
+                        got.push(v);
+                    }
+                    got
+                })
+            })
+            .collect();
+        for i in 0..total {
+            let mut v = i;
+            loop {
+                match tx.try_send(v) {
+                    Ok(()) => break,
+                    Err(PushError::Full(back)) => {
+                        v = back;
+                        std::thread::yield_now();
+                    }
+                    Err(PushError::Closed(_)) => panic!("closed early"),
+                }
+            }
+            if i % 500 == 0 {
+                std::thread::sleep(Duration::from_micros(100));
             }
         }
         drop(tx);

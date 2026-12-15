@@ -91,6 +91,9 @@ type ticketReader struct {
 	// yieldEachPoll reports whether a poll must yield its P (see pollPause).
 	// nil means always, for a reader that is not attached to a handle.
 	yieldEachPoll func() bool
+	// noSpin disables polling completely so the reader parks immediately
+	// (SpinLowCPU).
+	noSpin bool
 }
 
 // readOnce behaviours on EAGAIN.
@@ -208,16 +211,18 @@ func (tr *ticketReader) overflowPending() bool {
 // waitRing polls the ring until something arrives or the spin budget runs
 // out, then parks on the pipe behind the waiting flag (gusset.h).
 func (tr *ticketReader) waitRing() error {
-	if !tr.lastTicket.IsZero() {
+	if !tr.noSpin && !tr.lastTicket.IsZero() {
 		budget := tr.spinBudget()
-		for i := 0; ; i++ {
-			if tr.ringReady() || tr.overflowPending() {
-				return nil
+		if budget > 0 {
+			for i := 0; ; i++ {
+				if tr.ringReady() || tr.overflowPending() {
+					return nil
+				}
+				if i&7 == 7 && time.Since(tr.lastTicket) >= budget {
+					break
+				}
+				tr.pollPause()
 			}
-			if i&7 == 7 && time.Since(tr.lastTicket) >= budget {
-				break
-			}
-			tr.pollPause()
 		}
 	}
 	waiting := (*uint32)(unsafe.Add(tr.ring.Shared, ffi.RingOffWaiting))
@@ -356,6 +361,9 @@ func (tr *ticketReader) yieldsEachPoll() bool {
 }
 
 func (tr *ticketReader) spinBudget() time.Duration {
+	if tr.noSpin {
+		return 0
+	}
 	if tr.inFlight != nil && tr.inFlight() {
 		return min(max(2*tr.gapEWMA, ticketReaderSpin), ticketReaderSpinBusy)
 	}
@@ -395,7 +403,7 @@ func (tr *ticketReader) readOnce(fd uintptr) bool {
 			case readPark:
 				return false
 			}
-			if !tr.lastTicket.IsZero() && time.Since(tr.lastTicket) < tr.spinBudget() {
+			if !tr.noSpin && !tr.lastTicket.IsZero() && time.Since(tr.lastTicket) < tr.spinBudget() {
 				tr.pollPause()
 				continue
 			}

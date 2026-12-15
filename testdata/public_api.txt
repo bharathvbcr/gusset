@@ -12,6 +12,9 @@ const ExpectedStatusSize
 const MaxBufferBytes
 const MaxDrain
 const MaxPoolSize
+const SpinBalanced SpinPolicy
+const SpinLowCPU
+const SpinLowLatency
 func (b *Buffer) Bytes() []byte
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
@@ -35,6 +38,7 @@ func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
+func WithSpinPolicy(p SpinPolicy) Option
 type AllocStats struct {
 	LiveBytes  uint64
 	PeakBytes  uint64
@@ -48,6 +52,7 @@ type Handle struct {
 	// contains filtered or unexported fields
 }
 type Option func(*handleConfig)
+type SpinPolicy uint8
 type TraceCarrier interface {
 	TraceID() [16]byte
 	SpanID() [8]byte
