@@ -18,7 +18,10 @@ pub mod ring;
 pub mod sys;
 mod worker;
 
-pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
+pub use completion::{
+    INLINE_CANCEL_DEADLINE, INLINE_CANCEL_EXPLICIT, INLINE_CANCEL_SHUTDOWN, INLINE_RECORD_FLAG,
+    INLINE_RECORD_MAX, INLINE_RESULT_MAX,
+};
 pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
 pub use engine::{
     clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,

@@ -63,6 +63,9 @@ extern "C" {
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
+#define GUSSET_INLINE_CANCEL_EXPLICIT ((1ull << 63) | 1ull)
+#define GUSSET_INLINE_CANCEL_DEADLINE ((1ull << 63) | 2ull)
+#define GUSSET_INLINE_CANCEL_SHUTDOWN ((1ull << 63) | 3ull)
 
 /* Limits and encodings a C host must honour. tests/rust/constants_match.rs checks
  * each against the Rust constant and the Go constant that mirror it. */

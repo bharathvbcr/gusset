@@ -249,7 +249,7 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 	defer close(stop)
 	go func() {
 		for i := 0; ; i++ {
-			tk, d, in, err := tr.next()
+			tk, d, in, _, err := tr.next()
 			if err != nil {
 				steps <- step{err: err}
 				return
@@ -662,7 +662,7 @@ func FuzzTicketReaderRustRing(f *testing.F) {
 			}
 			ch := make(chan res, 1)
 			go func() {
-				tk, d, in, err := tr.next()
+				tk, d, in, _, err := tr.next()
 				ch <- res{tk: tk, d: append([]byte{}, d...), in: in, err: err}
 			}()
 			var got res
@@ -766,7 +766,7 @@ func FuzzTicketReaderPipeBytes(f *testing.F) {
 		_ = r.SetReadDeadline(time.Now().Add(10 * time.Second))
 		records := 0
 		for {
-			_, data, inline, err := tr.next()
+			_, data, inline, _, err := tr.next()
 			if err != nil {
 				break
 			}
@@ -824,9 +824,10 @@ func FuzzRingSlotDecode(f *testing.F) {
 
 		tr := &ticketReader{}
 		tr.attachRing(ring)
-		ticket, got, inline, err := tr.next()
+		ticket, got, inline, cancelTag, err := tr.next()
 		isInline := w0&ffi.InlineRecordFlag != 0
-		if isInline && n > uint64(ffi.InlineResultMax) {
+		isCancel := isInline && isInlineCancelTag(n)
+		if isInline && !isCancel && n > uint64(ffi.InlineResultMax) {
 			if err == nil {
 				t.Fatalf("length %d accepted", n)
 			}
@@ -845,8 +846,17 @@ func FuzzRingSlotDecode(f *testing.F) {
 		if inline != isInline || ticket != w0&^ffi.InlineRecordFlag {
 			t.Fatalf("got ticket %d inline %v from word %#x", ticket, inline, w0)
 		}
-		if inline && string(got) != string(payload[:n]) {
-			t.Fatalf("data %q, want %q", got, payload[:n])
+		if isCancel {
+			if cancelTag != n || len(got) != 0 {
+				t.Fatalf("cancel tag got (%#x, len %d), want (%#x, 0)", cancelTag, len(got), n)
+			}
+		} else {
+			if cancelTag != 0 {
+				t.Fatalf("unexpected cancelTag %#x for non-cancel slot", cancelTag)
+			}
+			if inline && string(got) != string(payload[:n]) {
+				t.Fatalf("data %q, want %q", got, payload[:n])
+			}
 		}
 		if slots[0] != 2 || tr.head != 1 {
 			t.Fatalf("slot not handed back: seq %d head %d", slots[0], tr.head)

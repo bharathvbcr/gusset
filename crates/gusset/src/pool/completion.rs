@@ -84,6 +84,37 @@ pub const INLINE_RECORD_FLAG: u64 = 1 << 63;
 /// Largest completion record: ticket word, length word, payload padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
 
+/// Inline length-word sentinel for a job cancelled explicitly (`CancelReason::Explicit`).
+pub const INLINE_CANCEL_EXPLICIT: u64 = (1 << 63) | 1;
+
+/// Inline length-word sentinel for a job cancelled by deadline (`CancelReason::DeadlineExceeded`).
+pub const INLINE_CANCEL_DEADLINE: u64 = (1 << 63) | 2;
+
+/// Inline length-word sentinel for a job cancelled by `gusset_shutdown`.
+pub const INLINE_CANCEL_SHUTDOWN: u64 = (1 << 63) | 3;
+
+/// Maps a cancellation reason to its inline length-word sentinel, matching
+/// `gusset_take`'s shutdown classification.
+fn inline_cancel_tag(reason: crate::header::CancelReason) -> u64 {
+    match reason {
+        crate::header::CancelReason::Explicit => {
+            if super::is_shutting_down() {
+                INLINE_CANCEL_SHUTDOWN
+            } else {
+                INLINE_CANCEL_EXPLICIT
+            }
+        }
+        crate::header::CancelReason::DeadlineExceeded => INLINE_CANCEL_DEADLINE,
+    }
+}
+
+/// Builds a 16-byte inline cancel record (ticket word + cancel tag, no payload).
+fn inline_tag_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, tag: u64) -> usize {
+    buf[..8].copy_from_slice(&(ticket | INLINE_RECORD_FLAG).to_ne_bytes());
+    buf[8..16].copy_from_slice(&tag.to_ne_bytes());
+    16
+}
+
 /// Builds an inline completion record into `buf`, returning its length.
 ///
 /// Layout, native-endian u64 words: `ticket | INLINE_RECORD_FLAG`, `len`, then
@@ -152,6 +183,13 @@ impl Handle {
                     && data.len() <= INLINE_RESULT_MAX =>
             {
                 (inline_record(&mut record, ticket, data), Some(result))
+            }
+            JobResult::Cancelled(reason) if wants_inline && (self.inline_ok || ring.is_some()) => {
+                let tag = inline_cancel_tag(reason);
+                (
+                    inline_tag_record(&mut record, ticket, tag),
+                    Some(JobResult::Cancelled(reason)),
+                )
             }
             other => {
                 lock_recover(&self.results).insert(ticket, other);
