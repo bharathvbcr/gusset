@@ -651,7 +651,7 @@ darwin/arm64, Go 1.27.1, Rust 1.98.0:
 | :--- | :--- |
 | 13 glob cases through the FFI boundary | identical to Python `fnmatch.fnmatchcase`, 0 mismatches |
 | 4 malformed payloads (short, truncated, over-long length, invalid UTF-8) | all returned as engine errors, none panicked, handle not poisoned |
-| 12,800 calls from 64 concurrent goroutines, pool size 4 | 0 failures. Cold start 224 ms (~57k calls/sec); steady state 64–74 ms across four runs (~173k–199k calls/sec) |
+| 12,800 calls from 64 concurrent goroutines, pool size 4 | 0 failures (functional stress check; throughput timings omitted until a committed R15 benchmark exists) |
 | OS threads during that load | 8–10, against 64 concurrent callers (I4: callers park on the Go semaphore) |
 | Expired context | refused before reaching the engine |
 
@@ -659,9 +659,7 @@ The thread count is the invariant worth watching: 64 concurrent Go callers produ
 8–10 OS threads, because callers queue on Gusset's semaphore rather than each
 pinning an M inside a cgo call.
 
-These are historical throughput numbers for this workload on this machine,
-recorded once with the toolchain named above and with no raw output committed,
-not a benchmark result under R15 (nothing regenerates or checks them) — `dc-glob` is microseconds of work, so the figure is dominated by
-boundary overhead, which is exactly what makes it a useful check on the boundary and
-a poor proxy for a real engine. The point of comparison is not the absolute rate but
-that the same work previously cost one process spawn per call.
+No throughput numbers are published here because no committed R15 benchmark
+recording exists for `dc-glob` — `dc-glob` is microseconds of work, so any timing
+is dominated by boundary overhead, which makes it a useful functional and
+thread-bound check on the boundary and a poor proxy for a real engine.

@@ -15,9 +15,11 @@ leaves out at the end.
 
 Two hosts are recorded, and charts from different hosts are not comparable:
 
-- **darwin/arm64** — Apple M5 Pro, 18 cores. The suite and the crossover and
-  thread-pressure files are Go 1.27.2, Rust 1.99.0; the concurrency sweep is
-  Go 1.27.1, Rust 1.98.0.
+- **darwin/arm64** — Apple M5 Pro, 18 cores. The suite, crossover, and
+  thread-pressure files are post-ring recordings (2026-10-10, Go 1.27.2,
+  Rust 1.99.0); the concurrency sweep (`scaling-*.txt`) is still from
+  2026-09-21 (Go 1.27.1, Rust 1.98.0) and awaiting re-recording on darwin/arm64
+  with `make bench-scaling`.
 - **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Its "before" files
   are the original `main`; its "after" files are the spin-then-park completion
   path. Compare a before bar with its after bar, never a VM bar with a darwin one.
@@ -43,6 +45,20 @@ difference is transport. See [Should you adopt Gusset?](choosing.md) for how to
 read it.
 
 ![Serial and parallel cost against work size](img/crossover.svg)
+
+The same crossover sweep on a 4-vCPU Linux VM (`linux-amd64-vm/transport-after.txt`),
+certified under the same 10% calibration tolerance:
+
+![Serial and parallel cost against work size on the Linux VM](img/vm-crossover.svg)
+
+## Go SIMD against Gusset
+
+`bench/simd_crossover_test.go` compares Go scalar, Go SIMD (`GOEXPERIMENT=simd`),
+and Gusset → Rust (multiversioned AVX-512 kernel) on sum-of-squares over bytes.
+See [Should you adopt Gusset?](choosing.md#go-simd-changes-the-is-it-worth-rust-question-not-gussets-overhead)
+for the generated tables, dispersion ranges, and throughput crossover.
+
+![Go scalar, Go SIMD, and Gusset on the Linux VM](img/vm-simd.svg)
 
 ## Threads and memory under concurrency
 
@@ -87,15 +103,15 @@ comparison.
 | Benchmark | Where it is defined | Chart |
 | --- | --- | --- |
 | `GussetCallNoop`, `GussetCallParallel`, `GussetSubmitWait`, `GussetBufferLarge`, `GussetBufferLargeZeroCopy`, `ChannelHop` | `bench/bench_test.go` | darwin suite, VM suite. `GussetCallNoop` at GOMAXPROCS 2-8 across three builds: tables only, see below |
-| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin). **VM: refused, see below** |
+| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin), crossover (VM) |
 | `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
 | `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
-| `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: only an uncertified VM file exists |
-| `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: only uncertified VM files exist |
-| `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | none: no committed results file |
-| `CallNoopBare`, `CallNoopTraced` | `handle_internal_test.go` | none: no committed results file |
-| `Plain`, `NoEscape` | `bench/seed/esc/esc_test.go` | none: no committed results file |
-| the r14 two-engine host | `bench/r14/` | none: no committed results file |
+| `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: certified VM file (`seed-micro.txt`), reference floor only |
+| `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | VM SIMD chart (`vm-simd.svg`) and generated tables in `docs/choosing.md` |
+| `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | none: non-published diagnostic micro-harness |
+| `CallNoopBare`, `CallNoopTraced` | `handle_internal_test.go` | none: non-published CI R5 allocation-gate harness (`make alloc-gate`) |
+| `Plain`, `NoEscape` | `bench/seed/esc/esc_test.go` | none: non-published diagnostic cgo-escape harness |
+| the r14 two-engine host | `bench/r14/` | none: non-published CI R14 sealing correctness harness |
 | `DeadlineExpiry`, `DeadlineInFlight`, `Discard`, `Stats` | `bench/dispatch_test.go` | none: baseline recorded under `bench/results/dispatch/` |
 | `GussetCallResult`, `GussetSubmitWaitResult`, `GussetWaitBufferResultSize` | `bench/result_size_test.go` | none: the g7 and r8 A/B records under `bench/results/gp-feat-001/` cover these sizes |
 | `GussetWaitBuffer` | `bench/waitbuffer_test.go` | none: the g7 A/B record under `bench/results/gp-feat-001/` |
@@ -104,16 +120,6 @@ comparison.
 | Cargo `alloc_counters` | `crates/gusset/benches/alloc_counters.rs` | none: no committed cargo results file; the Go A/B is `bench/results/gp-feat-001/r10-*` |
 
 ## What is not charted, and why
-
-**Refused by a check.** `linux-amd64-vm/transport-after.txt` has a provenance
-header, but its arms disagree by 11% about how long 100,000 iterations of the same
-deterministic Rust loop take, against a 10% tolerance. That means the arms did
-not run under the same machine conditions, so a ratio between them would describe
-the load as much as the code. The tolerance is not loosened to draw the chart.
-The VM crossover therefore has no chart, and the table of it in
-[`bench/results/linux-amd64-vm/README.md`](../bench/results/linux-amd64-vm/README.md)
-is hand-typed from the same file; treat it with the same suspicion until it is
-re-recorded.
 
 **Refused by a check: `handoff-gomaxprocs/crossover-serial-*.txt`.** Serial
 `CrossoverSerial/Gusset` at GOMAXPROCS 2, 3, 4 and 8 for three builds, recorded
@@ -126,14 +132,18 @@ gives the command and the benchstat tables. Its sibling
 `serial-call-*.txt` passes every check; neither is charted yet, because the
 gallery has no chart for one benchmark across builds and GOMAXPROCS values.
 
-**No provenance header.** These were run by hand, so nothing certifies that the
-machine was idle: `inline-*`, `ring-*`, `waitchan-*`, `seed-micro`, `simd` and
-`simd-ring-multiversion`, all in `bench/results/linux-amd64-vm/`. They carry the
-ring, inline-record and reused-channel rounds, the cgo floor and the SIMD
-crossover.
+**Interleaved A/B files and micro-floor.** `inline-*`, `ring-*`, and
+`waitchan-*` in `bench/results/linux-amd64-vm/` carry valid provenance headers
+(verified by `tools/internal/benchfile/linux_amd64_vm_test.go`), but interleave
+arms across alternating rounds so they are summarized with `benchstat` rather
+than plotted by single-writer chart loaders. `seed-micro.txt` passes full
+parse and provenance checks and serves as the VM cgo floor reference.
 
-**Never recorded.** `CompletionTransport`, `CallNoopBare`/`CallNoopTraced`, the
-`esc` pair and the r14 host have no committed output at all.
+**Non-published diagnostic and CI harnesses.** `CompletionTransport` (internal
+ring-vs-pipe diagnostic), `CallNoopBare`/`CallNoopTraced` (enforced on every
+CI run by `make alloc-gate`), `bench/seed/esc` (`#cgo noescape` escape
+verification), and `bench/r14` (enforced on every CI run by the `r14` job) are
+correctness/regression harnesses rather than published performance benchmarks.
 
 **Candidate and baseline recordings in subdirectories.** Baseline recordings for dispatch, deadlines, Discard and Stats sit under [`bench/results/dispatch/`](../bench/results/dispatch/README.md). Coordination overhead profiling and A/B evaluations for candidates R6, R8, R10, R11 and G6–G8 (with R9 profiles) sit under [`bench/results/gp-feat-001/`](../bench/results/gp-feat-001/README.md); R7's records stay on its archived tip, as that README says. Each directory documents its own methodology and is not part of the main comparison gallery.
 

@@ -5,6 +5,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
 
 func fmtCount(v float64) string {
@@ -66,6 +68,30 @@ func TestNiceStep(t *testing.T) {
 	} {
 		if got := niceStep(tc.in); got != tc.want {
 			t.Errorf("niceStep(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestVMSimdChartDrawsWellFormedSVG(t *testing.T) {
+	m := dataset(
+		func() (string, []benchfile.Sample) { return ns("BenchmarkSumSquares/256B/GoScalar", 130, 132) },
+		func() (string, []benchfile.Sample) { return ns("BenchmarkSumSquares/256B/GoSIMD", 25, 26) },
+		func() (string, []benchfile.Sample) { return ns("BenchmarkSumSquares/256B/Gusset", 4500, 4520) },
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkSumSquares/1048576B/GoScalar", 756000, 760000)
+		},
+		func() (string, []benchfile.Sample) { return ns("BenchmarkSumSquares/1048576B/GoSIMD", 69000, 70000) },
+		func() (string, []benchfile.Sample) { return ns("BenchmarkSumSquares/1048576B/Gusset", 46000, 47000) },
+	)
+	svg := vmSimdChart(m)
+	wellFormed(t, svg)
+	// 2 sizes × 3 series = 6 bars + 3 legend swatches = 9 rx="2" rects.
+	if got, want := countBars(svg), 6+3; got != want {
+		t.Errorf("rx=2 rects = %d, want %d (6 bars + 3 legend swatches)", got, want)
+	}
+	for _, want := range []string{"Go scalar", "Go SIMD", "Gusset → Rust", "256 B", "1 MiB"} {
+		if !strings.Contains(svg, want) {
+			t.Errorf("vmSimdChart SVG missing %q", want)
 		}
 	}
 }
