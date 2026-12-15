@@ -46,27 +46,34 @@ func TestTier3_ConcurrentBuffers_AsyncSubmit_Cancellation_Budget(t *testing.T) {
 			for i := 0; i < opsPerWorker; i++ {
 				// Allocate buffer between 32 KiB and 256 KiB
 				bufSize := (32 + rng.Intn(225)) * 1024
-				buf, err := h.NewBuffer(bufSize)
+				staging, err := h.NewStagingBuffer(bufSize)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
 						budgetExhaustedOps.Add(1)
 						time.Sleep(2 * time.Millisecond)
 						continue
 					}
-					t.Errorf("worker %d: unexpected NewBuffer error: %v", workerID, err)
+					t.Errorf("worker %d: unexpected NewStagingBuffer error: %v", workerID, err)
 					return
 				}
 
-				if !is64ByteAligned(buf.Bytes()) {
-					t.Errorf("worker %d: buffer violates 64-byte alignment", workerID)
-					buf.Free()
+				aligned := false
+				if werr := staging.Write(func(data []byte) error {
+					aligned = is64ByteAligned(data)
+					data[0] = 0
+					data[len(data)-1] = byte(workerID)
+					return nil
+				}); werr != nil || !aligned {
+					t.Errorf("worker %d: buffer Write/alignment failed: err=%v aligned=%v", workerID, werr, aligned)
+					staging.Free()
 					return
 				}
-
-				// Populate payload: mode 0 echo
-				data := buf.Bytes()
-				data[0] = 0
-				data[len(data)-1] = byte(workerID)
+				buf, err := staging.Seal()
+				if err != nil {
+					t.Errorf("worker %d: Seal failed: %v", workerID, err)
+					staging.Free()
+					return
+				}
 
 				// 25% of jobs have a short deadline to trigger cancellation
 				var ctx context.Context
@@ -91,7 +98,7 @@ func TestTier3_ConcurrentBuffers_AsyncSubmit_Cancellation_Budget(t *testing.T) {
 
 				resBuf, err := h.WaitBuffer(ctx, ticket)
 				cancel()
-				buf.Free()
+				_ = buf.Free()
 
 				if err != nil {
 					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -101,9 +108,13 @@ func TestTier3_ConcurrentBuffers_AsyncSubmit_Cancellation_Budget(t *testing.T) {
 					}
 				} else {
 					completedOps.Add(1)
-					resData := resBuf.Bytes()
-					if len(resData) != bufSize || resData[len(resData)-1] != byte(workerID) {
-						t.Errorf("worker %d: data mismatch", workerID)
+					if rerr := resBuf.Read(func(resData []byte) error {
+						if len(resData) != bufSize || resData[len(resData)-1] != byte(workerID) {
+							t.Errorf("worker %d: data mismatch", workerID)
+						}
+						return nil
+					}); rerr != nil {
+						t.Errorf("worker %d: resBuf.Read failed: %v", workerID, rerr)
 					}
 					resBuf.Free()
 				}
@@ -115,9 +126,11 @@ func TestTier3_ConcurrentBuffers_AsyncSubmit_Cancellation_Budget(t *testing.T) {
 	t.Logf("Tier 3 stress complete: completed=%d, cancelled=%d, budget_exhausted=%d",
 		completedOps.Load(), cancelledOps.Load(), budgetExhaustedOps.Load())
 
-	// Settle (GC until the gauge reaches the quiesced baseline) and verify
-	// memory returns to baseline.
-	finalLive, leakFree := livebytes.Settle(baseLive)
+	// SettleGC (GC until the gauge reaches the quiesced baseline) and verify
+	// memory returns to baseline. Buffers whose jobs were cancelled while still
+	// in flight cannot be freed immediately (ErrBufferInFlight) and are
+	// reclaimed by the runtime.AddCleanup backstop once Rust finishes.
+	finalLive, leakFree := livebytes.SettleGC(baseLive)
 	if !leakFree {
 		t.Errorf("Stats().LiveBytes leaked memory: baseline=%d, final=%d",
 			baseLive, finalLive)
@@ -237,25 +250,35 @@ func TestTier3_LargeBufferRoundtrip_HighConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(callerID int) {
 			defer wg.Done()
-			buf, err := h.NewBuffer(bufferSize)
+			staging, err := h.NewStagingBuffer(bufferSize)
 			if err != nil {
-				t.Errorf("caller %d: NewBuffer failed: %v", callerID, err)
+				t.Errorf("caller %d: NewStagingBuffer failed: %v", callerID, err)
+				return
+			}
+			defer staging.Free()
+
+			want := make([]byte, bufferSize)
+			seed := byte(callerID * 37)
+			for i := 0; i < bufferSize; i++ {
+				want[i] = byte(i) ^ seed
+			}
+			want[0] = 0 // mode 0: echo
+
+			aligned := false
+			if werr := staging.Write(func(b []byte) error {
+				aligned = is64ByteAligned(b)
+				copy(b, want)
+				return nil
+			}); werr != nil || !aligned {
+				t.Errorf("caller %d: Write/alignment failed: err=%v aligned=%v", callerID, werr, aligned)
+				return
+			}
+			buf, err := staging.Seal()
+			if err != nil {
+				t.Errorf("caller %d: Seal failed: %v", callerID, err)
 				return
 			}
 			defer buf.Free()
-
-			bytes := buf.Bytes()
-			if !is64ByteAligned(bytes) {
-				t.Errorf("caller %d: buffer is not 64-byte aligned", callerID)
-				return
-			}
-
-			// Patterned data with caller stamp
-			seed := byte(callerID * 37)
-			for i := 0; i < bufferSize; i++ {
-				bytes[i] = byte(i) ^ seed
-			}
-			bytes[0] = 0 // mode 0: echo
 
 			ticket, err := h.Submit(ctx, buf)
 			if err != nil {
@@ -270,13 +293,16 @@ func TestTier3_LargeBufferRoundtrip_HighConcurrency(t *testing.T) {
 			}
 			defer resBuf.Free()
 
-			resBytes := resBuf.Bytes()
-			if !is64ByteAligned(resBytes) {
-				t.Errorf("caller %d: resBuf is not 64-byte aligned", callerID)
-				return
+			if rerr := resBuf.Read(func(resBytes []byte) error {
+				if !is64ByteAligned(resBytes) {
+					t.Errorf("caller %d: resBuf is not 64-byte aligned", callerID)
+					return nil
+				}
+				assertBytesEqual(t, resBytes, want, "large buffer echo")
+				return nil
+			}); rerr != nil {
+				t.Errorf("caller %d: resBuf.Read failed: %v", callerID, rerr)
 			}
-
-			assertBytesEqual(t, resBytes, bytes, "large buffer echo")
 		}(c)
 	}
 	wg.Wait()

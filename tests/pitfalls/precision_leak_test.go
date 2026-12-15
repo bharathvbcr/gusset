@@ -3,6 +3,7 @@ package pitfalls_test
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -110,16 +111,28 @@ func TestPrecisionZeroLeak_ProlongedSingleHandleSoak(t *testing.T) {
 					opCallsCompleted.Add(1)
 
 				case k < 65:
-					// 25% h.NewBuffer + h.CallBuffer + buf.Free()
+					// 25% h.NewStagingBuffer + Seal + h.CallBuffer + buf.Free()
 					sz := 64 + r.IntN(1024)
-					buf, err := h.NewBuffer(sz)
+					staging, err := h.NewStagingBuffer(sz)
 					if err != nil {
-						t.Errorf("NewBuffer error: %v", err)
+						t.Errorf("NewStagingBuffer error: %v", err)
 						return
 					}
-					slice := buf.Bytes()
-					slice[0] = 0 // echo
-					slice[1] = byte(wid)
+					if err := staging.Write(func(slice []byte) error {
+						slice[0] = 0 // echo
+						slice[1] = byte(wid)
+						return nil
+					}); err != nil {
+						_ = staging.Free()
+						t.Errorf("Write error: %v", err)
+						return
+					}
+					buf, err := staging.Seal()
+					if err != nil {
+						_ = staging.Free()
+						t.Errorf("Seal error: %v", err)
+						return
+					}
 					out, err := h.CallBuffer(ctx, buf)
 					if err != nil || out == nil {
 						t.Errorf("CallBuffer error: err=%v, out=%v", err, out)
@@ -154,8 +167,14 @@ func TestPrecisionZeroLeak_ProlongedSingleHandleSoak(t *testing.T) {
 						continue
 					}
 					b, err := h.WaitBuffer(ctx, tk)
-					if err != nil || b == nil || len(b.Bytes()) != sz {
+					if err != nil || b == nil {
 						t.Errorf("WaitBuffer error: err=%v, b=%v", err, b)
+						return
+					}
+					gotLen := 0
+					if rerr := b.Read(func(p []byte) error { gotLen = len(p); return nil }); rerr != nil || gotLen != sz {
+						_ = b.Free()
+						t.Errorf("WaitBuffer Read error: err=%v, len=%d, want=%d", rerr, gotLen, sz)
 						return
 					}
 					_ = b.Free()
@@ -172,12 +191,14 @@ func TestPrecisionZeroLeak_ProlongedSingleHandleSoak(t *testing.T) {
 				default:
 					// 5% dropped buffers without explicit Free() (testing AddCleanup backstops)
 					sz := 64 + r.IntN(256)
-					buf, err := h.NewBuffer(sz)
+					buf, err := h.NewStagingBuffer(sz)
 					if err == nil {
-						b := buf.Bytes()
-						if len(b) > 0 {
-							b[0] = byte(wid)
-						}
+						_ = buf.Write(func(b []byte) error {
+							if len(b) > 0 {
+								b[0] = byte(wid)
+							}
+							return nil
+						})
 						// intentionally no buf.Free()
 					}
 					opDroppedBufsDone.Add(1)
@@ -300,9 +321,9 @@ func TestPrecisionZeroLeak_HeavyMultiHandleSoakChurn(t *testing.T) {
 							}
 						}
 					case 2:
-						// NewBuffer + Free
+						// NewStagingBuffer + Free
 						sz := 128 + r.IntN(1024)
-						if buf, err := h.NewBuffer(sz); err == nil {
+						if buf, err := h.NewStagingBuffer(sz); err == nil {
 							_ = buf.Free()
 						}
 					case 3:
@@ -387,15 +408,17 @@ func TestPrecisionZeroLeak_HeapPlateauVsLeak(t *testing.T) {
 						_, _ = h.Call(ctx, in)
 					case k < 65:
 						n := 64 + r.IntN(1024)
-						buf, err := h.NewBuffer(n)
-						if err == nil {
-							b := buf.Bytes()
-							b[0] = 0
-							out, err := h.CallBuffer(ctx, buf)
-							if err == nil && out != nil {
-								_ = out.Free()
+						if staging, err := h.NewStagingBuffer(n); err == nil {
+							_ = staging.Write(func(b []byte) error { b[0] = 0; return nil })
+							if buf, err := staging.Seal(); err == nil {
+								out, err := h.CallBuffer(ctx, buf)
+								if err == nil && out != nil {
+									_ = out.Free()
+								}
+								_ = buf.Free()
+							} else {
+								_ = staging.Free()
 							}
-							_ = buf.Free()
 						}
 					case k < 80:
 						n := 5000 + r.IntN(3000)
@@ -419,7 +442,7 @@ func TestPrecisionZeroLeak_HeapPlateauVsLeak(t *testing.T) {
 						}
 					default:
 						sz := 128 + r.IntN(256)
-						if buf, err := h.NewBuffer(sz); err == nil {
+						if buf, err := h.NewStagingBuffer(sz); err == nil {
 							_ = buf.Free()
 						}
 					}
@@ -589,6 +612,7 @@ func TestPrecisionZeroLeak_RapidContextCancellationBufferZeroLeak(t *testing.T) 
 		go func(gid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(gid), 0x5555))
+			var pendingFree []*gusset.SealedBuffer
 
 			for i := 0; i < opsPerG; i++ {
 				// Rapid timeout between 0 (pre-cancelled) and 100 microseconds
@@ -603,13 +627,18 @@ func TestPrecisionZeroLeak_RapidContextCancellationBufferZeroLeak(t *testing.T) 
 
 				case 1:
 					// CallBuffer with allocated buffer
-					buf, err := h.NewBuffer(128 + r.IntN(512))
-					if err == nil {
-						out, err := h.CallBuffer(ctx, buf)
-						if err == nil && out != nil {
-							_ = out.Free()
+					if staging, err := h.NewStagingBuffer(128 + r.IntN(512)); err == nil {
+						if buf, err := staging.Seal(); err == nil {
+							out, err := h.CallBuffer(ctx, buf)
+							if err == nil && out != nil {
+								_ = out.Free()
+							}
+							if errors.Is(buf.Free(), gusset.ErrBufferInFlight) {
+								pendingFree = append(pendingFree, buf)
+							}
+						} else {
+							_ = staging.Free()
 						}
-						_ = buf.Free()
 					}
 
 				case 2:
@@ -626,6 +655,23 @@ func TestPrecisionZeroLeak_RapidContextCancellationBufferZeroLeak(t *testing.T) 
 					}
 				}
 				cancel()
+			}
+
+			// Retry freeing any SealedBuffer whose CallBuffer was cancelled while
+			// Rust was still running the job.
+			deadline := time.Now().Add(5 * time.Second)
+			for _, buf := range pendingFree {
+				for {
+					err := buf.Free()
+					if err == nil || !errors.Is(err, gusset.ErrBufferInFlight) {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Errorf("goroutine %d: SealedBuffer stayed in-flight past deadline", gid)
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
 			}
 		}(g)
 	}
@@ -681,16 +727,21 @@ func TestPrecisionZeroLeak_BufferBudgetThrashingZeroLeak(t *testing.T) {
 			for i := 0; i < 200; i++ {
 				// Allocate sizes that rapidly saturate and exceed 64 KiB
 				sz := 8*1024 + r.IntN(16*1024)
-				buf, err := h.NewBuffer(sz)
-				if err == nil {
+				if staging, err := h.NewStagingBuffer(sz); err == nil {
 					// Randomly call CallBuffer or just Free
 					if r.IntN(2) == 0 {
-						out, err := h.CallBuffer(ctx, buf)
-						if err == nil && out != nil {
-							_ = out.Free()
+						if buf, err := staging.Seal(); err == nil {
+							out, err := h.CallBuffer(ctx, buf)
+							if err == nil && out != nil {
+								_ = out.Free()
+							}
+							_ = buf.Free()
+						} else {
+							_ = staging.Free()
 						}
+					} else {
+						_ = staging.Free()
 					}
-					_ = buf.Free()
 				}
 			}
 		}(th)

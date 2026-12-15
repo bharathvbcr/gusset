@@ -186,6 +186,12 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // waitInternal), or a submitter parked on the permit returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
 	s.mu.Lock()
+	var freeID uint64
+	var freeCharge int64
+	if inBufID, ok := s.inputBufs[ticket]; ok {
+		delete(s.inputBufs, ticket)
+		freeID, freeCharge = s.releaseInFlightLocked(inBufID)
+	}
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
 		heldPermit := false
@@ -201,6 +207,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		// safety net but was unkillable by any mutation, which is how a line
 		// that guards nothing comes to look like a line that guards something.
 		s.discardTake(takeID)
+		s.finishDeferredFree(freeID, freeCharge)
 		if heldPermit {
 			// Never blocks: the permit for this ticket is held by definition.
 			<-s.sem
@@ -219,6 +226,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		s.pending[ticket] = nil
 		ch <- res
 		s.mu.Unlock()
+		s.finishDeferredFree(freeID, freeCharge)
 		// Read after the send: a waiter that registers as parked later finds
 		// the result already buffered and never parks (waitInternal).
 		return s.parkedWaiters.Load() > 0
@@ -237,6 +245,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		heldPermit = true
 	}
 	s.mu.Unlock()
+	s.finishDeferredFree(freeID, freeCharge)
 	if heldPermit {
 		<-s.sem
 	}

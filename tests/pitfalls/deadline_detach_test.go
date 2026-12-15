@@ -265,22 +265,31 @@ func TestDeadline_AbandonedLargeResultDoesNotLeakRustMemory(t *testing.T) {
 	const rounds = 24
 	const engineRuns = 200 * time.Millisecond
 
-	fill := func(b *gusset.Buffer) {
-		s := b.Bytes()
-		prefix := nonCoopThen(engineRuns, 0)
-		copy(s, prefix)
-		for i := len(prefix); i < len(s); i++ {
-			s[i] = byte(i)
+	fillAndSeal := func(s *gusset.StagingBuffer) *gusset.SealedBuffer {
+		if err := s.Write(func(b []byte) error {
+			prefix := nonCoopThen(engineRuns, 0)
+			copy(b, prefix)
+			for i := len(prefix); i < len(b); i++ {
+				b[i] = byte(i)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Write failed: %v", err)
 		}
+		sealed, err := s.Seal()
+		if err != nil {
+			t.Fatalf("Seal failed: %v", err)
+		}
+		return sealed
 	}
 
 	warm, warmCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer warmCancel()
-	buf, err := h.NewBuffer(payload)
+	staging, err := h.NewStagingBuffer(payload)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
-	fill(buf)
+	buf := fillAndSeal(staging)
 	warmTicket, err := h.Submit(warm, buf)
 	if err != nil {
 		t.Fatalf("warm-up Submit failed: %v", err)
@@ -294,13 +303,14 @@ func TestDeadline_AbandonedLargeResultDoesNotLeakRustMemory(t *testing.T) {
 
 	baseline := livebytes.Quiesce(t)
 	abandonedRounds := 0
+	var inFlightBufs []*gusset.SealedBuffer
 
 	for i := 0; i < rounds; i++ {
-		b, err := h.NewBuffer(payload)
+		sb, err := h.NewStagingBuffer(payload)
 		if err != nil {
-			t.Fatalf("NewBuffer %d failed: %v", i, err)
+			t.Fatalf("NewStagingBuffer %d failed: %v", i, err)
 		}
-		fill(b)
+		b := fillAndSeal(sb)
 
 		submitCtx, submitCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		ticket, err := h.Submit(submitCtx, b)
@@ -318,15 +328,34 @@ func TestDeadline_AbandonedLargeResultDoesNotLeakRustMemory(t *testing.T) {
 		}
 		abandonedRounds++
 		if err := b.Free(); err != nil {
-			t.Fatalf("round %d: Free failed: %v", i, err)
+			if !errors.Is(err, gusset.ErrBufferInFlight) {
+				t.Fatalf("round %d: Free failed: %v", i, err)
+			}
+			inFlightBufs = append(inFlightBufs, b)
 		}
 	}
 	if abandonedRounds != rounds {
 		t.Fatalf("only %d of %d rounds abandoned; the test measured nothing", abandonedRounds, rounds)
 	}
 
-	// Let every abandoned completion land and be reclaimed.
-	live, ok := livebytes.WaitUntil(func(live uint64) bool { return live <= baseline+payload })
+	// Let every abandoned completion land, free the now-idle input buffers, and
+	// verify every abandoned large result is reclaimed.
+	live, ok := livebytes.WaitUntil(func(live uint64) bool {
+		if len(inFlightBufs) > 0 {
+			remaining := inFlightBufs[:0]
+			for _, b := range inFlightBufs {
+				if err := b.Free(); errors.Is(err, gusset.ErrBufferInFlight) {
+					remaining = append(remaining, b)
+				}
+			}
+			inFlightBufs = remaining
+			if len(inFlightBufs) > 0 {
+				return false
+			}
+			live = gusset.Stats().LiveBytes
+		}
+		return live <= baseline+payload
+	})
 	if !ok {
 		t.Fatalf(
 			"abandoned large results were not reclaimed: live bytes %d, baseline %d, "+
@@ -699,21 +728,27 @@ func TestChaos_AbandonmentInterleavedWithEveryOtherOperation(t *testing.T) {
 
 				case 3: // zero-copy round trip through CallBuffer
 					const n = 8 * 1024
-					in, err := h.NewBuffer(n)
+					staging, err := h.NewStagingBuffer(n)
 					if err != nil {
 						if !isTolerated(err) {
-							t.Errorf("w%d NewBuffer: %v", w, err)
+							t.Errorf("w%d NewStagingBuffer: %v", w, err)
 						}
 						continue
 					}
-					s := in.Bytes()
-					if s == nil {
-						_ = in.Free()
+					if err := staging.Write(func(s []byte) error {
+						s[0] = 0
+						for k := 1; k < n; k++ {
+							s[k] = byte(k + w)
+						}
+						return nil
+					}); err != nil {
+						_ = staging.Free()
 						continue
 					}
-					s[0] = 0
-					for k := 1; k < n; k++ {
-						s[k] = byte(k + w)
+					in, err := staging.Seal()
+					if err != nil {
+						_ = staging.Free()
+						continue
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					out, err := h.CallBuffer(ctx, in)
@@ -725,24 +760,34 @@ func TestChaos_AbandonmentInterleavedWithEveryOtherOperation(t *testing.T) {
 						}
 						continue
 					}
-					got := out.Bytes()
-					if got != nil && len(got) != n {
-						t.Errorf("w%d CallBuffer: echoed %d bytes, want %d", w, len(got), n)
-					}
-					runtime.KeepAlive(out)
+					_ = out.Read(func(got []byte) error {
+						if len(got) != n {
+							t.Errorf("w%d CallBuffer: echoed %d bytes, want %d", w, len(got), n)
+						}
+						return nil
+					})
 					_ = out.Free()
 
 				case 4: // abandon a buffer-backed job mid-flight
 					const n = 8 * 1024
-					in, err := h.NewBuffer(n)
+					staging, err := h.NewStagingBuffer(n)
 					if err != nil {
 						if !isTolerated(err) {
-							t.Errorf("w%d NewBuffer: %v", w, err)
+							t.Errorf("w%d NewStagingBuffer: %v", w, err)
 						}
 						continue
 					}
-					if s := in.Bytes(); s != nil {
+					if err := staging.Write(func(s []byte) error {
 						copy(s, nonCoopThen(60*time.Millisecond, 0))
+						return nil
+					}); err != nil {
+						_ = staging.Free()
+						continue
+					}
+					in, err := staging.Seal()
+					if err != nil {
+						_ = staging.Free()
+						continue
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 					out, err := h.CallBuffer(ctx, in)
@@ -813,36 +858,43 @@ func TestCallBuffer_ZeroCopyRoundTripAndArgumentChecks(t *testing.T) {
 
 	// A payload well over the 4 KiB ceiling that Call refuses outright.
 	const n = 256 * 1024
-	in, err := h.NewBuffer(n)
+	staging, err := h.NewStagingBuffer(n)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
-	s := in.Bytes()
-	if s == nil {
-		t.Fatal("NewBuffer returned a buffer with no bytes")
-	}
-	s[0] = 0 // diagnostic echo
 	want := make([]byte, n)
 	want[0] = 0
 	for i := 1; i < n; i++ {
-		s[i] = byte(i * 7)
 		want[i] = byte(i * 7)
+	}
+	if err := staging.Write(func(s []byte) error {
+		copy(s, want)
+		return nil
+	}); err != nil {
+		t.Fatalf("staging.Write failed: %v", err)
+	}
+	in, err := staging.Seal()
+	if err != nil {
+		t.Fatalf("staging.Seal failed: %v", err)
 	}
 
 	out, err := h.CallBuffer(ctx, in)
 	if err != nil {
 		t.Fatalf("CallBuffer failed: %v", err)
 	}
-	got := out.Bytes()
-	if !bytes.Equal(got, want) {
-		t.Fatalf("CallBuffer round trip corrupted the payload (%d bytes in, %d out)", n, len(got))
+	if err := out.Read(func(got []byte) error {
+		if !bytes.Equal(got, want) {
+			t.Fatalf("CallBuffer round trip corrupted the payload (%d bytes in, %d out)", n, len(got))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("out.Read failed: %v", err)
 	}
 	// The output is Rust-owned, so it carries a live buffer id rather than
 	// having been copied onto the Go heap.
 	if out.ID() == 0 {
 		t.Fatal("CallBuffer returned a Go-copied buffer; the egress was not zero-copy")
 	}
-	runtime.KeepAlive(out)
 	if err := out.Free(); err != nil {
 		t.Fatalf("Free of the output buffer failed: %v", err)
 	}
@@ -874,9 +926,14 @@ func TestCallBuffer_ZeroCopyRoundTripAndArgumentChecks(t *testing.T) {
 		t.Fatalf("Open of second handle failed: %v", err)
 	}
 	defer other.Close()
-	foreign, err := other.NewBuffer(1024)
+	foreignStaging, err := other.NewStagingBuffer(1024)
 	if err != nil {
-		t.Fatalf("NewBuffer on second handle failed: %v", err)
+		t.Fatalf("NewStagingBuffer on second handle failed: %v", err)
+	}
+	foreign, err := foreignStaging.Seal()
+	if err != nil {
+		_ = foreignStaging.Free()
+		t.Fatalf("Seal on second handle failed: %v", err)
 	}
 	defer foreign.Free()
 	if _, err := h.CallBuffer(ctx, foreign); err == nil {

@@ -432,24 +432,24 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 			hm.check(h, op, err, short)
 			break
 		}
-		// Bytes is nil once the handle closes; until then it is the result.
+		// Read fails once the handle closes; until then it reads the result.
 		g := hm.guard(h)
 		g.RLock()
-		if b := buf.Bytes(); b != nil || !h.state.closed.Load() {
+		rerr := buf.Read(func(b []byte) error {
 			hm.verify(op, b, in)
-		}
+			return nil
+		})
 		g.RUnlock()
-		// The one-in-ten buffer left to its cleanup is otherwise unreachable
-		// once Bytes returns, and the cleanup frees the Rust memory verify is
-		// still reading; the guard does not exclude cleanups.
-		runtime.KeepAlive(buf)
+		if rerr != nil && !h.state.closed.Load() {
+			hm.failf("WaitBuffer Read failed on open handle: %v", rerr)
+		}
 		if r.IntN(10) != 0 {
 			_ = buf.Free()
 		}
 
 	case opCallBuffer:
 		n := inlineResultBytes + 1 + r.IntN(128<<10)
-		in, err := h.NewBuffer(n)
+		staging, err := h.NewStagingBuffer(n)
 		if err != nil {
 			hm.check(h, op, err, short)
 			break
@@ -457,14 +457,24 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 		want := payload(r, n)
 		g := hm.guard(h)
 		g.RLock()
-		b := in.Bytes()
-		copy(b, want)
+		werr := staging.Write(func(b []byte) error {
+			copy(b, want)
+			return nil
+		})
 		g.RUnlock()
-		if b == nil {
+		if werr != nil {
 			if !h.state.closed.Load() {
-				hm.failf("NewBuffer returned a buffer with no bytes on an open handle")
+				hm.failf("NewStagingBuffer Write failed on an open handle: %v", werr)
 			}
-			_ = in.Free()
+			_ = staging.Free()
+			break
+		}
+		in, err := staging.Seal()
+		if err != nil {
+			if !h.state.closed.Load() {
+				hm.failf("Seal failed on an open handle: %v", err)
+			}
+			_ = staging.Free()
 			break
 		}
 		out, err := h.CallBuffer(ctx, in)
@@ -472,11 +482,14 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 			hm.check(h, op, err, short)
 		} else {
 			g.RLock()
-			if ob := out.Bytes(); ob != nil || !h.state.closed.Load() {
+			rerr := out.Read(func(ob []byte) error {
 				hm.verify(op, ob, want)
-			}
+				return nil
+			})
 			g.RUnlock()
-			runtime.KeepAlive(out) // see opWaitBuffer
+			if rerr != nil && !h.state.closed.Load() {
+				hm.failf("CallBuffer Read failed on open handle: %v", rerr)
+			}
 			if r.IntN(10) != 0 {
 				_ = out.Free()
 			}
@@ -872,7 +885,7 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 	}
 
 	var inputsMu sync.Mutex
-	var inputs []*Buffer
+	var inputs []*SealedBuffer
 	worker := func(r *rand.Rand) {
 		for i := 0; i < perPhase; i++ {
 			switch k := r.IntN(100); {
@@ -928,10 +941,16 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 					continue
 				}
 				buf, err := h.WaitBuffer(context.Background(), tk)
-				if err != nil || !generated(buf.Bytes(), n, 1) {
+				if err != nil {
 					fail("WaitBuffer: %v", err)
-				}
-				if buf != nil {
+				} else {
+					ok := false
+					if rerr := buf.Read(func(b []byte) error {
+						ok = generated(b, n, 1)
+						return nil
+					}); rerr != nil || !ok {
+						fail("WaitBuffer Read: %v (match=%v)", rerr, ok)
+					}
 					_ = buf.Free()
 				}
 				ops[3].Add(1)
@@ -947,18 +966,27 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 					// A large abandoned result: a take buffer deliver must free.
 					// The input stays allocated until the phase ends — the job
 					// still reads it after the caller has gone.
-					in, aerr := h.NewBuffer(8000)
+					staging, aerr := h.NewStagingBuffer(8000)
 					if aerr != nil {
-						fail("NewBuffer: %v", aerr)
+						fail("NewStagingBuffer: %v", aerr)
 						cancel()
 						continue
 					}
-					b := in.Bytes()
-					for j := range b {
-						b[j] = byte(j * 5)
+					_ = staging.Write(func(b []byte) error {
+						for j := range b {
+							b[j] = byte(j * 5)
+						}
+						b[0], b[1], b[2] = 9, 2, 0
+						want = append([]byte(nil), b[2:]...)
+						return nil
+					})
+					in, serr := staging.Seal()
+					if serr != nil {
+						fail("Seal: %v", serr)
+						_ = staging.Free()
+						cancel()
+						continue
 					}
-					b[0], b[1], b[2] = 9, 2, 0
-					want = append([]byte(nil), b[2:]...)
 					inputsMu.Lock()
 					inputs = append(inputs, in)
 					inputsMu.Unlock()
@@ -990,9 +1018,9 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			s.mu.Lock()
-			n := len(s.semTickets) + len(s.pending) + len(s.completed) + len(s.abandoned) + len(s.takeIDs)
-			m := fmt.Sprintf("sem %d semTickets %d pending %d completed %d abandoned %d takeIDs %d",
-				len(s.sem), len(s.semTickets), len(s.pending), len(s.completed), len(s.abandoned), len(s.takeIDs))
+			n := len(s.semTickets) + len(s.pending) + len(s.completed) + len(s.abandoned) + len(s.takeIDs) + len(s.inputBufs)
+			m := fmt.Sprintf("sem %d semTickets %d pending %d completed %d abandoned %d takeIDs %d inputBufs %d",
+				len(s.sem), len(s.semTickets), len(s.pending), len(s.completed), len(s.abandoned), len(s.takeIDs), len(s.inputBufs))
 			s.mu.Unlock()
 			if n == 0 && len(s.sem) == 0 {
 				return
@@ -1169,11 +1197,15 @@ func churnOne(t *testing.T, i int, drop bool) *handleState {
 	if out, err := h.Call(ctx, mid); err != nil || !bytes.Equal(out, mid) {
 		t.Fatalf("Call(300) #%d: %v", i, err)
 	}
-	in, err := h.NewBuffer(8 << 10) // take-buffer egress, zero copy
+	staging, err := h.NewStagingBuffer(8 << 10) // take-buffer egress, zero copy
 	if err != nil {
-		t.Fatalf("NewBuffer #%d: %v", i, err)
+		t.Fatalf("NewStagingBuffer #%d: %v", i, err)
 	}
-	in.Bytes()[0] = 0
+	_ = staging.Write(func(b []byte) error { b[0] = 0; return nil })
+	in, err := staging.Seal()
+	if err != nil {
+		t.Fatalf("Seal #%d: %v", i, err)
+	}
 	out, err := h.CallBuffer(ctx, in)
 	if err != nil {
 		t.Fatalf("CallBuffer #%d: %v", i, err)
@@ -1352,12 +1384,16 @@ func poisonOne(t *testing.T, i int) {
 	slow[0], slow[1], slow[2] = 9, 2, 0
 	var in any = slow
 	if n > 4096 {
-		// A []byte input is capped at 4 KiB; the large one goes as a Buffer.
-		buf, err := h.NewBuffer(n)
+		// A []byte input is capped at 4 KiB; the large one goes as a SealedBuffer.
+		staging, err := h.NewStagingBuffer(n)
 		if err != nil {
-			t.Fatalf("NewBuffer #%d: %v", i, err)
+			t.Fatalf("NewStagingBuffer #%d: %v", i, err)
 		}
-		copy(buf.Bytes(), slow)
+		_ = staging.Write(func(b []byte) error { copy(b, slow); return nil })
+		buf, err := staging.Seal()
+		if err != nil {
+			t.Fatalf("Seal #%d: %v", i, err)
+		}
 		defer func() { _ = buf.Free() }()
 		in = buf
 	}
@@ -1371,8 +1407,8 @@ func poisonOne(t *testing.T, i int) {
 	if _, err := h.Call(ctx, []byte{0}); !errors.Is(err, ErrPoisoned) {
 		t.Fatalf("Call after the panic #%d: want ErrPoisoned, got %v", i, err)
 	}
-	if _, err := h.NewBuffer(64); !errors.Is(err, ErrPoisoned) {
-		t.Fatalf("NewBuffer after the panic #%d: want ErrPoisoned, got %v", i, err)
+	if _, err := h.NewStagingBuffer(64); !errors.Is(err, ErrPoisoned) {
+		t.Fatalf("NewStagingBuffer after the panic #%d: want ErrPoisoned, got %v", i, err)
 	}
 	if i%2 == 0 {
 		// Poison refuses new work, not finished work (DECISIONS.md, 2026-09-22).

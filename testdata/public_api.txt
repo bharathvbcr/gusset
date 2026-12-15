@@ -12,17 +12,22 @@ const ExpectedStatusSize
 const MaxBufferBytes
 const MaxDrain
 const MaxPoolSize
-func (b *Buffer) Bytes() []byte
-func (b *Buffer) Free() error
-func (b *Buffer) ID() uint64
+func (b *SealedBuffer) Free() error
+func (b *SealedBuffer) ID() uint64
+func (b *SealedBuffer) Read(fn func([]byte) error) error
+func (b *SealedBuffer) Unseal() (*StagingBuffer, error)
+func (b *StagingBuffer) Free() error
+func (b *StagingBuffer) ID() uint64
+func (b *StagingBuffer) Seal() (*SealedBuffer, error)
+func (b *StagingBuffer) Write(fn func([]byte) error) error
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
-func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
+func (h *Handle) CallBuffer(ctx context.Context, in *SealedBuffer) (*SealedBuffer, error)
 func (h *Handle) Close() error
 func (h *Handle) Discard(ticket uint64) error
-func (h *Handle) NewBuffer(n int) (*Buffer, error)
+func (h *Handle) NewStagingBuffer(n int) (*StagingBuffer, error)
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
-func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
+func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*SealedBuffer, error)
 func AdviseMemoryLimit(total int64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
@@ -40,20 +45,28 @@ type AllocStats struct {
 	PeakBytes  uint64
 	AllocCount uint64
 }
-type Buffer struct {
-	// contains filtered or unexported fields
-}
 type Error = ffi.Error
 type Handle struct {
 	// contains filtered or unexported fields
 }
 type Option func(*handleConfig)
+type SealedBuffer struct {
+	// contains filtered or unexported fields
+}
+type StagingBuffer struct {
+	// contains filtered or unexported fields
+}
 type TraceCarrier interface {
 	TraceID() [16]byte
 	SpanID() [8]byte
 }
 var ErrBadArg
+var ErrBufferBorrowed
 var ErrBufferBudget
+var ErrBufferFreed
+var ErrBufferInFlight
+var ErrBufferSealed
+var ErrBufferUnsealed
 var ErrClosed
 var ErrGeneric
 var ErrInputTooLarge

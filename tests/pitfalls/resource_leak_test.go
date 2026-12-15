@@ -279,17 +279,19 @@ func TestResourceLeak_GoroutinesAndPipesZeroLeakUnderSoak(t *testing.T) {
 					_, _ = h.Call(ctx, in)
 
 				case k < 75:
-					// 25% NewBuffer + CallBuffer + Free
+					// 25% NewStagingBuffer + Seal + CallBuffer + Free
 					n := 64 + r.IntN(1024)
-					buf, err := h.NewBuffer(n)
-					if err == nil {
-						b := buf.Bytes()
-						b[0] = 0
-						out, err := h.CallBuffer(ctx, buf)
-						if err == nil && out != nil {
-							_ = out.Free()
+					if staging, err := h.NewStagingBuffer(n); err == nil {
+						_ = staging.Write(func(b []byte) error { b[0] = 0; return nil })
+						if buf, err := staging.Seal(); err == nil {
+							out, err := h.CallBuffer(ctx, buf)
+							if err == nil && out != nil {
+								_ = out.Free()
+							}
+							_ = buf.Free()
+						} else {
+							_ = staging.Free()
 						}
-						_ = buf.Free()
 					}
 
 				case k < 90:
@@ -455,15 +457,17 @@ func TestResourceLeak_MultiHandleChurnAndTeardownZeroLeak(t *testing.T) {
 						in[0] = 0
 						_, _ = h.Call(ctx, in)
 					case 1:
-						buf, err := h.NewBuffer(128)
-						if err == nil {
-							b := buf.Bytes()
-							b[0] = 0
-							out, err := h.CallBuffer(ctx, buf)
-							if err == nil && out != nil {
-								_ = out.Free()
+						if staging, err := h.NewStagingBuffer(128); err == nil {
+							_ = staging.Write(func(b []byte) error { b[0] = 0; return nil })
+							if buf, err := staging.Seal(); err == nil {
+								out, err := h.CallBuffer(ctx, buf)
+								if err == nil && out != nil {
+									_ = out.Free()
+								}
+								_ = buf.Free()
+							} else {
+								_ = staging.Free()
 							}
-							_ = buf.Free()
 						}
 					case 2:
 						tk, err := h.Submit(ctx, []byte{0, byte(wid)})
@@ -747,17 +751,25 @@ func TestResourceLeak_ViolentCloseRace_CancellationAndFDZeroLeak(t *testing.T) {
 						_, _ = h.Call(ctx, []byte{0, byte(wid)})
 					case 1:
 						// Buffer CallBuffer
-						buf, bErr := h.NewBuffer(128)
-						if bErr == nil {
-							b := buf.Bytes()
-							if len(b) > 0 {
-								b[0] = 0
-								out, cErr := h.CallBuffer(ctx, buf)
-								if cErr == nil && out != nil {
-									_ = out.Free()
+						if staging, bErr := h.NewStagingBuffer(128); bErr == nil {
+							if wErr := staging.Write(func(b []byte) error {
+								if len(b) > 0 {
+									b[0] = 0
 								}
+								return nil
+							}); wErr == nil {
+								if buf, sErr := staging.Seal(); sErr == nil {
+									out, cErr := h.CallBuffer(ctx, buf)
+									if cErr == nil && out != nil {
+										_ = out.Free()
+									}
+									_ = buf.Free()
+								} else {
+									_ = staging.Free()
+								}
+							} else {
+								_ = staging.Free()
 							}
-							_ = buf.Free()
 						}
 					case 2:
 						// Submit + WaitBuffer
@@ -948,15 +960,17 @@ func TestResourceLeak_ProlongedSoakWithGoroutineLeakProfileAudit(t *testing.T) {
 				case k < 75:
 					// CallBuffer
 					sz := 64 + r.IntN(1024)
-					buf, bErr := h.NewBuffer(sz)
-					if bErr == nil {
-						b := buf.Bytes()
-						b[0] = 0
-						out, cErr := h.CallBuffer(ctx, buf)
-						if cErr == nil && out != nil {
-							_ = out.Free()
+					if staging, bErr := h.NewStagingBuffer(sz); bErr == nil {
+						_ = staging.Write(func(b []byte) error { b[0] = 0; return nil })
+						if buf, sErr := staging.Seal(); sErr == nil {
+							out, cErr := h.CallBuffer(ctx, buf)
+							if cErr == nil && out != nil {
+								_ = out.Free()
+							}
+							_ = buf.Free()
+						} else {
+							_ = staging.Free()
 						}
-						_ = buf.Free()
 					}
 				case k < 90:
 					// Submit + Wait

@@ -77,16 +77,17 @@ func WithDiagnosticEngine() Option {
 	}
 }
 
-// WithBufferBudget caps the bytes of live buffers allocated with NewBuffer on
-// this handle; NewBuffer beyond it returns ErrBufferBudget. 0 (the default)
-// means unlimited. A negative budget is refused by Open, with an error matching
-// [ErrBadArg], rather than read as unlimited: a caller who asked for a cap and
-// got the sign wrong would otherwise get no cap at all, silently.
+// WithBufferBudget caps the bytes of live buffers allocated with
+// [Handle.NewStagingBuffer] on this handle; allocations beyond it return
+// [ErrBufferBudget]. 0 (the default) means unlimited. A negative budget is
+// refused by Open, with an error matching [ErrBadArg], rather than read as
+// unlimited: a caller who asked for a cap and got the sign wrong would
+// otherwise get no cap at all, silently.
 //
-// Rust memory is invisible to Go's GC pacer and each *Buffer is a tiny Go
-// object, so a caller that loops on NewBuffer without Free can reach an OOM
-// long before any GC runs the AddCleanup backstop. The budget turns that into
-// an error at the allocation that crossed it. Result buffers (WaitBuffer,
+// Rust memory is invisible to Go's GC pacer and each buffer wrapper is a tiny
+// Go object, so a caller that loops on NewStagingBuffer without Free can reach
+// an OOM long before any GC runs the AddCleanup backstop. The budget turns that
+// into an error at the allocation that crossed it. Result buffers (WaitBuffer,
 // CallBuffer) are not charged: refusing them would lose finished work.
 func WithBufferBudget(bytes int64) Option {
 	return func(c *handleConfig) {

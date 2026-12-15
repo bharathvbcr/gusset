@@ -78,10 +78,14 @@ func TestInterop_AllocatorBackedOutputAllPaths(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WaitBuffer %d: %v", n, err)
 		}
-		b := buf.Bytes()
-		checkPattern(t, "WaitBuffer", b, n, seed+1)
-		if !aligned64(b) {
-			t.Fatalf("WaitBuffer %d: result not 64-byte aligned", n)
+		if err := buf.Read(func(b []byte) error {
+			checkPattern(t, "WaitBuffer", b, n, seed+1)
+			if !aligned64(b) {
+				t.Fatalf("WaitBuffer %d: result not 64-byte aligned", n)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Read %d: %v", n, err)
 		}
 		// An output adopted from BufferAlloc is the engine's own Rust buffer at
 		// every size; a plain vector would be Go memory up to 4 KiB (WaitBuffer's
@@ -89,7 +93,6 @@ func TestInterop_AllocatorBackedOutputAllPaths(t *testing.T) {
 		if buf.ID() == 0 {
 			t.Fatalf("WaitBuffer %d: an engine-owned output came back as Go memory (ID 0)", n)
 		}
-		runtime.KeepAlive(buf)
 		if err := buf.Free(); err != nil {
 			t.Fatalf("Free %d: %v", n, err)
 		}
@@ -134,8 +137,9 @@ func TestInterop_AllocatorStress(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), d)
 				var got []byte
-				var buf *gusset.Buffer
+				var buf *gusset.SealedBuffer
 				var err error
+				var aligned bool
 				if rng.Intn(2) == 0 {
 					got, err = h.Call(ctx, in)
 				} else {
@@ -144,7 +148,11 @@ func TestInterop_AllocatorStress(t *testing.T) {
 					if err == nil {
 						buf, err = h.WaitBuffer(ctx, ticket)
 						if err == nil {
-							got = buf.Bytes()
+							err = buf.Read(func(b []byte) error {
+								aligned = aligned64(b)
+								got = append([]byte(nil), b...)
+								return nil
+							})
 						}
 					}
 				}
@@ -158,11 +166,10 @@ func TestInterop_AllocatorStress(t *testing.T) {
 						}
 					}
 					if buf != nil {
-						if !aligned64(got) {
+						if !aligned {
 							errs <- errors.New("unaligned WaitBuffer result")
 							return
 						}
-						runtime.KeepAlive(buf)
 						_ = buf.Free()
 					}
 					ok.Add(1)
@@ -194,7 +201,7 @@ func TestInterop_AllocatorStress(t *testing.T) {
 // Buffer had its memory released under a live slice.
 func TestInterop_BufferKeepsHandleAlive(t *testing.T) {
 	const n = 256 * 1024
-	buf, view := func() (*gusset.Buffer, []byte) {
+	buf := func() *gusset.SealedBuffer {
 		h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatal(err)
@@ -208,18 +215,19 @@ func TestInterop_BufferKeepsHandleAlive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return b, b.Bytes() // h is unreachable from here on, except through b
+		return b // h is unreachable from here on, except through b
 	}()
 
 	for i := 0; i < 5; i++ {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
 	}
-	if buf.Bytes() == nil {
-		t.Fatal("the handle was collected and closed while one of its buffers was still reachable")
+	if err := buf.Read(func(view []byte) error {
+		checkPattern(t, "view after GC", view, n, 0x42)
+		return nil
+	}); err != nil {
+		t.Fatalf("the handle was collected and closed while one of its buffers was still reachable: %v", err)
 	}
-	checkPattern(t, "view after GC", view, n, 0x42)
-	runtime.KeepAlive(buf)
 	_ = buf.Free()
 }
 
@@ -254,12 +262,16 @@ func TestInterop_WaitBufferSmallResultSurvivesSiblingPanic(t *testing.T) {
 		t.Fatalf("a finished result was lost to a sibling's panic: %v", err)
 	}
 	defer buf.Free()
-	got := buf.Bytes()
-	if string(got) != string([]byte{0, 1, 2, 3}) {
-		t.Fatalf("got %v", got)
-	}
-	if !aligned64(got) {
-		t.Fatal("heap-carried result is not 64-byte aligned")
+	if err := buf.Read(func(got []byte) error {
+		if string(got) != string([]byte{0, 1, 2, 3}) {
+			t.Fatalf("got %v", got)
+		}
+		if !aligned64(got) {
+			t.Fatal("heap-carried result is not 64-byte aligned")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("buf.Read: %v", err)
 	}
 }
 
@@ -362,9 +374,9 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	// order and the claim is about what sits behind a buffer's cleanup, so a
 	// buffer's has to come first; left to the collector, the unrelated ones
 	// could all run ahead of it and the test would pass on the defect.
-	bufs := make([]*gusset.Buffer, 0, 20)
+	bufs := make([]*gusset.StagingBuffer, 0, 20)
 	for i := 0; i < 20; i++ {
-		b, err := h.NewBuffer(4096)
+		b, err := h.NewStagingBuffer(4096)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -458,7 +470,7 @@ func TestInterop_BytesDuringCloseDoesNotBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf, err := h.NewBuffer(64)
+	buf, err := h.NewStagingBuffer(64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,12 +485,12 @@ func TestInterop_BytesDuringCloseDoesNotBlock(t *testing.T) {
 	waitClosing(t, h)
 
 	start := time.Now()
-	b := buf.Bytes()
+	werr := buf.Write(func([]byte) error { return nil })
 	if took := time.Since(start); took > 500*time.Millisecond {
-		t.Fatalf("Bytes blocked %v behind Close", took)
+		t.Fatalf("Write blocked %v behind Close", took)
 	}
-	if b != nil {
-		t.Fatal("Bytes returned a view of a buffer whose handle is closing")
+	if !errors.Is(werr, gusset.ErrClosed) {
+		t.Fatalf("Write on a closing handle must return ErrClosed, got %v", werr)
 	}
 	<-closed
 }
@@ -560,12 +572,12 @@ func TestInterop_ClosedWinsOverPoisoned(t *testing.T) {
 	if errors.Is(err, gusset.ErrPoisoned) || err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Fatalf("a closed handle must report closed, got %v", err)
 	}
-	if _, err := h.NewBuffer(8); err == nil || !strings.Contains(err.Error(), "closed") {
-		t.Fatalf("NewBuffer on a closed handle must report closed, got %v", err)
+	if _, err := h.NewStagingBuffer(8); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("NewStagingBuffer on a closed handle must report closed, got %v", err)
 	}
 }
 
-// WithBufferBudget turns a NewBuffer leak into an error at the allocation that
+// WithBufferBudget turns a NewStagingBuffer leak into an error at the allocation that
 // crosses the budget, and returns bytes on Free and on the GC backstop.
 func TestInterop_BufferBudget(t *testing.T) {
 	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine(),
@@ -575,34 +587,34 @@ func TestInterop_BufferBudget(t *testing.T) {
 	}
 	defer h.Close()
 
-	a, err := h.NewBuffer(40 << 10)
+	a, err := h.NewStagingBuffer(40 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.NewBuffer(40 << 10); !errors.Is(err, gusset.ErrBufferBudget) {
+	if _, err := h.NewStagingBuffer(40 << 10); !errors.Is(err, gusset.ErrBufferBudget) {
 		t.Fatalf("second 40 KiB buffer must exceed a 64 KiB budget, got %v", err)
 	}
 	_ = a.Free()
 	_ = a.Free() // idempotent: must not return the charge twice
-	b, err := h.NewBuffer(60 << 10)
+	b, err := h.NewStagingBuffer(60 << 10)
 	if err != nil {
 		t.Fatalf("Free must return the charge: %v", err)
 	}
-	if _, err := h.NewBuffer(8 << 10); !errors.Is(err, gusset.ErrBufferBudget) {
+	if _, err := h.NewStagingBuffer(8 << 10); !errors.Is(err, gusset.ErrBufferBudget) {
 		t.Fatalf("a double Free returned the charge twice: %v", err)
 	}
 	_ = b.Free()
 
 	// Forgotten buffers return their charge through the cleanup backstop.
 	func() {
-		if _, err := h.NewBuffer(60 << 10); err != nil {
+		if _, err := h.NewStagingBuffer(60 << 10); err != nil {
 			t.Fatal(err)
 		}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		runtime.GC()
-		c, err := h.NewBuffer(60 << 10)
+		c, err := h.NewStagingBuffer(60 << 10)
 		if err == nil {
 			_ = c.Free()
 			break
@@ -614,7 +626,7 @@ func TestInterop_BufferBudget(t *testing.T) {
 	}
 
 	// Results are never charged: a large WaitBuffer succeeds at full budget.
-	full, err := h.NewBuffer(64 << 10)
+	full, err := h.NewStagingBuffer(64 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,19 +672,23 @@ func TestInterop_NewBufferIsZeroed(t *testing.T) {
 	defer h.Close()
 	for _, n := range []int{64, 4096, 100_000, 1 << 20} {
 		for round := 0; round < 4; round++ {
-			b, err := h.NewBuffer(n)
+			b, err := h.NewStagingBuffer(n)
 			if err != nil {
 				t.Fatal(err)
 			}
-			data := b.Bytes()
-			for i, v := range data {
-				if v != 0 {
-					t.Fatalf("n=%d round %d: byte %d = %#x; NewBuffer returned stale memory", n, round, i, v)
+			if err := b.Write(func(data []byte) error {
+				for i, v := range data {
+					if v != 0 {
+						t.Fatalf("n=%d round %d: byte %d = %#x; NewStagingBuffer returned stale memory", n, round, i, v)
+					}
 				}
-			}
-			// Dirty it so a reused block would show on the next round.
-			for i := range data {
-				data[i] = 0xA5
+				// Dirty it so a reused block would show on the next round.
+				for i := range data {
+					data[i] = 0xA5
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			_ = b.Free()
 		}

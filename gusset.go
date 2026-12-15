@@ -55,8 +55,8 @@ var (
 	// length itself before it calls in, and those refusals match ErrBadArg too:
 	// a pool size outside 1 to [MaxPoolSize] or a negative buffer budget at
 	// [Open], a buffer length of zero or less or over [MaxBufferBytes] at
-	// [Handle.NewBuffer], and a nil Option at Open. The same caller mistake has
-	// the same class from Go and from C.
+	// [Handle.NewStagingBuffer], and a nil Option at Open. The same caller
+	// mistake has the same class from Go and from C.
 	ErrBadArg = ffi.ErrBadArg
 
 	// ErrShutdown matches work cancelled by Shutdown or refused after it. It
@@ -75,18 +75,39 @@ var (
 	ErrClosed = errors.New("gusset: handle is closed")
 
 	// Argument refusals. Each was built inline with errors.New, so telling
-	// "input too large, use NewBuffer" from any other failure meant matching
-	// the text. The texts are unchanged.
+	// "input too large, use NewStagingBuffer" from any other failure meant
+	// matching the text.
 
 	// ErrNilHandle is returned by every method called on a nil *Handle.
 	ErrNilHandle = errors.New("gusset: handle is nil")
 	// ErrNilContext is returned when a nil context.Context is passed.
 	ErrNilContext = errors.New("gusset: nil context")
-	// ErrNilBuffer is returned when a nil *Buffer is passed as input.
+	// ErrNilBuffer is returned when a nil *StagingBuffer or *SealedBuffer is
+	// passed or operated on.
 	ErrNilBuffer = errors.New("gusset: buffer is nil")
 	// ErrInputTooLarge matches an inline input over the 4096-byte copy
-	// limit (R16). Larger payloads travel in a Buffer from NewBuffer.
-	ErrInputTooLarge = errors.New("gusset: []byte input exceeds 4096-byte copy limit; use NewBuffer")
+	// limit (R16). Larger payloads travel in a buffer from NewStagingBuffer.
+	ErrInputTooLarge = errors.New("gusset: []byte input exceeds 4096-byte copy limit; use NewStagingBuffer")
+
+	// ErrBufferInFlight is returned by [SealedBuffer.Unseal] and
+	// [SealedBuffer.Free] while one or more active or abandoned Rust jobs
+	// still reference the buffer.
+	ErrBufferInFlight = errors.New("gusset: buffer is referenced by an in-flight job")
+	// ErrBufferBorrowed is returned when [StagingBuffer.Write],
+	// [StagingBuffer.Seal], [StagingBuffer.Free], [SealedBuffer.Unseal], or
+	// [SealedBuffer.Free] is called while a Write or Read callback holds an
+	// active borrow of the buffer.
+	ErrBufferBorrowed = errors.New("gusset: buffer is currently borrowed by an active callback")
+	// ErrBufferSealed is returned by [StagingBuffer.Write] and
+	// [StagingBuffer.Seal] after ownership has already been transferred to a
+	// [*SealedBuffer].
+	ErrBufferSealed = errors.New("gusset: staging buffer has been sealed")
+	// ErrBufferUnsealed is returned when operating on a [*SealedBuffer] whose
+	// ownership has already been transferred back to a [*StagingBuffer].
+	ErrBufferUnsealed = errors.New("gusset: sealed buffer has been unsealed")
+	// ErrBufferFreed is returned when operating on a buffer that has been
+	// freed.
+	ErrBufferFreed = errors.New("gusset: buffer is freed or closed")
 
 	// ErrUnknownTicket reports a ticket this handle is not waiting on: never
 	// submitted here, already awaited, or issued by a different handle.

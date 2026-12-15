@@ -511,26 +511,33 @@ func TestBufferFree_ViewAndIDWithdrawalAndIdempotency(t *testing.T) {
 	// 1. Test across multiple Rust buffer sizes.
 	sizes := []int{16, 64, 128, 512, 4096, 65536}
 	for _, size := range sizes {
-		buf, err := h.NewBuffer(size)
+		staging, err := h.NewStagingBuffer(size)
 		if err != nil {
-			t.Fatalf("NewBuffer(%d) failed: %v", size, err)
+			t.Fatalf("NewStagingBuffer(%d) failed: %v", size, err)
 		}
 
-		slice := buf.Bytes()
-		if len(slice) != size {
-			t.Fatalf("expected slice len %d, got %d", size, len(slice))
+		if err := staging.Write(func(slice []byte) error {
+			if len(slice) != size {
+				t.Fatalf("expected slice len %d, got %d", size, len(slice))
+			}
+			for i := range slice {
+				slice[i] = 0xAA
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Write(%d) failed: %v", size, err)
 		}
-
-		for i := range slice {
-			slice[i] = 0xAA
+		buf, err := staging.Seal()
+		if err != nil {
+			t.Fatalf("Seal(%d) failed: %v", size, err)
 		}
 
 		if err := buf.Free(); err != nil {
 			t.Fatalf("buf.Free() failed for size %d: %v", size, err)
 		}
 
-		if buf.Bytes() != nil {
-			t.Fatalf("expected buf.Bytes() == nil after Free for size %d", size)
+		if err := buf.Read(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("expected ErrBufferFreed after Free for size %d, got %v", size, err)
 		}
 		if buf.ID() != 0 {
 			t.Fatalf("expected buf.ID() == 0 after Free for size %d, got %d", size, buf.ID())
@@ -556,17 +563,21 @@ func TestBufferFree_ViewAndIDWithdrawalAndIdempotency(t *testing.T) {
 			t.Fatalf("WaitBuffer failed: %v", err)
 		}
 
-		resSlice := resBuf.Bytes()
-		if !bytes.Equal(resSlice, echoData) {
-			t.Fatalf("unexpected resSlice content: %v", resSlice)
+		if err := resBuf.Read(func(resSlice []byte) error {
+			if !bytes.Equal(resSlice, echoData) {
+				t.Fatalf("unexpected resSlice content: %v", resSlice)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("resBuf.Read failed: %v", err)
 		}
 
 		if err := resBuf.Free(); err != nil {
 			t.Fatalf("resBuf.Free failed: %v", err)
 		}
 
-		if resBuf.Bytes() != nil {
-			t.Fatal("expected resBuf.Bytes() == nil after Free")
+		if err := resBuf.Read(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("expected ErrBufferFreed after Free, got %v", err)
 		}
 		if resBuf.ID() != 0 {
 			t.Fatalf("expected resBuf.ID() == 0 after Free, got %d", resBuf.ID())
@@ -589,17 +600,21 @@ func TestBufferFree_ViewAndIDWithdrawalAndIdempotency(t *testing.T) {
 			t.Fatalf("WaitBuffer Mode 16 failed: %v", err)
 		}
 
-		largeSlice := largeBuf.Bytes()
-		if len(largeSlice) != 8192 {
-			t.Fatalf("expected largeSlice len 8192, got %d", len(largeSlice))
+		if err := largeBuf.Read(func(largeSlice []byte) error {
+			if len(largeSlice) != 8192 {
+				t.Fatalf("expected largeSlice len 8192, got %d", len(largeSlice))
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("largeBuf.Read failed: %v", err)
 		}
 
 		if err := largeBuf.Free(); err != nil {
 			t.Fatalf("largeBuf.Free failed: %v", err)
 		}
 
-		if largeBuf.Bytes() != nil {
-			t.Fatal("expected largeBuf.Bytes() == nil after Free")
+		if err := largeBuf.Read(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("expected ErrBufferFreed after Free, got %v", err)
 		}
 		if largeBuf.ID() != 0 {
 			t.Fatalf("expected largeBuf.ID() == 0 after Free, got %d", largeBuf.ID())
@@ -616,9 +631,9 @@ func TestBufferFree_ViewAndIDWithdrawalAndIdempotency(t *testing.T) {
 			t.Fatalf("Open h2 failed: %v", err)
 		}
 
-		buf2, err := h2.NewBuffer(256)
+		buf2, err := h2.NewStagingBuffer(256)
 		if err != nil {
-			t.Fatalf("NewBuffer failed: %v", err)
+			t.Fatalf("NewStagingBuffer failed: %v", err)
 		}
 
 		if err := h2.Close(); err != nil {

@@ -252,6 +252,8 @@ func closeRaceEchoOp(op string) bool {
 func closeRaceNamedError(err error) bool {
 	return errors.Is(err, gusset.ErrClosed) ||
 		errors.Is(err, gusset.ErrUnknownTicket) ||
+		errors.Is(err, gusset.ErrBufferInFlight) ||
+		errors.Is(err, gusset.ErrBufferFreed) ||
 		errors.Is(err, context.DeadlineExceeded)
 }
 
@@ -322,15 +324,27 @@ func TestTier5_Adversarial_HandleCloseRaces_InFlightTickets(t *testing.T) {
 					record(cid, "wait", err)
 				case 2:
 					// Buffer allocation roundtrip
-					buf, err := h.NewBuffer(8192)
+					staging, err := h.NewStagingBuffer(8192)
 					if err != nil {
 						record(cid, "newbuffer", err)
 						return
 					}
-					defer func() { record(cid, "buffer-free", buf.Free()) }()
-					if data := buf.Bytes(); len(data) > 0 {
-						data[0] = 0
+					defer func() { record(cid, "staging-free", staging.Free()) }()
+					if werr := staging.Write(func(data []byte) error {
+						if len(data) > 0 {
+							data[0] = 0
+						}
+						return nil
+					}); werr != nil {
+						record(cid, "staging-write", werr)
+						return
 					}
+					buf, err := staging.Seal()
+					if err != nil {
+						record(cid, "staging-seal", err)
+						return
+					}
+					defer func() { record(cid, "buffer-free", buf.Free()) }()
 					ticket, err := h.Submit(ctx, buf)
 					if err != nil {
 						record(cid, "submit-buffer", err)
@@ -342,20 +356,22 @@ func TestTier5_Adversarial_HandleCloseRaces_InFlightTickets(t *testing.T) {
 						return
 					}
 					// A successful WaitBuffer hands back the 8192-byte echo, or a
-					// Buffer whose Bytes() is nil because Close ran first (Bytes
-					// documents that). Anything else is an error outcome, which the
-					// test goroutine reports with t.Errorf; t.Fatal is not safe
-					// here and the message never indexes the slice.
+					// SealedBuffer whose Read fails with ErrBufferFreed because Close ran first.
 					if outBuf == nil {
-						record(cid, "waitbuffer-nil", errors.New("WaitBuffer returned a nil Buffer and a nil error"))
+						record(cid, "waitbuffer-nil", errors.New("WaitBuffer returned a nil SealedBuffer and a nil error"))
 						return
 					}
-					// Read Bytes before the flag: a nil from a closed handle
-					// means Close had already started, so the flag is then
-					// true. Read the other way round, a Close starting
-					// between the two would turn a closed result into an error.
-					got := outBuf.Bytes()
+					var got []byte
+					rerr := outBuf.Read(func(b []byte) error {
+						got = append([]byte(nil), b...)
+						return nil
+					})
 					started := closeStarted.Load()
+					if rerr != nil && !errors.Is(rerr, gusset.ErrBufferFreed) {
+						record(cid, "waitbuffer-read", rerr)
+						record(cid, "outbuf-free", outBuf.Free())
+						return
+					}
 					closed, echoErr := closeRaceEchoVerdict(got, started)
 					switch {
 					case echoErr != nil:
@@ -442,9 +458,9 @@ func TestTier5_Adversarial_HandleCloseRaces_InFlightTickets(t *testing.T) {
 			t.Fatalf("iteration %d: expected ErrClosed on post-close Submit, got: %v", iteration, errSub)
 		}
 
-		_, errBuf := h.NewBuffer(1024)
+		_, errBuf := h.NewStagingBuffer(1024)
 		if !errors.Is(errBuf, gusset.ErrClosed) {
-			t.Fatalf("iteration %d: expected ErrClosed on post-close NewBuffer, got: %v", iteration, errBuf)
+			t.Fatalf("iteration %d: expected ErrClosed on post-close NewStagingBuffer, got: %v", iteration, errBuf)
 		}
 	}
 	t.Logf("close races: %d echoed results, %d other nil outcomes (closed WaitBuffer, discard, free), %d named errors across 8 iterations",
@@ -467,29 +483,31 @@ func TestTier5_Adversarial_BufferBudget_ExtremeBoundaryAndRaces(t *testing.T) {
 	defer h.Close()
 
 	// 1. Exact boundary: 64 KiB succeeds
-	bufExact, err := h.NewBuffer(exactBudget)
-	requireNoError(t, err, "NewBuffer(64 KiB)")
-	if !is64ByteAligned(bufExact.Bytes()) {
-		t.Fatal("bufExact not 64-byte aligned")
-	}
+	bufExact, err := h.NewStagingBuffer(exactBudget)
+	requireNoError(t, err, "NewStagingBuffer(64 KiB)")
+	requireNoError(t, bufExact.Write(func(b []byte) error {
+		if !is64ByteAligned(b) {
+			t.Fatal("bufExact not 64-byte aligned")
+		}
+		if len(b) != exactBudget {
+			t.Fatalf("expected slice length %d, got %d", exactBudget, len(b))
+		}
+		return nil
+	}), "bufExact.Write")
 
 	// 2. Exact overflow by 1 byte must fail with ErrBufferBudget
-	_, errOverflow := h.NewBuffer(1)
+	_, errOverflow := h.NewStagingBuffer(1)
 	if !errors.Is(errOverflow, gusset.ErrBufferBudget) {
 		t.Fatalf("expected ErrBufferBudget on 1-byte overflow, got: %v", errOverflow)
 	}
 
 	// 3. Free bufExact and verify view and ID withdrawal
-	sliceRef := bufExact.Bytes()
-	if len(sliceRef) != exactBudget {
-		t.Fatalf("expected slice length %d, got %d", exactBudget, len(sliceRef))
-	}
 	err = bufExact.Free()
 	requireNoError(t, err, "bufExact.Free()")
 
-	// After Free, Bytes() must return nil and ID() must return 0
-	if bufExact.Bytes() != nil {
-		t.Fatal("expected bufExact.Bytes() to be nil after Free()")
+	// After Free, Write() must return ErrBufferFreed and ID() must return 0
+	if err := bufExact.Write(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+		t.Fatalf("expected ErrBufferFreed after Free(), got: %v", err)
 	}
 	if bufExact.ID() != 0 {
 		t.Fatalf("expected bufExact.ID() == 0 after Free(), got %d", bufExact.ID())
@@ -511,23 +529,25 @@ func TestTier5_Adversarial_BufferBudget_ExtremeBoundaryAndRaces(t *testing.T) {
 		go func(racerID int) {
 			defer wg.Done()
 			for round := 0; round < roundsPerRacer; round++ {
-				buf, err := h.NewBuffer(16 * 1024)
+				buf, err := h.NewStagingBuffer(16 * 1024)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
 						budgetRejections.Add(1)
 						time.Sleep(500 * time.Microsecond)
 						continue
 					}
-					t.Errorf("racer %d: unexpected NewBuffer error: %v", racerID, err)
+					t.Errorf("racer %d: unexpected NewStagingBuffer error: %v", racerID, err)
 					return
 				}
 				successfulAllocations.Add(1)
 
-				data := buf.Bytes()
-				if data != nil && len(data) == 16*1024 {
-					data[0] = byte(racerID)
-					data[len(data)-1] = byte(round)
-				}
+				_ = buf.Write(func(data []byte) error {
+					if len(data) == 16*1024 {
+						data[0] = byte(racerID)
+						data[len(data)-1] = byte(round)
+					}
+					return nil
+				})
 
 				// Free immediately or shortly
 				_ = buf.Free()
@@ -540,8 +560,8 @@ func TestTier5_Adversarial_BufferBudget_ExtremeBoundaryAndRaces(t *testing.T) {
 		successfulAllocations.Load(), budgetRejections.Load())
 
 	// 6. Verify zero budget drift: allocating full 64 KiB must now succeed
-	bufRecovery, err := h.NewBuffer(exactBudget)
-	requireNoError(t, err, "NewBuffer after race recovery")
+	bufRecovery, err := h.NewStagingBuffer(exactBudget)
+	requireNoError(t, err, "NewStagingBuffer after race recovery")
 	_ = bufRecovery.Free()
 }
 
@@ -711,51 +731,63 @@ func TestTier5_Adversarial_BufferSlice_UseAfterFreeDefenses(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Rust-backed buffer lifecycle
-	bufRust, err := h.NewBuffer(1024)
-	requireNoError(t, err, "NewBuffer")
+	bufRust, err := h.NewStagingBuffer(1024)
+	requireNoError(t, err, "NewStagingBuffer")
 	if bufRust.ID() == 0 {
 		t.Fatal("expected non-zero ID for Rust-allocated buffer")
 	}
 
-	sliceRust := bufRust.Bytes()
-	if sliceRust == nil || len(sliceRust) != 1024 {
-		t.Fatalf("invalid slice from bufRust: len=%d", len(sliceRust))
-	}
-	sliceRust[0] = 0xAA
+	requireNoError(t, bufRust.Write(func(sliceRust []byte) error {
+		if len(sliceRust) != 1024 {
+			t.Fatalf("invalid slice from bufRust: len=%d", len(sliceRust))
+		}
+		sliceRust[0] = 0xAA
+		return nil
+	}), "bufRust.Write")
 
-	// Free and verify Bytes() immediately reports nil
+	// Free and verify Write() immediately reports ErrBufferFreed
 	_ = bufRust.Free()
-	if bufRust.Bytes() != nil {
-		t.Fatal("expected bufRust.Bytes() == nil after Free()")
+	if err := bufRust.Write(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+		t.Fatalf("expected ErrBufferFreed after Free(), got: %v", err)
 	}
 
 	// 2. Go-heap result buffer (inline echo < 4 KiB)
-	outBufGo, err := h.CallBuffer(ctx, func() *gusset.Buffer {
-		b, _ := h.NewBuffer(64)
-		copy(b.Bytes(), []byte{0, 1, 2, 3})
-		return b
-	}())
+	inSealed := func() *gusset.SealedBuffer {
+		b, err := h.NewStagingBuffer(64)
+		requireNoError(t, err, "NewStagingBuffer(64)")
+		requireNoError(t, b.Write(func(p []byte) error {
+			copy(p, []byte{0, 1, 2, 3})
+			return nil
+		}), "Write")
+		s, err := b.Seal()
+		requireNoError(t, err, "Seal")
+		return s
+	}()
+	defer inSealed.Free()
+	outBufGo, err := h.CallBuffer(ctx, inSealed)
 	requireNoError(t, err, "CallBuffer inline")
 	defer outBufGo.Free()
 
 	if outBufGo.ID() != 0 {
 		t.Logf("inline CallBuffer result ID: %d", outBufGo.ID())
 	}
-	sliceGo := outBufGo.Bytes()
-	if !is64ByteAligned(sliceGo) {
-		t.Fatal("inline result buffer slice is not 64-byte aligned")
-	}
+	requireNoError(t, outBufGo.Read(func(sliceGo []byte) error {
+		if !is64ByteAligned(sliceGo) {
+			t.Fatal("inline result buffer slice is not 64-byte aligned")
+		}
+		return nil
+	}), "outBufGo.Read")
 
 	// 3. Handle Close frees all associated buffers
-	bufRemaining, err := h.NewBuffer(2048)
-	requireNoError(t, err, "NewBuffer before close")
+	bufRemaining, err := h.NewStagingBuffer(2048)
+	requireNoError(t, err, "NewStagingBuffer before close")
 
 	err = h.Close()
 	requireNoError(t, err, "h.Close()")
 
-	// After handle Close, Bytes() on un-freed buffer must safely return nil
-	if bufRemaining.Bytes() != nil {
-		t.Fatal("expected bufRemaining.Bytes() == nil after Handle.Close()")
+	// After handle Close, Write() on un-freed buffer must safely return ErrClosed
+	if err := bufRemaining.Write(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrClosed) {
+		t.Fatalf("expected ErrClosed after Handle.Close(), got: %v", err)
 	}
 
 	// Subsequent Free() on buffer after handle close must be safe no-op
@@ -800,9 +832,11 @@ func TestTier5_Adversarial_ZeroAndOneByteEdgeCases(t *testing.T) {
 	}
 
 	// 5. Zero-byte buffer wait
-	bufZero, err := h.NewBuffer(64)
-	requireNoError(t, err, "NewBuffer(64)")
-	copy(bufZero.Bytes(), []byte{0})
+	stagingZero, err := h.NewStagingBuffer(64)
+	requireNoError(t, err, "NewStagingBuffer(64)")
+	requireNoError(t, stagingZero.Write(func(b []byte) error { copy(b, []byte{0}); return nil }), "Write")
+	bufZero, err := stagingZero.Seal()
+	requireNoError(t, err, "Seal")
 	resBufZero, err := h.CallBuffer(ctx, bufZero)
 	requireNoError(t, err, "CallBuffer")
 	_ = bufZero.Free()
@@ -830,16 +864,18 @@ func TestTier5_Adversarial_ConcurrentGarbageCollectionStress(t *testing.T) {
 		go func(gid int) {
 			defer wg.Done()
 			for i := 0; i < buffersPerGoroutine; i++ {
-				buf, err := h.NewBuffer(1024)
+				buf, err := h.NewStagingBuffer(1024)
 				if err != nil {
-					t.Errorf("goroutine %d: NewBuffer error: %v", gid, err)
+					t.Errorf("goroutine %d: NewStagingBuffer error: %v", gid, err)
 					return
 				}
-				data := buf.Bytes()
-				if len(data) > 0 {
-					data[0] = 0
-					data[len(data)-1] = byte(gid + i)
-				}
+				_ = buf.Write(func(data []byte) error {
+					if len(data) > 0 {
+						data[0] = 0
+						data[len(data)-1] = byte(gid + i)
+					}
+					return nil
+				})
 
 				// If even, free explicitly; if odd, drop reference and let GC collect
 				if (gid+i)%2 == 0 {

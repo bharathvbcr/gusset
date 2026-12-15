@@ -23,10 +23,10 @@ import (
 // memory is its own, so ending it frees nothing the host still reads.
 const closeBudget = 30 * time.Second
 
-// ErrBufferUnsupported is Submit's answer to a *gusset.Buffer. A Buffer is
-// Rust memory in this process; carrying one to a worker needs the shared
-// memory transport the spike stands in for.
-var ErrBufferUnsupported = errors.New("isolate: *gusset.Buffer input needs a shared-memory transport; pass []byte")
+// ErrBufferUnsupported is Submit's answer to a *gusset.SealedBuffer. A
+// SealedBuffer is Rust memory in this process; carrying one to a worker needs
+// the shared memory transport the spike stands in for.
+var ErrBufferUnsupported = errors.New("isolate: *gusset.SealedBuffer input needs a shared-memory transport; pass []byte")
 
 // errProcClosed is what a waiter released by Close gets, with the text an
 // in-process waiter released by the drain reader sees.
@@ -576,13 +576,13 @@ func (p *Proc) Submit(ctx context.Context, in any) (uint64, error) {
 		return p.submit(ctx, v)
 	case nil:
 		return p.submit(ctx, nil)
-	case *gusset.Buffer:
+	case *gusset.SealedBuffer:
 		if v == nil {
 			return 0, gusset.ErrNilBuffer
 		}
 		return 0, ErrBufferUnsupported
 	default:
-		return 0, errors.New("gusset: input must be []byte or *Buffer")
+		return 0, errors.New("gusset: input must be []byte or *SealedBuffer")
 	}
 }
 

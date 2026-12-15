@@ -33,20 +33,20 @@ func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 }
 
 // WaitBuffer waits for completion of an asynchronously submitted job ticket,
-// returning a *Buffer that holds the result.
+// returning an immutable *SealedBuffer that holds the result.
 //
 // A result of 4 KiB or less that the engine returned as bytes is carried in
 // 64-byte aligned Go memory (ID is 0): it owns nothing in Rust, so it is not
 // counted in Stats, and passing it to Submit or CallBuffer sends its bytes
 // inline. A result over 4 KiB, or one the engine returned in a Rust buffer
 // of its own (JobOutput::Buffer or JobOutput::Allocated, whatever its size),
-// is a zero-copy *Buffer backed by Rust-owned memory (ID is non-zero).
-// Bytes, Free and the closed-handle behaviour are the same for both.
+// is a zero-copy *SealedBuffer backed by Rust-owned memory (ID is non-zero).
+// Read, Free, Unseal, and the closed-handle behaviour are the same for both.
 //
 // The caller is responsible for calling buf.Free() when done. For a
 // Rust-backed result runtime.AddCleanup acts as a safety net if the buffer is
 // garbage collected; a Go-memory result is reclaimed by the garbage collector.
-func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error) {
+func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*SealedBuffer, error) {
 	if h == nil || h.state == nil {
 		return nil, ErrNilHandle
 	}
@@ -106,7 +106,7 @@ var testHookBeforeResultFill atomic.Pointer[func(*handleState)]
 // An atomic.Pointer for the same reason as testHookBeforeResultFill.
 var testHookBeforeTakeView atomic.Pointer[func(*handleState)]
 
-func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, error) {
+func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*SealedBuffer, error) {
 	res, takeID, err := s.waitInternal(ctx, ticket)
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
@@ -114,7 +114,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 
 	if takeID != 0 {
 		// Wrap under cgoMu so Close cannot HandleClose the take buffer between
-		// waitInternal returning the view and newBufferFromRaw installing it.
+		// waitInternal returning the view and newSealedBufferFromRaw installing it.
 		if !s.enterCgo() {
 			s.discardTake(takeID)
 			return nil, ErrClosed
@@ -122,7 +122,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
 			(*hook)(s)
 		}
-		buf := newBufferFromRaw(s, takeID, res.data)
+		buf := newSealedBufferFromRaw(s, takeID, res.data)
 		s.cgoMu.RUnlock()
 		return buf, nil
 	}
@@ -141,8 +141,8 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		return nil, ErrClosed
 	}
 	if len(res.data) == 0 {
-		// A job returning an empty output (0 bytes) produces a valid empty Buffer
-		return newBufferFromRaw(s, 0, nil), nil
+		// A job returning an empty output (0 bytes) produces a valid empty SealedBuffer
+		return newSealedBufferFromRaw(s, 0, nil), nil
 	}
 	if hook := testHookBeforeResultFill.Load(); hook != nil {
 		(*hook)(s)

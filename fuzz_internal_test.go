@@ -1048,10 +1048,15 @@ func FuzzHandleOpSequence(f *testing.F) {
 				if op == 2 {
 					got, err = h.Wait(ctx, tk)
 				} else {
-					var b *Buffer
+					var b *SealedBuffer
 					b, err = h.WaitBuffer(ctx, tk)
 					if err == nil {
-						got = slices.Clone(b.Bytes())
+						if rerr := b.Read(func(data []byte) error {
+							got = slices.Clone(data)
+							return nil
+						}); rerr != nil {
+							t.Fatalf("Read: %v", rerr)
+						}
 						if ferr := b.Free(); ferr != nil {
 							t.Fatalf("Free: %v", ferr)
 						}

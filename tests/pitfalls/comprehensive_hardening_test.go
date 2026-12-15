@@ -13,22 +13,32 @@ import (
 )
 
 // TestHardening_UninitializedAndMalformedBufferSafety verifies that methods on
-// uninitialized Buffer{} instances or malformed buffer arguments never panic
+// uninitialized SealedBuffer{}/StagingBuffer{} instances or malformed buffer arguments never panic
 // with nil-pointer dereference in Go.
 func TestHardening_UninitializedAndMalformedBufferSafety(t *testing.T) {
-	// 1. Uninitialized *Buffer (non-nil struct pointer, nil state)
-	uninitBuf := &gusset.Buffer{}
+	// 1. Uninitialized *SealedBuffer and *StagingBuffer (non-nil struct pointer, nil state)
+	uninitBuf := &gusset.SealedBuffer{}
+	uninitStaging := &gusset.StagingBuffer{}
 
-	if bytes := uninitBuf.Bytes(); bytes != nil {
-		t.Fatalf("expected nil from uninitBuf.Bytes(), got %v", bytes)
+	if err := uninitBuf.Read(func([]byte) error { return nil }); err == nil {
+		t.Fatal("expected error from uninitBuf.Read(), got nil")
+	}
+	if err := uninitStaging.Write(func([]byte) error { return nil }); err == nil {
+		t.Fatal("expected error from uninitStaging.Write(), got nil")
 	}
 
 	if id := uninitBuf.ID(); id != 0 {
 		t.Fatalf("expected 0 from uninitBuf.ID(), got %d", id)
 	}
+	if id := uninitStaging.ID(); id != 0 {
+		t.Fatalf("expected 0 from uninitStaging.ID(), got %d", id)
+	}
 
 	if err := uninitBuf.Free(); err != nil {
 		t.Fatalf("expected nil from uninitBuf.Free(), got %v", err)
+	}
+	if err := uninitStaging.Free(); err != nil {
+		t.Fatalf("expected nil from uninitStaging.Free(), got %v", err)
 	}
 
 	// 2. Passing uninitialized buffer to Handle methods
@@ -191,10 +201,10 @@ func TestHardening_BufferAllocationOnClosedHandle(t *testing.T) {
 		t.Fatalf("Close failed: %v", err)
 	}
 
-	buf, err := h.NewBuffer(1024)
+	buf, err := h.NewStagingBuffer(1024)
 	if err == nil {
 		_ = buf.Free()
-		t.Fatal("expected NewBuffer on closed handle to fail, got nil error")
+		t.Fatal("expected NewStagingBuffer on closed handle to fail, got nil error")
 	}
 	if !strings.Contains(err.Error(), "handle is closed") {
 		t.Fatalf("expected 'handle is closed' error, got: %v", err)
@@ -290,15 +300,27 @@ func TestStress_MultiGoroutineHardeningChaosAssault(t *testing.T) {
 
 				case 1:
 					// Zero-copy Buffer roundtrip
-					buf, err := h.NewBuffer(128)
+					staging, err := h.NewStagingBuffer(128)
 					if err != nil {
-						t.Errorf("worker %d iter %d NewBuffer failed: %v", workerID, i, err)
+						t.Errorf("worker %d iter %d NewStagingBuffer failed: %v", workerID, i, err)
 						return
 					}
-					data := buf.Bytes()
-					data[0] = 0 // echo
-					data[1] = byte(workerID)
-					data[2] = byte(i)
+					if err := staging.Write(func(data []byte) error {
+						data[0] = 0 // echo
+						data[1] = byte(workerID)
+						data[2] = byte(i)
+						return nil
+					}); err != nil {
+						_ = staging.Free()
+						t.Errorf("worker %d iter %d Write failed: %v", workerID, i, err)
+						return
+					}
+					buf, err := staging.Seal()
+					if err != nil {
+						_ = staging.Free()
+						t.Errorf("worker %d iter %d Seal failed: %v", workerID, i, err)
+						return
+					}
 
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 					outBuf, err := h.CallBuffer(ctx, buf)
@@ -308,9 +330,13 @@ func TestStress_MultiGoroutineHardeningChaosAssault(t *testing.T) {
 						t.Errorf("worker %d iter %d CallBuffer failed: %v", workerID, i, err)
 						return
 					}
-					outData := outBuf.Bytes()
-					if len(outData) != 128 || outData[1] != byte(workerID) {
-						t.Errorf("worker %d iter %d outData corrupted", workerID, i)
+					if rerr := outBuf.Read(func(outData []byte) error {
+						if len(outData) != 128 || outData[1] != byte(workerID) {
+							t.Errorf("worker %d iter %d outData corrupted", workerID, i)
+						}
+						return nil
+					}); rerr != nil {
+						t.Errorf("worker %d iter %d outBuf.Read failed: %v", workerID, i, rerr)
 					}
 					_ = outBuf.Free()
 
@@ -392,9 +418,14 @@ func TestDisrupt_CrossHandleIsolationAttacks(t *testing.T) {
 	}
 
 	// 2. Allocate Buffer on A, try to submit to B
-	bufA, err := hA.NewBuffer(64)
+	stagingA, err := hA.NewStagingBuffer(64)
 	if err != nil {
-		t.Fatalf("hA.NewBuffer failed: %v", err)
+		t.Fatalf("hA.NewStagingBuffer failed: %v", err)
+	}
+	bufA, err := stagingA.Seal()
+	if err != nil {
+		_ = stagingA.Free()
+		t.Fatalf("stagingA.Seal failed: %v", err)
 	}
 	defer bufA.Free()
 
@@ -501,31 +532,31 @@ func TestDisrupt_BufferBoundaryAttacks(t *testing.T) {
 	defer h.Close()
 
 	// 1. Zero size
-	if _, err := h.NewBuffer(0); err == nil {
-		t.Fatal("expected NewBuffer(0) to fail, got nil")
+	if _, err := h.NewStagingBuffer(0); err == nil {
+		t.Fatal("expected NewStagingBuffer(0) to fail, got nil")
 	}
 
 	// 2. Negative size
-	if _, err := h.NewBuffer(-5); err == nil {
-		t.Fatal("expected NewBuffer(-5) to fail, got nil")
+	if _, err := h.NewStagingBuffer(-5); err == nil {
+		t.Fatal("expected NewStagingBuffer(-5) to fail, got nil")
 	}
 
 	// 3. Above MaxBufferBytes (1 GiB)
-	if _, err := h.NewBuffer(gusset.MaxBufferBytes + 1); err == nil {
-		t.Fatal("expected NewBuffer(MaxBufferBytes + 1) to fail, got nil")
+	if _, err := h.NewStagingBuffer(gusset.MaxBufferBytes + 1); err == nil {
+		t.Fatal("expected NewStagingBuffer(MaxBufferBytes + 1) to fail, got nil")
 	}
 
 	// 4. Double free is a safe no-op
-	buf, err := h.NewBuffer(64)
+	buf, err := h.NewStagingBuffer(64)
 	if err != nil {
-		t.Fatalf("NewBuffer(64) failed: %v", err)
+		t.Fatalf("NewStagingBuffer(64) failed: %v", err)
 	}
 	if err := buf.Free(); err != nil {
 		t.Fatalf("first Free() failed: %v", err)
 	}
-	// Bytes() must immediately return nil after Free()
-	if slice := buf.Bytes(); slice != nil {
-		t.Fatalf("expected nil from Bytes() after Free, got %v", slice)
+	// Write() must immediately return ErrBufferFreed after Free()
+	if err := buf.Write(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+		t.Fatalf("expected ErrBufferFreed from Write() after Free, got %v", err)
 	}
 	// Second Free must return nil without panicking or double-freeing
 	if err := buf.Free(); err != nil {
@@ -537,14 +568,14 @@ func TestDisrupt_BufferBoundaryAttacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open h2 failed: %v", err)
 	}
-	buf2, err := h2.NewBuffer(32)
+	buf2, err := h2.NewStagingBuffer(32)
 	if err != nil {
-		t.Fatalf("NewBuffer(32) failed: %v", err)
+		t.Fatalf("NewStagingBuffer(32) failed: %v", err)
 	}
 	_ = h2.Close()
-	// Bytes() must return nil because handle is closed
-	if slice := buf2.Bytes(); slice != nil {
-		t.Fatalf("expected nil from Bytes() on closed handle, got %v", slice)
+	// Write() must fail with ErrClosed because handle is closed
+	if err := buf2.Write(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrClosed) {
+		t.Fatalf("expected ErrClosed from Write() on closed handle, got %v", err)
 	}
 	// Free() on closed handle must succeed cleanly without UAF
 	if err := buf2.Free(); err != nil {

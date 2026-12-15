@@ -43,16 +43,16 @@ func TestHardening_NilReceiverSafety(t *testing.T) {
 	if _, err := h.WaitBuffer(ctx, 1); err == nil {
 		t.Error("expected error on (*Handle)(nil).WaitBuffer(), got nil")
 	}
-	if _, err := h.NewBuffer(1024); err == nil {
-		t.Error("expected error on (*Handle)(nil).NewBuffer(), got nil")
+	if _, err := h.NewStagingBuffer(1024); err == nil {
+		t.Error("expected error on (*Handle)(nil).NewStagingBuffer(), got nil")
 	}
 
-	var b *gusset.Buffer
-	if got := b.Bytes(); got != nil {
-		t.Errorf("expected nil for (*Buffer)(nil).Bytes(), got %v", got)
+	var b *gusset.SealedBuffer
+	if err := b.Read(func([]byte) error { return nil }); err == nil {
+		t.Error("expected error for (*SealedBuffer)(nil).Read(), got nil")
 	}
 	if got := b.ID(); got != 0 {
-		t.Errorf("expected 0 for (*Buffer)(nil).ID(), got %d", got)
+		t.Errorf("expected 0 for (*SealedBuffer)(nil).ID(), got %d", got)
 	}
 	if err := b.Free(); err != nil {
 		t.Errorf("expected nil error for (*Buffer)(nil).Free(), got %v", err)
@@ -139,14 +139,26 @@ func TestStress_MassiveConcurrentChaos(t *testing.T) {
 					completed.Add(1)
 
 				case 1:
-					buf, err := h.NewBuffer(512)
+					staging, err := h.NewStagingBuffer(512)
 					if err != nil {
-						t.Errorf("NewBuffer: %v", err)
+						t.Errorf("NewStagingBuffer: %v", err)
 						return
 					}
-					b := buf.Bytes()
-					b[0] = 0
-					b[1] = byte(gid)
+					if err := staging.Write(func(b []byte) error {
+						b[0] = 0
+						b[1] = byte(gid)
+						return nil
+					}); err != nil {
+						_ = staging.Free()
+						t.Errorf("Write: %v", err)
+						return
+					}
+					buf, err := staging.Seal()
+					if err != nil {
+						_ = staging.Free()
+						t.Errorf("Seal: %v", err)
+						return
+					}
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 					ticket, err := h.Submit(ctx, buf)
 					if err != nil {
@@ -190,9 +202,13 @@ func TestStress_MassiveConcurrentChaos(t *testing.T) {
 						t.Errorf("WaitBuffer: %v", err)
 						return
 					}
-					got := outBuf.Bytes()
-					if len(got) != 3 || got[1] != 42 || got[2] != 99 {
-						t.Errorf("corrupted WaitBuffer: %v", got)
+					if rerr := outBuf.Read(func(got []byte) error {
+						if len(got) != 3 || got[1] != 42 || got[2] != 99 {
+							t.Errorf("corrupted WaitBuffer: %v", got)
+						}
+						return nil
+					}); rerr != nil {
+						t.Errorf("outBuf.Read: %v", rerr)
 					}
 					if err := outBuf.Free(); err != nil {
 						t.Errorf("WaitBuffer Free: %v", err)
@@ -318,19 +334,25 @@ func TestPitfall_WaitBufferOfLargeResultDoesNotDangleAcrossClose(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				in, err := h.NewBuffer(payload)
+				staging, err := h.NewStagingBuffer(payload)
+				if err != nil {
+					return
+				}
+				defer staging.Free()
+				if err := staging.Write(func(b []byte) error {
+					b[0] = 0
+					for i := 1; i < len(b); i++ {
+						b[i] = byte(i)
+					}
+					return nil
+				}); err != nil {
+					return
+				}
+				in, err := staging.Seal()
 				if err != nil {
 					return
 				}
 				defer in.Free()
-				b := in.Bytes()
-				if b == nil {
-					return
-				}
-				b[0] = 0
-				for i := 1; i < len(b); i++ {
-					b[i] = byte(i)
-				}
 				ticket, err := h.Submit(ctx, in)
 				if err != nil {
 					return
@@ -340,34 +362,18 @@ func TestPitfall_WaitBufferOfLargeResultDoesNotDangleAcrossClose(t *testing.T) {
 					return
 				}
 				defer out.Free()
-				got := out.Bytes()
-				// nil Bytes after a successful wrap is Close winning the API
-				// contract (handle gone → view withdrawn). The bug is a
-				// non-nil view of the wrong length or torn contents: that is
-				// a wrap of already-freed pages, which the 3-byte close-race
-				// never reached because drainPipe copied those onto the Go heap.
-				if got == nil {
-					return
-				}
-				if len(got) != payload {
-					badSuccess.Add(1)
-					t.Errorf("WaitBuffer succeeded with a truncated view: len=%d", len(got))
-					return
-				}
-				first := got[100]
-				// This test used to read got after out.Free() and while Close
-				// ran, which the Bytes contract forbids: it measured its own
-				// use-after-free (about 1 run in 30, on main as well). Close
-				// sets closed before it frees anything, so a non-nil Bytes()
-				// after the read proves the read saw live memory; only then
-				// is a wrong byte the wrap-of-freed-pages bug this test hunts.
-				if out.Bytes() == nil {
-					return
-				}
-				if first != byte(100) {
-					badSuccess.Add(1)
-					t.Errorf("WaitBuffer succeeded with corrupted bytes: got[100]=%d", first)
-				}
+				_ = out.Read(func(got []byte) error {
+					if len(got) != payload {
+						badSuccess.Add(1)
+						t.Errorf("WaitBuffer succeeded with a truncated view: len=%d", len(got))
+						return nil
+					}
+					if got[100] != byte(100) {
+						badSuccess.Add(1)
+						t.Errorf("WaitBuffer succeeded with corrupted bytes: got[100]=%d", got[100])
+					}
+					return nil
+				})
 			}()
 		}
 
@@ -404,15 +410,15 @@ func TestPitfall_BufferSizeIsBounded(t *testing.T) {
 	}
 	defer h.Close()
 
-	if _, err := h.NewBuffer(gusset.MaxBufferBytes + 1); err == nil {
-		t.Fatal("NewBuffer above MaxBufferBytes must be refused, not allocated")
+	if _, err := h.NewStagingBuffer(gusset.MaxBufferBytes + 1); err == nil {
+		t.Fatal("NewStagingBuffer above MaxBufferBytes must be refused, not allocated")
 	} else if !strings.Contains(err.Error(), "maximum") {
 		t.Fatalf("refusal must name the maximum, got: %v", err)
 	}
 
-	buf, err := h.NewBuffer(64)
+	buf, err := h.NewStagingBuffer(64)
 	if err != nil {
-		t.Fatalf("NewBuffer(64) must still succeed, got %v", err)
+		t.Fatalf("NewStagingBuffer(64) must still succeed, got %v", err)
 	}
 	if err := buf.Free(); err != nil {
 		t.Fatalf("Free failed: %v", err)
@@ -626,13 +632,15 @@ func TestConcurrentChaos_Invariants_I1_to_I6(t *testing.T) {
 					}
 
 				case 6:
-					// NewBuffer allocation and concurrent free stress
-					buf, err := curH.NewBuffer(1024)
+					// NewStagingBuffer allocation and concurrent free stress
+					buf, err := curH.NewStagingBuffer(1024)
 					if err == nil {
-						b := buf.Bytes()
-						if len(b) > 0 {
-							b[0] = 0xAA
-						}
+						_ = buf.Write(func(b []byte) error {
+							if len(b) > 0 {
+								b[0] = 0xAA
+							}
+							return nil
+						})
 						_ = buf.Free()
 					}
 
@@ -1056,36 +1064,43 @@ func runOne(h *gusset.Handle, guard *sync.RWMutex, r *rand.Rand, fail func(strin
 		mayErr = true
 		_, err = h.Call(ctx, []byte{9, byte(1 + r.Intn(5)), 1})
 	default: // large zero-copy round trip
-		in, berr := h.NewBuffer(5000)
+		staging, berr := h.NewStagingBuffer(5000)
 		if berr != nil {
 			err = berr
 			break
 		}
 		guard.RLock()
-		b := in.Bytes()
-		if b == nil { // closed underneath us
-			guard.RUnlock()
-			_ = in.Free()
+		werr := staging.Write(func(b []byte) error {
+			b[0] = 0
+			for j := 1; j < len(b); j++ {
+				b[j] = byte(j ^ int(r.Int31()))
+			}
+			want = append([]byte(nil), b...)
+			return nil
+		})
+		guard.RUnlock()
+		if werr != nil { // closed underneath us
+			_ = staging.Free()
 			closed.Add(1)
 			return
 		}
-		b[0] = 0
-		for j := 1; j < len(b); j++ {
-			b[j] = byte(j ^ int(r.Int31()))
+		in, serr := staging.Seal()
+		if serr != nil {
+			_ = staging.Free()
+			closed.Add(1)
+			return
 		}
-		want = append([]byte(nil), b...)
-		guard.RUnlock()
 		res, cerr := h.CallBuffer(ctx, in)
 		_ = in.Free()
 		err = cerr
 		if cerr == nil {
 			guard.RLock()
-			rb := res.Bytes()
-			if rb != nil {
+			rerr := res.Read(func(rb []byte) error {
 				out = append([]byte(nil), rb...)
-			}
+				return nil
+			})
 			guard.RUnlock()
-			if rb == nil {
+			if rerr != nil {
 				_ = res.Free()
 				closed.Add(1)
 				return

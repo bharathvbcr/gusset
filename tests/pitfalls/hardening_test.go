@@ -130,32 +130,43 @@ func TestHardening_BufferBytesNotServedAfterRelease(t *testing.T) {
 		t.Fatalf("Open failed: %v", err)
 	}
 
-	buf, err := h.NewBuffer(8192)
+	buf, err := h.NewStagingBuffer(8192)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
-	if got := buf.Bytes(); len(got) != 8192 {
-		t.Fatalf("live buffer must expose its bytes, got %d", len(got))
+	if err := buf.Write(func(got []byte) error {
+		if len(got) != 8192 {
+			t.Fatalf("live buffer must expose its bytes, got %d", len(got))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Write on live buffer failed: %v", err)
 	}
 
 	if err := buf.Free(); err != nil {
 		t.Fatalf("Free failed: %v", err)
 	}
-	if got := buf.Bytes(); got != nil {
-		t.Fatalf("Bytes() must not serve released memory, got %d bytes", len(got))
+	if err := buf.Write(func(got []byte) error {
+		t.Fatalf("Write() must not serve released memory, got %d bytes", len(got))
+		return nil
+	}); !errors.Is(err, gusset.ErrBufferFreed) {
+		t.Fatalf("Write() after Free: got %v, want ErrBufferFreed", err)
 	}
 
 	// A buffer outlived by its handle is released when the handle closes, so the
 	// same rule applies there.
-	buf2, err := h.NewBuffer(4096)
+	buf2, err := h.NewStagingBuffer(4096)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
 	if err := h.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
-	if got := buf2.Bytes(); got != nil {
-		t.Fatalf("Bytes() must not serve memory released by Handle.Close, got %d bytes", len(got))
+	if err := buf2.Write(func(got []byte) error {
+		t.Fatalf("Write() must not serve memory released by Handle.Close, got %d bytes", len(got))
+		return nil
+	}); !errors.Is(err, gusset.ErrClosed) {
+		t.Fatalf("Write() after Handle.Close: got %v, want ErrClosed", err)
 	}
 }
 
@@ -248,16 +259,23 @@ func TestHardening_WaitBufferZeroCopyEgress(t *testing.T) {
 		t.Fatal("expected non-nil Buffer from WaitBuffer")
 	}
 
-	bytes := buf.Bytes()
-	if len(bytes) != 6 || bytes[0] != 0 || bytes[5] != 5 {
-		t.Fatalf("unexpected buffer bytes: %v", bytes)
+	if err := buf.Read(func(b []byte) error {
+		if len(b) != 6 || b[0] != 0 || b[5] != 5 {
+			t.Fatalf("unexpected buffer bytes: %v", b)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("buf.Read failed: %v", err)
 	}
 
 	if err := buf.Free(); err != nil {
 		t.Fatalf("buf.Free failed: %v", err)
 	}
-	if buf.Bytes() != nil {
-		t.Fatalf("expected nil bytes after Free, got %v", buf.Bytes())
+	if err := buf.Read(func(b []byte) error {
+		t.Fatalf("expected error after Free, got %v", b)
+		return nil
+	}); !errors.Is(err, gusset.ErrBufferFreed) {
+		t.Fatalf("Read after Free: got %v, want ErrBufferFreed", err)
 	}
 
 	// Idempotent free
@@ -367,12 +385,12 @@ func TestPitfall_NegativeBufferBudgetIsRefused(t *testing.T) {
 		t.Fatalf("a positive budget was refused: %v", err)
 	}
 	defer capped.Close()
-	b, err := capped.NewBuffer(64 << 10)
+	b, err := capped.NewStagingBuffer(64 << 10)
 	if err != nil {
 		t.Fatalf("an allocation within the budget was refused: %v", err)
 	}
 	defer b.Free()
-	if _, err := capped.NewBuffer(1); !errors.Is(err, gusset.ErrBufferBudget) {
+	if _, err := capped.NewStagingBuffer(1); !errors.Is(err, gusset.ErrBufferBudget) {
 		t.Fatalf("an allocation over the budget: got %v, want ErrBufferBudget", err)
 	}
 
@@ -382,9 +400,9 @@ func TestPitfall_NegativeBufferBudgetIsRefused(t *testing.T) {
 	}
 	defer unlimited.Close()
 	for i := 0; i < 2; i++ {
-		u, err := unlimited.NewBuffer(64 << 10)
+		u, err := unlimited.NewStagingBuffer(64 << 10)
 		if err != nil {
-			t.Fatalf("WithBufferBudget(0) is unlimited, but NewBuffer %d failed: %v", i, err)
+			t.Fatalf("WithBufferBudget(0) is unlimited, but NewStagingBuffer %d failed: %v", i, err)
 		}
 		defer u.Free()
 	}
@@ -421,15 +439,26 @@ func TestPitfall_InlineSliceOver4KiBIsRefused(t *testing.T) {
 		t.Fatalf("Call with 4096-byte []byte must still be copied, got: %v", err)
 	}
 
-	buf, err := h.NewBuffer(len(over))
+	buf, err := h.NewStagingBuffer(len(over))
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
-	defer buf.Free()
-	copy(buf.Bytes(), over)
-	ticket, err := h.Submit(ctx, buf)
+	if err := buf.Write(func(b []byte) error {
+		copy(b, over)
+		return nil
+	}); err != nil {
+		_ = buf.Free()
+		t.Fatalf("Write failed: %v", err)
+	}
+	sealed, err := buf.Seal()
 	if err != nil {
-		t.Fatalf("Submit of a Buffer above 4 KiB must succeed: %v", err)
+		_ = buf.Free()
+		t.Fatalf("Seal failed: %v", err)
+	}
+	defer sealed.Free()
+	ticket, err := h.Submit(ctx, sealed)
+	if err != nil {
+		t.Fatalf("Submit of a SealedBuffer above 4 KiB must succeed: %v", err)
 	}
 	got, err := h.Wait(ctx, ticket)
 	if err != nil {
@@ -457,8 +486,8 @@ func TestPitfall_NewBufferRefusesPoisonedHandle(t *testing.T) {
 	if _, err := h.Call(ctx, []byte{1}); !errors.Is(err, gusset.ErrPanic) {
 		t.Fatalf("expected a caught panic, got %v", err)
 	}
-	if _, err := h.NewBuffer(64); !errors.Is(err, gusset.ErrPoisoned) {
-		t.Fatalf("NewBuffer on a poisoned handle must return ErrPoisoned, got %v", err)
+	if _, err := h.NewStagingBuffer(64); !errors.Is(err, gusset.ErrPoisoned) {
+		t.Fatalf("NewStagingBuffer on a poisoned handle must return ErrPoisoned, got %v", err)
 	}
 }
 
@@ -509,37 +538,68 @@ func TestPitfall_DiscardReleasesUncollectedResults(t *testing.T) {
 	// take buffer held on the handle, not a Go copy.
 	const payload = 64 * 1024
 	const rounds = 16
-	submit := func(prefix []byte) uint64 {
+	submit := func(prefix []byte) (uint64, *gusset.SealedBuffer) {
 		t.Helper()
-		b, err := h.NewBuffer(payload)
+		b, err := h.NewStagingBuffer(payload)
 		if err != nil {
-			t.Fatalf("NewBuffer failed: %v", err)
+			t.Fatalf("NewStagingBuffer failed: %v", err)
 		}
-		s := b.Bytes()
-		copy(s, prefix)
-		for i := len(prefix); i < len(s); i++ {
-			s[i] = byte(i)
+		if err := b.Write(func(s []byte) error {
+			copy(s, prefix)
+			for i := len(prefix); i < len(s); i++ {
+				s[i] = byte(i)
+			}
+			return nil
+		}); err != nil {
+			_ = b.Free()
+			t.Fatalf("Write failed: %v", err)
 		}
-		ticket, err := h.Submit(ctx, b)
+		sealed, err := b.Seal()
 		if err != nil {
 			_ = b.Free()
+			t.Fatalf("Seal failed: %v", err)
+		}
+		ticket, err := h.Submit(ctx, sealed)
+		if err != nil {
+			_ = sealed.Free()
 			t.Fatalf("Submit failed: %v", err)
 		}
-		if err := b.Free(); err != nil {
-			t.Fatalf("Free failed: %v", err)
+		return ticket, sealed
+	}
+	freeWhenDone := func(sealed *gusset.SealedBuffer) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			err := sealed.Free()
+			if err == nil {
+				return
+			}
+			if !errors.Is(err, gusset.ErrBufferInFlight) || time.Now().After(deadline) {
+				t.Fatalf("Free failed: %v", err)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
-		return ticket
 	}
 
 	// Warm-up so one-time allocations are in the baseline.
-	if _, err := h.Wait(ctx, submit([]byte{0})); err != nil {
+	warmTk, warmBuf := submit([]byte{0})
+	if _, err := h.Wait(ctx, warmTk); err != nil {
 		t.Fatalf("warm-up Wait failed: %v", err)
+	}
+	if err := warmBuf.Free(); err != nil {
+		t.Fatalf("warm-up Free failed: %v", err)
 	}
 	baseline := livebytes.Quiesce(t)
 
 	tickets := make([]uint64, 0, rounds)
+	sealedBufs := make([]*gusset.SealedBuffer, 0, rounds)
 	for i := 0; i < rounds; i++ {
-		tickets = append(tickets, submit([]byte{0}))
+		tk, sb := submit([]byte{0})
+		tickets = append(tickets, tk)
+		sealedBufs = append(sealedBufs, sb)
+	}
+	for _, sb := range sealedBufs {
+		freeWhenDone(sb)
 	}
 	retained := baseline + rounds*payload
 	if live, ok := livebytes.WaitUntil(func(v uint64) bool { return v >= retained }); !ok {
@@ -570,10 +630,11 @@ func TestPitfall_DiscardReleasesUncollectedResults(t *testing.T) {
 
 	// Discarded while running: the engine finishes 200 ms later, and the
 	// result it produces then is freed on arrival instead of stored.
-	running := submit(nonCoopThen(200*time.Millisecond, 0))
+	running, runBuf := submit(nonCoopThen(200*time.Millisecond, 0))
 	if err := h.Discard(running); err != nil {
 		t.Fatalf("Discard of a running ticket: %v", err)
 	}
+	freeWhenDone(runBuf)
 	if live, ok := livebytes.WaitUntil(func(v uint64) bool { return v < baseline+payload }); !ok {
 		t.Fatalf("a result discarded while running was kept when it landed: live %d, baseline %d", live, baseline)
 	}
@@ -697,13 +758,24 @@ func TestPitfall_InFlightResultSurvivesSiblingPanic(t *testing.T) {
 
 			var in any = tc.input
 			if len(tc.input) > 4096 {
-				buf, err := h.NewBuffer(len(tc.input))
+				buf, err := h.NewStagingBuffer(len(tc.input))
 				if err != nil {
-					t.Fatalf("NewBuffer: %v", err)
+					t.Fatalf("NewStagingBuffer: %v", err)
 				}
-				defer buf.Free()
-				copy(buf.Bytes(), tc.input)
-				in = buf
+				if err := buf.Write(func(b []byte) error {
+					copy(b, tc.input)
+					return nil
+				}); err != nil {
+					_ = buf.Free()
+					t.Fatalf("Write: %v", err)
+				}
+				sealed, err := buf.Seal()
+				if err != nil {
+					_ = buf.Free()
+					t.Fatalf("Seal: %v", err)
+				}
+				defer sealed.Free()
+				in = sealed
 			}
 
 			slow, err := h.Submit(ctx, in)
