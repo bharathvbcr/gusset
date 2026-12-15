@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-isolate bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -209,8 +209,8 @@ bench-crossover: linked-target-dir
 	@# One output file rather than four because benchplot and benchstat both take
 	@# a set of benchmarks; record.sh assembles the arms after they all pass.
 	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
-		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
-		CrossoverParallel/RawCgo CrossoverParallel/Gusset
+		CrossoverSerial/PureGo CrossoverSerial/RawCgo CrossoverSerial/Gusset \
+		CrossoverParallel/PureGo CrossoverParallel/RawCgo CrossoverParallel/Gusset
 	@# One transport per file, and count=1.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
@@ -222,6 +222,8 @@ bench-crossover: linked-target-dir
 	@# measurement.
 	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
 		'ThreadPressure/10000000it/RawCgo'
+	bench/record.sh bench/results/crossover/threads-boundedcgo-$(CROSS_SUFFIX) 5x 1 \
+		'ThreadPressure/10000000it/BoundedCgo'
 	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
 		'ThreadPressure/10000000it/Gusset'
 
@@ -261,8 +263,20 @@ bench-scaling: linked-target-dir
 	@# reintroduced in the target that was added later.
 	bench/record.sh bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/RawCgo'
+	bench/record.sh bench/results/crossover/scaling-boundedcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/BoundedCgo'
 	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
+
+# Out-of-process pipe IPC baselines from internal/isolate/bench_internal_test.go:
+# Proc.Call echo, Supervisor.Call echo, and Supervisor SIGKILL restart.
+ISOLATE_COUNT ?= $(SCALING_COUNT)
+bench-isolate: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh \
+		bench/results/isolate/$(CROSS_SUFFIX) 1s $(ISOLATE_COUNT) \
+		'^BenchmarkProcCallEcho$$' '^BenchmarkSupervisorCallEcho$$' '^BenchmarkSupervisorRestart$$'
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo

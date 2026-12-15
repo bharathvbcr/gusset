@@ -29,8 +29,9 @@ import (
 )
 
 const (
-	darwinResultsDir = "bench/results"
-	vmResultsDir     = "bench/results/linux-amd64-vm"
+	darwinResultsDir  = "bench/results"
+	vmResultsDir      = "bench/results/linux-amd64-vm"
+	isolateResultsDir = "bench/results/isolate"
 
 	// A "before" arm is drawn in grey, in the same slot its "after" arm takes
 	// in blue, so the reader compares a pair rather than decoding two hues.
@@ -255,8 +256,8 @@ func scalingThreadsChart(raw, before, after map[string][]benchfile.Sample, concs
 }
 
 // pressureChart compares peak OS threads at 512 in-flight calls, one group per
-// recorded platform. Linear, because the point is 255 against 21.
-func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]benchfile.Sample) string {
+// recorded platform. Linear, because the point is bounded against unbounded.
+func pressureChart(hostLabel string, hostRaw, hostBounded, hostGus, vmRaw, vmBefore, vmAfter map[string][]benchfile.Sample) string {
 	peak := func(m map[string][]benchfile.Sample, transport string) float64 {
 		name, ok := pressureName(m, transport)
 		if !ok {
@@ -268,13 +269,62 @@ func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]b
 		"Peak OS threads with 512 calls in flight",
 		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. A single run per bar, so a gap of a few threads is not resolved.",
 		"peak OS threads",
-		[]string{"darwin arm64, 18 cores", "linux amd64 VM, 4 vCPU"},
+		[]string{hostLabel, "linux amd64 VM, 4 vCPU"},
 		[]barSeries{
-			{"blocking cgo", colRaw, []float64{peak(darwinRaw, "RawCgo"), peak(vmRaw, "RawCgo")}},
+			{"blocking cgo", colRaw, []float64{peak(hostRaw, "RawCgo"), peak(vmRaw, "RawCgo")}},
+			{"bounded cgo", colBounded, []float64{peak(hostBounded, "BoundedCgo"), nan()}},
 			{"Gusset, before", colBefore, []float64{nan(), peak(vmBefore, "Gusset")}},
-			{"Gusset", colGus, []float64{peak(darwinGus, "Gusset"), peak(vmAfter, "Gusset")}},
+			{"Gusset", colGus, []float64{peak(hostGus, "Gusset"), peak(vmAfter, "Gusset")}},
 		},
 		false, func(v float64) string { return fmt.Sprintf("%.0f", v) })
+}
+
+// hostLabelFromFile builds a short platform label like "linux amd64, 4 cores"
+// from a results file's filename and recorded GOMAXPROCS.
+func hostLabelFromFile(f *benchfile.File) string {
+	base := filepath.Base(f.Path)
+	platform := "recorded host"
+	switch {
+	case strings.Contains(base, "darwin-arm64"):
+		platform = "darwin arm64"
+	case strings.Contains(base, "darwin-amd64"):
+		platform = "darwin amd64"
+	case strings.Contains(base, "linux-amd64"):
+		platform = "linux amd64"
+	case strings.Contains(base, "linux-arm64"):
+		platform = "linux arm64"
+	}
+	if len(f.Rows) > 0 && f.Rows[0].Procs > 0 {
+		return fmt.Sprintf("%s, %d cores", platform, f.Rows[0].Procs)
+	}
+	return platform
+}
+
+// isolateGroups are the out-of-process pipe IPC benchmarks in
+// internal/isolate/bench_internal_test.go.
+var isolateGroups = []struct{ bench, label string }{
+	{"BenchmarkProcCallEcho", "Proc.Call echo"},
+	{"BenchmarkSupervisorCallEcho", "Supervisor.Call echo"},
+	{"BenchmarkSupervisorRestart", "Supervisor restart"},
+}
+
+// isolateChart plots out-of-process pipe IPC round-trip and restart costs from
+// bench/results/isolate/. Log scale because warm pipe calls are sub-millisecond
+// while SIGKILL + process restart + handshake is milliseconds.
+func isolateChart(m map[string][]benchfile.Sample) string {
+	labels := make([]string, len(isolateGroups))
+	vals := make([]float64, len(isolateGroups))
+	for i, g := range isolateGroups {
+		labels[i] = g.label
+		vals[i] = mustMedian(m, g.bench, "ns/op")
+	}
+	return barChart(
+		"Out-of-process pipe IPC (internal/isolate): cost per operation",
+		"Median of committed samples. Log scale. Warm pipe round trips against SIGKILL + process restart.",
+		"time per operation",
+		labels,
+		[]barSeries{{"internal/isolate", colGus, vals}},
+		true, fmtDur)
 }
 
 // pressureName finds the ThreadPressure benchmark for a transport. The name
@@ -295,8 +345,11 @@ func pressureName(m map[string][]benchfile.Sample, transport string) (string, bo
 // the SVGs by file name.
 func galleryCharts() map[string]string {
 	darwin := mustLoad(mustOne(darwinResultsDir, "darwin-*.txt"))
-	dRaw := mustLoad(mustOne(resultsDir, "threads-rawcgo-*.txt"))
+	dRawFile := mustLoadFile(mustOne(resultsDir, "threads-rawcgo-*.txt"))
+	dRaw := dRawFile.ByName
+	dBnd := mustLoad(mustOne(resultsDir, "threads-boundedcgo-*.txt"))
 	dGus := mustLoad(mustOne(resultsDir, "threads-gusset-*.txt"))
+	iso := mustLoad(mustOne(isolateResultsDir, "*.txt"))
 
 	vm := func(name string) map[string][]benchfile.Sample { return mustLoad(filepath.Join(vmResultsDir, name)) }
 	mainBefore, mainAfter := vm("main-before.txt"), vm("main-after.txt")
@@ -309,9 +362,10 @@ func galleryCharts() map[string]string {
 		"vm-suite.svg":        vmSuiteChart(mainBefore, mainAfter),
 		"vm-scaling-time.svg": scalingTimeChart(scRaw, scBefore, scAfter, concs),
 		"vm-threads.svg":      scalingThreadsChart(scRaw, scBefore, scAfter, concs),
-		"vm-memory.svg": memChart(scRaw, scAfter, concs,
+		"vm-memory.svg": memChart(scRaw, nil, scAfter, concs,
 			"Peak resident memory under the same load (4 vCPU Linux VM)",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
-		"thread-pressure.svg": pressureChart(dRaw, dGus, thRaw, thBefore, thAfter),
+		"thread-pressure.svg": pressureChart(hostLabelFromFile(dRawFile), dRaw, dBnd, dGus, thRaw, thBefore, thAfter),
+		"isolate-ipc.svg":     isolateChart(iso),
 	}
 }

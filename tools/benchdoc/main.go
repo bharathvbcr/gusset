@@ -35,8 +35,10 @@ import (
 )
 
 const (
-	readmePath = "README.md"
-	resultsDir = "bench/results"
+	readmePath          = "README.md"
+	resultsDir          = "bench/results"
+	integrationsDocPath = "docs/integrations.md"
+	isolateResultsDir   = "bench/results/isolate"
 
 	// The generated block is delimited so the surrounding prose stays
 	// hand-written. tools/internal/docblock owns the marker mechanics, shared
@@ -64,6 +66,9 @@ var friendly = map[string]string{
 	"GussetBufferLarge":         "Large Buffer (64 KiB, Copy)",
 	"GussetBufferLargeZeroCopy": "Large Buffer (64 KiB, Zero-Copy)",
 	"ChannelHop":                "Channel Hop Baseline",
+	"ProcCallEcho":              "Proc.Call Echo (pipe round trip)",
+	"SupervisorCallEcho":        "Supervisor.Call Echo (supervised pipe)",
+	"SupervisorRestart":         "Supervisor Restart (SIGKILL + respawn)",
 }
 
 func main() {
@@ -74,17 +79,33 @@ func main() {
 	}
 	flag.Parse()
 
-	resultsFile, err := resultsFile(resultsDir, flag.Args())
+	resultsFilePath, err := resultsFile(resultsDir, flag.Args())
 	if err != nil {
 		fatal(err)
 	}
 
+	stale := syncDoc(readmePath, resultsFilePath, *check)
+	if len(flag.Args()) == 0 {
+		isolateFile, err := resultsFile(isolateResultsDir, nil)
+		if err != nil {
+			fatal(err)
+		}
+		if syncDoc(integrationsDocPath, isolateFile, *check) {
+			stale = true
+		}
+	}
+	if stale {
+		os.Exit(1)
+	}
+}
+
+func syncDoc(docPath, resultsFilePath string, check bool) bool {
 	// benchstat will summarise anything that parses, including a file two
 	// benchmark processes wrote at once and a file recorded on a machine that
 	// was busy doing something else. It reports a median and a percentage
-	// either way, and the README prints them as this project's performance.
+	// either way, and the docs print them as this project's performance.
 	// Refuse the file before it becomes a published claim.
-	f, err := benchfile.Parse(resultsFile)
+	f, err := benchfile.Parse(resultsFilePath)
 	if err != nil {
 		fatal(err)
 	}
@@ -92,7 +113,7 @@ func main() {
 		fatal(err)
 	}
 
-	out, err := runBenchstat(resultsFile)
+	out, err := runBenchstat(resultsFilePath)
 	if err != nil {
 		fatal(err)
 	}
@@ -103,40 +124,41 @@ func main() {
 	}
 	if len(rows) == 0 {
 		fatal(fmt.Errorf("benchstat produced no rows from %s; refusing to write an "+
-			"empty table over real numbers", resultsFile))
+			"empty table over real numbers", resultsFilePath))
 	}
 
-	table := renderTable(rows, meta, resultsFile)
+	table := renderTable(rows, meta, resultsFilePath)
 
-	readme, err := os.ReadFile(readmePath)
+	doc, err := os.ReadFile(docPath)
 	if err != nil {
 		fatal(err)
 	}
 
-	updated, err := docblock.Replace(string(readme), readmePath, blockName, table)
+	updated, err := docblock.Replace(string(doc), docPath, blockName, table)
 	if err != nil {
 		fatal(err)
 	}
 
-	if *check {
-		if updated != string(readme) {
+	if check {
+		if updated != string(doc) {
 			fmt.Fprintf(os.Stderr,
-				"benchdoc: README.md is out of date with %s.\nRun `make docs` and commit the result.\n",
-				resultsFile)
-			os.Exit(1)
+				"benchdoc: %s is out of date with %s.\nRun `make docs` and commit the result.\n",
+				docPath, resultsFilePath)
+			return true
 		}
-		fmt.Printf("benchdoc: README.md matches benchstat over %s\n", resultsFile)
-		return
+		fmt.Printf("benchdoc: %s matches benchstat over %s\n", docPath, resultsFilePath)
+		return false
 	}
 
-	if updated == string(readme) {
-		fmt.Printf("benchdoc: README.md already matches benchstat over %s\n", resultsFile)
-		return
+	if updated == string(doc) {
+		fmt.Printf("benchdoc: %s already matches benchstat over %s\n", docPath, resultsFilePath)
+		return false
 	}
-	if err := os.WriteFile(readmePath, []byte(updated), 0o644); err != nil {
+	if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("benchdoc: regenerated the README table from %s\n", resultsFile)
+	fmt.Printf("benchdoc: regenerated %s table from %s\n", docPath, resultsFilePath)
+	return false
 }
 
 func fatal(err error) {

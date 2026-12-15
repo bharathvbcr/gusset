@@ -26,8 +26,8 @@ func recording(t *testing.T, procs ...string) *benchfile.File {
 	t.Helper()
 	var b strings.Builder
 	for _, arm := range []string{
-		"CrossoverSerial/RawCgo", "CrossoverSerial/Gusset",
-		"CrossoverParallel/RawCgo", "CrossoverParallel/Gusset",
+		"CrossoverSerial/PureGo", "CrossoverSerial/RawCgo", "CrossoverSerial/Gusset",
+		"CrossoverParallel/PureGo", "CrossoverParallel/RawCgo", "CrossoverParallel/Gusset",
 	} {
 		for _, work := range []string{"noop", "1000it-718ns"} {
 			for rep := 0; rep < 2; rep++ {
@@ -71,7 +71,7 @@ func TestParallelLabelFollowsTheRecordedGOMAXPROCS(t *testing.T) {
 	cost := renderCostTable(f.ByName, works, label)
 	lo, hi := repetitions(f.ByName, works)
 	crossover := renderCrossover(crossoverArms(f.ByName, works), lo, hi, label)
-	for _, want := range []string{"cgo, 8 goroutines | Gusset, 8 goroutines", "| 8 goroutines |"} {
+	for _, want := range []string{"pure Go, 8 goroutines | cgo, 8 goroutines | Gusset, 8 goroutines", "| 8 goroutines |"} {
 		if !strings.Contains(cost+crossover, want) {
 			t.Errorf("tables do not contain %q:\n%s%s", want, cost, crossover)
 		}
@@ -125,10 +125,10 @@ func TestParallelLabelRefusesARecordingWithoutTheParallelArm(t *testing.T) {
 	}
 }
 
-// The committed recording was made at GOMAXPROCS 18, and the rendered docs say
-// so: this is the byte-identity `make docs-check` holds the generated block to,
-// asserted on the label alone so that a failure points here and not at a diff.
-func TestParallelLabelOfTheCommittedRecordingIs18(t *testing.T) {
+// The committed recording's GOMAXPROCS matches the parallel label rendered in
+// docs/choosing.md: asserted on the label alone so that a failure points here
+// and not at a diff.
+func TestParallelLabelOfTheCommittedRecordingMatchesDoc(t *testing.T) {
 	hits, err := filepath.Glob(filepath.Join("..", "..", resultsDir, "transport-*.txt"))
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("want exactly one committed transport recording, got %v (err %v)", hits, err)
@@ -141,7 +141,11 @@ func TestParallelLabelOfTheCommittedRecordingIs18(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if label != "18 goroutines" {
-		t.Fatalf("label = %q, want %q", label, "18 goroutines")
+	doc, err := os.ReadFile(filepath.Join("..", "..", docPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), "cgo, "+label+" | Gusset, "+label) {
+		t.Fatalf("%s does not contain committed parallel label %q", docPath, label)
 	}
 }

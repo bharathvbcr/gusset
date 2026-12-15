@@ -43,21 +43,23 @@ func parallelGoroutines(f *benchfile.File) (string, error) {
 }
 
 // renderCostTable is the cost-per-call table: every work size, serial and
-// parallel, with the ratio of each pair. parallel names the parallel columns'
-// goroutine count.
+// parallel, with PureGo alongside RawCgo and Gusset and the Gusset ÷ cgo ratio.
+// parallel names the parallel columns' goroutine count.
 func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parallel string) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("| work per call | cgo, serial | Gusset, serial | ratio | cgo, %s | Gusset, %s | ratio |\n",
-		parallel, parallel))
-	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	b.WriteString(fmt.Sprintf("| work per call | pure Go, serial | cgo, serial | Gusset, serial | ratio | pure Go, %s | cgo, %s | Gusset, %s | ratio |\n",
+		parallel, parallel, parallel))
+	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, w := range works {
+		sp := medianByIters(tm, "BenchmarkCrossoverSerial/PureGo/", w.iters, "ns/op")
 		sr := medianByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
 		sg := medianByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
+		pp := medianByIters(tm, "BenchmarkCrossoverParallel/PureGo/", w.iters, "ns/op")
 		pr := medianByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
 		pg := medianByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
-		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s |\n",
-			w.label, fmtDur(sr), fmtDur(sg), tableRatio(sg/sr),
-			fmtDur(pr), fmtDur(pg), tableRatio(pg/pr)))
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			w.label, fmtDur(sp), fmtDur(sr), fmtDur(sg), tableRatio(sg/sr),
+			fmtDur(pp), fmtDur(pr), fmtDur(pg), tableRatio(pg/pr)))
 	}
 	return b.String()
 }
@@ -86,11 +88,17 @@ func crossoverArms(tm map[string][]benchfile.Sample, works []workPoint) []crosso
 // repetitions is the fewest and most samples any arm of the transport
 // recording has, so the block can say how many runs each median stands on.
 func repetitions(tm map[string][]benchfile.Sample, works []workPoint) (lo, hi int) {
+	prefixes := []string{
+		"BenchmarkCrossoverSerial/RawCgo/", "BenchmarkCrossoverSerial/Gusset/",
+		"BenchmarkCrossoverParallel/RawCgo/", "BenchmarkCrossoverParallel/Gusset/",
+	}
+	for _, opt := range []string{"BenchmarkCrossoverSerial/PureGo/", "BenchmarkCrossoverParallel/PureGo/"} {
+		if len(works) > 0 && findByIters(tm, opt, works[0].iters) != "" {
+			prefixes = append(prefixes, opt)
+		}
+	}
 	for _, w := range works {
-		for _, prefix := range []string{
-			"BenchmarkCrossoverSerial/RawCgo/", "BenchmarkCrossoverSerial/Gusset/",
-			"BenchmarkCrossoverParallel/RawCgo/", "BenchmarkCrossoverParallel/Gusset/",
-		} {
+		for _, prefix := range prefixes {
 			n := len(tm[findByIters(tm, prefix, w.iters)])
 			if lo == 0 || n < lo {
 				lo = n

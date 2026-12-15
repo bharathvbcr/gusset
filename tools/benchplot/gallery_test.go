@@ -5,6 +5,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
 
 func fmtCount(v float64) string {
@@ -66,6 +68,49 @@ func TestNiceStep(t *testing.T) {
 	} {
 		if got := niceStep(tc.in); got != tc.want {
 			t.Errorf("niceStep(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestThreadAndMemChartsIncludeBoundedCgo(t *testing.T) {
+	mk := func(transport string, threads, rss []float64) map[string][]benchfile.Sample {
+		m := map[string][]benchfile.Sample{}
+		for i, c := range []int{32, 128} {
+			name := "BenchmarkThreadScaling/" + transport + "/conc" + fmtCount(float64(c))
+			m[name] = []benchfile.Sample{{"peakThreads": threads[i], "peakRSSmib": rss[i], "ns/op": 1e6}}
+		}
+		return m
+	}
+	raw := mk("RawCgo", []float64{35, 65}, []float64{10, 16})
+	bnd := mk("BoundedCgo", []float64{11, 12}, []float64{9, 15})
+	gus := mk("Gusset", []float64{8, 9}, []float64{9, 18})
+
+	tSVG := threadChart(raw, bnd, gus, []int{32, 128})
+	wellFormed(t, tSVG)
+	for _, want := range []string{"blocking cgo", "bounded cgo (semaphore)", "Gusset"} {
+		if !strings.Contains(tSVG, want) {
+			t.Errorf("threadChart missing %q", want)
+		}
+	}
+
+	mSVG := memChart(raw, bnd, gus, []int{32, 128}, "t", "s")
+	wellFormed(t, mSVG)
+	if !strings.Contains(mSVG, "bounded cgo (semaphore)") {
+		t.Error("memChart missing bounded cgo legend entry")
+	}
+}
+
+func TestIsolateChartIsWellFormed(t *testing.T) {
+	m := dataset(
+		func() (string, []benchfile.Sample) { return ns("BenchmarkProcCallEcho", 280000) },
+		func() (string, []benchfile.Sample) { return ns("BenchmarkSupervisorCallEcho", 285000) },
+		func() (string, []benchfile.Sample) { return ns("BenchmarkSupervisorRestart", 7600000) },
+	)
+	svg := isolateChart(m)
+	wellFormed(t, svg)
+	for _, want := range []string{"Proc.Call echo", "Supervisor.Call echo", "Supervisor restart"} {
+		if !strings.Contains(svg, want) {
+			t.Errorf("isolateChart missing %q", want)
 		}
 	}
 }

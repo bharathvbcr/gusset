@@ -15,12 +15,11 @@ leaves out at the end.
 
 Two hosts are recorded, and charts from different hosts are not comparable:
 
-- **darwin/arm64** — Apple M5 Pro, 18 cores. The suite and the crossover and
-  thread-pressure files are Go 1.27.2, Rust 1.99.0; the concurrency sweep is
-  Go 1.27.1, Rust 1.98.0.
-- **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Its "before" files
+- **darwin/arm64** — Apple M5 Pro, 18 cores, Go 1.27.2, Rust 1.99.0 (`bench/results/darwin-arm64-*.txt`, Gusset's own suite).
+- **linux/amd64** — 4 vCPU Intel Xeon, Go 1.27.0, Rust 1.100.1 (`bench/results/crossover/` and `bench/results/isolate/`: the crossover, concurrency scaling, thread-pressure, and out-of-process pipe IPC baselines, including `PureGo` and `BoundedCgo`).
+- **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1 (`bench/results/linux-amd64-vm/`). Its "before" files
   are the original `main`; its "after" files are the spin-then-park completion
-  path. Compare a before bar with its after bar, never a VM bar with a darwin one.
+  path. Compare a before bar with its after bar, never a VM bar with another host's.
 
 ## Gusset's own suite
 
@@ -46,12 +45,13 @@ read it.
 
 ## Threads and memory under concurrency
 
-The failure the library exists to prevent: blocking cgo's thread count tracks
-concurrency, Gusset's tracks the pool.
+The failure the library exists to prevent: unbounded blocking cgo's thread
+count tracks concurrency, while semaphore-bounded cgo (`BoundedCgo`) and
+Gusset track the pool.
 
-![OS threads on darwin](img/threads.svg)
+![OS threads under concurrent calls](img/threads.svg)
 
-![Peak resident memory on darwin](img/memory.svg)
+![Peak resident memory under concurrent calls](img/memory.svg)
 
 The same sweep on the Linux VM. The thread bound is there too, and its cost in
 wall time is the next chart.
@@ -82,14 +82,25 @@ comparison.
 
 ![Peak threads at 512 in flight](img/thread-pressure.svg)
 
+## Out-of-process pipe IPC (`internal/isolate`)
+
+Measured pipe round-trip and restart costs from
+[`internal/isolate/bench_internal_test.go`](../internal/isolate/bench_internal_test.go),
+recorded with `make bench-isolate` into [`bench/results/isolate/`](../bench/results/isolate/).
+See [Gusset in the other apps](integrations.md) for the `benchstat` table and
+how these figures apply to `CGO_ENABLED=0` services.
+
+![Out-of-process pipe IPC latency](img/isolate-ipc.svg)
+
 ## Every benchmark in the tree
 
 | Benchmark | Where it is defined | Chart |
 | --- | --- | --- |
 | `GussetCallNoop`, `GussetCallParallel`, `GussetSubmitWait`, `GussetBufferLarge`, `GussetBufferLargeZeroCopy`, `ChannelHop` | `bench/bench_test.go` | darwin suite, VM suite. `GussetCallNoop` at GOMAXPROCS 2-8 across three builds: tables only, see below |
-| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin). **VM: refused, see below** |
-| `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
-| `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
+| `CrossoverSerial`, `CrossoverParallel` (`PureGo`, `RawCgo`, `Gusset`) | `bench/seed/go/crossover_test.go` | crossover (`bench/results/crossover/`). **VM: refused, see below** |
+| `ThreadScaling` (`RawCgo`, `BoundedCgo`, `Gusset`) | `bench/seed/go/crossover_test.go` | threads, memory (`bench/results/crossover/`); threads, memory, wall time (VM) |
+| `ThreadPressure` (`RawCgo`, `BoundedCgo`, `Gusset`) | `bench/seed/go/crossover_test.go` | peak threads at 512 |
+| `ProcCallEcho`, `SupervisorCallEcho`, `SupervisorRestart` | `internal/isolate/bench_internal_test.go` | isolate IPC (`bench/results/isolate/`); `benchstat` table in `docs/integrations.md` |
 | `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: only an uncertified VM file exists |
 | `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: only uncertified VM files exist |
 | `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | none: no committed results file |
