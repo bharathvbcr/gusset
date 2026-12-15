@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -165,5 +167,110 @@ func TestTransportOrderingAcceptsRealMeasurement(t *testing.T) {
 	works := []workPoint{{iters: 1000000, label: "709 µs"}}
 	if err := checkTransportOrdering(m, works); err != nil {
 		t.Fatalf("real measurement rejected: %v", err)
+	}
+}
+
+func TestResolveOneExcludingSeparatesRawCgoFromBounded(t *testing.T) {
+	dir := t.TempDir()
+	rawPath := filepath.Join(dir, "scaling-rawcgo-linux-amd64.txt")
+	boundedPath := filepath.Join(dir, "scaling-rawcgo-bounded-linux-amd64.txt")
+	for _, p := range []string{rawPath, boundedPath} {
+		if err := os.WriteFile(p, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotRaw, err := resolveOneExcluding(dir, "scaling-rawcgo-*.txt", "scaling-rawcgo-bounded-*.txt")
+	if err != nil {
+		t.Fatalf("resolveOneExcluding failed: %v", err)
+	}
+	if gotRaw != rawPath {
+		t.Errorf("got %q, want %q", gotRaw, rawPath)
+	}
+
+	gotBounded, err := resolveOne(dir, "scaling-rawcgo-bounded-*.txt")
+	if err != nil {
+		t.Fatalf("resolveOne bounded failed: %v", err)
+	}
+	if gotBounded != boundedPath {
+		t.Errorf("got %q, want %q", gotBounded, boundedPath)
+	}
+}
+
+func TestThreeTransportScalingChartsAndTables(t *testing.T) {
+	scalingSample := func(threads, rss, vsz, nsOp float64) []benchfile.Sample {
+		return []benchfile.Sample{{
+			"peakThreads": threads,
+			"peakRSSmib":  rss,
+			"peakVSZmib":  vsz,
+			"ns/op":       nsOp,
+		}}
+	}
+	rm := map[string][]benchfile.Sample{
+		"BenchmarkThreadScaling/RawCgo/conc32":   scalingSample(30, 12.0, 1000, 15e6),
+		"BenchmarkThreadScaling/RawCgo/conc2048": scalingSample(250, 32.0, 2760, 870e6),
+	}
+	bm := map[string][]benchfile.Sample{
+		"BenchmarkThreadScaling/RawCgoBounded/conc32":   scalingSample(10, 10.5, 900, 15.2e6),
+		"BenchmarkThreadScaling/RawCgoBounded/conc2048": scalingSample(12, 18.0, 916, 890e6),
+	}
+	gm := map[string][]benchfile.Sample{
+		"BenchmarkThreadScaling/Gusset/conc32":   scalingSample(11, 11.0, 920, 15.5e6),
+		"BenchmarkThreadScaling/Gusset/conc2048": scalingSample(13, 19.0, 936, 910e6),
+	}
+	concs := []int{32, 2048}
+
+	tSVG := threadChart(rm, bm, gm, concs)
+	wellFormed(t, tSVG)
+	for _, want := range []string{"blocking cgo", "blocking cgo (bounded)", "Gusset", colRawBounded} {
+		if !strings.Contains(tSVG, want) {
+			t.Errorf("threadChart SVG missing %q", want)
+		}
+	}
+
+	mSVG := memChart(rm, bm, gm, concs, "Memory", "Sub")
+	wellFormed(t, mSVG)
+	for _, want := range []string{"blocking cgo", "blocking cgo (bounded)", "Gusset", colRawBounded} {
+		if !strings.Contains(mSVG, want) {
+			t.Errorf("memChart SVG missing %q", want)
+		}
+	}
+
+	// nil bounded series (used by gallery VM memory chart) omits bounded legend.
+	mTwoSVG := memChart(rm, nil, gm, concs, "Memory VM", "Sub")
+	wellFormed(t, mTwoSVG)
+	if strings.Contains(mTwoSVG, "blocking cgo (bounded)") {
+		t.Error("two-series memChart unexpectedly included bounded legend")
+	}
+
+	tm := dataset(
+		func() (string, []benchfile.Sample) { return ns("BenchmarkCrossoverSerial/RawCgo/noop", 20) },
+		func() (string, []benchfile.Sample) { return ns("BenchmarkCrossoverSerial/Gusset/noop", 2000) },
+		func() (string, []benchfile.Sample) { return ns("BenchmarkCrossoverParallel/RawCgo/noop", 5) },
+		func() (string, []benchfile.Sample) { return ns("BenchmarkCrossoverParallel/Gusset/noop", 3000) },
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkCrossoverSerial/RawCgo/1000000it-700us", 700000)
+		},
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkCrossoverSerial/Gusset/1000000it-700us", 710000)
+		},
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkCrossoverParallel/RawCgo/1000000it-700us", 45000)
+		},
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkCrossoverParallel/Gusset/1000000it-700us", 46000)
+		},
+	)
+	works := []workPoint{{iters: 0, label: "noop"}, {iters: 1000000, label: "700 µs"}}
+	doc := renderDocTables(tm, rm, bm, gm, works, concs, "18 goroutines")
+	for _, want := range []string{
+		"peak threads, cgo (bounded)",
+		"peak RSS, cgo (bounded)",
+		"wall clock, cgo (bounded)",
+		"for blocking cgo (bounded)",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("renderDocTables missing %q", want)
+		}
 	}
 }

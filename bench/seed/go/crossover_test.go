@@ -493,8 +493,9 @@ func reportPeakThreads(b *testing.B, transport string, peak, base int64) {
 //
 // Run each transport in its own process, with -count=1:
 //
-//	go test -run '^$' -bench 'ThreadPressure/10000000it/RawCgo' -benchtime=5x .
-//	go test -run '^$' -bench 'ThreadPressure/10000000it/Gusset' -benchtime=5x .
+//	go test -run '^$' -bench 'ThreadPressure/10000000it/RawCgo$' -benchtime=5x .
+//	go test -run '^$' -bench 'ThreadPressure/10000000it/RawCgoBounded$' -benchtime=5x .
+//	go test -run '^$' -bench 'ThreadPressure/10000000it/Gusset$' -benchtime=5x .
 //
 // Go never destroys an M, so every thread a run creates is still there for the
 // next one. Run both transports in one process and the Gusset figure inherits
@@ -546,6 +547,35 @@ func threadPressure(b *testing.B, iters uint32) {
 		reportPeakThreads(b, "RawCgo", peak.Load(), base)
 	})
 
+	b.Run(fmt.Sprintf("RawCgoBounded/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		sem := make(chan struct{}, poolSize())
+		base := gusset.Threads()
+		var peak atomic.Int64
+		peak.Store(base)
+		stop := make(chan struct{})
+		sampler := sampleThreads(stop, &peak)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+			for j := 0; j < threadPressureConcurrency; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					runtime.KeepAlive(Spin(uint64(iters)))
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		close(stop)
+		sampler.Wait()
+		reportPeakThreads(b, "RawCgoBounded", peak.Load(), base)
+	})
+
 	b.Run(fmt.Sprintf("Gusset/conc%d", threadPressureConcurrency), func(b *testing.B) {
 		h, err := gusset.Open(gusset.WithPoolSize(poolSize()), gusset.WithDiagnosticEngine())
 		if err != nil {
@@ -591,8 +621,8 @@ func threadPressure(b *testing.B, iters uint32) {
 // BenchmarkThreadPressure answers "does blocking cgo grow the thread pool" at
 // one concurrency level. The question an adopter actually asks is "how does the
 // cost scale with my in-flight request count", and that needs a curve: blocking
-// cgo should track concurrency, Gusset should track the pool and stay flat.
-// A single point cannot tell those two shapes apart.
+// cgo should track concurrency, while semaphore-bounded cgo and Gusset should
+// track the pool and stay flat. A single point cannot tell those shapes apart.
 var threadScalingConcurrency = []int{32, 128, 512, 2048}
 
 // BenchmarkThreadScaling sweeps concurrency at a fixed ~7 ms of work.
@@ -602,8 +632,9 @@ var threadScalingConcurrency = []int{32, 128, 512, 2048}
 // measurement inherit the first's threads and a repeated one measure a delta
 // against threads its own predecessor made.
 //
-//	go test -run '^$' -bench 'ThreadScaling/RawCgo' -benchtime=3x -count=1 .
-//	go test -run '^$' -bench 'ThreadScaling/Gusset' -benchtime=3x -count=1 .
+//	go test -run '^$' -bench 'ThreadScaling/RawCgo$' -benchtime=3x -count=1 .
+//	go test -run '^$' -bench 'ThreadScaling/RawCgoBounded$' -benchtime=3x -count=1 .
+//	go test -run '^$' -bench 'ThreadScaling/Gusset$' -benchtime=3x -count=1 .
 //
 // `make bench-scaling` enforces the isolation and writes the raw output that
 // `tools/benchplot` draws from.
@@ -638,6 +669,40 @@ func BenchmarkThreadScaling(b *testing.B) {
 			memSampler.Wait()
 			b.ReportMetric(float64(conc), "concurrency")
 			reportPeakThreads(b, "RawCgo", peak.Load(), base)
+			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
+			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
+		})
+
+		b.Run(fmt.Sprintf("RawCgoBounded/conc%d", conc), func(b *testing.B) {
+			sem := make(chan struct{}, poolSize())
+			base := gusset.Threads()
+			var peak atomic.Int64
+			peak.Store(base)
+			stop := make(chan struct{})
+			sampler := sampleThreads(stop, &peak)
+			var peakRSS, peakVSZ atomic.Int64
+			memSampler := sampleMemory(stop, &peakRSS, &peakVSZ)
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				for j := 0; j < conc; j++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						runtime.KeepAlive(Spin(uint64(iters)))
+					}()
+				}
+				wg.Wait()
+			}
+			b.StopTimer()
+			close(stop)
+			sampler.Wait()
+			memSampler.Wait()
+			b.ReportMetric(float64(conc), "concurrency")
+			reportPeakThreads(b, "RawCgoBounded", peak.Load(), base)
 			b.ReportMetric(float64(peakRSS.Load())/1024, "peakRSSmib")
 			b.ReportMetric(float64(peakVSZ.Load())/1024, "peakVSZmib")
 		})

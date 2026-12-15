@@ -221,48 +221,41 @@ bench-crossover: linked-target-dir
 	@# the measurement reports that nothing happened. Isolation is the
 	@# measurement.
 	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
-		'ThreadPressure/10000000it/RawCgo'
+		'ThreadPressure/10000000it/RawCgo$$'
+	bench/record.sh bench/results/crossover/threads-rawcgo-bounded-$(CROSS_SUFFIX) 5x 1 \
+		'ThreadPressure/10000000it/RawCgoBounded$$'
 	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
-		'ThreadPressure/10000000it/Gusset'
+		'ThreadPressure/10000000it/Gusset$$'
 
 # The concurrency sweep the thread-cost chart is drawn from.
 #
 # bench-crossover answers "does blocking cgo grow the thread pool" at one
-# concurrency level. The curve is what tells the two shapes apart: blocking cgo
-# tracking concurrency against Gusset tracking the pool. `tools/benchplot` reads
-# exactly these two files, and named this target in three of its error messages
-# while the target did not exist — so the committed chart data had no documented
-# way to be regenerated.
+# concurrency level. The curve is what tells the three shapes apart: unbounded
+# blocking cgo tracking concurrency against semaphore-bounded blocking cgo and
+# Gusset tracking the pool. `tools/benchplot` reads these three files.
 #
 # Isolation matters more here than anywhere else. Both transports in one process
 # makes every row report the same inherited high-water mark, and the chart then
-# draws two identical flat lines, which reads as "cgo is fine". The benchmark
+# draws identical flat lines, which reads as "cgo is fine". The benchmark
 # withholds its absolute peak once it sees a second transport in the process, so
-# a contaminated run now fails benchplot rather than charting a false result.
+# a contaminated run fails benchplot rather than charting a false result.
 bench-scaling: linked-target-dir
 	cargo build --locked --release
 	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
 	go generate ./internal/ffi
-	@# Repeated, unlike the thread-pressure target's -count=1.
+	@# Per-sample process isolation via RECORD_ISOLATE_SAMPLES=1.
 	@#
-	@# Repetitions of the *same* transport in one process are safe here in a way
-	@# a second transport is not: the peak they inherit is one this transport
-	@# caused, and benchplot takes a median. Without repetitions there is nothing
-	@# to take a median of, and a single unlucky run goes straight into a chart —
-	@# the first recorded sweep had a 2048-concurrency outlier at 4.5s against a
-	@# true value near 0.97s, which would have drawn Gusset as 4.5x slower than
-	@# blocking cgo at high concurrency. It is not.
-	@#
-	@# SCALING_COUNT, not 5. This target was written with -count=5, which is one
-	@# below the threshold named forty lines up: benchstat will not quote a
-	@# confidence interval under 6 samples, and it duly answered
-	@# "need >= 6 samples" for every row of this sweep. A median with no
-	@# dispersion behind it is the defect BENCH_COUNT already exists to prevent,
-	@# reintroduced in the target that was added later.
-	bench/record.sh bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
-		'ThreadScaling/RawCgo'
-	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
-		'ThreadScaling/Gusset'
+	@# Running -count=$(SCALING_COUNT) in one process retains Go OS threads
+	@# created in sample 1 across samples 2..N, which freezes peakThreads and
+	@# zeroes peakDthreads after the first sample. Running each repetition in a
+	@# fresh process (-count=1) restores independent thread variance across all
+	@# SCALING_COUNT samples while still giving benchstat >= 6 samples per row.
+	RECORD_ISOLATE_SAMPLES=1 bench/record.sh bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/RawCgo$$'
+	RECORD_ISOLATE_SAMPLES=1 bench/record.sh bench/results/crossover/scaling-rawcgo-bounded-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/RawCgoBounded$$'
+	RECORD_ISOLATE_SAMPLES=1 bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/Gusset$$'
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo

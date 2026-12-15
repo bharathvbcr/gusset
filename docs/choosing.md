@@ -10,10 +10,13 @@ differently, and where Gusset is the wrong tool.
 Every figure here is drawn from committed benchmark output by
 [`tools/benchplot`](../tools/benchplot), the same way the README's table is drawn
 by `tools/benchdoc`. `make docs-check` fails if a chart and its data disagree.
-The numbers come from one machine — Apple M5 Pro, 18 cores, darwin/arm64, Go
-1.27.2, Rust 1.99.0. [Benchmarks, plotted](benchmarks.md) charts the rest of the
-committed results, including the Linux VM. Re-run `make bench-crossover && make bench-scaling` on
-yours; the shapes should hold, the constants will not.
+The per-call crossover numbers come from an Apple M5 Pro (18 cores,
+darwin/arm64, Go 1.27.2, Rust 1.99.0), and the concurrency sweep comes from a
+4-vCPU Linux amd64 host (Go 1.27.0, Rust 1.100.1) recorded with per-sample
+process isolation (`RECORD_ISOLATE_SAMPLES=1`). [Benchmarks, plotted](benchmarks.md)
+charts the rest of the committed results, including the Linux VM. Re-run
+`make bench-crossover && make bench-scaling` on yours; the shapes should hold,
+the constants will not.
 
 ---
 
@@ -30,15 +33,19 @@ that the ordering flips between recordings, with blocking cgo's spread several
 times Gusset's. Treat that as a tie with one noisy side, not as a win for
 either.)
 
-What it changes is the *shape* of the cost. A blocking cgo call is cheap per
-call and unbounded in aggregate: each in-flight call parks an OS thread, so your
-thread count tracks your request concurrency. Gusset is a few microseconds per
-call and flat in aggregate: concurrency queues on a Go channel and the thread
-count tracks the pool you configured.
+What it changes is the *shape* of the cost — and the failure mode when calls
+misbehave. An unbounded blocking cgo call is cheap per call and unbounded in
+aggregate: each in-flight call parks an OS thread, so your thread count tracks
+your request concurrency. Putting a buffered Go channel semaphore
+(`make(chan struct{}, N)`) in front of raw cgo caps OS threads in the same way
+— excess callers queue in Go before entering cgo, so the thread count stays flat.
+Gusset uses that same Go-side semaphore, and adds a Rust worker pool on top for
+cooperative context cancellation, panic containment, explicit worker stacks, and
+bounded shutdown.
 
 So the question is never "is Gusset faster". It is **"is my per-call overhead
-small enough relative to my work, and is my concurrency high enough to care
-about the threads".**
+small enough relative to my work, and do I need more than a Go semaphore can
+give me?"**
 
 ---
 
@@ -144,33 +151,44 @@ The arms recorded are noop, 718 ns, 7 µs, 72 µs and 720 µs, 10 repetitions ea
 
 **Cost of concurrency.** Medians over the committed sweep, each transport in its own process.
 
-| in-flight calls | peak threads, cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, Gusset | wall clock, cgo | wall clock, Gusset |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 32 | 28 | 11 | 11.4 MiB | 10.7 MiB | 15.6 ms | 15.4 ms |
-| 128 | 90 | 15 | 16.9 MiB | 13.7 MiB | 58.1 ms | 59.2 ms |
-| 512 | 178 | 21 | 24.3 MiB | 18.3 MiB | 220.3 ms | 234.1 ms |
-| 2048 | 255 | 21 | 33.4 MiB | 24.4 MiB | 874.5 ms | 962.2 ms |
+| in-flight calls | peak threads, cgo | peak threads, cgo (bounded) | peak threads, Gusset | peak RSS, cgo | peak RSS, cgo (bounded) | peak RSS, Gusset | wall clock, cgo | wall clock, cgo (bounded) | wall clock, Gusset |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 34 | 11 | 8 | 8.6 MiB | 8.4 MiB | 8.8 MiB | 114.6 ms | 121.9 ms | 118.4 ms |
+| 128 | 56 | 11 | 8 | 10.0 MiB | 9.8 MiB | 10.1 MiB | 421.9 ms | 473.8 ms | 457.7 ms |
+| 512 | 62 | 12 | 8 | 11.4 MiB | 12.9 MiB | 13.1 MiB | 1.65 s | 1.87 s | 1.80 s |
+| 2048 | 64 | 12 | 8 | 15.6 MiB | 16.0 MiB | 19.9 MiB | 6.52 s | 7.48 s | 7.23 s |
 
-Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **14.2 GiB** for blocking cgo and **643 MiB** for Gusset, over 226 and 10 extra OS threads — **64 MiB and 64 MiB per thread** respectively.
+Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **280 MiB** for blocking cgo, **104 MiB** for blocking cgo (bounded), and **108 MiB** for Gusset, over 30, 1, and 1 extra OS threads — **9 MiB, 104 MiB, and 108 MiB per thread** respectively.
 <!-- BENCHPLOT:END -->
 
-Two things to read off the concurrency table. Blocking cgo's thread count tracks
-concurrency; Gusset's tracks its pool, which is why the 2048 row costs Gusset
-far fewer peak threads than it costs blocking cgo. Read both counts off that
-row of the table; they are not typed here.
+Two things to read off the concurrency table. Unbounded blocking cgo's thread
+count tracks concurrency, while **both** semaphore-bounded cgo (`cgo (bounded)`)
+and Gusset stay flat near the pool size. That is the honest baseline: you do
+not need Gusset merely to cap OS threads — a buffered Go channel
+(`make(chan struct{}, poolSize)`) around raw cgo already prevents thread
+explosion.
 
-The wall-clock columns are the ones to be careful with. Across the recordings
-taken while writing this page the two transports landed within about ten percent
-of each other at every concurrency level, and **which one was ahead changed from
-recording to recording** — sometimes at the same concurrency, on the same
-machine, minutes apart. Run `benchstat` over the committed files yourself and
-read the ± column before the median: at low concurrency the intervals are wide
-enough to swallow the difference entirely.
+The wall-clock columns are close across all three transports. Across recordings
+the transports land within roughly ten to fifteen percent of each other at
+every concurrency level, and the ordering can shift with host load and core
+count. Run `benchstat` over the committed files yourself and read the ± column
+before the median.
 
-So do not take a throughput ratio from this table, in either direction. The
-honest summary is that the two are the same speed to within the noise of the
-measurement, and the reason to choose between them is the thread column, which
-is not noisy at all: one tracks your concurrency and the other tracks your pool.
+So do not choose Gusset for throughput, and do not choose it for thread capping
+alone. Choose between the three options by what happens when a call goes wrong:
+
+- **Raw cgo** suffices when concurrency stays at or below `GOMAXPROCS` (or
+  calls finish well under `sysmon`'s ~20 µs retake threshold).
+- **Semaphore-bounded raw cgo** (`RawCgoBounded`) suffices when you only need
+  to cap OS threads, your Rust calls are trusted not to `panic!`, and you do
+  not need per-request deadline cancellation or bounded shutdown.
+- **Gusset** is what you need when a bounded semaphore is not enough: a
+  goroutine inside a bounded cgo call still cannot be cancelled by `context`
+  once it acquires a permit, a Rust `panic!` across `extern "C"` still aborts
+  the whole Go process, and a stuck call still blocks shutdown indefinitely.
+  Gusset adds cooperative `context` cancellation/deadlines, a `catch_unwind`
+  panic firewall with handle poisoning, explicit worker stack sizing, and
+  bounded `Shutdown`/`Close`.
 
 Thread high-water marks and RSS also move between recordings, so read the shape
 rather than the digits there too.
@@ -180,23 +198,19 @@ rather than the digits there too.
 ![Peak resident memory against concurrent in-flight calls](img/memory.svg)
 
 Thread explosion is usually sold as a memory problem. Measured, it mostly is
-not. Read the resident column of the table above: across the whole sweep the two
-transports separate by roughly ten to fifteen megabytes, not the gigabytes the
-thread count invites you to assume.
+not. Read the resident column of the table above: across the whole sweep all
+three transports stay within a few megabytes of each other, not the gigabytes
+the thread count invites you to assume.
 
-Reserved *virtual* address space is a different quantity and it does move. The
-generated line above gives the growth for each transport and the per-thread
-figure it works out to — and the thing to notice is that **both transports land
-on the same per-thread number**, which is what makes this recording worth
-quoting where earlier ones were not. An isolated VSZ delta can be anything;
-two independent arms agreeing on the division is a measurement.
-
-What that number is *not* is 8 MiB. The usual back-of-envelope — "every thread
-reserves an 8 MiB stack, so a few hundred threads reserve a couple of gigabytes"
-— predicts roughly an eighth of what this machine actually reserves per thread.
-Darwin's VSZ carries mappings the arithmetic does not know about, so use the
-measured figure for this platform and re-measure on yours rather than
-multiplying by 8 MiB.
+Reserved *virtual* address space is a different quantity and it moves with
+thread count and runtime mappings. The generated line above gives the VSZ
+growth and extra OS threads for all three transports on this host. (On bounded
+transports that only add ~1 thread across the sweep, the per-thread division is
+dominated by fixed heap/arena reservations rather than stack size; on unbounded
+cgo with dozens of extra threads, the per-thread figure reflects stack
+reservation on Linux, whereas Darwin reserves much larger per-thread mappings.)
+Re-measure on your target OS rather than multiplying by a rule-of-thumb stack
+size.
 
 None of it is RAM. Address space matters under `vm.overcommit_memory=2`, in some
 cgroup and VM accounting, and on 32-bit, and nowhere else. The RSS column is
@@ -210,8 +224,11 @@ those, not for the RAM.
 
 ## The decision, in one rule
 
-> Use Gusset when per-call Rust work is **≥ ~100 µs** *and* in-flight concurrency
-> can exceed `GOMAXPROCS`. Otherwise use raw cgo and keep the simplicity.
+> Use Gusset when per-call Rust work is **≥ ~100 µs**, in-flight concurrency
+> can exceed `GOMAXPROCS`, *and* you need context cancellation, panic isolation,
+> or bounded shutdown. If you only need to cap OS threads, wrap raw cgo in a
+> buffered Go channel semaphore; if concurrency stays at or below `GOMAXPROCS`,
+> use raw cgo directly and keep the simplicity.
 
 100 µs is not a cliff — it is where the trade stops being obviously bad. Gusset's
 fixed cost is the noop row of the table above, serial and under parallel load,
@@ -511,6 +528,7 @@ GOEXPERIMENT=simd go test ./bench -run SIMD -bench SumSquares -benchtime=1s -cou
 | Per-call work under ~10 µs | Pure Go, or raw cgo |
 | A data-parallel kernel below the SIMD crossover (~170 KB on the AVX-512 host above) | Pure Go with `simd` (Go 1.27, `GOEXPERIMENT=simd`); see above |
 | Concurrency at or below `GOMAXPROCS` | Raw cgo |
+| Only need a thread cap (no cancellation, panic firewall, or bounded shutdown) | Raw cgo behind a Go channel semaphore (`make(chan struct{}, N)`) |
 | Engine can segfault (`unsafe`, C libs, GPU) | A separate process |
 | You need Windows | Not Gusset — it will not compile |
 | You want generated types across the boundary | `uniffi-bindgen-go` or Protobuf, *over* Gusset's transport |
