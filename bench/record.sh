@@ -114,6 +114,9 @@ RECORD_DIR=${RECORD_DIR:-bench/seed/go}
 RECORD_PKG=${RECORD_PKG:-.}
 RECORD_CPU=${RECORD_CPU:-}
 RECORD_VARIANTS=${RECORD_VARIANTS:-}
+RECORD_VARIANT_GO=${RECORD_VARIANT_GO:-}
+RECORD_VARIANT_RUST=${RECORD_VARIANT_RUST:-}
+RECORD_ISOLATE_COUNT=${RECORD_ISOLATE_COUNT:-0}
 
 # Checked before the lock is taken, so a typo costs nothing and the previous
 # results file is never at risk. A COUNT of 0 or a non-number used to skip the
@@ -137,9 +140,25 @@ for a in "$@"; do
 			echo "record: arm '$a': a cargo arm cannot be a RECORD_VARIANTS arm (variant mode runs one round per arm, below the bench's floor)" >&2
 			exit 2
 		fi
+		if [ "$RECORD_ISOLATE_COUNT" = "1" ]; then
+			echo "record: arm '$a': a cargo arm cannot be combined with RECORD_ISOLATE_COUNT=1" >&2
+			exit 2
+		fi
 		;;
 	esac
 done
+
+case "$RECORD_ISOLATE_COUNT" in
+0|1) ;;
+*)
+	echo "record: RECORD_ISOLATE_COUNT '$RECORD_ISOLATE_COUNT' must be 0 or 1" >&2
+	exit 2
+	;;
+esac
+if [ "$RECORD_ISOLATE_COUNT" = "1" ] && [ -n "$RECORD_VARIANTS" ]; then
+	echo "record: RECORD_ISOLATE_COUNT=1 cannot be combined with RECORD_VARIANTS (variant mode already isolates each round)" >&2
+	exit 2
+fi
 
 # Checked before the lock is taken, so a typo costs nothing. A variant whose
 # directory is missing would otherwise fail in its first round, after the other
@@ -172,6 +191,49 @@ if [ -n "$RECORD_VARIANTS" ]; then
 			WARM_DIR=$dir
 		fi
 	done
+	if [ -n "$RECORD_VARIANT_GO" ]; then
+		for vg in $RECORD_VARIANT_GO; do
+			vname=${vg%%=*}
+			vbin=${vg#*=}
+			if [ "$vname" = "$vg" ] || [ -z "$vbin" ]; then
+				echo "record: RECORD_VARIANT_GO entry '$vg' is not NAME=GO_BIN" >&2
+				exit 2
+			fi
+			case " $seen_names " in
+			*" $vname "*) ;;
+			*)
+				echo "record: RECORD_VARIANT_GO names unknown variant '$vname'" >&2
+				exit 2
+				;;
+			esac
+			if [ ! -x "$vbin" ]; then
+				echo "record: variant $vname: go binary '$vbin' is not executable" >&2
+				exit 2
+			fi
+		done
+	fi
+	if [ -n "$RECORD_VARIANT_RUST" ]; then
+		for vr in $RECORD_VARIANT_RUST; do
+			vname=${vr%%=*}
+			vrust=${vr#*=}
+			if [ "$vname" = "$vr" ] || [ -z "$vrust" ]; then
+				echo "record: RECORD_VARIANT_RUST entry '$vr' is not NAME=RUSTC_OR_TOOLCHAIN" >&2
+				exit 2
+			fi
+			case " $seen_names " in
+			*" $vname "*) ;;
+			*)
+				echo "record: RECORD_VARIANT_RUST names unknown variant '$vname'" >&2
+				exit 2
+				;;
+			esac
+		done
+	fi
+else
+	if [ -n "$RECORD_VARIANT_GO" ] || [ -n "$RECORD_VARIANT_RUST" ]; then
+		echo "record: RECORD_VARIANT_GO and RECORD_VARIANT_RUST require RECORD_VARIANTS" >&2
+		exit 2
+	fi
 fi
 if [ -n "$RECORD_CPU" ] && ! printf '%s\n' "$RECORD_CPU" | grep -Eq '^[1-9][0-9]*(,[1-9][0-9]*)*$'; then
 	echo "record: RECORD_CPU '$RECORD_CPU' is not a comma-separated list of positive integers" >&2
@@ -681,12 +743,59 @@ if [ -n "$RECORD_CPU" ]; then
 	CPU_FLAG=-cpu=$RECORD_CPU
 fi
 
-# arm_exec DIR ARM BENCHTIME COUNT OUT runs one arm in its own process group and
-# returns its status. A go arm is a -bench regex: its stdout and stderr both go
-# to OUT, as `go test` prints them. A cargo:PACKAGE/BENCH arm is built first
-# (so the compile is not charged to the measurement window, and a build failure
-# is reported as one) and then run with COUNT as its --rounds; only its stdout
-# is the recorded output, and cargo's stderr goes to OUT.err.
+# variant_go_bin NAME prints the Go binary configured for variant NAME in
+# RECORD_VARIANT_GO, or empty when the variant uses the default `go` on PATH.
+variant_go_bin() {
+	for vg in $RECORD_VARIANT_GO; do
+		if [ "${vg%%=*}" = "$1" ]; then
+			printf '%s\n' "${vg#*=}"
+			return 0
+		fi
+	done
+	return 0
+}
+
+# variant_rust_spec NAME prints the rustc path or rustup toolchain configured
+# for variant NAME in RECORD_VARIANT_RUST, or empty for the default `rustc`.
+variant_rust_spec() {
+	for vr in $RECORD_VARIANT_RUST; do
+		if [ "${vr%%=*}" = "$1" ]; then
+			printf '%s\n' "${vr#*=}"
+			return 0
+		fi
+	done
+	return 0
+}
+
+# probe_go_version [GO_BIN] prints the exact Go version string, or `unknown`.
+probe_go_version() {
+	gbin=${1:-go}
+	if [ -n "${1:-}" ]; then
+		GOTOOLCHAIN=local "$gbin" version 2>/dev/null || echo unknown
+	else
+		go version 2>/dev/null || echo unknown
+	fi
+}
+
+# probe_rust_version [RUSTC_OR_TOOLCHAIN] prints the exact rustc version string,
+# or `unknown`.
+probe_rust_version() {
+	rspec=${1:-}
+	if [ -z "$rspec" ]; then
+		rustc --version 2>/dev/null || echo unknown
+	elif [ -x "$rspec" ]; then
+		"$rspec" --version 2>/dev/null || echo unknown
+	else
+		rustc "+$rspec" --version 2>/dev/null || echo unknown
+	fi
+}
+
+# arm_exec DIR ARM BENCHTIME COUNT OUT [GO_BIN] runs one arm in its own process
+# group and returns its status. A go arm is a -bench regex: its stdout and
+# stderr both go to OUT, as `go test` prints them. A cargo:PACKAGE/BENCH arm is
+# built first (so the compile is not charged to the measurement window, and a
+# build failure is reported as one) and then run with COUNT as its --rounds;
+# only its stdout is the recorded output, and cargo's stderr goes to OUT.err.
 arm_exec() {
 	case $2 in
 	cargo:*)
@@ -706,8 +815,23 @@ arm_exec() {
 			-p "$pkg" --bench "$bench" -- --rounds "$4" > "$5" 2>> "$5.err"
 		;;
 	*)
-		spawn_group go test -C "$1" -run '^$' -bench "$2" ${CPU_FLAG:+"$CPU_FLAG"} \
-			-benchtime="$3" -count="$4" "$RECORD_PKG" > "$5" 2>&1
+		gbin=${6:-}
+		if [ -n "$gbin" ]; then
+			groot=$(GOTOOLCHAIN=local "$gbin" env GOROOT 2>/dev/null || true)
+			if [ -n "$groot" ]; then
+				spawn_group env "GOROOT=$groot" "GOTOOLCHAIN=local" "$gbin" test -C "$1" -run '^$' -bench "$2" ${CPU_FLAG:+"$CPU_FLAG"} \
+					-benchtime="$3" -count="$4" "$RECORD_PKG" > "$5" 2>&1
+			else
+				spawn_group env "GOTOOLCHAIN=local" "$gbin" test -C "$1" -run '^$' -bench "$2" ${CPU_FLAG:+"$CPU_FLAG"} \
+					-benchtime="$3" -count="$4" "$RECORD_PKG" > "$5" 2>&1
+			fi
+		elif [ "$RECORD_ISOLATE_COUNT" = "1" ]; then
+			spawn_group env GUSSET_FIXED_LABEL=1 go test -C "$1" -run '^$' -bench "$2" ${CPU_FLAG:+"$CPU_FLAG"} \
+				-benchtime="$3" -count="$4" "$RECORD_PKG" > "$5" 2>&1
+		else
+			spawn_group go test -C "$1" -run '^$' -bench "$2" ${CPU_FLAG:+"$CPU_FLAG"} \
+				-benchtime="$3" -count="$4" "$RECORD_PKG" > "$5" 2>&1
+		fi
 		;;
 	esac
 }
@@ -745,7 +869,7 @@ show_arm_output() {
 	done
 }
 
-# run_arm DIR ARM COUNT: one benchmark process into $TMP/run, or no results.
+# run_arm DIR ARM COUNT [GO_BIN]: one benchmark process into $TMP/run, or no results.
 #
 # Exit status 0 is not enough: an arm whose -bench regex matches nothing exits 0
 # having printed `PASS` and no Benchmark row, and was assembled into the results
@@ -753,7 +877,7 @@ show_arm_output() {
 run_arm() {
 	: > "$TMP/run"
 	: > "$TMP/run.err"
-	if ! arm_exec "$1" "$2" "$BENCHTIME" "$3" "$TMP/run"; then
+	if ! arm_exec "$1" "$2" "$BENCHTIME" "$3" "$TMP/run" "${4:-}"; then
 		echo "record: arm $2 failed in $1; no results written" >&2
 		show_arm_output
 		exit 1
@@ -775,9 +899,23 @@ if [ -z "$RECORD_VARIANTS" ]; then
 		if [ "$n" -gt 1 ]; then
 			require_exclusive "between arms, before $arm"
 		fi
-		echo "record: arm $n/$# — $arm"
-		run_arm "$RECORD_DIR" "$arm" "$COUNT"
-		mv "$TMP/run" "$TMP/arm.$n"
+		if [ "$RECORD_ISOLATE_COUNT" = "1" ]; then
+			: > "$TMP/arm.$n"
+			iter=0
+			while [ "$iter" -lt "$COUNT" ]; do
+				iter=$((iter + 1))
+				if [ "$iter" -gt 1 ]; then
+					require_exclusive "between isolated runs, before run $iter/$COUNT of $arm"
+				fi
+				echo "record: arm $n/$# (isolated $iter/$COUNT) — $arm"
+				run_arm "$RECORD_DIR" "$arm" 1
+				cat "$TMP/run" >> "$TMP/arm.$n"
+			done
+		else
+			echo "record: arm $n/$# — $arm"
+			run_arm "$RECORD_DIR" "$arm" "$COUNT"
+			mv "$TMP/run" "$TMP/arm.$n"
+		fi
 		echo "$TMP/arm.$n" >> "$TMP/parts"
 	done
 else
@@ -821,7 +959,8 @@ else
 					require_exclusive "between runs, before round $round of $arm in $name"
 				fi
 				echo "record: round $round/$COUNT — $arm — $name"
-				run_arm "${v#*=}" "$arm" 1
+				vgo=$(variant_go_bin "$name")
+				run_arm "${v#*=}" "$arm" 1 "$vgo"
 				part="$TMP/arm.$a.$j"
 				if [ "$round" = "1" ]; then
 					echo "$part" >> "$TMP/parts"
@@ -857,6 +996,8 @@ require_idle "after the last arm" "$IDLE_AFTER"
 	echo "# gusset-bench-recorded: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 	echo "# gusset-bench-host: $(uname -n)"
 	echo "# gusset-bench-uname: $(uname -srm)"
+	echo "# gusset-bench-go: $(probe_go_version)"
+	echo "# gusset-bench-rust: $(probe_rust_version)"
 	if [ -n "$RECORD_VARIANTS" ]; then
 		echo "# gusset-bench-package: each variant's directory, $RECORD_PKG"
 	else
@@ -876,15 +1017,25 @@ require_idle "after the last arm" "$IDLE_AFTER"
 	echo "# gusset-bench-arms: $*"
 	echo "# gusset-bench-benchtime: $BENCHTIME"
 	echo "# gusset-bench-count: $COUNT"
+	if [ "$RECORD_ISOLATE_COUNT" = "1" ]; then
+		echo "# gusset-bench-isolate-count: yes"
+	fi
 	echo "# gusset-bench-cpu: ${RECORD_CPU:-default}"
 	if [ -n "$RECORD_VARIANTS" ]; then
 		echo "# gusset-bench-order: $COUNT rounds; each round ran every arm once (-count=1); variant order alternates (odd rounds listed, even rounds reversed)"
 		cat "$TMP/roundorder"
 		for v in $RECORD_VARIANTS; do
+			vname=${v%%=*}
 			dir=${v#*=}
 			rev=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || echo unknown)
 			mods=$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
-			echo "# gusset-bench-variant-${v%%=*}: $rev, $mods tracked path(s) modified, $dir"
+			echo "# gusset-bench-variant-$vname: $rev, $mods tracked path(s) modified, $dir"
+			vgo=$(variant_go_bin "$vname")
+			vrust=$(variant_rust_spec "$vname")
+			if [ -n "$vgo" ] || [ -n "$RECORD_VARIANT_GO" ] || [ -n "$RECORD_VARIANT_RUST" ]; then
+				echo "# gusset-bench-variant-$vname-go: $(probe_go_version "$vgo")"
+				echo "# gusset-bench-variant-$vname-rust: $(probe_rust_version "$vrust")"
+			fi
 		done
 	fi
 	echo "# gusset-bench-cpu-idle-before: $IDLE_BEFORE"

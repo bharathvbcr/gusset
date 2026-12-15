@@ -45,23 +45,29 @@ type Sample map[string]float64
 
 // Row is one benchmark line, kept in file order so interleaving is detectable.
 type Row struct {
-	Name   string // GOMAXPROCS suffix stripped
-	Procs  int    // the stripped suffix; 0 when the name carried none
-	Arm    string // shape and transport, without the work size
-	Sample Sample
-	Line   int // 1-based, for error messages that point at the damage
+	Name    string // GOMAXPROCS suffix stripped
+	Procs   int    // the stripped suffix; 0 when the name carried none
+	Arm     string // shape and transport, without the work size
+	Variant string // active `variant: <name>` config value, if any
+	Sample  Sample
+	Line    int // 1-based, for error messages that point at the damage
 }
 
 // Env is what bench/record.sh certified about the machine at recording time.
 type Env struct {
-	Recorded   string
-	Host       string
-	Uname      string
-	IdleBefore float64
-	IdleAfter  float64
-	MinIdle    float64
-	Exclusive  bool
-	Raw        map[string]string
+	Recorded     string
+	Host         string
+	Uname        string
+	GoVersion    string
+	RustVersion  string
+	IsolateCount bool
+	VariantGo    map[string]string
+	VariantRust  map[string]string
+	IdleBefore   float64
+	IdleAfter    float64
+	MinIdle      float64
+	Exclusive    bool
+	Raw          map[string]string
 }
 
 // File is a parsed, structurally validated results file.
@@ -95,10 +101,15 @@ func Parse(path string) (*File, error) {
 	}
 
 	f := &File{Path: path, ByName: map[string][]Sample{}}
+	curVariant := ""
 	for i, line := range strings.Split(string(raw), "\n") {
 		lineNo := i + 1
 		if strings.HasPrefix(line, provenanceKey) {
 			f.readProvenance(line)
+			continue
+		}
+		if strings.HasPrefix(line, "variant:") {
+			curVariant = strings.TrimSpace(strings.TrimPrefix(line, "variant:"))
 			continue
 		}
 		if !strings.HasPrefix(line, "Benchmark") {
@@ -108,6 +119,7 @@ func Parse(path string) (*File, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 		}
+		row.Variant = curVariant
 		f.Rows = append(f.Rows, row)
 		f.ByName[row.Name] = append(f.ByName[row.Name], row.Sample)
 	}
@@ -373,7 +385,14 @@ func (f *File) readProvenance(line string) {
 		// simply omitted the field would otherwise have read as the worst
 		// possible machine, or, had the comparison been the other way, as a
 		// perfect one.
-		f.Env = &Env{Raw: map[string]string{}, IdleBefore: -1, IdleAfter: -1, MinIdle: -1}
+		f.Env = &Env{
+			Raw:         map[string]string{},
+			VariantGo:   map[string]string{},
+			VariantRust: map[string]string{},
+			IdleBefore:  -1,
+			IdleAfter:   -1,
+			MinIdle:     -1,
+		}
 	}
 	f.Env.Raw[key] = value
 
@@ -391,6 +410,12 @@ func (f *File) readProvenance(line string) {
 		f.Env.Host = value
 	case "uname":
 		f.Env.Uname = value
+	case "go":
+		f.Env.GoVersion = value
+	case "rust":
+		f.Env.RustVersion = value
+	case "isolate-count":
+		f.Env.IsolateCount = value == "yes"
 	case "cpu-idle-before":
 		f.Env.IdleBefore = num(value)
 	case "cpu-idle-after":
@@ -399,6 +424,15 @@ func (f *File) readProvenance(line string) {
 		f.Env.MinIdle = num(value)
 	case "exclusive":
 		f.Env.Exclusive = value == "yes"
+	default:
+		if strings.HasPrefix(key, "variant-") {
+			rest := strings.TrimPrefix(key, "variant-")
+			if strings.HasSuffix(rest, "-go") {
+				f.Env.VariantGo[strings.TrimSuffix(rest, "-go")] = value
+			} else if strings.HasSuffix(rest, "-rust") {
+				f.Env.VariantRust[strings.TrimSuffix(rest, "-rust")] = value
+			}
+		}
 	}
 }
 
@@ -461,6 +495,21 @@ func (f *File) RequireProvenance() error {
 // itself and used to reach the README table and the charts. Equal counts across
 // every name also mean the same set of names appeared in every round, because a
 // name missing from a round has one row fewer than its siblings.
+func (f *File) variantCount() int {
+	if f.Env == nil {
+		return 0
+	}
+	variants := 0
+	for key := range f.Env.Raw {
+		if strings.HasPrefix(key, "variant-") &&
+			!strings.HasSuffix(key, "-go") &&
+			!strings.HasSuffix(key, "-rust") {
+			variants++
+		}
+	}
+	return variants
+}
+
 func (f *File) checkRecordedCount() error {
 	raw, ok := f.Env.Raw["count"]
 	count, err := strconv.Atoi(raw)
@@ -468,12 +517,7 @@ func (f *File) checkRecordedCount() error {
 		return fmt.Errorf("%s: provenance header has no usable gusset-bench-count (%q), so "+
 			"the number of rows each sub-benchmark should have cannot be checked", f.Path, raw)
 	}
-	variants := 0
-	for key := range f.Env.Raw {
-		if strings.HasPrefix(key, "variant-") {
-			variants++
-		}
-	}
+	variants := f.variantCount()
 	want := count * max(variants, 1)
 
 	names := make([]string, 0, len(f.ByName))

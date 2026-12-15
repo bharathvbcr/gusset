@@ -156,6 +156,11 @@ BENCH_COUNT ?= 10
 # time budget — but never below 6, for the reason above.
 SCALING_COUNT ?= 6
 
+# Isolated processes per transport for ThreadPressure. Each process runs
+# -count=1 because Go never destroys an M, so running >= 6 separate processes
+# via RECORD_ISOLATE_COUNT=1 yields >= 6 independent samples for benchstat.
+THREAD_PRESSURE_COUNT ?= 6
+
 # Every recording goes through bench/record.sh. It holds a lock so a second run
 # refuses instead of interleaving, checks that no other Go benchmark is running,
 # measures CPU idle before and after, runs each arm in its own process into its
@@ -211,18 +216,18 @@ bench-crossover: linked-target-dir
 	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
 		CrossoverParallel/RawCgo CrossoverParallel/Gusset
-	@# One transport per file, and count=1.
+	@# One transport per file, and >= 6 isolated processes (each -count=1).
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
 	@# thread a run creates is still there for the next one. Both transports in
 	@# one file would make the Gusset figure inherit the ~200 threads blocking
-	@# cgo just created, and count>1 would make every repetition after the first
-	@# read a delta of zero against threads its own predecessor made. Either way
-	@# the measurement reports that nothing happened. Isolation is the
-	@# measurement.
-	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
+	@# cgo just created, and count>1 inside one process would make every
+	@# repetition after the first read a delta of zero against threads its own
+	@# predecessor made. RECORD_ISOLATE_COUNT=1 runs each sample in a fresh
+	@# process so benchstat receives >= 6 independent samples per transport.
+	RECORD_ISOLATE_COUNT=1 bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x $(THREAD_PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/RawCgo'
-	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
+	RECORD_ISOLATE_COUNT=1 bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x $(THREAD_PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/Gusset'
 
 # The concurrency sweep the thread-cost chart is drawn from.

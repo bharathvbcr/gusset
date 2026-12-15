@@ -1,0 +1,510 @@
+name: Certified Benchmark Refresh & Toolchain Matrix
+
+# Bare-metal self-hosted runners MUST NEVER execute untrusted fork PRs.
+# Restrict triggers strictly to main pushes (on benchmark/toolchain paths),
+# weekly schedule, and manual dispatch.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'go.mod'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Makefile'
+      - 'bench/**'
+      - 'crates/gusset/src/**'
+      - 'internal/ffi/**'
+      - 'handle.go'
+      - 'ring.go'
+      - 'tools/benchdoc/**'
+      - 'tools/benchplot/**'
+      - 'tools/internal/benchfile/**'
+  schedule:
+    - cron: '0 7 * * 0' # Weekly on Sunday
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Suite to run: all, baseline, or toolchains'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - baseline
+          - toolchains
+
+# Read-only by default. PR creation and issue filing live in separate
+# least-privilege jobs on ubuntu-latest that run no shell and perform no checkout.
+permissions:
+  contents: read
+
+# Serialize bare-metal benchmark runs so two workflow runs never contend on the
+# same dedicated host or trip bench/record.sh exclusivity / MIN_IDLE=60 checks.
+concurrency:
+  group: bench-refresh
+  cancel-in-progress: false
+
+env:
+  RUST_NIGHTLY: nightly-2026-10-05
+
+jobs:
+  bench-baseline:
+    name: Certified Baseline (${{ matrix.platform }})
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      inputs.mode == 'all' ||
+      inputs.mode == 'baseline'
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runs_on: [self-hosted, bare-metal, linux, X64]
+          - platform: darwin-arm64
+            runs_on: [self-hosted, bare-metal, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.100+
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.100'
+
+      - name: Set up Go 1.27.x
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Verify bare-metal host readiness
+        run: |
+          set -eu
+          go version
+          rustc --version
+          if [ "$(uname -s)" = "Linux" ] && [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+            gov="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+            echo "cpu0 governor: $gov"
+            if [ "$gov" != "performance" ]; then
+              echo "::error::CPU governor is '$gov', expected 'performance' on bare-metal benchmark host"
+              exit 1
+            fi
+          fi
+
+      - name: Install pinned benchstat
+        run: |
+          set -eu
+          . tools/ci/versions.env
+          go install "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust release archive
+        run: |
+          set -eu
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Record core benchmark suites
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          make bench
+          make bench-crossover THREAD_PRESSURE_COUNT=6
+          make bench-scaling
+          make bench-dispatch
+          make bench-alloc-counters
+
+      - name: Record targeted transport, trace, escape, and SIMD benchmarks
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          mkdir -p bench/results/targeted
+          COUNT=6 BENCHTIME=1s ./bench/record.sh \
+            "bench/results/targeted/${PLATFORM}-completion-transport.txt" \
+            . '^BenchmarkCompletionTransport$'
+          COUNT=6 BENCHTIME=1s ./bench/record.sh \
+            "bench/results/targeted/${PLATFORM}-call-noop.txt" \
+            . '^BenchmarkCallNoop(Bare|Traced)$'
+          COUNT=6 BENCHTIME=1s ./bench/record.sh \
+            "bench/results/targeted/${PLATFORM}-simd.txt" \
+            ./bench '^BenchmarkSumSquares$'
+          (
+            cd bench/seed/esc
+            COUNT=6 BENCHTIME=1s ../../../bench/record.sh \
+              "../../results/targeted/${PLATFORM}-esc.txt" \
+              . '^Benchmark(NoEscape|Plain)$'
+          )
+
+      - name: Validate strict toolchain floors and sample counts
+        run: |
+          set -eu
+          go run ./tools/benchdoc -strict-floors
+          go run ./tools/benchplot -strict-floors -strict-samples
+          make docs-check
+
+      - name: Upload certified baseline artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: certified-baseline-${{ matrix.platform }}
+          path: |
+            bench/results/
+            docs/img/
+            docs/choosing.md
+            README.md
+
+  bench-toolchains:
+    name: Cross-Toolchain ABBA Matrix (${{ matrix.platform }})
+    if: >-
+      github.event_name == 'schedule' ||
+      inputs.mode == 'all' ||
+      inputs.mode == 'toolchains'
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runs_on: [self-hosted, bare-metal, linux, X64]
+          - platform: darwin-arm64
+            runs_on: [self-hosted, bare-metal, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.100 (baseline)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.100'
+
+      - name: Set up Rust Beta
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: beta
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+
+      - name: Set up Go 1.27.x (baseline & bootstrap)
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Install pinned benchstat
+        run: |
+          set -eu
+          . tools/ci/versions.env
+          go install "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Go 1.28/tip from Go 1.27.x bootstrap
+        run: |
+          set -eu
+          bootstrap="$(go env GOROOT)"
+          echo "GO_BASE_BIN=$(command -v go)" >> "$GITHUB_ENV"
+          rm -rf "$HOME/gotip"
+          git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
+          (cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash)
+          "$HOME/gotip/bin/go" version
+
+      - name: Run ABBA Go 1.27.x vs Go 1.28/tip
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          mkdir -p bench/results/toolchains
+          cargo +1.100 build --locked --release
+          go generate ./internal/ffi
+          COUNT=6 BENCHTIME=1s \
+            RECORD_VARIANTS="go1.27=. go1.28-tip=." \
+            RECORD_VARIANT_GO="go1.27=${GO_BASE_BIN} go1.28-tip=${HOME}/gotip/bin/go" \
+            ./bench/record.sh \
+            "bench/results/toolchains/${PLATFORM}-go1.27-vs-go1.28-tip.txt" \
+            ./bench '^Benchmark(GussetCallNoop|GussetCallParallel|GussetSubmitWait|GussetBufferLarge|ChannelHop)'
+
+      - name: Run ABBA Rust 1.100 vs Rust Beta
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          mkdir -p bench/results/toolchains
+          COUNT=6 BENCHTIME=1s \
+            RECORD_VARIANTS="rust1.100=. rust-beta=." \
+            RECORD_VARIANT_RUST="rust1.100=1.100 rust-beta=beta" \
+            ./bench/record.sh \
+            "bench/results/toolchains/${PLATFORM}-rust1.100-vs-beta.txt" \
+            ./bench '^Benchmark(GussetCallNoop|GussetCallParallel|GussetSubmitWait|GussetBufferLarge|ChannelHop)'
+
+      - name: Run ABBA Rust 1.100 vs Rust Nightly
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          mkdir -p bench/results/toolchains
+          COUNT=6 BENCHTIME=1s \
+            RECORD_VARIANTS="rust1.100=. rust-nightly=." \
+            RECORD_VARIANT_RUST="rust1.100=1.100 rust-nightly=${RUST_NIGHTLY}" \
+            ./bench/record.sh \
+            "bench/results/toolchains/${PLATFORM}-rust1.100-vs-nightly.txt" \
+            ./bench '^Benchmark(GussetCallNoop|GussetCallParallel|GussetSubmitWait|GussetBufferLarge|ChannelHop)'
+
+      - name: Render cross-toolchain benchstat tables and gate >10% regressions
+        run: |
+          set -eu
+          go run ./tools/benchdoc -toolchains bench/results/toolchains -regress-threshold 10
+
+      - name: Upload certified cross-toolchain artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: certified-toolchains-${{ matrix.platform }}
+          path: bench/results/toolchains/
+
+  # Least-privilege PR creation job: runs on GitHub-hosted ubuntu-latest,
+  # holds contents:write + pull-requests:write, runs NO shell steps and
+  # performs NO repository checkout. Reads only certified artifacts via API.
+  open-pr:
+    name: Open Certified Benchmark Refresh PR
+    needs: [bench-baseline, bench-toolchains]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (needs.bench-baseline.result == 'success' || needs.bench-toolchains.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Commit certified artifacts and open refresh PR
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const zlib = require('zlib');
+
+            // Minimal ZIP reader over central directory (no shell or external deps).
+            function unzipEntries(buf) {
+              let eocd = -1;
+              for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+                if (buf.readUInt32LE(i) === 0x06054b50) {
+                  eocd = i;
+                  break;
+                }
+              }
+              if (eocd < 0) throw new Error('invalid artifact zip: EOCD not found');
+              const cdCount = buf.readUInt16LE(eocd + 10);
+              let off = buf.readUInt32LE(eocd + 16);
+              const files = [];
+              for (let i = 0; i < cdCount; i++) {
+                if (buf.readUInt32LE(off) !== 0x02014b50) {
+                  throw new Error('invalid artifact zip: central directory signature');
+                }
+                const method = buf.readUInt16LE(off + 10);
+                const compSize = buf.readUInt32LE(off + 20);
+                const nameLen = buf.readUInt16LE(off + 28);
+                const extraLen = buf.readUInt16LE(off + 30);
+                const commentLen = buf.readUInt16LE(off + 32);
+                const localOff = buf.readUInt32LE(off + 42);
+                const name = buf.subarray(off + 46, off + 46 + nameLen).toString('utf8');
+                off += 46 + nameLen + extraLen + commentLen;
+                if (name.endsWith('/')) continue;
+                const lNameLen = buf.readUInt16LE(localOff + 26);
+                const lExtraLen = buf.readUInt16LE(localOff + 28);
+                const dataStart = localOff + 30 + lNameLen + lExtraLen;
+                const raw = buf.subarray(dataStart, dataStart + compSize);
+                const content = method === 0 ? raw : zlib.inflateRawSync(raw);
+                files.push({ path: name, content });
+              }
+              return files;
+            }
+
+            const { owner, repo } = context.repo;
+            const { data: artList } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner,
+              repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            const relevant = artList.artifacts.filter(
+              (a) => !a.expired && (a.name.startsWith('certified-baseline-') || a.name.startsWith('certified-toolchains-'))
+            );
+            if (relevant.length === 0) {
+              core.info('No certified benchmark artifacts to publish.');
+              return;
+            }
+
+            const allowedPrefixes = ['bench/results/', 'docs/img/', 'docs/choosing.md', 'README.md'];
+            const fileMap = new Map();
+            for (const art of relevant) {
+              const dl = await github.rest.actions.downloadArtifact({
+                owner,
+                repo,
+                artifact_id: art.id,
+                archive_format: 'zip',
+              });
+              const buf = Buffer.from(dl.data);
+              for (const entry of unzipEntries(buf)) {
+                const rel = entry.path.replace(/^\/+/, '');
+                if (!allowedPrefixes.some((p) => rel === p || rel.startsWith(p))) continue;
+                fileMap.set(rel, entry.content);
+              }
+            }
+            if (fileMap.size === 0) {
+              core.info('No allowed certified files found in artifacts.');
+              return;
+            }
+
+            const baseRef = await github.rest.git.getRef({ owner, repo, ref: 'heads/main' });
+            const baseSha = baseRef.data.object.sha;
+            const baseCommit = await github.rest.git.getCommit({ owner, repo, commit_sha: baseSha });
+
+            const treeItems = [];
+            for (const [path, content] of fileMap.entries()) {
+              const blob = await github.rest.git.createBlob({
+                owner,
+                repo,
+                content: content.toString('base64'),
+                encoding: 'base64',
+              });
+              treeItems.push({ path, mode: '100644', type: 'blob', sha: blob.data.sha });
+            }
+
+            const newTree = await github.rest.git.createTree({
+              owner,
+              repo,
+              base_tree: baseCommit.data.tree.sha,
+              tree: treeItems,
+            });
+            if (newTree.data.sha === baseCommit.data.tree.sha) {
+              core.info('Certified benchmark outputs match main; skipping PR.');
+              return;
+            }
+
+            const branch = 'bench/certified-refresh';
+            const commit = await github.rest.git.createCommit({
+              owner,
+              repo,
+              message: `bench: refresh certified bare-metal baselines (run ${context.runId})`,
+              tree: newTree.data.sha,
+              parents: [baseSha],
+            });
+
+            try {
+              await github.rest.git.updateRef({
+                owner,
+                repo,
+                ref: `heads/${branch}`,
+                sha: commit.data.sha,
+                force: true,
+              });
+            } catch (err) {
+              if (err.status !== 422) throw err;
+              await github.rest.git.createRef({
+                owner,
+                repo,
+                ref: `refs/heads/${branch}`,
+                sha: commit.data.sha,
+              });
+            }
+
+            const prs = await github.rest.pulls.list({
+              owner,
+              repo,
+              state: 'open',
+              head: `${owner}:${branch}`,
+              base: 'main',
+            });
+            const body = [
+              'Automated certified benchmark baseline & cross-toolchain refresh from dedicated bare-metal runners.',
+              '',
+              `- Workflow run: ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+              `- Base commit: \`${baseSha}\``,
+              `- Certified files updated: ${fileMap.size}`,
+            ].join('\n');
+
+            if (prs.data.length > 0) {
+              await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number: prs.data[0].number,
+                body,
+              });
+              return;
+            }
+            await github.rest.pulls.create({
+              owner,
+              repo,
+              title: 'bench: refresh certified bare-metal baselines and toolchain tables',
+              head: branch,
+              base: 'main',
+              body,
+            });
+
+  report:
+    name: Open a toolchain issue on regression or failure
+    needs: [bench-baseline, bench-toolchains, open-pr]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update toolchain regression issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const title = 'Bare-metal benchmark or cross-toolchain regression';
+            const results = ${{ toJSON(needs) }};
+            const failed = Object.entries(results)
+              .filter(([, j]) => j.result === 'failure' || j.result === 'cancelled')
+              .map(([name, j]) => `- \`${name}\`: ${j.result}`);
+            const body = [
+              'The dedicated bare-metal benchmark refresh or weekly cross-toolchain ABBA matrix failed, timed out, or detected a >10% non-overlapping CI regression.',
+              '',
+              ...failed,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              `Commit: ${context.sha}`,
+            ].join('\n');
+
+            const MAX_PAGES = 5;
+            let tracking;
+            let pages = 0;
+            for await (const page of github.paginate.iterator(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'toolchain',
+              per_page: 100,
+            })) {
+              tracking = page.data.find((i) => !i.pull_request && i.title === title);
+              pages += 1;
+              if (tracking || pages >= MAX_PAGES) break;
+            }
+            if (tracking) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: tracking.number,
+                body,
+              });
+              return;
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ['toolchain'],
+            });
