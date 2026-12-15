@@ -1,0 +1,51 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T18:42:03Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . ./internal/isolate
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 7
+# gusset-bench-arms: ^BenchmarkProcCallEcho$ ^BenchmarkSupervisorCallEcho$ ^BenchmarkSupervisorRestart$
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/internal/isolate
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkProcCallEcho-4   	    3571	    282830 ns/op	    1121 B/op	      14 allocs/op
+BenchmarkProcCallEcho-4   	    3808	    279110 ns/op	    1121 B/op	      14 allocs/op
+BenchmarkProcCallEcho-4   	    3618	    290998 ns/op	    1122 B/op	      14 allocs/op
+BenchmarkProcCallEcho-4   	    4198	    287205 ns/op	    1122 B/op	      14 allocs/op
+BenchmarkProcCallEcho-4   	    3889	    282085 ns/op	    1122 B/op	      14 allocs/op
+BenchmarkProcCallEcho-4   	    4195	    283619 ns/op	    1122 B/op	      14 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/internal/isolate	6.967s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/internal/isolate
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSupervisorCallEcho-4   	    4102	    279505 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkSupervisorCallEcho-4   	    4074	    277383 ns/op	    1121 B/op	      14 allocs/op
+BenchmarkSupervisorCallEcho-4   	    4156	    278731 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkSupervisorCallEcho-4   	    3811	    288189 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkSupervisorCallEcho-4   	    3823	    288595 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkSupervisorCallEcho-4   	    4336	    278445 ns/op	    1120 B/op	      14 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/internal/isolate	7.208s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/internal/isolate
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSupervisorRestart-4   	     159	   7661865 ns/op	         1.000 failed-calls/op	   59773 B/op	     146 allocs/op
+BenchmarkSupervisorRestart-4   	     159	   7674885 ns/op	         1.000 failed-calls/op	   59589 B/op	     146 allocs/op
+BenchmarkSupervisorRestart-4   	     148	   7621162 ns/op	         1.000 failed-calls/op	   59449 B/op	     146 allocs/op
+BenchmarkSupervisorRestart-4   	     160	   7318539 ns/op	         1.000 failed-calls/op	   59658 B/op	     146 allocs/op
+BenchmarkSupervisorRestart-4   	     160	   7355553 ns/op	         0.9938 failed-calls/op	   59629 B/op	     146 allocs/op
+BenchmarkSupervisorRestart-4   	     160	   7595919 ns/op	         1.000 failed-calls/op	   59586 B/op	     146 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/internal/isolate	11.888s
