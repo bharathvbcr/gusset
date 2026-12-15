@@ -306,10 +306,13 @@ jobs:
 
       # Floats on the 1.27 line so govulncheck scans the newest standard
       # library; staticcheck's version is pinned in tools/ci/versions.env.
+      # check-latest ensures setup-go fetches the newest 1.27.x patch instead
+      # of stopping at an older 1.27.x pre-installed in the runner toolcache.
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
           cache: false
 
       - name: Install the pinned lint tools

@@ -235,7 +235,7 @@ const AbiTypeCount = 4
 // AbiFieldCount is the number of named fields across those structs, in the
 // same struct order and in each struct's declaration order. It has to match
 // the count Rust returns from gusset_abi_fields; a mismatch is a refused start.
-const AbiFieldCount = 17
+const AbiFieldCount = 18
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -256,6 +256,7 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"AllocStats.live_bytes",
 	"AllocStats.peak_bytes",
 	"AllocStats.alloc_count",
+	"AllocStats.dropped_logs",
 }
 
 // FlagDiagnosticEngine opts a submission into the built-in diagnostic engine.
@@ -265,6 +266,10 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // FlagInlineCompletion asks for small successful results inside the
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
+
+// FlagTiming asks Rust workers to write per-job queue delay and execution
+// duration into the completion ring slot. See GUSSET_FLAG_TIMING in gusset.h.
+const FlagTiming uint32 = C.GUSSET_FLAG_TIMING
 
 // Completion record layout (gusset.h).
 const (
@@ -287,9 +292,10 @@ type AbiLayout struct {
 
 // AllocStats is the Go representation of AllocStats.
 type AllocStats struct {
-	LiveBytes  uint64
-	PeakBytes  uint64
-	AllocCount uint64
+	LiveBytes   uint64
+	PeakBytes   uint64
+	AllocCount  uint64
+	DroppedLogs uint64
 }
 
 // AbiLayout retrieves the runtime ABI layout from Rust.
@@ -352,6 +358,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(stats.live_bytes)),
 		uint32(unsafe.Offsetof(stats.peak_bytes)),
 		uint32(unsafe.Offsetof(stats.alloc_count)),
+		uint32(unsafe.Offsetof(stats.dropped_logs)),
 	}
 	sizes = [AbiFieldCount]uint32{
 		uint32(unsafe.Sizeof(header.trace_id)),
@@ -371,6 +378,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(stats.live_bytes)),
 		uint32(unsafe.Sizeof(stats.peak_bytes)),
 		uint32(unsafe.Sizeof(stats.alloc_count)),
+		uint32(unsafe.Sizeof(stats.dropped_logs)),
 	}
 	return offsets, sizes
 }
@@ -498,12 +506,14 @@ type Ring struct {
 
 // Completion ring layout (gusset.h).
 const (
-	RingOffCapacity   = uintptr(C.GUSSET_RING_OFF_CAPACITY)
-	RingOffSlotBytes  = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
-	RingOffWaiting    = uintptr(C.GUSSET_RING_OFF_WAITING)
-	RingOffOverflow   = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
-	RingSlotBytes     = uintptr(C.GUSSET_RING_SLOT_BYTES)
-	RingSlotOffRecord = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingOffCapacity    = uintptr(C.GUSSET_RING_OFF_CAPACITY)
+	RingOffSlotBytes   = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
+	RingOffWaiting     = uintptr(C.GUSSET_RING_OFF_WAITING)
+	RingOffOverflow    = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
+	RingSlotBytes      = uintptr(C.GUSSET_RING_SLOT_BYTES)
+	RingSlotOffRecord  = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingSlotOffQueueNS = uintptr(C.GUSSET_RING_SLOT_OFF_QUEUE_NS)
+	RingSlotOffExecNS  = uintptr(C.GUSSET_RING_SLOT_OFF_EXEC_NS)
 )
 
 // HandleRing attaches a completion ring to the handle.
@@ -612,9 +622,10 @@ func GetAllocStats() AllocStats {
 	var cStats C.AllocStats
 	C.gusset_alloc_stats(&cStats)
 	return AllocStats{
-		LiveBytes:  uint64(cStats.live_bytes),
-		PeakBytes:  uint64(cStats.peak_bytes),
-		AllocCount: uint64(cStats.alloc_count),
+		LiveBytes:   uint64(cStats.live_bytes),
+		PeakBytes:   uint64(cStats.peak_bytes),
+		AllocCount:  uint64(cStats.alloc_count),
+		DroppedLogs: uint64(cStats.dropped_logs),
 	}
 }
 

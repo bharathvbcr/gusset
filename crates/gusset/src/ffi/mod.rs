@@ -44,10 +44,11 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// Bumped to 3 when `AllocStats` gained `dropped_logs` (growing from 24 to 32
+/// bytes on 64-bit) and `GUSSET_FLAG_TIMING` + ring slot timing offsets joined
+/// the ABI. A Go binary built against version 2 refuses to start against this
+/// library (I6, R12).
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -799,6 +800,7 @@ pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
                     live_bytes: 0,
                     peak_bytes: 0,
                     alloc_count: 0,
+                    dropped_logs: 0,
                 }
             }
         };
@@ -1174,6 +1176,18 @@ mod log_reentry_tests {
             drop(held);
         }
         assert_eq!(log_dropped_total(), before + 2);
+        let mut stats = super::alloc::AllocStats {
+            live_bytes: 0,
+            peak_bytes: 0,
+            alloc_count: 0,
+            dropped_logs: 0,
+        };
+        unsafe { super::gusset_alloc_stats(&mut stats) };
+        assert_eq!(
+            stats.dropped_logs as u64,
+            before + 2,
+            "AllocStats.dropped_logs must mirror LOG_DROPPED_TOTAL"
+        );
 
         log_event("the line after the drops");
 

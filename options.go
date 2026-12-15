@@ -29,6 +29,7 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	observer          Observer
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.

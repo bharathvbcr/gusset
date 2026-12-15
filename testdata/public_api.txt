@@ -20,6 +20,7 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) Close() error
 func (h *Handle) Discard(ticket uint64) error
 func (h *Handle) NewBuffer(n int) (*Buffer, error)
+func (h *Handle) Stats() HandleStats
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
 func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
@@ -33,19 +34,47 @@ func Threads() int64
 func WithBufferBudget(bytes int64) Option
 func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
+func WithObserver(obs Observer) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
 type AllocStats struct {
-	LiveBytes  uint64
-	PeakBytes  uint64
-	AllocCount uint64
+	LiveBytes       uint64
+	PeakBytes       uint64
+	AllocCount      uint64
+	LogDroppedTotal uint64
 }
 type Buffer struct {
 	// contains filtered or unexported fields
 }
+type CallEvent struct {
+	Ticket uint64
+	Opcode uint32
+	SemWait time.Duration
+	UncollectedWait time.Duration
+	RustQueueDelay time.Duration
+	RustExecDuration time.Duration
+	Err error
+}
 type Error = ffi.Error
 type Handle struct {
 	// contains filtered or unexported fields
+}
+type HandleStats struct {
+	PoolSize int
+	InFlight int
+	PendingWaiters int
+	Uncollected int
+	MaxUncollected int
+	Abandoned int
+	BufferBytes int64
+	BufferBudget int64
+	RingAttached bool
+	RingOverflow uint64
+	Poisoned bool
+	Closed bool
+}
+type Observer interface {
+	OnCall(CallEvent)
 }
 type Option func(*handleConfig)
 type TraceCarrier interface {

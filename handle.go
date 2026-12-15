@@ -37,11 +37,17 @@ type handleState struct {
 	sem           chan struct{}
 	// ring is the attached completion ring, if any (Owner nil when not).
 	// drainPipe releases it once it has stopped reading.
-	ring      ffi.Ring
-	poisoned  atomic.Bool
-	closed    atomic.Bool
-	pipe      *os.File
-	drainDone chan struct{}
+	ring ffi.Ring
+	// ringReleased and finalRingOverflow (guarded by mu) let Handle.Stats
+	// read the ring's overflow counter safely without racing drainPipe's
+	// ffi.RingRelease on Close.
+	ringReleased      bool
+	finalRingOverflow uint64
+	observer          Observer
+	poisoned          atomic.Bool
+	closed            atomic.Bool
+	pipe              *os.File
+	drainDone         chan struct{}
 	// bufBudget caps live NewBuffer bytes (0 = unlimited); bufBytes is the
 	// current charge. See WithBufferBudget.
 	bufBudget int64
@@ -92,6 +98,9 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
+	// timings holds per-ticket Go and Rust phase durations when observer != nil.
+	// Nil when observer == nil so uninstrumented handles never allocate or touch it.
+	timings map[uint64]callTiming
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
@@ -207,13 +216,23 @@ func Open(opts ...Option) (*Handle, error) {
 		}
 	}
 
+	callFlags := cfg.callFlags | ffi.FlagInlineCompletion
+	var timings map[uint64]callTiming
+	if cfg.observer != nil {
+		timings = make(map[uint64]callTiming)
+		if ring.Owner != nil {
+			callFlags |= ffi.FlagTiming
+		}
+	}
+
 	state := &handleState{
 		ptr:           hPtr,
-		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
+		callFlags:     callFlags,
 		defaultOpcode: cfg.defaultOpcode,
 		bufBudget:     cfg.bufferBudget,
 		sem:           make(chan struct{}, cfg.poolSize),
 		ring:          ring,
+		observer:      cfg.observer,
 		pipe:          r,
 		drainDone:     make(chan struct{}),
 		closeDone:     make(chan struct{}),
@@ -223,6 +242,7 @@ func Open(opts ...Option) (*Handle, error) {
 		semTickets:    make(map[uint64]struct{}),
 		abandoned:     make(map[uint64]struct{}),
 		takeIDs:       make(map[uint64]uint64),
+		timings:       timings,
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
@@ -328,6 +348,9 @@ func (s *handleState) close() error {
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
+	if s.timings != nil {
+		clear(s.timings)
+	}
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem

@@ -207,7 +207,7 @@ func TestWaitDeadlineBranchesRecycleTheirChannel(t *testing.T) {
 			}
 			done := make(chan out, 1)
 			go func() {
-				res, _, err := s.waitInternal(ctx, ticket)
+				res, _, _, _, err := s.waitInternal(ctx, ticket)
 				done <- out{res, err}
 			}()
 			var ch chan callResult
@@ -548,7 +548,7 @@ func TestWaiterHandoff_SecondWaitDuringCollectionIsRefusedNotParked(t *testing.T
 	ticket := fakeTicket(t, s)
 
 	ch := registerWaiter(t, s, ticket) // the first waiter
-	s.deliver(ticket, callResult{data: []byte("done")}, 0)
+	s.deliver(ticket, callResult{data: []byte("done")}, 0, 0, 0)
 	if got := <-ch; string(got.data) != "done" {
 		t.Fatalf("first waiter received %q", got.data)
 	}

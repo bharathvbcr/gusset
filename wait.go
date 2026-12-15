@@ -62,9 +62,13 @@ func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
 }
 
 func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
-	res, takeID, err := s.waitInternal(ctx, ticket)
+	res, takeID, timing, observed, err := s.waitInternal(ctx, ticket)
 	if err != nil {
-		return nil, shutdownCause(ctx, err)
+		err = shutdownCause(ctx, err)
+		if observed {
+			s.observeCall(ticket, timing, err)
+		}
+		return nil, err
 	}
 	if takeID != 0 {
 		// Close takes cgoMu exclusively before HandleClose frees Rust memory.
@@ -72,6 +76,9 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		// the destination was filled from freed pages (GOGC=1
 		// TestStress_ConcurrentCallAndCloseRace).
 		if !s.enterCgo() {
+			if observed {
+				s.observeCall(ticket, timing, ErrClosed)
+			}
 			return nil, ErrClosed
 		}
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
@@ -81,7 +88,13 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		copy(out, res.data)
 		s.cgoMu.RUnlock()
 		_ = s.bufFree(takeID)
+		if observed {
+			s.observeCall(ticket, timing, nil)
+		}
 		return out, nil
+	}
+	if observed {
+		s.observeCall(ticket, timing, nil)
 	}
 	return res.data, nil
 }
@@ -107,9 +120,13 @@ var testHookBeforeResultFill atomic.Pointer[func(*handleState)]
 var testHookBeforeTakeView atomic.Pointer[func(*handleState)]
 
 func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, error) {
-	res, takeID, err := s.waitInternal(ctx, ticket)
+	res, takeID, timing, observed, err := s.waitInternal(ctx, ticket)
 	if err != nil {
-		return nil, shutdownCause(ctx, err)
+		err = shutdownCause(ctx, err)
+		if observed {
+			s.observeCall(ticket, timing, err)
+		}
+		return nil, err
 	}
 
 	if takeID != 0 {
@@ -117,6 +134,9 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		// waitInternal returning the view and newBufferFromRaw installing it.
 		if !s.enterCgo() {
 			s.discardTake(takeID)
+			if observed {
+				s.observeCall(ticket, timing, ErrClosed)
+			}
 			return nil, ErrClosed
 		}
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
@@ -124,6 +144,9 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		}
 		buf := newBufferFromRaw(s, takeID, res.data)
 		s.cgoMu.RUnlock()
+		if observed {
+			s.observeCall(ticket, timing, nil)
+		}
 		return buf, nil
 	}
 
@@ -138,39 +161,26 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	// claimLocked hands out a stored result before it looks at closed, so a
 	// Close that has begun is refused here, the same answer the take path gives.
 	if s.closed.Load() {
+		if observed {
+			s.observeCall(ticket, timing, ErrClosed)
+		}
 		return nil, ErrClosed
 	}
 	if len(res.data) == 0 {
 		// A job returning an empty output (0 bytes) produces a valid empty Buffer
+		if observed {
+			s.observeCall(ticket, timing, nil)
+		}
 		return newBufferFromRaw(s, 0, nil), nil
 	}
 	if hook := testHookBeforeResultFill.Load(); hook != nil {
 		(*hook)(s)
 	}
-	// Adopt the result's own backing array when it is 64-byte aligned, rather
-	// than copy it a second time. That is safe only because nothing else holds
-	// res.data once waitBuffer has it (takeID == 0 here, so it is Go memory):
-	//
-	//   - Both producers of an id-0 result make it fresh for this one completion
-	//     and keep no reference: drainPipe's inline branch (make + copy of the
-	//     record's bytes, which alias the reader's buffer and are reused) and
-	//     its default branch (make + copy of take()'s Rust view, whose buffer
-	//     it frees). A result still in Rust memory always has takeID != 0: the
-	//     owned flag is only set on an id of at least 1 (buffer ids start at 1,
-	//     pool/mod.rs ID_CEILING), and a Rust view with no flag over 4 KiB takes
-	//     the same take path. So a Rust-owned slice, which is 64-byte aligned by
-	//     design, cannot reach this line to be mistaken for Go memory.
-	//   - The callResult is moved, not shared: deliver sends it down one
-	//     waiter's channel (a receive clears the slot, so a recycled channel
-	//     keeps no reference) or stores it in completed, from which claimLocked
-	//     deletes it as it returns it. takeUnclaimedLocked drops the map's
-	//     entries. A ticket has one claimant (pending refuses a second waiter,
-	//     the entry leaves completed or the ticket is abandoned), and Discard
-	//     claims through the same function, so a result goes to Wait, WaitBuffer
-	//     or Discard, never two of them.
-	//   - Wait already returns res.data to its caller with no copy, so this
-	//     hands WaitBuffer's caller the same ownership Wait's caller has.
-	return adoptHeapBuffer(s, res.data), nil
+	buf := adoptHeapBuffer(s, res.data)
+	if observed {
+		s.observeCall(ticket, timing, nil)
+	}
+	return buf, nil
 }
 
 // claimLocked is the front half of Wait and Discard, the two ways a ticket's
@@ -180,22 +190,23 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 // and the ticket ended. err reports a ticket that cannot be claimed. With
 // neither, the ticket is live, still running, and has no waiter: the caller
 // either registers as its waiter or abandons it, still under mu.
-func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64, done bool, err error) {
+func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64, timing callTiming, done bool, err error) {
 	if res, done := s.completed[ticket]; done {
 		delete(s.completed, ticket)
 		s.notifyUncollectedLocked()
-		return res, s.collectLocked(ticket), true, nil
+		takeID, timing := s.collectLocked(ticket)
+		return res, takeID, timing, true, nil
 	}
 
 	// An abandoned ticket is spent. Its result is already promised to the bin,
 	// so a second waiter could only park for a completion it will never be
 	// handed — the same forever-park the abandonment exists to remove.
 	if _, gone := s.abandoned[ticket]; gone {
-		return callResult{}, 0, false, ErrUnknownTicket
+		return callResult{}, 0, callTiming{}, false, ErrUnknownTicket
 	}
 
 	if s.closed.Load() || s.drainExited.Load() {
-		return callResult{}, 0, false, s.closedErr()
+		return callResult{}, 0, callTiming{}, false, s.closedErr()
 	}
 
 	// Refuse a ticket this handle is not holding.
@@ -206,7 +217,7 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 	// the caller forever and its context deadline did nothing at all. semTickets is
 	// exactly the set of live tickets this handle issued and has not yet handed back.
 	if _, live := s.semTickets[ticket]; !live {
-		return callResult{}, 0, false, ErrUnknownTicket
+		return callResult{}, 0, callTiming{}, false, ErrUnknownTicket
 	}
 
 	// Refuse a second waiter rather than displacing the first.
@@ -220,9 +231,9 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 	// return used to consume it, so a third Submit could enter while the job
 	// was still running (I4).
 	if _, busy := s.pending[ticket]; busy {
-		return callResult{}, 0, false, ErrTicketBusy
+		return callResult{}, 0, callTiming{}, false, ErrTicketBusy
 	}
-	return callResult{}, 0, false, nil
+	return callResult{}, 0, callTiming{}, false, nil
 }
 
 // Discard gives up a submitted ticket's result without waiting for it.
@@ -256,29 +267,32 @@ func (s *handleState) discard(ticket uint64) error {
 		return s.closedErr()
 	}
 	s.mu.Lock()
-	_, takeID, done, err := s.claimLocked(ticket)
+	_, takeID, _, done, err := s.claimLocked(ticket)
 	if !done && err == nil {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
 		s.abandoned[ticket] = struct{}{}
+		if s.timings != nil {
+			delete(s.timings, ticket)
+		}
 	}
 	s.mu.Unlock()
 	s.discardTake(takeID)
 	return err
 }
 
-func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResult, uint64, error) {
+func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResult, uint64, callTiming, bool, error) {
 	s.mu.Lock()
-	if res, takeID, done, err := s.claimLocked(ticket); done || err != nil {
+	if res, takeID, timing, done, err := s.claimLocked(ticket); done || err != nil {
 		s.mu.Unlock()
 		if err != nil {
-			return callResult{}, 0, err
+			return callResult{}, 0, callTiming{}, false, err
 		}
 		if res.err != nil {
 			s.discardTake(takeID)
-			return callResult{}, 0, res.err
+			return callResult{}, 0, timing, s.observer != nil, res.err
 		}
-		return res, takeID, nil
+		return res, takeID, timing, s.observer != nil, nil
 	}
 
 	ticketCh := s.waitChanLocked()
@@ -310,13 +324,13 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	if received {
 		s.mu.Lock()
 		s.recycleWaitChanLocked(ticketCh)
-		takeID := s.collectLocked(ticket)
+		takeID, timing := s.collectLocked(ticket)
 		s.mu.Unlock()
 		if res.err != nil {
 			s.discardTake(takeID)
-			return callResult{}, 0, res.err
+			return callResult{}, 0, timing, s.observer != nil, res.err
 		}
-		return res, takeID, nil
+		return res, takeID, timing, s.observer != nil, nil
 	}
 
 	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
@@ -350,7 +364,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		// Raced: the completion landed between ctx firing and this lock, so
 		// there is nothing to abandon and the permit is free now.
 		s.recycleWaitChanLocked(ticketCh)
-		takeID := s.collectLocked(ticket)
+		takeID, timing := s.collectLocked(ticket)
 		s.mu.Unlock()
 		s.discardTake(takeID)
 		// A panic that arrived in the race window is reported as the panic,
@@ -358,17 +372,18 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		// and a real answer exists. drainPipe has already latched the
 		// poison.
 		if res.err != nil && errors.Is(res.err, ErrPanic) {
-			return callResult{}, 0, res.err
+			return callResult{}, 0, timing, s.observer != nil, res.err
 		}
-		return callResult{}, 0, ctx.Err()
+		return callResult{}, 0, timing, s.observer != nil, ctx.Err()
 	default:
 		// Out of pending under mu with nothing sent: no send can reach it.
 		delete(s.pending, ticket)
 		s.recycleWaitChanLocked(ticketCh)
 	}
+	timing := s.popTimingLocked(ticket)
 	s.abandoned[ticket] = struct{}{}
 	s.mu.Unlock()
-	return callResult{}, 0, ctx.Err()
+	return callResult{}, 0, timing, s.observer != nil, ctx.Err()
 }
 
 // waiterSpin is how long a lone waiter polls for its result before parking.
