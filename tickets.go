@@ -95,3 +95,25 @@ func (s *handleState) releaseSemLocked(ticket uint64) {
 		<-s.sem // never blocks: this ticket's permit is held by definition
 	}
 }
+
+// releaseInputBufLocked clears the Rust-owned input Buffer tracked for ticket
+// and decrements its inFlight counter. Fast-paths when inputBufs is empty so
+// []byte calls do not touch the map.
+func (s *handleState) releaseInputBufLocked(ticket uint64) {
+	if len(s.inputBufs) == 0 {
+		return
+	}
+	if buf, ok := s.inputBufs[ticket]; ok {
+		delete(s.inputBufs, ticket)
+		buf.inFlight.Add(-1)
+	}
+}
+
+func (s *handleState) unregisterLiveBuf(id uint64) {
+	if id == 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.liveBufs, id)
+	s.mu.Unlock()
+}

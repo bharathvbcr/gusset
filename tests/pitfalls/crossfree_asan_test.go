@@ -1,5 +1,7 @@
 package pitfalls_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backwards-compatibility coverage
+
 // R4's deliberate cross-free, which the nightly ASan job named and did not have.
 //
 // The job used to build under the sanitizer and run nothing; it now runs the suite,

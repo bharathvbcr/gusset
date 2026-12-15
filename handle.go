@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+	"weak"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -92,6 +93,15 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
+	// inputBufs tracks Rust-owned input *Buffers (id != 0) per active ticket so
+	// deliver and close can decrement Buffer.inFlight when the worker finishes.
+	// Allocated lazily on the first Rust-owned buffer submission so []byte-only
+	// handles and calls pay zero allocations.
+	inputBufs map[uint64]*Buffer
+	// liveBufs maps Rust buffer id to a weak reference to its *Buffer so
+	// submitInput can populate inputBufs without letting its buf parameter
+	// escape (which would force Handle.Submit(ctx, []byte) to heap-box []byte).
+	liveBufs map[uint64]weak.Pointer[Buffer]
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
@@ -328,6 +338,11 @@ func (s *handleState) close() error {
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
+	for ticket, buf := range s.inputBufs {
+		delete(s.inputBufs, ticket)
+		buf.inFlight.Add(-1)
+	}
+	s.liveBufs = nil
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem
