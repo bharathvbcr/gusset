@@ -53,8 +53,13 @@ func BenchmarkGussetWaitBuffer(b *testing.B) {
 				if err != nil {
 					b.Fatalf("WaitBuffer failed: %v", err)
 				}
-				if got := len(out.Bytes()); got != n {
-					b.Fatalf("WaitBuffer returned %d bytes, want %d", got, n)
+				if err := out.Read(func(got []byte) error {
+					if len(got) != n {
+						b.Fatalf("WaitBuffer returned %d bytes, want %d", len(got), n)
+					}
+					return nil
+				}); err != nil {
+					b.Fatalf("Read failed: %v", err)
 				}
 				if out.ID() != 0 {
 					rustBacked++

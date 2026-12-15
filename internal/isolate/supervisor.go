@@ -306,13 +306,13 @@ func validateInput(in any) error {
 		return nil
 	case nil:
 		return nil
-	case *gusset.Buffer:
+	case *gusset.SealedBuffer:
 		if v == nil {
 			return gusset.ErrNilBuffer
 		}
 		return ErrBufferUnsupported
 	default:
-		return errors.New("gusset: input must be []byte or *Buffer")
+		return errors.New("gusset: input must be []byte or *SealedBuffer")
 	}
 }
 

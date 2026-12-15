@@ -841,18 +841,27 @@ func TestParity_BufferInputDiverges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = h.Close() }()
-	buf, err := h.NewBuffer(8192)
+	staging, err := h.NewStagingBuffer(8192)
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf.Bytes()[0] = 0 // echo mode
+	if err := staging.Write(func(b []byte) error {
+		b[0] = 0 // echo mode
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := staging.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	p := startWorker(t)
 	if _, err := p.Submit(bg(t), buf); !errors.Is(err, ErrBufferUnsupported) {
-		t.Fatalf("Proc.Submit(*Buffer) = %v; want ErrBufferUnsupported", err)
+		t.Fatalf("Proc.Submit(*SealedBuffer) = %v; want ErrBufferUnsupported", err)
 	}
-	if _, err := p.Submit(bg(t), (*gusset.Buffer)(nil)); !errors.Is(err, gusset.ErrNilBuffer) {
-		t.Fatalf("Proc.Submit(nil *Buffer) = %v; want ErrNilBuffer", err)
+	if _, err := p.Submit(bg(t), (*gusset.SealedBuffer)(nil)); !errors.Is(err, gusset.ErrNilBuffer) {
+		t.Fatalf("Proc.Submit(nil *SealedBuffer) = %v; want ErrNilBuffer", err)
 	}
 	// The refusal took no permit: the pool still runs work.
 	for range workerPool + 1 {
@@ -865,8 +874,13 @@ func TestParity_BufferInputDiverges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("in-process CallBuffer of the refused buffer = %v", err)
 	}
-	if len(out.Bytes()) != 8192 {
-		t.Fatalf("in-process echo returned %d bytes; want 8192", len(out.Bytes()))
+	if err := out.Read(func(b []byte) error {
+		if len(b) != 8192 {
+			t.Fatalf("in-process echo returned %d bytes; want 8192", len(b))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	if err := out.Free(); err != nil {
 		t.Fatal(err)

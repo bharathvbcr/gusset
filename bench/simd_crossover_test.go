@@ -129,14 +129,22 @@ func rustSumSquares(tb testing.TB, h *gusset.Handle, in []byte) uint64 {
 	if len(in)+1 <= 4096 {
 		out, err = h.Call(ctx, append([]byte{10}, in...))
 	} else {
-		buf, e := h.NewBuffer(len(in) + 1)
+		staging, e := h.NewStagingBuffer(len(in) + 1)
+		if e != nil {
+			tb.Fatal(e)
+		}
+		if e := staging.Write(func(b []byte) error {
+			b[0] = 10
+			copy(b[1:], in)
+			return nil
+		}); e != nil {
+			tb.Fatal(e)
+		}
+		buf, e := staging.Seal()
 		if e != nil {
 			tb.Fatal(e)
 		}
 		defer buf.Free()
-		b := buf.Bytes()
-		b[0] = 10
-		copy(b[1:], in)
 		var t uint64
 		t, err = h.Submit(ctx, buf)
 		if err == nil {
@@ -192,14 +200,22 @@ func BenchmarkSumSquares(b *testing.B) {
 			}
 			// Filled once: the Buffer is the zero-copy input path, so the
 			// measurement is the round trip plus the Rust kernel.
-			buf, err := h.NewBuffer(n + 1)
+			staging, err := h.NewStagingBuffer(n + 1)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := staging.Write(func(bb []byte) error {
+				bb[0] = 10
+				copy(bb[1:], in)
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			buf, err := staging.Seal()
 			if err != nil {
 				b.Fatal(err)
 			}
 			defer buf.Free()
-			bb := buf.Bytes()
-			bb[0] = 10
-			copy(bb[1:], in)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				t, err := h.Submit(ctx, buf)

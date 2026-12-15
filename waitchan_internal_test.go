@@ -394,30 +394,38 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 							got, err = h.Wait(ctx, tk)
 						}
 					case 3: // take-buffer path: result over 4 KiB kept in Rust
-						var in *Buffer
-						in, err = h.NewBuffer(5000 + r.IntN(3000))
+						var staging *StagingBuffer
+						staging, err = h.NewStagingBuffer(5000 + r.IntN(3000))
 						if err != nil {
 							break
 						}
 						guard.RLock()
-						if b := in.Bytes(); b != nil {
+						werr := staging.Write(func(b []byte) error {
 							b[0] = 0
 							binary.LittleEndian.PutUint64(b[1:], id)
 							want = append([]byte(nil), b...)
-						}
+							return nil
+						})
 						guard.RUnlock()
-						if want == nil { // closed before we could fill it
-							err = ErrClosed
-							_ = in.Free()
+						if werr != nil {
+							err = werr
+							_ = staging.Free()
 							break
 						}
-						var out *Buffer
+						var in *SealedBuffer
+						in, err = staging.Seal()
+						if err != nil {
+							_ = staging.Free()
+							break
+						}
+						var out *SealedBuffer
 						out, err = h.CallBuffer(ctx, in)
 						if err == nil {
 							guard.RLock()
-							if b := out.Bytes(); b != nil {
+							if rerr := out.Read(func(b []byte) error {
 								got = append([]byte(nil), b...)
-							} else {
+								return nil
+							}); rerr != nil {
 								got = want // handle closed under us: nothing to compare
 							}
 							guard.RUnlock()
@@ -581,16 +589,25 @@ func TestWaiterHandoff_SecondWaitDuringCollectionIsRefusedNotParked(t *testing.T
 // limit) and the test has time to register as its waiter.
 func slowLargeEcho(t *testing.T, h *Handle) (uint64, []byte) {
 	t.Helper()
-	in, err := h.NewBuffer(64 << 10)
+	staging, err := h.NewStagingBuffer(64 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := in.Bytes()
-	for i := range b {
-		b[i] = byte(i*7 + 3)
+	var want []byte
+	if err := staging.Write(func(b []byte) error {
+		for i := range b {
+			b[i] = byte(i*7 + 3)
+		}
+		b[0], b[1], b[2] = 9, 10, 0 // mode 9: sleep 100 ms, then echo input[2:]
+		want = append([]byte(nil), b[2:]...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	b[0], b[1], b[2] = 9, 10, 0 // mode 9: sleep 100 ms, then echo input[2:]
-	want := append([]byte(nil), b[2:]...)
+	in, err := staging.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
 	ticket, err := h.Submit(context.Background(), in)
 	if err != nil {
 		t.Fatal(err)

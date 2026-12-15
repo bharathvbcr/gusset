@@ -88,21 +88,29 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 	defer h.Close()
 
 	const bufSize = 64 * 1024
-	buf, err := h.NewBuffer(bufSize)
+	staging, err := h.NewStagingBuffer(bufSize)
 	if err != nil {
-		b.Fatalf("NewBuffer failed: %v", err)
+		b.Fatalf("NewStagingBuffer failed: %v", err)
 	}
-	defer buf.Free()
 	// Fill explicitly. The diagnostic engine dispatches on input[0], and this
 	// benchmark never wrote the buffer, so every iteration ran whatever mode
 	// the allocator's leftover byte selected — panics, and mode 16 asked for
 	// multi-GiB outputs — and runs failed or measured the wrong work. Mode 0
 	// echoes: a 64 KiB request and a 64 KiB result, as the name says.
-	data := buf.Bytes()
-	for i := range data {
-		data[i] = byte(i)
+	if err := staging.Write(func(data []byte) error {
+		for i := range data {
+			data[i] = byte(i)
+		}
+		data[0] = 0
+		return nil
+	}); err != nil {
+		b.Fatalf("Write failed: %v", err)
 	}
-	data[0] = 0
+	buf, err := staging.Seal()
+	if err != nil {
+		b.Fatalf("Seal failed: %v", err)
+	}
+	defer buf.Free()
 
 	ctx := context.Background()
 
@@ -130,21 +138,29 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 	defer h.Close()
 
 	const bufSize = 64 * 1024
-	buf, err := h.NewBuffer(bufSize)
+	staging, err := h.NewStagingBuffer(bufSize)
 	if err != nil {
-		b.Fatalf("NewBuffer failed: %v", err)
+		b.Fatalf("NewStagingBuffer failed: %v", err)
 	}
-	defer buf.Free()
 	// Fill explicitly. The diagnostic engine dispatches on input[0], and this
 	// benchmark never wrote the buffer, so every iteration ran whatever mode
 	// the allocator's leftover byte selected — panics, and mode 16 asked for
 	// multi-GiB outputs — and runs failed or measured the wrong work. Mode 0
 	// echoes: a 64 KiB request and a 64 KiB result, as the name says.
-	data := buf.Bytes()
-	for i := range data {
-		data[i] = byte(i)
+	if err := staging.Write(func(data []byte) error {
+		for i := range data {
+			data[i] = byte(i)
+		}
+		data[0] = 0
+		return nil
+	}); err != nil {
+		b.Fatalf("Write failed: %v", err)
 	}
-	data[0] = 0
+	buf, err := staging.Seal()
+	if err != nil {
+		b.Fatalf("Seal failed: %v", err)
+	}
+	defer buf.Free()
 
 	ctx := context.Background()
 
@@ -160,7 +176,7 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 		if err != nil {
 			b.Fatalf("WaitBuffer failed: %v", err)
 		}
-		_ = outBuf.Bytes()
+		_ = outBuf.Read(func(b []byte) error { return nil })
 		_ = outBuf.Free()
 	}
 }

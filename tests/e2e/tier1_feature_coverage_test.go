@@ -112,23 +112,28 @@ func TestTier1_RustBufferLifecycle_NewBuffer_Free(t *testing.T) {
 	defer cancel()
 
 	const bufSize = 8192
-	buf, err := h.NewBuffer(bufSize)
-	requireNoError(t, err, "h.NewBuffer")
-	if buf.ID() == 0 {
+	staging, err := h.NewStagingBuffer(bufSize)
+	requireNoError(t, err, "h.NewStagingBuffer")
+	if staging.ID() == 0 {
 		t.Fatal("expected non-zero ID for Rust-allocated buffer")
 	}
 
-	data := buf.Bytes()
-	if len(data) != bufSize {
-		t.Fatalf("expected buffer length %d, got %d", bufSize, len(data))
-	}
-	if !is64ByteAligned(data) {
-		t.Fatal("allocated Rust buffer violates 64-byte alignment invariant (R16)")
-	}
+	want := generateDeterministicBytes(bufSize, 0x5A)
+	want[0] = 0
+	err = staging.Write(func(data []byte) error {
+		if len(data) != bufSize {
+			t.Fatalf("expected buffer length %d, got %d", bufSize, len(data))
+		}
+		if !is64ByteAligned(data) {
+			t.Fatal("allocated Rust buffer violates 64-byte alignment invariant (R16)")
+		}
+		copy(data, want)
+		return nil
+	})
+	requireNoError(t, err, "staging.Write")
 
-	// Fill buffer with mode 0 echo payload
-	copy(data, generateDeterministicBytes(bufSize, 0x5A))
-	data[0] = 0
+	buf, err := staging.Seal()
+	requireNoError(t, err, "staging.Seal")
 
 	ticket, err := h.Submit(ctx, buf)
 	requireNoError(t, err, "h.Submit buffer")
@@ -137,7 +142,11 @@ func TestTier1_RustBufferLifecycle_NewBuffer_Free(t *testing.T) {
 	requireNoError(t, err, "h.WaitBuffer")
 	defer resBuf.Free()
 
-	assertBytesEqual(t, resBuf.Bytes(), data, "WaitBuffer payload")
+	err = resBuf.Read(func(got []byte) error {
+		assertBytesEqual(t, got, want, "WaitBuffer payload")
+		return nil
+	})
+	requireNoError(t, err, "resBuf.Read")
 
 	// Free original buffer
 	err = buf.Free()
@@ -154,19 +163,28 @@ func TestTier1_CallBuffer_SynchronousRoundtrip(t *testing.T) {
 	defer cancel()
 
 	const payloadSize = 16384
-	inBuf, err := h.NewBuffer(payloadSize)
-	requireNoError(t, err, "h.NewBuffer")
-	defer inBuf.Free()
+	staging, err := h.NewStagingBuffer(payloadSize)
+	requireNoError(t, err, "h.NewStagingBuffer")
+	defer staging.Free()
 
-	bytes := inBuf.Bytes()
-	copy(bytes, generateDeterministicBytes(payloadSize, 0x33))
-	bytes[0] = 0 // mode 0 echo
+	want := generateDeterministicBytes(payloadSize, 0x33)
+	want[0] = 0 // mode 0 echo
+	requireNoError(t, staging.Write(func(b []byte) error {
+		copy(b, want)
+		return nil
+	}), "staging.Write")
+	inBuf, err := staging.Seal()
+	requireNoError(t, err, "staging.Seal")
+	defer inBuf.Free()
 
 	outBuf, err := h.CallBuffer(ctx, inBuf)
 	requireNoError(t, err, "h.CallBuffer")
 	defer outBuf.Free()
 
-	assertBytesEqual(t, outBuf.Bytes(), bytes, "CallBuffer result")
+	requireNoError(t, outBuf.Read(func(got []byte) error {
+		assertBytesEqual(t, got, want, "CallBuffer result")
+		return nil
+	}), "outBuf.Read")
 }
 
 // TestTier1_TraceCarrier_ContextPropagation verifies end-to-end W3C trace ID and span ID propagation
@@ -207,8 +225,8 @@ func TestTier1_MemoryStats_And_AdviseMemoryLimit(t *testing.T) {
 	initialLive := livebytes.Quiesce(t)
 
 	const allocBytes = 1024 * 1024 // 1 MiB
-	buf, err := h.NewBuffer(allocBytes)
-	requireNoError(t, err, "h.NewBuffer 1 MiB")
+	buf, err := h.NewStagingBuffer(allocBytes)
+	requireNoError(t, err, "h.NewStagingBuffer 1 MiB")
 
 	statsWithAlloc := gusset.Stats()
 	if statsWithAlloc.LiveBytes < initialLive+allocBytes {

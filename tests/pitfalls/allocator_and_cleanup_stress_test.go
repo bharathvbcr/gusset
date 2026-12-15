@@ -46,9 +46,9 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 	// Phase 1: Rust-allocated Buffer (ID > 0)
 	for trial := 0; trial < 20; trial++ {
 		const bufSize = 16384 // 16 KiB
-		buf, err := h.NewBuffer(bufSize)
+		buf, err := h.NewStagingBuffer(bufSize)
 		if err != nil {
-			t.Fatalf("trial %d: NewBuffer(%d) failed: %v", trial, bufSize, err)
+			t.Fatalf("trial %d: NewStagingBuffer(%d) failed: %v", trial, bufSize, err)
 		}
 		if buf.ID() == 0 {
 			t.Fatalf("trial %d: expected non-zero ID for Rust buffer", trial)
@@ -76,8 +76,11 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 		if err := buf.Free(); err != nil {
 			t.Fatalf("serial post-free failed: %v", err)
 		}
-		if buf.Bytes() != nil {
-			t.Fatalf("buf.Bytes() did not return nil after Free()")
+		if err := buf.Write(func(b []byte) error {
+			t.Fatalf("buf.Write succeeded after Free()")
+			return nil
+		}); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("buf.Write() after Free(): got %v, want ErrBufferFreed", err)
 		}
 		if buf.ID() != 0 {
 			t.Fatalf("buf.ID() did not return 0 after Free()")
@@ -122,13 +125,16 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 		close(start)
 		wg.Wait()
 
-		if heapBuf.Bytes() != nil {
-			t.Fatalf("heapBuf.Bytes() did not return nil after Free()")
+		if err := heapBuf.Read(func(b []byte) error {
+			t.Fatalf("heapBuf.Read succeeded after Free()")
+			return nil
+		}); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("heapBuf.Read() after Free(): got %v, want ErrBufferFreed", err)
 		}
 	}
 
 	// Verify exact budget retention: full budget allocation succeeds
-	exactBuf, err := h.NewBuffer(budget)
+	exactBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
 		t.Fatalf("budget corrupted by double-free race: %v", err)
 	}
@@ -161,27 +167,38 @@ func TestAllocatorStress_MemoryPoisoningAndPostFreeAccess(t *testing.T) {
 
 	// Case 1: Rust buffer post-Free withdrawal
 	const rustBufSize = 4096
-	buf, err := h.NewBuffer(rustBufSize)
+	buf, err := h.NewStagingBuffer(rustBufSize)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
-	rawSlice := buf.Bytes()
-	for i := range rawSlice {
-		rawSlice[i] = 0x55
+	if err := buf.Write(func(rawSlice []byte) error {
+		for i := range rawSlice {
+			rawSlice[i] = 0x55
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("buf.Write failed: %v", err)
+	}
+	sealed, err := buf.Seal()
+	if err != nil {
+		t.Fatalf("buf.Seal failed: %v", err)
 	}
 
-	if err := buf.Free(); err != nil {
-		t.Fatalf("buf.Free() failed: %v", err)
+	if err := sealed.Free(); err != nil {
+		t.Fatalf("sealed.Free() failed: %v", err)
 	}
 
-	// Bytes() must immediately return nil and ID() must return 0
-	if buf.Bytes() != nil {
-		t.Fatal("expected buf.Bytes() to return nil after Free()")
+	// Read() must immediately fail with ErrBufferFreed and ID() must return 0
+	if err := sealed.Read(func(b []byte) error {
+		t.Fatal("expected sealed.Read() to fail after Free()")
+		return nil
+	}); !errors.Is(err, gusset.ErrBufferFreed) {
+		t.Fatalf("expected ErrBufferFreed after Free(), got %v", err)
 	}
-	if buf.ID() != 0 {
-		t.Fatalf("expected buf.ID() == 0 after Free(), got %d", buf.ID())
+	if sealed.ID() != 0 {
+		t.Fatalf("expected sealed.ID() == 0 after Free(), got %d", sealed.ID())
 	}
-	if _, err := h.Submit(ctx, buf); err == nil {
+	if _, err := h.Submit(ctx, sealed); err == nil {
 		t.Fatal("expected Submit with freed Rust buffer to fail")
 	}
 
@@ -200,17 +217,24 @@ func TestAllocatorStress_MemoryPoisoningAndPostFreeAccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WaitBuffer failed: %v", err)
 	}
-	heapSlice := heapBuf.Bytes()
-	if len(heapSlice) != len(payload) {
-		t.Fatalf("unexpected heapSlice len: %d", len(heapSlice))
+	if err := heapBuf.Read(func(heapSlice []byte) error {
+		if len(heapSlice) != len(payload) {
+			t.Fatalf("unexpected heapSlice len: %d", len(heapSlice))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("heapBuf.Read failed: %v", err)
 	}
 
 	if err := heapBuf.Free(); err != nil {
 		t.Fatalf("heapBuf.Free() failed: %v", err)
 	}
 
-	if heapBuf.Bytes() != nil {
-		t.Fatal("expected heapBuf.Bytes() to return nil after Free()")
+	if err := heapBuf.Read(func(b []byte) error {
+		t.Fatal("expected heapBuf.Read() to fail after Free()")
+		return nil
+	}); !errors.Is(err, gusset.ErrBufferFreed) {
+		t.Fatalf("expected ErrBufferFreed after Free(), got %v", err)
 	}
 	if heapBuf.ID() != 0 {
 		t.Fatalf("expected heapBuf.ID() == 0 after Free(), got %d", heapBuf.ID())
@@ -237,11 +261,11 @@ func TestAllocatorStress_BufferFreeVsHandleCloseRace(t *testing.T) {
 		}
 
 		const numBufs = 10
-		buffers := make([]*gusset.Buffer, numBufs)
+		buffers := make([]*gusset.StagingBuffer, numBufs)
 		for i := 0; i < numBufs; i++ {
-			b, err := h.NewBuffer(2048)
+			b, err := h.NewStagingBuffer(2048)
 			if err != nil {
-				t.Fatalf("iter %d: NewBuffer failed: %v", iter, err)
+				t.Fatalf("iter %d: NewStagingBuffer failed: %v", iter, err)
 			}
 			buffers[i] = b
 		}
@@ -252,7 +276,7 @@ func TestAllocatorStress_BufferFreeVsHandleCloseRace(t *testing.T) {
 		// Goroutines freeing buffers
 		for i := 0; i < numBufs; i++ {
 			wg.Add(1)
-			go func(b *gusset.Buffer) {
+			go func(b *gusset.StagingBuffer) {
 				defer wg.Done()
 				<-start
 				_ = b.Free()
@@ -312,7 +336,7 @@ func TestAllocatorStress_AllocatorStatsMonotonicityAndMonotonicPeak(t *testing.T
 
 			for !stopFlag.Load() {
 				sz := sizes[r.IntN(len(sizes))]
-				buf, err := h.NewBuffer(sz)
+				buf, err := h.NewStagingBuffer(sz)
 				if err != nil {
 					if errors.Is(err, gusset.ErrClosed) {
 						return
@@ -321,10 +345,12 @@ func TestAllocatorStress_AllocatorStatsMonotonicityAndMonotonicPeak(t *testing.T
 					return
 				}
 				// Write data to verify memory writable
-				slice := buf.Bytes()
-				if len(slice) > 0 {
-					slice[0] = byte(wid)
-				}
+				_ = buf.Write(func(slice []byte) error {
+					if len(slice) > 0 {
+						slice[0] = byte(wid)
+					}
+					return nil
+				})
 				// Random sleep or immediate free
 				if r.IntN(4) == 0 {
 					runtime.Gosched()
@@ -406,19 +432,23 @@ func TestAllocatorStress_AddCleanupGarbageCollectionBackstop(t *testing.T) {
 	// Allocate 32 buffers of 4 KiB each (total 128 KiB, exhausting budget)
 	func() {
 		for i := 0; i < 32; i++ {
-			buf, err := h.NewBuffer(4096)
+			buf, err := h.NewStagingBuffer(4096)
 			if err != nil {
 				t.Fatalf("alloc %d failed: %v", i, err)
 			}
-			slice := buf.Bytes()
-			slice[0] = byte(i)
+			if err := buf.Write(func(slice []byte) error {
+				slice[0] = byte(i)
+				return nil
+			}); err != nil {
+				t.Fatalf("write %d failed: %v", i, err)
+			}
 			// Do not free buf; let it go out of scope
 			_ = buf
 		}
 	}()
 
 	// Immediately, budget must be exhausted
-	overBuf, errExhaust := h.NewBuffer(1024)
+	overBuf, errExhaust := h.NewStagingBuffer(1024)
 	if !errors.Is(errExhaust, gusset.ErrBufferBudget) {
 		if overBuf != nil {
 			_ = overBuf.Free()
@@ -433,7 +463,7 @@ func TestAllocatorStress_AddCleanupGarbageCollectionBackstop(t *testing.T) {
 		runtime.GC()
 
 		// Try allocating again to check if budget was reclaimed
-		testBuf, err := h.NewBuffer(64 * 1024)
+		testBuf, err := h.NewStagingBuffer(64 * 1024)
 		if err == nil {
 			// Successfully reclaimed!
 			_ = testBuf.Free()
@@ -445,7 +475,7 @@ func TestAllocatorStress_AddCleanupGarbageCollectionBackstop(t *testing.T) {
 	}
 
 	// Now allocate the entire budget again to verify full recovery
-	fullBuf, err := h.NewBuffer(budget)
+	fullBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
 		t.Fatalf("full budget allocation failed after GC cleanup: %v", err)
 	}
@@ -503,7 +533,7 @@ func TestAllocatorStress_CleanupVsManualFreeRace(t *testing.T) {
 			r := rand.New(rand.NewPCG(uint64(wid)+500, 333))
 
 			for i := 0; i < 30; i++ {
-				buf, err := h.NewBuffer(4096)
+				buf, err := h.NewStagingBuffer(4096)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
 						time.Sleep(2 * time.Millisecond)
@@ -531,7 +561,7 @@ func TestAllocatorStress_CleanupVsManualFreeRace(t *testing.T) {
 	}
 
 	// Verify budget exact recovery: allocating full budget must succeed
-	testBuf, err := h.NewBuffer(budget)
+	testBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
 		t.Fatalf("budget drift detected after GC race: %v", err)
 	}
@@ -656,37 +686,55 @@ func TestAllocatorStress_ZeroLeakMixedEgressStress(t *testing.T) {
 
 			case 1:
 				// CallBuffer
-				buf, err := h.NewBuffer(8192)
+				buf, err := h.NewStagingBuffer(8192)
 				if err != nil {
-					t.Errorf("op %d NewBuffer failed: %v", op, err)
+					t.Errorf("op %d NewStagingBuffer failed: %v", op, err)
 					return
 				}
-				buf.Bytes()[0] = 0
-				outBuf, err := h.CallBuffer(ctx, buf)
+				_ = buf.Write(func(b []byte) error {
+					b[0] = 0
+					return nil
+				})
+				sealed, err := buf.Seal()
 				if err != nil {
-					t.Errorf("op %d CallBuffer failed: %v", op, err)
+					t.Errorf("op %d Seal failed: %v", op, err)
 					_ = buf.Free()
 					return
 				}
-				_ = buf.Free()
+				outBuf, err := h.CallBuffer(ctx, sealed)
+				if err != nil {
+					t.Errorf("op %d CallBuffer failed: %v", op, err)
+					_ = sealed.Free()
+					return
+				}
+				_ = sealed.Free()
 				_ = outBuf.Free()
 
 			case 2:
-				// Submit with Buffer, Wait (reclaims via takeID)
-				buf, err := h.NewBuffer(4096)
+				// Submit with SealedBuffer, Wait (reclaims via takeID)
+				buf, err := h.NewStagingBuffer(4096)
 				if err != nil {
-					t.Errorf("op %d NewBuffer failed: %v", op, err)
+					t.Errorf("op %d NewStagingBuffer failed: %v", op, err)
 					return
 				}
-				buf.Bytes()[0] = 0
-				ticket, err := h.Submit(ctx, buf)
+				_ = buf.Write(func(b []byte) error {
+					b[0] = 0
+					return nil
+				})
+				sealed, err := buf.Seal()
 				if err != nil {
-					t.Errorf("op %d Submit failed: %v", op, err)
+					t.Errorf("op %d Seal failed: %v", op, err)
 					_ = buf.Free()
 					return
 				}
-				_ = buf.Free()
+				ticket, err := h.Submit(ctx, sealed)
+				if err != nil {
+					t.Errorf("op %d Submit failed: %v", op, err)
+					_ = sealed.Free()
+					return
+				}
 				res, err := h.Wait(ctx, ticket)
+				_ = sealed.Free()
 				if err != nil {
 					t.Errorf("op %d Wait failed: %v", op, err)
 				}
@@ -695,27 +743,41 @@ func TestAllocatorStress_ZeroLeakMixedEgressStress(t *testing.T) {
 				}
 
 			case 3:
-				// Submit with Buffer, WaitBuffer (wrapped, explicit Free)
-				buf, err := h.NewBuffer(4096)
+				// Submit with SealedBuffer, WaitBuffer (wrapped, explicit Free)
+				buf, err := h.NewStagingBuffer(4096)
 				if err != nil {
-					t.Errorf("op %d NewBuffer failed: %v", op, err)
+					t.Errorf("op %d NewStagingBuffer failed: %v", op, err)
 					return
 				}
-				buf.Bytes()[0] = 0
-				ticket, err := h.Submit(ctx, buf)
+				_ = buf.Write(func(b []byte) error {
+					b[0] = 0
+					return nil
+				})
+				sealed, err := buf.Seal()
 				if err != nil {
-					t.Errorf("op %d Submit failed: %v", op, err)
+					t.Errorf("op %d Seal failed: %v", op, err)
 					_ = buf.Free()
 					return
 				}
-				_ = buf.Free()
+				ticket, err := h.Submit(ctx, sealed)
+				if err != nil {
+					t.Errorf("op %d Submit failed: %v", op, err)
+					_ = sealed.Free()
+					return
+				}
 				outBuf, err := h.WaitBuffer(ctx, ticket)
+				_ = sealed.Free()
 				if err != nil {
 					t.Errorf("op %d WaitBuffer failed: %v", op, err)
 					return
 				}
-				if !isBuffer64Aligned(outBuf.Bytes()) {
-					t.Errorf("op %d output unaligned", op)
+				if err := outBuf.Read(func(b []byte) error {
+					if !isBuffer64Aligned(b) {
+						t.Errorf("op %d output unaligned", op)
+					}
+					return nil
+				}); err != nil {
+					t.Errorf("op %d outBuf.Read failed: %v", op, err)
 				}
 				_ = outBuf.Free()
 
@@ -737,9 +799,14 @@ func TestAllocatorStress_ZeroLeakMixedEgressStress(t *testing.T) {
 					t.Errorf("op %d mode 16 WaitBuffer failed: %v", op, err)
 					return
 				}
-				if len(outBuf.Bytes()) != allocSz {
-					t.Errorf("op %d mode 16 len mismatch: got %d, want %d",
-						op, len(outBuf.Bytes()), allocSz)
+				if err := outBuf.Read(func(b []byte) error {
+					if len(b) != allocSz {
+						t.Errorf("op %d mode 16 len mismatch: got %d, want %d",
+							op, len(b), allocSz)
+					}
+					return nil
+				}); err != nil {
+					t.Errorf("op %d mode 16 outBuf.Read failed: %v", op, err)
 				}
 				_ = outBuf.Free()
 			}

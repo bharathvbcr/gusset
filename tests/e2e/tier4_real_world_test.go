@@ -59,21 +59,33 @@ func TestTier4_MultiWorker_ETLPipeline(t *testing.T) {
 				// Pack batch into a 64-byte aligned Rust buffer
 				// Total payload size: 1 byte (mode 0) + batchSize * 64 bytes
 				payloadSize := 1 + len(batch)*64
-				buf, err := h.NewBuffer(payloadSize)
+				staging, err := h.NewStagingBuffer(payloadSize)
 				if err != nil {
-					t.Errorf("NewBuffer failed: %v", err)
+					t.Errorf("NewStagingBuffer failed: %v", err)
 					return
 				}
 
-				rawBytes := buf.Bytes()
-				rawBytes[0] = 0 // mode 0 echo
-				offset := 1
-				for _, rec := range batch {
-					copy(rawBytes[offset:offset+64], rec.data)
-					for _, b := range rec.data {
-						expectedChecksum.Add(uint64(b))
+				if werr := staging.Write(func(rawBytes []byte) error {
+					rawBytes[0] = 0 // mode 0 echo
+					offset := 1
+					for _, rec := range batch {
+						copy(rawBytes[offset:offset+64], rec.data)
+						for _, b := range rec.data {
+							expectedChecksum.Add(uint64(b))
+						}
+						offset += 64
 					}
-					offset += 64
+					return nil
+				}); werr != nil {
+					staging.Free()
+					t.Errorf("staging.Write failed: %v", werr)
+					return
+				}
+				buf, err := staging.Seal()
+				if err != nil {
+					staging.Free()
+					t.Errorf("staging.Seal failed: %v", err)
+					return
 				}
 
 				resBuf, err := h.CallBuffer(ctx, buf)
@@ -84,18 +96,22 @@ func TestTier4_MultiWorker_ETLPipeline(t *testing.T) {
 				}
 
 				// Verify transformed batch
-				resData := resBuf.Bytes()
-				if len(resData) != payloadSize {
-					t.Errorf("expected result length %d, got %d", payloadSize, len(resData))
-				}
-
-				resOffset := 1
-				for range batch {
-					for _, b := range resData[resOffset : resOffset+64] {
-						totalChecksum.Add(uint64(b))
+				if rerr := resBuf.Read(func(resData []byte) error {
+					if len(resData) != payloadSize {
+						t.Errorf("expected result length %d, got %d", payloadSize, len(resData))
 					}
-					resOffset += 64
-					processedRecords.Add(1)
+
+					resOffset := 1
+					for range batch {
+						for _, b := range resData[resOffset : resOffset+64] {
+							totalChecksum.Add(uint64(b))
+						}
+						resOffset += 64
+						processedRecords.Add(1)
+					}
+					return nil
+				}); rerr != nil {
+					t.Errorf("resBuf.Read failed: %v", rerr)
 				}
 				resBuf.Free()
 			}
@@ -141,16 +157,21 @@ func TestTier4_ImageTensor_BatchProcessing(t *testing.T) {
 
 	// 2. Allocate 64-byte aligned Rust buffer for tensor batch
 	// Payload format: 1 byte opcode (mode 10) + tensorData
-	buf, err := h.NewBuffer(1 + totalTensorBytes)
-	requireNoError(t, err, "h.NewBuffer tensor batch")
-	defer buf.Free()
+	staging, err := h.NewStagingBuffer(1 + totalTensorBytes)
+	requireNoError(t, err, "h.NewStagingBuffer tensor batch")
+	defer staging.Free()
 
-	bufData := buf.Bytes()
-	if !is64ByteAligned(bufData) {
-		t.Fatal("tensor buffer is not 64-byte aligned")
-	}
-	bufData[0] = 10 // opcode 10: vector sum-and-square
-	copy(bufData[1:], tensorData)
+	requireNoError(t, staging.Write(func(bufData []byte) error {
+		if !is64ByteAligned(bufData) {
+			t.Fatal("tensor buffer is not 64-byte aligned")
+		}
+		bufData[0] = 10 // opcode 10: vector sum-and-square
+		copy(bufData[1:], tensorData)
+		return nil
+	}), "staging.Write tensor batch")
+	buf, err := staging.Seal()
+	requireNoError(t, err, "staging.Seal tensor batch")
+	defer buf.Free()
 
 	// 3. Execute accelerated computation in Rust
 	ticket, err := h.Submit(ctx, buf)

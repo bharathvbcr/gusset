@@ -153,9 +153,12 @@ func TestConcurrency_Saturation_HighFanOutScaling(t *testing.T) {
 								return
 							}
 							if buf != nil {
-								if len(buf.Bytes()) != 1024 {
-									t.Errorf("WaitBuffer length mismatch: got %d, want 1024", len(buf.Bytes()))
-								}
+								_ = buf.Read(func(b []byte) error {
+									if len(b) != 1024 {
+										t.Errorf("WaitBuffer length mismatch: got %d, want 1024", len(b))
+									}
+									return nil
+								})
 								_ = buf.Free()
 							}
 							completed.Add(1)
@@ -537,9 +540,12 @@ func TestConcurrency_Saturation_ExtremeGoroutineSingleWorker(t *testing.T) {
 						return
 					}
 					if buf != nil {
-						if len(buf.Bytes()) != 512 {
-							t.Errorf("WaitBuffer length mismatch: got %d, want 512", len(buf.Bytes()))
-						}
+						_ = buf.Read(func(b []byte) error {
+							if len(b) != 512 {
+								t.Errorf("WaitBuffer length mismatch: got %d, want 512", len(b))
+							}
+							return nil
+						})
 						_ = buf.Free()
 					}
 					completed.Add(1)

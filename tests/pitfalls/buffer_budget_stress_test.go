@@ -54,11 +54,11 @@ func TestBufferBudget_ConcurrentSaturationAndZeroDrift(t *testing.T) {
 		go func(gid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(gid)+10, 9999))
-			var held []*gusset.Buffer
+			var held []*gusset.StagingBuffer
 
 			for i := 0; i < iterations; i++ {
 				sz := 1024 + r.IntN(63*1024) // 1 KiB to 64 KiB
-				buf, err := h.NewBuffer(sz)
+				buf, err := h.NewStagingBuffer(sz)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
 						budgetRefusals.Add(1)
@@ -69,15 +69,17 @@ func TestBufferBudget_ConcurrentSaturationAndZeroDrift(t *testing.T) {
 						}
 						continue
 					}
-					t.Errorf("unexpected NewBuffer error: %v", err)
+					t.Errorf("unexpected NewStagingBuffer error: %v", err)
 					return
 				}
 
 				allocsCompleted.Add(1)
-				slice := buf.Bytes()
-				if len(slice) > 0 {
-					slice[0] = byte(gid)
-				}
+				_ = buf.Write(func(slice []byte) error {
+					if len(slice) > 0 {
+						slice[0] = byte(gid)
+					}
+					return nil
+				})
 				held = append(held, buf)
 
 				// Hold up to 3 buffers concurrently per worker
@@ -102,19 +104,19 @@ func TestBufferBudget_ConcurrentSaturationAndZeroDrift(t *testing.T) {
 
 	// Exact Budget Clamp and Zero Drift Verification:
 	// 1. After freeing all buffers, exact budget allocation must succeed
-	exactBuf, err := h.NewBuffer(budget)
+	exactBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
-		t.Fatalf("exact budget NewBuffer(%d) failed after complete free: %v", budget, err)
+		t.Fatalf("exact budget NewStagingBuffer(%d) failed after complete free: %v", budget, err)
 	}
 	_ = exactBuf.Free()
 
 	// 2. Allocating budget + 1 must fail with ErrBufferBudget
-	overBuf, err := h.NewBuffer(budget + 1)
+	overBuf, err := h.NewStagingBuffer(budget + 1)
 	if !errors.Is(err, gusset.ErrBufferBudget) {
 		if overBuf != nil {
 			_ = overBuf.Free()
 		}
-		t.Fatalf("expected NewBuffer(%d) to fail with ErrBufferBudget, got: %v", budget+1, err)
+		t.Fatalf("expected NewStagingBuffer(%d) to fail with ErrBufferBudget, got: %v", budget+1, err)
 	}
 
 	if err := h.Close(); err != nil {
@@ -145,7 +147,7 @@ func TestBufferBudget_ExtremeBoundaryPayloadSweep(t *testing.T) {
 	// 1. Refusal sizes: <= 0 and > MaxBufferBytes (1 GiB)
 	badSizes := []int{0, -1, -64, (1 << 30) + 1}
 	for _, sz := range badSizes {
-		buf, err := h.NewBuffer(sz)
+		buf, err := h.NewStagingBuffer(sz)
 		if !errors.Is(err, gusset.ErrBadArg) {
 			if buf != nil {
 				_ = buf.Free()
@@ -164,58 +166,62 @@ func TestBufferBudget_ExtremeBoundaryPayloadSweep(t *testing.T) {
 	}
 
 	for _, sz := range validSizes {
-		buf, err := h.NewBuffer(sz)
+		buf, err := h.NewStagingBuffer(sz)
 		if err != nil {
-			t.Fatalf("NewBuffer(%d) failed: %v", sz, err)
+			t.Fatalf("NewStagingBuffer(%d) failed: %v", sz, err)
 		}
 
-		slice := buf.Bytes()
-		if len(slice) != sz {
-			t.Fatalf("size %d: slice length mismatch: got %d", sz, len(slice))
-		}
+		if err := buf.Write(func(slice []byte) error {
+			if len(slice) != sz {
+				t.Fatalf("size %d: slice length mismatch: got %d", sz, len(slice))
+			}
 
-		// 64-byte alignment check
-		if !isAligned64(slice) {
-			t.Fatalf("size %d: buffer pointer %p is not 64-byte aligned", sz, slice)
-		}
+			// 64-byte alignment check
+			if !isAligned64(slice) {
+				t.Fatalf("size %d: buffer pointer %p is not 64-byte aligned", sz, slice)
+			}
 
-		// Zero-fill verification:
-		// Check all bytes for sizes <= 65536; sample for 16 MiB
-		if sz <= 65536 {
-			for i, b := range slice {
-				if b != 0x00 {
-					t.Fatalf("size %d: byte at index %d was not 0x00: got 0x%02X", sz, i, b)
+			// Zero-fill verification:
+			// Check all bytes for sizes <= 65536; sample for 16 MiB
+			if sz <= 65536 {
+				for i, b := range slice {
+					if b != 0x00 {
+						t.Fatalf("size %d: byte at index %d was not 0x00: got 0x%02X", sz, i, b)
+					}
+				}
+			} else {
+				// Sample first 4096 and last 4096
+				for i := 0; i < 4096; i++ {
+					if slice[i] != 0x00 {
+						t.Fatalf("size %d: head byte %d was not 0x00: got 0x%02X", sz, i, slice[i])
+					}
+					if slice[sz-1-i] != 0x00 {
+						t.Fatalf("size %d: tail byte %d was not 0x00: got 0x%02X", sz, sz-1-i, slice[sz-1-i])
+					}
 				}
 			}
-		} else {
-			// Sample first 4096 and last 4096
-			for i := 0; i < 4096; i++ {
-				if slice[i] != 0x00 {
-					t.Fatalf("size %d: head byte %d was not 0x00: got 0x%02X", sz, i, slice[i])
-				}
-				if slice[sz-1-i] != 0x00 {
-					t.Fatalf("size %d: tail byte %d was not 0x00: got 0x%02X", sz, sz-1-i, slice[sz-1-i])
-				}
+
+			// Write test pattern and verify read integrity
+			slice[0] = 0x5A
+			if sz > 1 {
+				slice[sz-1] = 0xA5
 			}
-		}
+			if sz > 2 {
+				slice[sz/2] = 0x3C
+			}
 
-		// Write test pattern and verify read integrity
-		slice[0] = 0x5A
-		if sz > 1 {
-			slice[sz-1] = 0xA5
-		}
-		if sz > 2 {
-			slice[sz/2] = 0x3C
-		}
-
-		if slice[0] != 0x5A {
-			t.Fatalf("size %d: pattern write slice[0] failed to read back", sz)
-		}
-		if sz > 1 && slice[sz-1] != 0xA5 {
-			t.Fatalf("size %d: pattern write slice[sz-1] failed to read back", sz)
-		}
-		if sz > 2 && slice[sz/2] != 0x3C {
-			t.Fatalf("size %d: mid pattern write failed to read back", sz)
+			if slice[0] != 0x5A {
+				t.Fatalf("size %d: pattern write slice[0] failed to read back", sz)
+			}
+			if sz > 1 && slice[sz-1] != 0xA5 {
+				t.Fatalf("size %d: pattern write slice[sz-1] failed to read back", sz)
+			}
+			if sz > 2 && slice[sz/2] != 0x3C {
+				t.Fatalf("size %d: mid pattern write failed to read back", sz)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("size %d: Write failed: %v", sz, err)
 		}
 
 		// Free buffer
@@ -223,14 +229,17 @@ func TestBufferBudget_ExtremeBoundaryPayloadSweep(t *testing.T) {
 			t.Fatalf("size %d: Free() failed: %v", sz, err)
 		}
 
-		if buf.Bytes() != nil {
-			t.Fatalf("size %d: Bytes() was not nil after Free()", sz)
+		if err := buf.Write(func(b []byte) error {
+			t.Fatalf("size %d: Write succeeded after Free()", sz)
+			return nil
+		}); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("size %d: Write after Free: got %v, want ErrBufferFreed", sz, err)
 		}
 		if buf.ID() != 0 {
 			t.Fatalf("size %d: ID() was not 0 after Free()", sz)
 		}
 		if _, err := h.Submit(context.Background(), buf); err == nil {
-			t.Fatalf("size %d: expected Submit with freed buffer to fail", sz)
+			t.Fatalf("size %d: expected Submit with freed/staging buffer to fail", sz)
 		}
 	}
 
@@ -283,14 +292,14 @@ func TestBufferBudget_MultiMegabyteConcurrentSaturation(t *testing.T) {
 			<-start
 
 			for trial := 0; trial < 10; trial++ {
-				buf, err := h.NewBuffer(bufSize)
+				buf, err := h.NewStagingBuffer(bufSize)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
 						refusals.Add(1)
 						time.Sleep(2 * time.Millisecond)
 						continue
 					}
-					t.Errorf("caller %d unexpected NewBuffer error: %v", cid, err)
+					t.Errorf("caller %d unexpected NewStagingBuffer error: %v", cid, err)
 					return
 				}
 
@@ -308,11 +317,13 @@ func TestBufferBudget_MultiMegabyteConcurrentSaturation(t *testing.T) {
 				}
 
 				// Touch memory
-				slice := buf.Bytes()
-				if len(slice) > 0 {
-					slice[0] = byte(cid)
-					slice[len(slice)-1] = byte(trial)
-				}
+				_ = buf.Write(func(slice []byte) error {
+					if len(slice) > 0 {
+						slice[0] = byte(cid)
+						slice[len(slice)-1] = byte(trial)
+					}
+					return nil
+				})
 
 				time.Sleep(5 * time.Millisecond)
 				currentlyHeld.Add(-1)
@@ -335,18 +346,18 @@ func TestBufferBudget_MultiMegabyteConcurrentSaturation(t *testing.T) {
 	}
 
 	// Boundary verification after drain
-	exactBuf, err := h.NewBuffer(budget)
+	exactBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
-		t.Fatalf("exact 32 MiB NewBuffer failed after drain: %v", err)
+		t.Fatalf("exact 32 MiB NewStagingBuffer failed after drain: %v", err)
 	}
 	_ = exactBuf.Free()
 
-	overBuf, err := h.NewBuffer(budget + 1)
+	overBuf, err := h.NewStagingBuffer(budget + 1)
 	if !errors.Is(err, gusset.ErrBufferBudget) {
 		if overBuf != nil {
 			_ = overBuf.Free()
 		}
-		t.Fatalf("expected NewBuffer(32 MiB + 1) to fail with ErrBufferBudget, got: %v", err)
+		t.Fatalf("expected NewStagingBuffer(32 MiB + 1) to fail with ErrBufferBudget, got: %v", err)
 	}
 
 	if err := h.Close(); err != nil {
@@ -377,12 +388,12 @@ func TestBufferBudget_ConcurrentDoubleFreeIdempotency(t *testing.T) {
 	const numBuffers = 50
 	const closersPerBuffer = 8
 
-	buffers := make([]*gusset.Buffer, numBuffers)
+	buffers := make([]*gusset.StagingBuffer, numBuffers)
 	for i := 0; i < numBuffers; i++ {
 		sz := 1024 * (1 + (i % 8)) // 1 KiB to 8 KiB
-		buf, err := h.NewBuffer(sz)
+		buf, err := h.NewStagingBuffer(sz)
 		if err != nil {
-			t.Fatalf("NewBuffer %d failed: %v", i, err)
+			t.Fatalf("NewStagingBuffer %d failed: %v", i, err)
 		}
 		buffers[i] = buf
 	}
@@ -391,7 +402,7 @@ func TestBufferBudget_ConcurrentDoubleFreeIdempotency(t *testing.T) {
 	for _, buf := range buffers {
 		for c := 0; c < closersPerBuffer; c++ {
 			wg.Add(1)
-			go func(b *gusset.Buffer) {
+			go func(b *gusset.StagingBuffer) {
 				defer wg.Done()
 				err := b.Free()
 				if err != nil {
@@ -403,18 +414,18 @@ func TestBufferBudget_ConcurrentDoubleFreeIdempotency(t *testing.T) {
 	wg.Wait()
 
 	// Verify budget is intact and not underflowed:
-	exactBuf, err := h.NewBuffer(budget)
+	exactBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
-		t.Fatalf("exact budget NewBuffer(%d) failed: %v", budget, err)
+		t.Fatalf("exact budget NewStagingBuffer(%d) failed: %v", budget, err)
 	}
 	_ = exactBuf.Free()
 
-	overBuf, err := h.NewBuffer(budget + 1)
+	overBuf, err := h.NewStagingBuffer(budget + 1)
 	if !errors.Is(err, gusset.ErrBufferBudget) {
 		if overBuf != nil {
 			_ = overBuf.Free()
 		}
-		t.Fatalf("expected NewBuffer(%d) to fail with ErrBufferBudget, got: %v", budget+1, err)
+		t.Fatalf("expected NewStagingBuffer(%d) to fail with ErrBufferBudget, got: %v", budget+1, err)
 	}
 
 	if err := h.Close(); err != nil {
@@ -445,7 +456,7 @@ func TestBufferBudget_ConcurrentCloseReclamation(t *testing.T) {
 	const callers = 16
 	var wg sync.WaitGroup
 	var heldMu sync.Mutex
-	var survivingBuffers []*gusset.Buffer
+	var survivingBuffers []*gusset.StagingBuffer
 	start := make(chan struct{})
 
 	for c := 0; c < callers; c++ {
@@ -454,7 +465,7 @@ func TestBufferBudget_ConcurrentCloseReclamation(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for i := 0; i < 20; i++ {
-				buf, err := h.NewBuffer(4096)
+				buf, err := h.NewStagingBuffer(4096)
 				if err != nil {
 					return
 				}
@@ -493,14 +504,16 @@ func TestBufferBudget_ConcurrentCloseReclamation(t *testing.T) {
 
 //go:noinline
 func allocateAndForget(h *gusset.Handle, size int) error {
-	buf, err := h.NewBuffer(size)
+	buf, err := h.NewStagingBuffer(size)
 	if err != nil {
 		return err
 	}
-	slice := buf.Bytes()
-	if len(slice) > 0 {
-		slice[0] = 0x77
-	}
+	_ = buf.Write(func(slice []byte) error {
+		if len(slice) > 0 {
+			slice[0] = 0x77
+		}
+		return nil
+	})
 	// Intentionally abandoned without calling buf.Free()
 	return nil
 }
@@ -525,7 +538,7 @@ func TestBufferBudget_GCFinalizerReclaimStress(t *testing.T) {
 	}
 
 	// 2. Immediate next allocation must fail with ErrBufferBudget
-	overBuf, err := h.NewBuffer(1024)
+	overBuf, err := h.NewStagingBuffer(1024)
 	if !errors.Is(err, gusset.ErrBufferBudget) {
 		if overBuf != nil {
 			_ = overBuf.Free()
@@ -535,13 +548,13 @@ func TestBufferBudget_GCFinalizerReclaimStress(t *testing.T) {
 
 	// 3. Poll runtime.GC() until releaseForgottenBuffer runs and reclaims budget
 	deadline := time.Now().Add(5 * time.Second)
-	var recovered *gusset.Buffer
+	var recovered *gusset.StagingBuffer
 	for time.Now().Before(deadline) {
 		runtime.GC()
 		runtime.Gosched()
 		time.Sleep(10 * time.Millisecond)
 
-		b, err := h.NewBuffer(budget)
+		b, err := h.NewStagingBuffer(budget)
 		if err == nil {
 			recovered = b
 			break
@@ -554,9 +567,9 @@ func TestBufferBudget_GCFinalizerReclaimStress(t *testing.T) {
 	_ = recovered.Free()
 
 	// 4. Exact budget verification
-	exactBuf, err := h.NewBuffer(budget)
+	exactBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
-		t.Fatalf("exact NewBuffer failed after GC reclaim: %v", err)
+		t.Fatalf("exact NewStagingBuffer failed after GC reclaim: %v", err)
 	}
 	_ = exactBuf.Free()
 
@@ -613,7 +626,7 @@ func TestBufferBudget_ExtremeOversubscriptionAndDrift(t *testing.T) {
 			<-startCh
 
 			r := rand.New(rand.NewPCG(uint64(cid)+2026, 99999))
-			var held []*gusset.Buffer
+			var held []*gusset.StagingBuffer
 
 			for i := 0; i < iterations; i++ {
 				// 10% chance of attempting allocation exceeding full budget (instant refusal)
@@ -625,7 +638,7 @@ func TestBufferBudget_ExtremeOversubscriptionAndDrift(t *testing.T) {
 					sz = primeSizes[r.IntN(len(primeSizes))]
 				}
 
-				buf, err := h.NewBuffer(sz)
+				buf, err := h.NewStagingBuffer(sz)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
 						refusals.Add(1)
@@ -636,22 +649,24 @@ func TestBufferBudget_ExtremeOversubscriptionAndDrift(t *testing.T) {
 						}
 						continue
 					}
-					t.Errorf("caller %d unexpected NewBuffer(%d) error: %v", cid, sz, err)
+					t.Errorf("caller %d unexpected NewStagingBuffer(%d) error: %v", cid, sz, err)
 					return
 				}
 
 				successes.Add(1)
-				slice := buf.Bytes()
-				if len(slice) != sz {
-					t.Errorf("caller %d size mismatch: got %d, expected %d", cid, len(slice), sz)
-				}
-				if !isAligned64(slice) {
-					t.Errorf("caller %d buffer unaligned for size %d", cid, sz)
-				}
-				if len(slice) > 0 {
-					slice[0] = byte(cid)
-					slice[len(slice)-1] = byte(i)
-				}
+				_ = buf.Write(func(slice []byte) error {
+					if len(slice) != sz {
+						t.Errorf("caller %d size mismatch: got %d, expected %d", cid, len(slice), sz)
+					}
+					if !isAligned64(slice) {
+						t.Errorf("caller %d buffer unaligned for size %d", cid, sz)
+					}
+					if len(slice) > 0 {
+						slice[0] = byte(cid)
+						slice[len(slice)-1] = byte(i)
+					}
+					return nil
+				})
 				held = append(held, buf)
 
 				// Keep at most 2 buffers concurrently per worker
@@ -680,23 +695,23 @@ func TestBufferBudget_ExtremeOversubscriptionAndDrift(t *testing.T) {
 
 	// Canonical Zero Drift & Boundary Clamp Verification:
 	// 1. After freeing all buffers, exact budget allocation must succeed
-	exactBuf, err := h.NewBuffer(budget)
+	exactBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
 		t.Fatalf("exact budget allocation failed after churn: %v", err)
 	}
 	_ = exactBuf.Free()
 
 	// 2. Budget + 1 must fail with ErrBufferBudget
-	overBuf, err := h.NewBuffer(budget + 1)
+	overBuf, err := h.NewStagingBuffer(budget + 1)
 	if !errors.Is(err, gusset.ErrBufferBudget) {
 		if overBuf != nil {
 			_ = overBuf.Free()
 		}
-		t.Fatalf("expected NewBuffer(budget+1) to fail with ErrBufferBudget, got: %v", err)
+		t.Fatalf("expected NewStagingBuffer(budget+1) to fail with ErrBufferBudget, got: %v", err)
 	}
 
 	// 3. Exact budget must succeed again
-	exactBuf2, err := h.NewBuffer(budget)
+	exactBuf2, err := h.NewStagingBuffer(budget)
 	if err != nil {
 		t.Fatalf("second exact budget allocation failed: %v", err)
 	}
@@ -732,19 +747,27 @@ func TestBufferBudget_ConcurrentFreeBytesRace(t *testing.T) {
 	const closersPerBuffer = 16
 	const readersPerBuffer = 16
 
-	buffers := make([]*gusset.Buffer, numBuffers)
+	buffers := make([]*gusset.SealedBuffer, numBuffers)
 	for i := 0; i < numBuffers; i++ {
 		sz := 1024 + (i*13)%2048
-		buf, err := h.NewBuffer(sz)
+		buf, err := h.NewStagingBuffer(sz)
 		if err != nil {
-			t.Fatalf("NewBuffer %d failed: %v", i, err)
+			t.Fatalf("NewStagingBuffer %d failed: %v", i, err)
 		}
-		b := buf.Bytes()
-		if len(b) > 0 {
-			b[0] = 0x55
-			b[len(b)-1] = 0xAA
+		if err := buf.Write(func(b []byte) error {
+			if len(b) > 0 {
+				b[0] = 0x55
+				b[len(b)-1] = 0xAA
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Write %d failed: %v", i, err)
 		}
-		buffers[i] = buf
+		sealed, err := buf.Seal()
+		if err != nil {
+			t.Fatalf("Seal %d failed: %v", i, err)
+		}
+		buffers[i] = sealed
 	}
 
 	var wg sync.WaitGroup
@@ -754,28 +777,31 @@ func TestBufferBudget_ConcurrentFreeBytesRace(t *testing.T) {
 		// Launch Free() racers
 		for c := 0; c < closersPerBuffer; c++ {
 			wg.Add(1)
-			go func(b *gusset.Buffer) {
+			go func(b *gusset.SealedBuffer) {
 				defer wg.Done()
 				<-startRace
-				if err := b.Free(); err != nil {
-					t.Errorf("Free returned error: %v", err)
+				if err := b.Free(); err != nil && !errors.Is(err, gusset.ErrBufferBorrowed) {
+					t.Errorf("Free returned unexpected error: %v", err)
 				}
 			}(buf)
 		}
 
-		// Launch Bytes() and ID() concurrent readers
+		// Launch Read() and ID() concurrent readers
 		for r := 0; r < readersPerBuffer; r++ {
 			wg.Add(1)
-			go func(b *gusset.Buffer) {
+			go func(b *gusset.SealedBuffer) {
 				defer wg.Done()
 				<-startRace
-				slice := b.Bytes()
-				id := b.ID()
-				// If slice is non-nil, it must be valid and intact; if nil, buffer was freed
-				if slice != nil {
-					_ = slice[0]
+				err := b.Read(func(slice []byte) error {
+					if len(slice) > 0 {
+						_ = slice[0]
+					}
+					return nil
+				})
+				if err != nil && !errors.Is(err, gusset.ErrBufferFreed) {
+					t.Errorf("Read returned unexpected error: %v", err)
 				}
-				_ = id
+				_ = b.ID()
 			}(buf)
 		}
 	}
@@ -783,10 +809,16 @@ func TestBufferBudget_ConcurrentFreeBytesRace(t *testing.T) {
 	close(startRace)
 	wg.Wait()
 
-	// All buffers are now freed; check that all report nil Bytes() and 0 ID()
+	// Ensure any buffer whose Free racers all hit ErrBufferBorrowed is now freed.
 	for i, b := range buffers {
-		if b.Bytes() != nil {
-			t.Errorf("buffer %d Bytes() != nil after concurrent Free", i)
+		if err := b.Free(); err != nil {
+			t.Errorf("buffer %d final Free failed: %v", i, err)
+		}
+		if err := b.Read(func(slice []byte) error {
+			t.Errorf("buffer %d Read succeeded after Free", i)
+			return nil
+		}); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Errorf("buffer %d Read after Free: got %v, want ErrBufferFreed", i, err)
 		}
 		if b.ID() != 0 {
 			t.Errorf("buffer %d ID() != 0 after concurrent Free", i)
@@ -794,13 +826,13 @@ func TestBufferBudget_ConcurrentFreeBytesRace(t *testing.T) {
 	}
 
 	// Verify budget is fully intact:
-	exactBuf, err := h.NewBuffer(budget)
+	exactBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
-		t.Fatalf("exact budget NewBuffer failed: %v", err)
+		t.Fatalf("exact budget NewStagingBuffer failed: %v", err)
 	}
 	_ = exactBuf.Free()
 
-	overBuf, err := h.NewBuffer(budget + 1)
+	overBuf, err := h.NewStagingBuffer(budget + 1)
 	if !errors.Is(err, gusset.ErrBufferBudget) {
 		if overBuf != nil {
 			_ = overBuf.Free()
@@ -839,9 +871,9 @@ func TestBufferBudget_BoundaryConfigurations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open with budget 0 failed: %v", err)
 	}
-	b1, err := hZero.NewBuffer(16 * 1024 * 1024) // 16 MiB
+	b1, err := hZero.NewStagingBuffer(16 * 1024 * 1024) // 16 MiB
 	if err != nil {
-		t.Fatalf("NewBuffer on unlimited budget failed: %v", err)
+		t.Fatalf("NewStagingBuffer on unlimited budget failed: %v", err)
 	}
 	_ = b1.Free()
 	_ = hZero.Close()
@@ -851,12 +883,12 @@ func TestBufferBudget_BoundaryConfigurations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open with budget 1 failed: %v", err)
 	}
-	buf1, err := hOne.NewBuffer(1)
+	buf1, err := hOne.NewStagingBuffer(1)
 	if err != nil {
-		t.Fatalf("NewBuffer(1) on 1-byte budget failed: %v", err)
+		t.Fatalf("NewStagingBuffer(1) on 1-byte budget failed: %v", err)
 	}
 	// Second allocation must fail with ErrBufferBudget
-	bufOver, err := hOne.NewBuffer(1)
+	bufOver, err := hOne.NewStagingBuffer(1)
 	if !errors.Is(err, gusset.ErrBufferBudget) {
 		if bufOver != nil {
 			_ = bufOver.Free()
@@ -866,9 +898,9 @@ func TestBufferBudget_BoundaryConfigurations(t *testing.T) {
 	_ = buf1.Free()
 
 	// After freeing, 1 byte succeeds again
-	buf1Again, err := hOne.NewBuffer(1)
+	buf1Again, err := hOne.NewStagingBuffer(1)
 	if err != nil {
-		t.Fatalf("NewBuffer(1) failed after free: %v", err)
+		t.Fatalf("NewStagingBuffer(1) failed after free: %v", err)
 	}
 	_ = buf1Again.Free()
 	_ = hOne.Close()
@@ -1061,7 +1093,7 @@ func TestBufferBudget_ViolentClose_ActiveBufferReclamation(t *testing.T) {
 	const callers = 32
 	var wg sync.WaitGroup
 	var survivingMu sync.Mutex
-	var surviving []*gusset.Buffer
+	var surviving []*gusset.StagingBuffer
 
 	startCh := make(chan struct{})
 
@@ -1072,14 +1104,16 @@ func TestBufferBudget_ViolentClose_ActiveBufferReclamation(t *testing.T) {
 			<-startCh
 
 			for i := 0; i < 30; i++ {
-				buf, err := h.NewBuffer(2048)
+				buf, err := h.NewStagingBuffer(2048)
 				if err != nil {
 					return
 				}
-				slice := buf.Bytes()
-				if len(slice) > 0 {
-					slice[0] = byte(cid)
-				}
+				_ = buf.Write(func(slice []byte) error {
+					if len(slice) > 0 {
+						slice[0] = byte(cid)
+					}
+					return nil
+				})
 
 				if i%5 == 0 {
 					// Retain some buffers across Close()
@@ -1104,9 +1138,12 @@ func TestBufferBudget_ViolentClose_ActiveBufferReclamation(t *testing.T) {
 
 	// Free all surviving buffers post-Close
 	for _, b := range surviving {
-		// Calling Bytes() on post-close buffer must return nil safely
-		if b.Bytes() != nil {
-			t.Errorf("post-close buffer returned non-nil Bytes()")
+		// Calling Write() on post-close buffer must fail safely
+		if err := b.Write(func(slice []byte) error {
+			t.Errorf("post-close buffer allowed Write()")
+			return nil
+		}); err == nil {
+			t.Errorf("post-close buffer Write() returned nil error")
 		}
 		// Calling Free() on post-close buffer must succeed safely
 		if err := b.Free(); err != nil {
@@ -1144,27 +1181,36 @@ func TestBufferBudget_CallBuffer_WithBudgetAndConcurrentFree(t *testing.T) {
 		go func(cid int) {
 			defer wg.Done()
 			for i := 0; i < 20; i++ {
-				inBuf, err := h.NewBuffer(4096)
+				inBuf, err := h.NewStagingBuffer(4096)
 				if err != nil {
 					return
 				}
-				slice := inBuf.Bytes()
-				if len(slice) > 0 {
-					slice[0] = 0 // Mode 0 Echo
-					slice[1] = byte(cid)
+				_ = inBuf.Write(func(slice []byte) error {
+					if len(slice) > 0 {
+						slice[0] = 0 // Mode 0 Echo
+						slice[1] = byte(cid)
+					}
+					return nil
+				})
+				sealed, err := inBuf.Seal()
+				if err != nil {
+					_ = inBuf.Free()
+					return
 				}
 
 				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-				outBuf, err := h.CallBuffer(ctx, inBuf)
+				outBuf, err := h.CallBuffer(ctx, sealed)
 				cancel()
 
-				_ = inBuf.Free()
+				_ = sealed.Free()
 
 				if err == nil && outBuf != nil {
-					outSlice := outBuf.Bytes()
-					if len(outSlice) >= 2 && outSlice[1] != byte(cid) {
-						t.Errorf("caller %d result mismatch: %v", cid, outSlice[:2])
-					}
+					_ = outBuf.Read(func(outSlice []byte) error {
+						if len(outSlice) >= 2 && outSlice[1] != byte(cid) {
+							t.Errorf("caller %d result mismatch: %v", cid, outSlice[:2])
+						}
+						return nil
+					})
 					_ = outBuf.Free()
 				}
 			}
@@ -1174,13 +1220,13 @@ func TestBufferBudget_CallBuffer_WithBudgetAndConcurrentFree(t *testing.T) {
 	wg.Wait()
 
 	// Verify exact budget clamp post CallBuffer churn
-	exactBuf, err := h.NewBuffer(budget)
+	exactBuf, err := h.NewStagingBuffer(budget)
 	if err != nil {
-		t.Fatalf("exact NewBuffer failed after CallBuffer churn: %v", err)
+		t.Fatalf("exact NewStagingBuffer failed after CallBuffer churn: %v", err)
 	}
 	_ = exactBuf.Free()
 
-	overBuf, err := h.NewBuffer(budget + 1)
+	overBuf, err := h.NewStagingBuffer(budget + 1)
 	if !errors.Is(err, gusset.ErrBufferBudget) {
 		if overBuf != nil {
 			_ = overBuf.Free()
@@ -1231,14 +1277,14 @@ func TestBufferBudget_MultiPoolIsolation(t *testing.T) {
 			b := budgets[idx]
 
 			// Exhaust budget
-			buf, err := h.NewBuffer(int(b))
+			buf, err := h.NewStagingBuffer(int(b))
 			if err != nil {
-				t.Errorf("handle %d: NewBuffer(%d) failed: %v", idx, b, err)
+				t.Errorf("handle %d: NewStagingBuffer(%d) failed: %v", idx, b, err)
 				return
 			}
 
 			// Verify budget is strictly exhausted
-			over, err := h.NewBuffer(1)
+			over, err := h.NewStagingBuffer(1)
 			if !errors.Is(err, gusset.ErrBufferBudget) {
 				if over != nil {
 					_ = over.Free()
@@ -1249,9 +1295,9 @@ func TestBufferBudget_MultiPoolIsolation(t *testing.T) {
 			// Free and verify exact reclamation
 			_ = buf.Free()
 
-			exact, err := h.NewBuffer(int(b))
+			exact, err := h.NewStagingBuffer(int(b))
 			if err != nil {
-				t.Errorf("handle %d: exact NewBuffer failed: %v", idx, err)
+				t.Errorf("handle %d: exact NewStagingBuffer failed: %v", idx, err)
 				return
 			}
 			_ = exact.Free()

@@ -191,11 +191,11 @@ func TestMemLimit_LiveStatsTrackLargeRustAllocation(t *testing.T) {
 	beforeLive := livebytes.Quiesce(t)
 	before := gusset.Stats()
 
-	bufs := make([]*gusset.Buffer, 0, chunks)
+	bufs := make([]*gusset.StagingBuffer, 0, chunks)
 	for i := 0; i < chunks; i++ {
-		b, err := h.NewBuffer(chunk)
+		b, err := h.NewStagingBuffer(chunk)
 		if err != nil {
-			t.Fatalf("NewBuffer(%d) #%d failed: %v", chunk, i, err)
+			t.Fatalf("NewStagingBuffer(%d) #%d failed: %v", chunk, i, err)
 		}
 		bufs = append(bufs, b)
 	}

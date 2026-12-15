@@ -288,15 +288,16 @@ func TestSubmit_RefusesUnsupportedInputTypes(t *testing.T) {
 	type namedBytes []byte
 	b := []byte{0, 1}
 	inputs := map[string]any{
-		"int":               42,
-		"string":            "hello",
-		"[]int":             []int{1, 2},
-		"array":             [2]byte{0, 1},
-		"*[]byte":           &b,
-		"named []byte type": namedBytes{0, 1},
-		"struct":            struct{ X int }{1},
-		"func":              func() {},
-		"Buffer by value":   Buffer{},
+		"int":                   42,
+		"string":                "hello",
+		"[]int":                 []int{1, 2},
+		"array":                 [2]byte{0, 1},
+		"*[]byte":               &b,
+		"named []byte type":     namedBytes{0, 1},
+		"struct":                struct{ X int }{1},
+		"func":                  func() {},
+		"SealedBuffer by value": SealedBuffer{},
+		"StagingBuffer pointer": &StagingBuffer{},
 	}
 	for name, in := range inputs {
 		ticket, err := h.Submit(ctx, in)
@@ -307,7 +308,7 @@ func TestSubmit_RefusesUnsupportedInputTypes(t *testing.T) {
 		if ticket != 0 {
 			t.Errorf("%s: refused Submit returned ticket %d", name, ticket)
 		}
-		if !strings.Contains(err.Error(), "[]byte or *Buffer") {
+		if !strings.Contains(err.Error(), "[]byte or *SealedBuffer") {
 			t.Errorf("%s: error does not name the accepted types: %v", name, err)
 		}
 	}
@@ -315,10 +316,10 @@ func TestSubmit_RefusesUnsupportedInputTypes(t *testing.T) {
 		t.Fatalf("refused submits leaked %d pool permit(s)", n)
 	}
 
-	// A typed nil *Buffer is its own refusal, not the type error.
-	var nilBuf *Buffer
+	// A typed nil *SealedBuffer is its own refusal, not the type error.
+	var nilBuf *SealedBuffer
 	if _, err := h.Submit(ctx, nilBuf); err == nil || err != ErrNilBuffer {
-		t.Fatalf("nil *Buffer: want ErrNilBuffer, got %v", err)
+		t.Fatalf("nil *SealedBuffer: want ErrNilBuffer, got %v", err)
 	}
 
 	// The handle is not poisoned or wedged by the refusals.

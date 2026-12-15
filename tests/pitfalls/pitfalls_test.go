@@ -251,19 +251,26 @@ func TestPitfall_LargeBufferAllocAndFree(t *testing.T) {
 	defer h.Close()
 
 	size := 64 * 1024 // 64 KiB > 4 KiB limit
-	buf, err := h.NewBuffer(size)
+	staging, err := h.NewStagingBuffer(size)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
 
-	slice := buf.Bytes()
-	if len(slice) != size {
-		t.Fatalf("expected len %d, got %d", size, len(slice))
+	if err := staging.Write(func(slice []byte) error {
+		if len(slice) != size {
+			t.Fatalf("expected len %d, got %d", size, len(slice))
+		}
+		// Fill buffer with test pattern
+		for i := range slice {
+			slice[i] = byte(i % 251)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("staging.Write failed: %v", err)
 	}
-
-	// Fill buffer with test pattern
-	for i := range slice {
-		slice[i] = byte(i % 251)
+	buf, err := staging.Seal()
+	if err != nil {
+		t.Fatalf("staging.Seal failed: %v", err)
 	}
 
 	// Submit by buffer ID
@@ -305,9 +312,9 @@ func TestPitfall_AllocatorStatsAndLimit(t *testing.T) {
 
 	// Allocate a 1 MiB buffer
 	const allocSize = 1024 * 1024
-	buf, err := h.NewBuffer(allocSize)
+	buf, err := h.NewStagingBuffer(allocSize)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
 
 	postAllocStats := gusset.Stats()

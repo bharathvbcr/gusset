@@ -132,13 +132,17 @@ func TestWaitBuffer_EverySizeIsAlignedAndCorrectWhetherAdoptedOrCopied(t *testin
 		if err != nil {
 			t.Fatalf("%d B: %v", n, err)
 		}
-		got := buf.Bytes()
-		if buf.ID() != 0 || !bytes.Equal(got, in) || !isAligned64(got) || cap(got) != len(got) {
-			t.Fatalf("%d B: id %d, intact %v, aligned %v, len %d cap %d",
-				n, buf.ID(), bytes.Equal(got, in), isAligned64(got), len(got), cap(got))
-		}
-		if shared := dataPtr(got) == dataPtr(held); shared != wasAligned {
-			t.Fatalf("%d B: result aligned=%v but adopted=%v; the run-time check alone decides", n, wasAligned, shared)
+		if err := buf.Read(func(got []byte) error {
+			if buf.ID() != 0 || !bytes.Equal(got, in) || !isAligned64(got) || cap(got) != len(got) {
+				t.Fatalf("%d B: id %d, intact %v, aligned %v, len %d cap %d",
+					n, buf.ID(), bytes.Equal(got, in), isAligned64(got), len(got), cap(got))
+			}
+			if shared := dataPtr(got) == dataPtr(held); shared != wasAligned {
+				t.Fatalf("%d B: result aligned=%v but adopted=%v; the run-time check alone decides", n, wasAligned, shared)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%d B Read: %v", n, err)
 		}
 		if wasAligned {
 			adopted++
@@ -169,26 +173,30 @@ func TestCallBuffer_EverySizeIsAlignedAndCorrect(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 
-	check := func(n int, in *Buffer, want []byte) {
+	check := func(n int, in *SealedBuffer, want []byte) {
 		t.Helper()
 		out, err := h.CallBuffer(ctx, in)
 		if err != nil {
 			t.Fatalf("%d B: %v", n, err)
 		}
 		defer out.Free()
-		got := out.Bytes()
-		if !bytes.Equal(got, want) {
-			t.Fatalf("%d B: result differs (%d bytes)", n, len(got))
-		}
-		if !isAligned64(got) {
-			t.Fatalf("%d B: result is not 64-byte aligned", n)
-		}
-		if n <= inlineResultBytes {
-			if out.ID() != 0 || cap(got) != len(got) {
-				t.Fatalf("%d B: id %d cap %d len %d, want id 0 and cap == len", n, out.ID(), cap(got), len(got))
+		if err := out.Read(func(got []byte) error {
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%d B: result differs (%d bytes)", n, len(got))
 			}
-		} else if out.ID() == 0 {
-			t.Fatalf("%d B: a result over the inline limit lost its Rust id", n)
+			if !isAligned64(got) {
+				t.Fatalf("%d B: result is not 64-byte aligned", n)
+			}
+			if n <= inlineResultBytes {
+				if out.ID() != 0 || cap(got) != len(got) {
+					t.Fatalf("%d B: id %d cap %d len %d, want id 0 and cap == len", n, out.ID(), cap(got), len(got))
+				}
+			} else if out.ID() == 0 {
+				t.Fatalf("%d B: a result over the inline limit lost its Rust id", n)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%d B Read: %v", n, err)
 		}
 	}
 
@@ -206,12 +214,21 @@ func TestCallBuffer_EverySizeIsAlignedAndCorrect(t *testing.T) {
 		_ = src.Free()
 	}
 	for _, n := range []int{inlineResultBytes + 1, inlineResultBytes + 64, 5000, 16384, 65536} {
-		in, err := h.NewBuffer(n)
+		staging, err := h.NewStagingBuffer(n)
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := echoInput(n)
-		copy(in.Bytes(), want)
+		if err := staging.Write(func(dst []byte) error {
+			copy(dst, want)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		in, err := staging.Seal()
+		if err != nil {
+			t.Fatal(err)
+		}
 		check(n, in, want)
 		_ = in.Free()
 	}
@@ -233,7 +250,7 @@ func TestWaitBuffer_ResultsDoNotAliasEachOther(t *testing.T) {
 	const workers = 8
 	const perWorker = 40
 	type result struct {
-		buf  *Buffer
+		buf  *SealedBuffer
 		want []byte
 	}
 	results := make([]result, workers*perWorker)
@@ -275,7 +292,7 @@ func TestWaitBuffer_ResultsDoNotAliasEachOther(t *testing.T) {
 	type span struct{ lo, hi uintptr }
 	spans := make([]span, 0, len(results))
 	for _, r := range results {
-		b := r.buf.Bytes()
+		b := r.buf.data
 		spans = append(spans, span{dataPtr(b), dataPtr(b) + uintptr(len(b))})
 	}
 	for i := range spans {
@@ -286,10 +303,11 @@ func TestWaitBuffer_ResultsDoNotAliasEachOther(t *testing.T) {
 		}
 	}
 
-	// Scribble over each result in turn, and append to it; every other result
-	// must still hold exactly what its job returned.
+	// Scribble over each result in turn (via Unseal -> Write -> Seal), and
+	// append to it; every other result must still hold exactly what its job
+	// returned.
 	for i, r := range results {
-		b := r.buf.Bytes()
+		b := r.buf.data
 		if !bytes.Equal(b, r.want) {
 			t.Fatalf("result %d was changed before it was touched", i)
 		}
@@ -301,13 +319,13 @@ func TestWaitBuffer_ResultsDoNotAliasEachOther(t *testing.T) {
 			t.Fatalf("result %d: append wrote in place, cap %d len %d", i, cap(b), len(b))
 		}
 		for k := i + 1; k < len(results); k++ {
-			if !bytes.Equal(results[k].buf.Bytes(), results[k].want) {
+			if !bytes.Equal(results[k].buf.data, results[k].want) {
 				t.Fatalf("scribbling over result %d changed result %d", i, k)
 			}
 		}
 	}
 	for i, r := range results {
-		for _, c := range r.buf.Bytes() {
+		for _, c := range r.buf.data {
 			if c != 0xA5 {
 				t.Fatalf("result %d holds %#x after its own scribble; something else wrote to it", i, c)
 			}
@@ -431,13 +449,27 @@ func TestWaitBuffer_CloseHooksAreRaceFreeAgainstWaitsOnAnotherHandle(t *testing.
 	roundTrip := func(size int, viaBuffer bool) string {
 		want := echoInput(size)
 		var in any = want
+		var sealedIn *SealedBuffer
 		if size > inlineResultBytes {
-			nb, err := hB.NewBuffer(size)
+			nb, err := hB.NewStagingBuffer(size)
 			if err != nil {
-				return fmt.Sprintf("NewBuffer size %d: %v", size, err)
+				return fmt.Sprintf("NewStagingBuffer size %d: %v", size, err)
 			}
-			copy(nb.Bytes(), want)
-			in = nb
+			if err := nb.Write(func(dst []byte) error {
+				copy(dst, want)
+				return nil
+			}); err != nil {
+				_ = nb.Free()
+				return fmt.Sprintf("Write size %d: %v", size, err)
+			}
+			sb, err := nb.Seal()
+			if err != nil {
+				_ = nb.Free()
+				return fmt.Sprintf("Seal size %d: %v", size, err)
+			}
+			sealedIn = sb
+			defer func() { _ = sealedIn.Free() }()
+			in = sb
 		}
 		tk, err := hB.Submit(ctx, in)
 		if err != nil {
@@ -587,8 +619,8 @@ func TestWaitBuffer_CloseCannotFreeTheResultBeingFilled(t *testing.T) {
 	if !bytes.Equal(buf.data, in) {
 		t.Fatalf("result corrupted by the Close that finished during the fill: len %d, want %d", len(buf.data), len(in))
 	}
-	if b := buf.Bytes(); b != nil {
-		t.Fatalf("Bytes after Close = %d bytes, want nil", len(b))
+	if err := buf.Read(func(b []byte) error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Read after Close: %v, want ErrClosed", err)
 	}
 	if err := buf.Free(); err != nil {
 		t.Fatalf("Free of a result carried across Close: %v", err)
@@ -635,15 +667,19 @@ func TestWaitBuffer_InlineResultIsGoMemoryWithTheSameContract(t *testing.T) {
 			if buf.ID() != 0 {
 				t.Fatalf("inline result of %d bytes has Rust id %d, want a Go-memory buffer (id 0)", n, buf.ID())
 			}
-			got := buf.Bytes()
-			if !bytes.Equal(got, in) {
-				t.Fatalf("Bytes() = %d bytes, want the %d-byte result", len(got), n)
-			}
-			if !isAligned64(got) {
-				t.Fatal("result is not 64-byte aligned")
+			if err := buf.Read(func(got []byte) error {
+				if !bytes.Equal(got, in) {
+					t.Fatalf("Read() = %d bytes, want the %d-byte result", len(got), n)
+				}
+				if !isAligned64(got) {
+					t.Fatal("result is not 64-byte aligned")
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("Read: %v", err)
 			}
 			if buf.owner != h {
-				t.Fatal("the Buffer does not keep its Handle reachable")
+				t.Fatal("the SealedBuffer does not keep its Handle reachable")
 			}
 
 			// Reused as input, by Submit and by CallBuffer: its bytes travel inline.
@@ -659,8 +695,16 @@ func TestWaitBuffer_InlineResultIsGoMemoryWithTheSameContract(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CallBuffer(result buffer): %v", err)
 			}
-			if cb.ID() != 0 || !bytes.Equal(cb.Bytes(), in) {
-				t.Fatalf("CallBuffer output: id %d, %d bytes", cb.ID(), len(cb.Bytes()))
+			if cb.ID() != 0 {
+				t.Fatalf("CallBuffer output: id %d, want 0", cb.ID())
+			}
+			if err := cb.Read(func(got []byte) error {
+				if !bytes.Equal(got, in) {
+					t.Fatalf("CallBuffer output: %d bytes, differs", len(got))
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("CallBuffer Read: %v", err)
 			}
 			if err := cb.Free(); err != nil {
 				t.Fatal(err)
@@ -672,8 +716,8 @@ func TestWaitBuffer_InlineResultIsGoMemoryWithTheSameContract(t *testing.T) {
 			if err := buf.Free(); err != nil {
 				t.Fatalf("second Free: %v", err)
 			}
-			if buf.Bytes() != nil {
-				t.Fatal("Bytes() after Free must be nil")
+			if err := buf.Read(func(b []byte) error { return nil }); !errors.Is(err, ErrBufferFreed) {
+				t.Fatalf("Read() after Free: %v, want ErrBufferFreed", err)
 			}
 			if _, err := h.Submit(ctx, buf); err == nil || errors.Is(err, ErrClosed) {
 				t.Fatalf("Submit of a freed result buffer on an open handle: %v, want a non-ErrClosed refusal", err)
@@ -687,12 +731,21 @@ func TestWaitBuffer_InlineResultIsGoMemoryWithTheSameContract(t *testing.T) {
 
 	t.Run("over the inline limit stays Rust-owned", func(t *testing.T) {
 		const n = inlineResultBytes + 1
-		in, err := h.NewBuffer(n)
+		staging, err := h.NewStagingBuffer(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := staging.Write(func(dst []byte) error {
+			copy(dst, echoInput(n))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		in, err := staging.Seal()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer in.Free()
-		copy(in.Bytes(), echoInput(n))
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
 			t.Fatal(err)
@@ -705,8 +758,13 @@ func TestWaitBuffer_InlineResultIsGoMemoryWithTheSameContract(t *testing.T) {
 		if out.ID() == 0 {
 			t.Fatalf("a %d-byte result is a take buffer and must keep its Rust id", n)
 		}
-		if !bytes.Equal(out.Bytes(), echoInput(n)) {
-			t.Fatal("result differs")
+		if err := out.Read(func(got []byte) error {
+			if !bytes.Equal(got, echoInput(n)) {
+				t.Fatal("result differs")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
@@ -763,7 +821,7 @@ func TestWaitBuffer_InlineResultSurvivesConcurrentClose(t *testing.T) {
 
 		var (
 			wg   sync.WaitGroup
-			buf  *Buffer
+			buf  *SealedBuffer
 			werr error
 			got  []byte
 		)
@@ -774,7 +832,10 @@ func TestWaitBuffer_InlineResultSurvivesConcurrentClose(t *testing.T) {
 			<-start
 			buf, werr = h.WaitBuffer(ctx, tk)
 			if buf != nil {
-				got = buf.Bytes()
+				_ = buf.Read(func(b []byte) error {
+					got = append([]byte(nil), b...)
+					return nil
+				})
 			}
 		}()
 		go func() {
@@ -800,8 +861,8 @@ func TestWaitBuffer_InlineResultSurvivesConcurrentClose(t *testing.T) {
 		if buf.ID() != 0 || !bytes.Equal(buf.data, in) {
 			t.Fatalf("trial %d: result buffer id %d, intact=%v", trial, buf.ID(), bytes.Equal(buf.data, in))
 		}
-		if b := buf.Bytes(); b != nil {
-			t.Fatalf("trial %d: Bytes after Close = %d bytes, want nil", trial, len(b))
+		if err := buf.Read(func(b []byte) error { return nil }); !errors.Is(err, ErrClosed) {
+			t.Fatalf("trial %d: Read after Close = %v, want ErrClosed", trial, err)
 		}
 		if err := buf.Free(); err != nil {
 			t.Fatalf("trial %d: Free after Close: %v", trial, err)
@@ -845,11 +906,20 @@ func TestTakeResult_CloseCannotFreeTheViewBeingUsed(t *testing.T) {
 				s := h.state
 				ctx := context.Background()
 				want := echoInput(size)
-				in, err := h.NewBuffer(size)
+				staging, err := h.NewStagingBuffer(size)
 				if err != nil {
 					t.Fatal(err)
 				}
-				copy(in.Bytes(), want)
+				if err := staging.Write(func(dst []byte) error {
+					copy(dst, want)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				in, err := staging.Seal()
+				if err != nil {
+					t.Fatal(err)
+				}
 				tk, err := h.Submit(ctx, in)
 				if err != nil {
 					t.Fatal(err)
@@ -873,7 +943,7 @@ func TestTakeResult_CloseCannotFreeTheViewBeingUsed(t *testing.T) {
 
 				var (
 					out  []byte
-					buf  *Buffer
+					buf  *SealedBuffer
 					werr error
 				)
 				if viaBuffer {
@@ -908,8 +978,8 @@ func TestTakeResult_CloseCannotFreeTheViewBeingUsed(t *testing.T) {
 					t.Fatal("Close did not finish once the take buffer was released")
 				}
 				if viaBuffer {
-					if b := buf.Bytes(); b != nil {
-						t.Fatalf("Bytes after Close = %d bytes, want nil", len(b))
+					if err := buf.Read(func(b []byte) error { return nil }); !errors.Is(err, ErrClosed) {
+						t.Fatalf("Read after Close = %v, want ErrClosed", err)
 					}
 					if err := buf.Free(); err != nil {
 						t.Fatalf("Free after Close: %v", err)

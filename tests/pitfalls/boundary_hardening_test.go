@@ -73,13 +73,22 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 	const readers = 8
 	const spins = 4000
 	for round := 0; round < 40; round++ {
-		buf, err := h.NewBuffer(256)
+		staging, err := h.NewStagingBuffer(256)
 		if err != nil {
-			t.Fatalf("round %d: NewBuffer: %v", round, err)
+			t.Fatalf("round %d: NewStagingBuffer: %v", round, err)
 		}
-		// Touch the view once so Free and Bytes contend on a live slice.
-		if b := buf.Bytes(); len(b) != 256 {
-			t.Fatalf("round %d: Bytes before the race: len %d", round, len(b))
+		buf, err := staging.Seal()
+		if err != nil {
+			t.Fatalf("round %d: Seal: %v", round, err)
+		}
+		// Touch the view once so Free and Read contend on a live buffer.
+		if err := buf.Read(func(b []byte) error {
+			if len(b) != 256 {
+				t.Fatalf("round %d: Read before the race: len %d", round, len(b))
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("round %d: Read before the race: %v", round, err)
 		}
 
 		start := make(chan struct{})
@@ -90,10 +99,10 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 				defer wg.Done()
 				<-start
 				for j := 0; j < spins; j++ {
-					// Length only. Indexing the slice would use Rust memory
-					// Free may already have released, which is a crash rather
-					// than the data race this test exists to catch.
-					if len(buf.Bytes()) == 0 {
+					if err := buf.Read(func(b []byte) error {
+						_ = len(b)
+						return nil
+					}); err != nil {
 						return
 					}
 					_ = j
@@ -104,13 +113,21 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_ = buf.Free()
+			for {
+				err := buf.Free()
+				if err == nil || !errors.Is(err, gusset.ErrBufferBorrowed) {
+					return
+				}
+			}
 		}()
 		close(start)
 		wg.Wait()
 
-		if buf.Bytes() != nil {
-			t.Fatalf("round %d: Bytes after Free returned a view", round)
+		if err := buf.Free(); err != nil {
+			t.Fatalf("round %d: Free after race: %v", round, err)
+		}
+		if err := buf.Read(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("round %d: Read after Free returned %v, want ErrBufferFreed", round, err)
 		}
 		if err := buf.Free(); err != nil {
 			t.Fatalf("round %d: second Free: %v", round, err)
@@ -143,8 +160,8 @@ func TestPitfall_BoundaryRefusalsAreSentinels(t *testing.T) {
 	is("nil handle Submit", err, gusset.ErrNilHandle, "gusset: handle is nil")
 	_, err = nilHandle.Wait(ctx, 1)
 	is("nil handle Wait", err, gusset.ErrNilHandle, "gusset: handle is nil")
-	_, err = nilHandle.NewBuffer(8)
-	is("nil handle NewBuffer", err, gusset.ErrNilHandle, "gusset: handle is nil")
+	_, err = nilHandle.NewStagingBuffer(8)
+	is("nil handle NewStagingBuffer", err, gusset.ErrNilHandle, "gusset: handle is nil")
 
 	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
 	if err != nil {
@@ -161,12 +178,12 @@ func TestPitfall_BoundaryRefusalsAreSentinels(t *testing.T) {
 
 	_, err = h.CallBuffer(ctx, nil)
 	is("nil CallBuffer input", err, gusset.ErrNilBuffer, "gusset: buffer is nil")
-	_, err = h.Submit(ctx, (*gusset.Buffer)(nil))
+	_, err = h.Submit(ctx, (*gusset.SealedBuffer)(nil))
 	is("nil Submit buffer", err, gusset.ErrNilBuffer, "gusset: buffer is nil")
 
 	_, err = h.Call(ctx, make([]byte, 4097))
 	is("4097-byte Call", err, gusset.ErrInputTooLarge,
-		"gusset: []byte input exceeds 4096-byte copy limit; use NewBuffer")
+		"gusset: []byte input exceeds 4096-byte copy limit; use NewStagingBuffer")
 	if errors.Is(err, gusset.ErrNilBuffer) || errors.Is(err, gusset.ErrClosed) {
 		t.Fatalf("over-limit input matches an unrelated sentinel: %v", err)
 	}
@@ -247,29 +264,29 @@ func TestPitfall_GoSideArgumentRefusalsAreBadArg(t *testing.T) {
 	}
 	defer h.Close()
 
-	t.Run("NewBuffer of zero or less", func(t *testing.T) {
+	t.Run("NewStagingBuffer of zero or less", func(t *testing.T) {
 		for _, n := range []int{0, -1} {
-			b, err := h.NewBuffer(n)
+			b, err := h.NewStagingBuffer(n)
 			if b != nil {
 				_ = b.Free()
 			}
-			check(t, fmt.Sprintf("NewBuffer(%d)", n), err, "buffer size must be greater than zero")
+			check(t, fmt.Sprintf("NewStagingBuffer(%d)", n), err, "buffer size must be greater than zero")
 		}
 	})
 
-	t.Run("NewBuffer over the ceiling", func(t *testing.T) {
-		b, err := h.NewBuffer(gusset.MaxBufferBytes + 1)
+	t.Run("NewStagingBuffer over the ceiling", func(t *testing.T) {
+		b, err := h.NewStagingBuffer(gusset.MaxBufferBytes + 1)
 		if b != nil {
 			_ = b.Free()
 		}
-		check(t, "NewBuffer(MaxBufferBytes+1)", err, "exceeds maximum")
+		check(t, "NewStagingBuffer(MaxBufferBytes+1)", err, "exceeds maximum")
 	})
 
 	// The refusal is about the argument, not the handle: it neither poisons nor
 	// closes it, and the next valid allocation works.
-	b, err := h.NewBuffer(64)
+	b, err := h.NewStagingBuffer(64)
 	if err != nil {
-		t.Fatalf("a valid NewBuffer after the refusals: %v", err)
+		t.Fatalf("a valid NewStagingBuffer after the refusals: %v", err)
 	}
 	_ = b.Free()
 }

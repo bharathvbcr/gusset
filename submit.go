@@ -32,21 +32,20 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	return s.wait(ctx, ticket)
 }
 
-// CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
-// the whole zero-copy round trip in one call. The output is Rust-owned when it
-// is over 4 KiB or is the engine's own buffer, and 64-byte aligned Go memory
-// otherwise, as for WaitBuffer.
+// CallBuffer is Call for a sealed input buffer, returning a sealed output
+// buffer: the whole zero-copy round trip in one call. The output is Rust-owned
+// when it is over 4 KiB or is the engine's own buffer, and 64-byte aligned Go
+// memory otherwise, as for WaitBuffer.
 //
 // Call cannot express this. Its input is a []byte, and a []byte over 4 KiB is
 // refused precisely because copying it would run on the cgo thread — so the
-// payload sizes zero-copy exists for are exactly the ones Call rejects. Without
-// this, every adopter following the zero-copy path hand-rolls Submit plus
-// WaitBuffer, including the KeepAlive that stops the input Buffer's AddCleanup
-// backstop from freeing Rust memory while Rust is still resolving its id.
+// payload sizes zero-copy exists for are exactly the ones Call rejects.
 //
-// The caller owns both buffers. Free the input when the call returns, and the
-// output when done with it; AddCleanup is a backstop on each, not a plan.
-func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
+// Callers must seal a [*StagingBuffer] via [StagingBuffer.Seal] before passing
+// it to CallBuffer. The caller owns both buffers: call [SealedBuffer.Free]
+// (or [SealedBuffer.Unseal] to reuse the input once the job completes) when
+// done; AddCleanup is a backstop on each, not a plan.
+func (h *Handle) CallBuffer(ctx context.Context, in *SealedBuffer) (*SealedBuffer, error) {
 	if h == nil || h.state == nil {
 		return nil, ErrNilHandle
 	}
@@ -73,7 +72,9 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 	return out, err
 }
 
-// Submit submits a job asynchronously (accepts either []byte or *Buffer) and returns a ticket.
+// Submit submits a job asynchronously (accepts either []byte or *SealedBuffer)
+// and returns a ticket. A [*StagingBuffer] must be sealed via
+// [StagingBuffer.Seal] before submission.
 //
 // Collect every ticket with Wait or WaitBuffer, or give it up with Discard. A
 // finished job returns its pool permit before anyone Waits (DECISIONS
@@ -104,10 +105,6 @@ func (h *Handle) Submit(ctx context.Context, in any) (uint64, error) {
 	}
 	ticket, err := h.state.submit(ctx, in)
 	runtime.KeepAlive(h)
-	// A *Buffer argument is consumed for its id alone, so after that read nothing
-	// references it and its AddCleanup backstop becomes eligible to run — freeing
-	// the Rust buffer while, or before, Rust resolves the id. Keeping it alive until
-	// submit has returned closes that window.
 	runtime.KeepAlive(in)
 	return ticket, err
 }
@@ -120,7 +117,7 @@ func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 	switch v := in.(type) {
 	case []byte:
 		return s.submitInput(ctx, v, nil)
-	case *Buffer:
+	case *SealedBuffer:
 		if v == nil {
 			return 0, ErrNilBuffer
 		}
@@ -128,12 +125,12 @@ func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 	case nil:
 		return s.submitInput(ctx, nil, nil)
 	default:
-		return 0, errors.New("gusset: input must be []byte or *Buffer")
+		return 0, errors.New("gusset: input must be []byte or *SealedBuffer")
 	}
 }
 
-// submitInput submits either inline bytes (buf == nil) or a Buffer.
-func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) (uint64, error) {
+// submitInput submits either inline bytes (buf == nil) or a *SealedBuffer.
+func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *SealedBuffer) (uint64, error) {
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
@@ -146,6 +143,17 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 
 	var rawInput []byte
 	var bufferID uint64
+	inFlightID := uint64(0)
+	releaseInFlight := func() {
+		if inFlightID != 0 {
+			id := inFlightID
+			inFlightID = 0
+			s.mu.Lock()
+			freeID, freeCharge := s.releaseInFlightLocked(id)
+			s.mu.Unlock()
+			s.finishDeferredFree(freeID, freeCharge)
+		}
+	}
 
 	if buf == nil {
 		if len(raw) > inlineResultBytes {
@@ -153,46 +161,52 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		}
 		rawInput = raw
 	} else {
-		v := buf
-		if v.state == nil {
+		if buf.state == nil {
 			return 0, errors.New("gusset: buffer is not initialized")
 		}
-		if v.freed.Load() || v.state.closed.Load() {
-			// This handle closed since the check above: that is ErrClosed. A
-			// freed buffer, or one from another closed handle, is not: the
-			// handle being called is still open.
-			if v.state == s && s.closed.Load() {
-				return 0, errBufferClosed
+		if buf.state != s {
+			if buf.unsealed.Load() {
+				return 0, ErrBufferUnsealed
 			}
-			return 0, errors.New("gusset: buffer is freed or closed")
-		}
-		if v.state != s {
+			if buf.freed.Load() || buf.state.closed.Load() {
+				return 0, ErrBufferFreed
+			}
 			return 0, errors.New("gusset: buffer belongs to a different handle")
 		}
-		bufferID = v.id
+		s.mu.Lock()
+		if buf.unsealed.Load() {
+			s.mu.Unlock()
+			return 0, ErrBufferUnsealed
+		}
+		if buf.freed.Load() || s.closed.Load() {
+			s.mu.Unlock()
+			// This handle closed since the check above: that is ErrClosed. A
+			// freed buffer is not: the handle being called is still open.
+			if s.closed.Load() {
+				return 0, errBufferClosed
+			}
+			return 0, ErrBufferFreed
+		}
+		bufferID = buf.id
 		if bufferID == 0 {
-			// A Go-heap result buffer (see waitBuffer): no Rust id to pass, so
-			// its bytes travel inline. Id 0 used to mean "no input", which
-			// silently ran the engine on nothing. Data and liveness are read
-			// in a way a concurrent Free cannot tear: freed was checked above,
-			// and an id-0 buffer's data is never written after construction
-			// (Free leaves it; the memory is Go's). A Free racing this Submit
-			// therefore sends the real bytes, never the nil that used to
-			// arrive as empty input. No lock: any mutex on this path made
-			// *Buffer escape, which boxed every Submit input on the heap
-			// (SubmitWait 2 -> 3 allocs/op).
-			data := v.data
+			data := buf.data
 			if len(data) > inlineResultBytes {
+				s.mu.Unlock()
 				return 0, errBufferInputTooLarge
 			}
 			rawInput = data
+		} else {
+			s.bufInFlight[bufferID]++
+			inFlightID = bufferID
 		}
+		s.mu.Unlock()
 	}
 
 	// Trace carrier and opcode before the permit: the carrier is caller code,
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
 	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
 	if err != nil {
+		releaseInFlight()
 		return 0, err
 	}
 
@@ -203,8 +217,10 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	select {
 	case s.sem <- struct{}{}:
 	case <-ctx.Done():
+		releaseInFlight()
 		return 0, ctx.Err()
 	case <-s.drainDone:
+		releaseInFlight()
 		return 0, s.closedErr()
 	}
 
@@ -212,6 +228,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// If the context is already cancelled or expired, fail fast and release permit.
 	if err := ctx.Err(); err != nil {
 		<-s.sem
+		releaseInFlight()
 		return 0, err
 	}
 
@@ -220,10 +237,12 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// a job whose completion nobody would ever read.
 	if s.closed.Load() || s.drainExited.Load() {
 		<-s.sem
+		releaseInFlight()
 		return 0, s.closedErr()
 	}
 	if s.poisoned.Load() {
 		<-s.sem
+		releaseInFlight()
 		return 0, errHandlePoisoned
 	}
 
@@ -236,15 +255,18 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 				s.mu.Lock()
 			case <-ctx.Done():
 				<-s.sem
+				releaseInFlight()
 				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
 			case <-s.drainDone:
 				<-s.sem
+				releaseInFlight()
 				return 0, s.closedErr()
 			}
 		}
 		if s.closed.Load() || s.drainExited.Load() {
 			s.mu.Unlock()
 			<-s.sem
+			releaseInFlight()
 			return 0, s.closedErr()
 		}
 		if len(s.completed)+1 < s.maxUncollected {
@@ -256,17 +278,20 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	stampTimeout(ctx, &header)
 	if !s.enterCgo() {
 		<-s.sem
+		releaseInFlight()
 		return 0, ErrClosed
 	}
 	if s.poisoned.Load() {
 		s.cgoMu.RUnlock()
 		<-s.sem
+		releaseInFlight()
 		return 0, errHandlePoisoned
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
 		s.cgoMu.RUnlock()
 		<-s.sem
+		releaseInFlight()
 		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
 			s.poisoned.Store(true)
 		}
@@ -281,12 +306,22 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// yet. Give the permit back now so a fire-and-forget Submit does not hold
 	// it for the life of the handle.
 	releaseNow := false
+	var freeID uint64
+	var freeCharge int64
 	if _, done := s.completed[ticket]; done {
 		delete(s.semTickets, ticket)
 		releaseNow = true
+		if inFlightID != 0 {
+			freeID, freeCharge = s.releaseInFlightLocked(inFlightID)
+			inFlightID = 0
+		}
+	} else if inFlightID != 0 {
+		s.inputBufs[ticket] = inFlightID
+		inFlightID = 0
 	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()
+	s.finishDeferredFree(freeID, freeCharge)
 	if releaseNow {
 		<-s.sem
 	}

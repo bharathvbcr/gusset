@@ -386,41 +386,45 @@ func FuzzBufferLifecycle(f *testing.F) {
 		// kill proves nothing about Gusset.
 		n := int(size % (1 << 20))
 
-		buf, err := h.NewBuffer(n)
+		buf, err := h.NewStagingBuffer(n)
 		if err != nil {
 			// A refusal is a valid outcome (zero length is rejected by design);
 			// it just must not be a panic or a poisoned handle.
 			if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
-				t.Fatalf("NewBuffer(%d) panicked or poisoned: %v", n, err)
+				t.Fatalf("NewStagingBuffer(%d) panicked or poisoned: %v", n, err)
 			}
 			return
 		}
 
-		b := buf.Bytes()
-		if len(b) != n {
-			t.Fatalf("NewBuffer(%d) returned a %d byte slice", n, len(b))
-		}
-		if n > 0 {
-			// Touch both ends: a wrong length or a short allocation shows up here
-			// under the race detector and ASan rather than as silent corruption.
-			// n == 1 aliases the two ends onto one byte, so the last write wins and
-			// checking for 0xA5 there would fail against correct code.
-			b[0] = 0xA5
-			b[n-1] = 0x5A
-			if b[n-1] != 0x5A {
-				t.Fatalf("buffer of %d bytes did not retain the write at its last byte", n)
+		if err := buf.Write(func(b []byte) error {
+			if len(b) != n {
+				t.Fatalf("NewStagingBuffer(%d) returned a %d byte slice", n, len(b))
 			}
-			if n > 1 && b[0] != 0xA5 {
-				t.Fatalf("buffer of %d bytes did not retain the write at its first byte", n)
+			if n > 0 {
+				// Touch both ends: a wrong length or a short allocation shows up here
+				// under the race detector and ASan rather than as silent corruption.
+				// n == 1 aliases the two ends onto one byte, so the last write wins and
+				// checking for 0xA5 there would fail against correct code.
+				b[0] = 0xA5
+				b[n-1] = 0x5A
+				if b[n-1] != 0x5A {
+					t.Fatalf("buffer of %d bytes did not retain the write at its last byte", n)
+				}
+				if n > 1 && b[0] != 0xA5 {
+					t.Fatalf("buffer of %d bytes did not retain the write at its first byte", n)
+				}
 			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Write(%d) failed: %v", n, err)
 		}
 
 		if err := buf.Free(); err != nil {
 			t.Fatalf("Free(%d) failed: %v", n, err)
 		}
 		// R4/I1: after Free the slice must not be handed back out.
-		if got := buf.Bytes(); got != nil {
-			t.Fatalf("Bytes() returned %d bytes after Free; freed Rust memory must not be reachable", len(got))
+		if err := buf.Write(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("Write() after Free returned %v; want ErrBufferFreed", err)
 		}
 		// Free is idempotent by design: `freed.Swap(true)` returns before reaching
 		// Rust, so `defer buf.Free()` alongside an explicit Free is safe rather
@@ -430,8 +434,8 @@ func FuzzBufferLifecycle(f *testing.F) {
 			t.Fatalf("second Free(%d) returned %v; Free must be idempotent so that "+
 				"defer-plus-explicit-Free is safe", n, err)
 		}
-		if got := buf.Bytes(); got != nil {
-			t.Fatalf("Bytes() returned %d bytes after a second Free", len(got))
+		if err := buf.Write(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+			t.Fatalf("Write() after a second Free returned %v; want ErrBufferFreed", err)
 		}
 	})
 }

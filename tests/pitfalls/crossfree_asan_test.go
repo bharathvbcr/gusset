@@ -88,18 +88,24 @@ func crossFreeChild() {
 	// Not deferred: the whole point is that this process is expected to die inside
 	// the free below, and a deferred Close would not run anyway.
 
-	buf, err := h.NewBuffer(4096)
+	buf, err := h.NewStagingBuffer(4096)
 	if err != nil {
 		panic(err)
 	}
-	b := buf.Bytes()
-	if len(b) == 0 {
-		panic("empty buffer")
+	var ptr unsafe.Pointer
+	if err := buf.Write(func(b []byte) error {
+		if len(b) == 0 {
+			panic("empty buffer")
+		}
+		ptr = unsafe.Pointer(&b[0])
+		return nil
+	}); err != nil {
+		panic(err)
 	}
 
 	// R4 violation: this memory came from Rust's allocator with 64-byte alignment,
 	// which on Linux means posix_memalign underneath.
-	cgoprobe.FreeWithLibcFree(unsafe.Pointer(&b[0]))
+	cgoprobe.FreeWithLibcFree(ptr)
 	runtime.KeepAlive(buf)
 
 	// The violation alone may not be reportable on its own — freeing a

@@ -237,9 +237,9 @@ func TestAdversarial_HandleChurnDoesNotLeakDescriptors(t *testing.T) {
 		if _, err := h.Call(ctx, []byte{0, byte(i)}); err != nil {
 			t.Fatalf("Call failed at cycle %d: %v", i, err)
 		}
-		buf, err := h.NewBuffer(1024)
+		buf, err := h.NewStagingBuffer(1024)
 		if err != nil {
-			t.Fatalf("NewBuffer failed at cycle %d: %v", i, err)
+			t.Fatalf("NewStagingBuffer failed at cycle %d: %v", i, err)
 		}
 		if err := buf.Free(); err != nil {
 			t.Fatalf("Free failed at cycle %d: %v", i, err)
@@ -390,8 +390,8 @@ func TestAdversarial_CloseRacesEveryOperation(t *testing.T) {
 					}
 				})
 				worker(func() {
-					if b, err := h.NewBuffer(4096); err == nil {
-						_ = b.Bytes()
+					if b, err := h.NewStagingBuffer(4096); err == nil {
+						_ = b.Write(func([]byte) error { return nil })
 						_ = b.Free()
 					}
 				})
@@ -510,23 +510,27 @@ func TestAdversarial_BufferEdgeSizesAndDoubleFree(t *testing.T) {
 	// Zero and negative sizes are refused rather than producing a zero-length
 	// allocation that Rust would reject later, or a nil slice callers would write to.
 	for _, n := range []int{0, -1, -4096} {
-		if _, err := h.NewBuffer(n); err == nil {
-			t.Fatalf("NewBuffer(%d) must fail", n)
+		if _, err := h.NewStagingBuffer(n); err == nil {
+			t.Fatalf("NewStagingBuffer(%d) must fail", n)
 		}
 	}
 
 	for _, n := range []int{1, 63, 64, 65, 4095, 4096, 4097, 1 << 20} {
-		buf, err := h.NewBuffer(n)
+		buf, err := h.NewStagingBuffer(n)
 		if err != nil {
-			t.Fatalf("NewBuffer(%d) failed: %v", n, err)
+			t.Fatalf("NewStagingBuffer(%d) failed: %v", n, err)
 		}
-		b := buf.Bytes()
-		if len(b) != n {
-			t.Fatalf("NewBuffer(%d) returned %d bytes", n, len(b))
-		}
-		// Write the whole span: a short allocation shows up here as a fault.
-		for i := range b {
-			b[i] = byte(i)
+		if err := buf.Write(func(b []byte) error {
+			if len(b) != n {
+				t.Fatalf("NewStagingBuffer(%d) returned %d bytes", n, len(b))
+			}
+			// Write the whole span: a short allocation shows up here as a fault.
+			for i := range b {
+				b[i] = byte(i)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Write(%d) failed: %v", n, err)
 		}
 
 		// Free twice plus once more after a GC: only the first may do anything.
@@ -560,16 +564,30 @@ func TestAdversarial_SubmitBufferUnderGCPressure(t *testing.T) {
 		for i := 0; i < 200; i++ {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 
-			buf, err := h.NewBuffer(8192)
+			staging, err := h.NewStagingBuffer(8192)
 			if err != nil {
 				cancel()
-				t.Errorf("iteration %d: NewBuffer failed: %v", i, err)
+				t.Errorf("iteration %d: NewStagingBuffer failed: %v", i, err)
 				return
 			}
-			b := buf.Bytes()
-			b[0] = 0 // diagnostic mode 0: echo
-			for j := 1; j < len(b); j++ {
-				b[j] = byte(j)
+			if err := staging.Write(func(b []byte) error {
+				b[0] = 0 // diagnostic mode 0: echo
+				for j := 1; j < len(b); j++ {
+					b[j] = byte(j)
+				}
+				return nil
+			}); err != nil {
+				_ = staging.Free()
+				cancel()
+				t.Errorf("iteration %d: Write failed: %v", i, err)
+				return
+			}
+			buf, err := staging.Seal()
+			if err != nil {
+				_ = staging.Free()
+				cancel()
+				t.Errorf("iteration %d: Seal failed: %v", i, err)
+				return
 			}
 
 			ticket, err := h.Submit(ctx, buf)
@@ -685,13 +703,21 @@ func TestAdversarial_EmptyAndOversizedInputs(t *testing.T) {
 		in := make([]byte, n)
 		in[0] = 0
 		if _, err := h.Call(ctx, in); err == nil {
-			t.Fatalf("Call with %d-byte []byte must be refused (R16); use NewBuffer", n)
+			t.Fatalf("Call with %d-byte []byte must be refused (R16); use NewStagingBuffer", n)
 		}
-		buf, err := h.NewBuffer(n)
+		staging, err := h.NewStagingBuffer(n)
 		if err != nil {
-			t.Fatalf("NewBuffer(%d) failed: %v", n, err)
+			t.Fatalf("NewStagingBuffer(%d) failed: %v", n, err)
 		}
-		copy(buf.Bytes(), in)
+		if err := staging.Write(func(b []byte) error { copy(b, in); return nil }); err != nil {
+			_ = staging.Free()
+			t.Fatalf("Write(%d) failed: %v", n, err)
+		}
+		buf, err := staging.Seal()
+		if err != nil {
+			_ = staging.Free()
+			t.Fatalf("Seal(%d) failed: %v", n, err)
+		}
 		ticket, err := h.Submit(ctx, buf)
 		if err != nil {
 			_ = buf.Free()

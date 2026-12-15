@@ -46,22 +46,26 @@ func TestZeroCopyEgress_WaitBufferReturnsBufferDirectly(t *testing.T) {
 		}
 	}()
 
-	slice := buf.Bytes()
-	if len(slice) != len(input) {
-		t.Fatalf("expected length %d, got %d", len(input), len(slice))
-	}
-	for i := range input {
-		if slice[i] != input[i] {
-			t.Fatalf("byte mismatch at %d: expected %x, got %x", i, input[i], slice[i])
+	if err := buf.Read(func(slice []byte) error {
+		if len(slice) != len(input) {
+			t.Fatalf("expected length %d, got %d", len(input), len(slice))
 		}
+		for i := range input {
+			if slice[i] != input[i] {
+				t.Fatalf("byte mismatch at %d: expected %x, got %x", i, input[i], slice[i])
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("buf.Read failed: %v", err)
 	}
 
 	// Double Free is safe and idempotent
 	if err := buf.Free(); err != nil {
 		t.Fatalf("second Free returned error: %v", err)
 	}
-	if buf.Bytes() != nil {
-		t.Fatal("Bytes() must return nil after Free()")
+	if err := buf.Read(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferFreed) {
+		t.Fatalf("Read() must return ErrBufferFreed after Free(), got %v", err)
 	}
 }
 
@@ -91,7 +95,7 @@ func TestZeroCopyEgress_WaitBufferAddCleanupFreesOnGC(t *testing.T) {
 			if err != nil {
 				t.Fatalf("WaitBuffer %d failed: %v", i, err)
 			}
-			_ = buf.Bytes()
+			_ = buf.Read(func([]byte) error { return nil })
 			// intentionally do not call buf.Free()
 		}
 	}
@@ -174,9 +178,9 @@ func TestZeroCopyEgress_LiveBytesLeakIsAboveBaselineOnly(t *testing.T) {
 		baseline := livebytes.Quiesce(t)
 		// Held on purpose: not Free'd and not left for AddCleanup. A 1 MiB
 		// buffer cannot hide in allocator noise.
-		buf, err := h.NewBuffer(1 << 20)
+		buf, err := h.NewStagingBuffer(1 << 20)
 		if err != nil {
-			t.Fatalf("NewBuffer failed: %v", err)
+			t.Fatalf("NewStagingBuffer failed: %v", err)
 		}
 		defer func() {
 			if err := buf.Free(); err != nil {
@@ -307,9 +311,13 @@ func TestZeroCopyEgress_ConcurrentStress(t *testing.T) {
 					t.Errorf("WaitBuffer failed: %v", err)
 					return
 				}
-				slice := buf.Bytes()
-				if len(slice) != len(payload) || slice[1] != byte(gid) || slice[2] != byte(i) {
-					t.Errorf("corrupted buffer: %v", slice)
+				if rerr := buf.Read(func(slice []byte) error {
+					if len(slice) != len(payload) || slice[1] != byte(gid) || slice[2] != byte(i) {
+						t.Errorf("corrupted buffer: %v", slice)
+					}
+					return nil
+				}); rerr != nil {
+					t.Errorf("buf.Read failed: %v", rerr)
 					_ = buf.Free()
 					return
 				}
@@ -354,8 +362,13 @@ func TestZeroCopyEgress_WaitBufferZeroByteOutput(t *testing.T) {
 		t.Fatal("expected non-nil Buffer")
 	}
 
-	if len(buf.Bytes()) != 0 {
-		t.Fatalf("expected 0 bytes, got %v", buf.Bytes())
+	if err := buf.Read(func(b []byte) error {
+		if len(b) != 0 {
+			t.Fatalf("expected 0 bytes, got %v", b)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("buf.Read failed on 0-byte buffer: %v", err)
 	}
 
 	if err := buf.Free(); err != nil {
@@ -373,11 +386,11 @@ func TestAdversarial_SubmitNilBufferRejection(t *testing.T) {
 	defer h.Close()
 
 	ctx := context.Background()
-	var nilBuf *gusset.Buffer
+	var nilBuf *gusset.SealedBuffer
 
 	_, err = h.Submit(ctx, nilBuf)
 	if err == nil {
-		t.Fatal("expected error submitting nil *Buffer, got nil")
+		t.Fatal("expected error submitting nil *SealedBuffer, got nil")
 	}
 	if !strings.Contains(err.Error(), "buffer is nil") {
 		t.Fatalf("expected 'buffer is nil' error, got: %v", err)
@@ -393,9 +406,14 @@ func TestAdversarial_SubmitFreedBufferRejection(t *testing.T) {
 	}
 	defer h.Close()
 
-	buf, err := h.NewBuffer(64)
+	staging, err := h.NewStagingBuffer(64)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
+	}
+	buf, err := staging.Seal()
+	if err != nil {
+		_ = staging.Free()
+		t.Fatalf("Seal failed: %v", err)
 	}
 	if err := buf.Free(); err != nil {
 		t.Fatalf("buf.Free failed: %v", err)
@@ -426,9 +444,14 @@ func TestAdversarial_SubmitCrossHandleBufferRejection(t *testing.T) {
 	}
 	defer h2.Close()
 
-	buf, err := h1.NewBuffer(64)
+	staging, err := h1.NewStagingBuffer(64)
 	if err != nil {
-		t.Fatalf("h1.NewBuffer failed: %v", err)
+		t.Fatalf("h1.NewStagingBuffer failed: %v", err)
+	}
+	buf, err := staging.Seal()
+	if err != nil {
+		_ = staging.Free()
+		t.Fatalf("staging.Seal failed: %v", err)
 	}
 	defer buf.Free()
 
@@ -473,16 +496,26 @@ func TestPitfall_WaitBufferDoesNotCopyTakeAllocation(t *testing.T) {
 	defer h.Close()
 
 	const payload = 64 * 1024
-	in, err := h.NewBuffer(payload)
+	staging, err := h.NewStagingBuffer(payload)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
+	}
+	if err := staging.Write(func(b []byte) error {
+		b[0] = 0 // diagnostic echo
+		for i := 1; i < len(b); i++ {
+			b[i] = byte(i)
+		}
+		return nil
+	}); err != nil {
+		_ = staging.Free()
+		t.Fatalf("Write failed: %v", err)
+	}
+	in, err := staging.Seal()
+	if err != nil {
+		_ = staging.Free()
+		t.Fatalf("Seal failed: %v", err)
 	}
 	defer in.Free()
-	b := in.Bytes()
-	b[0] = 0 // diagnostic echo
-	for i := 1; i < len(b); i++ {
-		b[i] = byte(i)
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -502,12 +535,16 @@ func TestPitfall_WaitBufferDoesNotCopyTakeAllocation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WaitBuffer %d failed: %v", i, err)
 		}
-		got := out.Bytes()
-		if len(got) != payload {
-			t.Fatalf("expected %d bytes, got %d", payload, len(got))
-		}
-		if got[100] != byte(100) {
-			t.Fatalf("echo corrupted at 100: %d", got[100])
+		if rerr := out.Read(func(got []byte) error {
+			if len(got) != payload {
+				t.Fatalf("expected %d bytes, got %d", payload, len(got))
+			}
+			if got[100] != byte(100) {
+				t.Fatalf("echo corrupted at 100: %d", got[100])
+			}
+			return nil
+		}); rerr != nil {
+			t.Fatalf("out.Read %d failed: %v", i, rerr)
 		}
 		if err := out.Free(); err != nil {
 			t.Fatalf("Free %d failed: %v", i, err)
@@ -540,16 +577,26 @@ func TestPitfall_WaitOfLargeTakeBufferDoesNotPayWrapperAllocs(t *testing.T) {
 	defer h.Close()
 
 	const payload = 64 * 1024
-	in, err := h.NewBuffer(payload)
+	staging, err := h.NewStagingBuffer(payload)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
+	}
+	if err := staging.Write(func(b []byte) error {
+		b[0] = 0
+		for i := 1; i < len(b); i++ {
+			b[i] = byte(i)
+		}
+		return nil
+	}); err != nil {
+		_ = staging.Free()
+		t.Fatalf("Write failed: %v", err)
+	}
+	in, err := staging.Seal()
+	if err != nil {
+		_ = staging.Free()
+		t.Fatalf("Seal failed: %v", err)
 	}
 	defer in.Free()
-	b := in.Bytes()
-	b[0] = 0
-	for i := 1; i < len(b); i++ {
-		b[i] = byte(i)
-	}
 
 	ctx := context.Background()
 	// Warm the path so AllocsPerRun does not count first-call setup.
@@ -656,7 +703,7 @@ func TestZeroCopyEgress_InlineWaitBufferResultIsNotRustMemory(t *testing.T) {
 	)
 	baseline := livebytes.Quiesce(t)
 
-	held := make([]*gusset.Buffer, 0, count)
+	held := make([]*gusset.SealedBuffer, 0, count)
 	for i := 0; i < count; i++ {
 		in := make([]byte, small)
 		ticket, err := h.Submit(ctx, in) // in[0] == 0: echo
@@ -667,8 +714,12 @@ func TestZeroCopyEgress_InlineWaitBufferResultIsNotRustMemory(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WaitBuffer %d failed: %v", i, err)
 		}
-		if buf.ID() != 0 || len(buf.Bytes()) != small {
-			t.Fatalf("result %d: id %d, %d bytes; want a %d-byte Go-memory buffer", i, buf.ID(), len(buf.Bytes()), small)
+		gotLen := 0
+		if rerr := buf.Read(func(p []byte) error { gotLen = len(p); return nil }); rerr != nil {
+			t.Fatalf("Read %d failed: %v", i, rerr)
+		}
+		if buf.ID() != 0 || gotLen != small {
+			t.Fatalf("result %d: id %d, %d bytes; want a %d-byte Go-memory buffer", i, buf.ID(), gotLen, small)
 		}
 		held = append(held, buf)
 	}
@@ -773,12 +824,20 @@ func TestPhase2_CpuBoundEngine(t *testing.T) {
 
 	// 10_001 bytes is past the 4 KiB inline copy ceiling (R16). Call would
 	// refuse a raw []byte; the CPU-bound path is a Rust-owned Buffer.
-	buf, err := h.NewBuffer(len(payload))
+	staging, err := h.NewStagingBuffer(len(payload))
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
+	}
+	if err := staging.Write(func(b []byte) error { copy(b, payload); return nil }); err != nil {
+		_ = staging.Free()
+		t.Fatalf("Write failed: %v", err)
+	}
+	buf, err := staging.Seal()
+	if err != nil {
+		_ = staging.Free()
+		t.Fatalf("Seal failed: %v", err)
 	}
 	defer buf.Free()
-	copy(buf.Bytes(), payload)
 
 	ticket, err := h.Submit(ctx, buf)
 	if err != nil {

@@ -114,17 +114,24 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 						_, _ = h.Call(ctx, in)
 
 					case k < 65:
-						// 25% NewBuffer + CallBuffer + Free
+						// 25% NewStagingBuffer + Seal + CallBuffer + Free
 						n := 64 + r.IntN(1024)
-						buf, err := h.NewBuffer(n)
+						buf, err := h.NewStagingBuffer(n)
 						if err == nil {
-							b := buf.Bytes()
-							b[0] = 0
-							out, err := h.CallBuffer(ctx, buf)
-							if err == nil && out != nil {
-								_ = out.Free()
+							_ = buf.Write(func(b []byte) error {
+								b[0] = 0
+								return nil
+							})
+							sealed, err := buf.Seal()
+							if err == nil {
+								out, err := h.CallBuffer(ctx, sealed)
+								if err == nil && out != nil {
+									_ = out.Free()
+								}
+								_ = sealed.Free()
+							} else {
+								_ = buf.Free()
 							}
-							_ = buf.Free()
 						}
 
 					case k < 80:
@@ -156,7 +163,7 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 					default:
 						// 5% CallBuffer echo
 						sz := 128 + r.IntN(256)
-						if buf, err := h.NewBuffer(sz); err == nil {
+						if buf, err := h.NewStagingBuffer(sz); err == nil {
 							_ = buf.Free()
 						}
 					}
@@ -296,12 +303,12 @@ func TestDifferentialHeap_WrapperCleanupQueueVerification(t *testing.T) {
 		if err != nil {
 			return
 		}
-		buf, err := h.NewBuffer(256)
+		buf, err := h.NewStagingBuffer(256)
 		if err != nil {
 			_ = h.Close()
 			return
 		}
-		_ = buf.Bytes()
+		_ = buf.Write(func([]byte) error { return nil })
 		_, _ = h.Call(cycleCtx, []byte{0, 1, 2})
 
 		if !drop {
@@ -403,7 +410,7 @@ func TestDifferentialHeap_PprofZeroObjectAccumulation(t *testing.T) {
 					in := []byte{0, byte(wid), byte(i)}
 					_, _ = h.Call(ctx, in)
 				case 1:
-					buf, err := h.NewBuffer(128)
+					buf, err := h.NewStagingBuffer(128)
 					if err == nil {
 						_ = buf.Free()
 					}

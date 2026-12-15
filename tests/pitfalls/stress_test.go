@@ -90,9 +90,9 @@ func TestBug_BufferFreeAfterHandleClose(t *testing.T) {
 		t.Fatalf("Open failed: %v", err)
 	}
 
-	buf, err := h.NewBuffer(1024)
+	buf, err := h.NewStagingBuffer(1024)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
 
 	// Close handle first
@@ -354,16 +354,28 @@ func TestStress_HighVolumeBufferAllocFreeCycle(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < iterations/10; i++ {
 				size := 8192 + (i % 8192)
-				buf, err := h.NewBuffer(size)
+				staging, err := h.NewStagingBuffer(size)
 				if err != nil {
-					t.Errorf("NewBuffer failed: %v", err)
+					t.Errorf("NewStagingBuffer failed: %v", err)
 					return
 				}
 
 				// Write pattern into Rust-owned memory view
-				bytes := buf.Bytes()
-				bytes[0] = 0 // Mode 0 echo
-				bytes[size-1] = byte(i & 0xFF)
+				if err := staging.Write(func(b []byte) error {
+					b[0] = 0 // Mode 0 echo
+					b[size-1] = byte(i & 0xFF)
+					return nil
+				}); err != nil {
+					t.Errorf("Write failed: %v", err)
+					_ = staging.Free()
+					return
+				}
+				buf, err := staging.Seal()
+				if err != nil {
+					t.Errorf("Seal failed: %v", err)
+					_ = staging.Free()
+					return
+				}
 
 				ticket, err := h.Submit(ctx, buf)
 				if err != nil {
@@ -606,30 +618,27 @@ func TestStress_ConcurrentCallAndCloseRace(t *testing.T) {
 						}
 						successCount.Add(1)
 					} else {
-						buf, err := h.NewBuffer(8192)
+						staging, err := h.NewStagingBuffer(8192)
 						if err != nil {
 							closedCount.Add(1)
 							return
 						}
-						// Bytes() returns nil once the handle is closed, and this
-						// test exists to race Close against everything — so nil is
-						// an expected outcome here, not an anomaly.
-						//
-						// This line used to index the slice unconditionally. Before
-						// Bytes() was hardened it got a live slice pointing at Rust
-						// memory that Close had already released, and wrote three
-						// bytes into it: a use-after-free the Go race detector
-						// cannot see, because the memory is not Go's. The nil is the
-						// fix working.
-						slice := buf.Bytes()
-						if len(slice) < 3 {
-							_ = buf.Free()
+						if err := staging.Write(func(slice []byte) error {
+							slice[0] = 0
+							slice[1] = byte(gid)
+							slice[2] = byte(i)
+							return nil
+						}); err != nil {
+							_ = staging.Free()
 							closedCount.Add(1)
 							return
 						}
-						slice[0] = 0
-						slice[1] = byte(gid)
-						slice[2] = byte(i)
+						buf, err := staging.Seal()
+						if err != nil {
+							_ = staging.Free()
+							closedCount.Add(1)
+							return
+						}
 						ticket, err := h.Submit(ctx, buf)
 						if err != nil {
 							_ = buf.Free()
@@ -697,20 +706,15 @@ func TestStress_ConcurrentZeroCopyEgressAndCloseRace(t *testing.T) {
 						closedCount.Add(1)
 						return
 					}
-					slice := buf.Bytes()
-					if slice == nil {
-						// Close landed between WaitBuffer and Bytes. Bytes is
-						// documented to withdraw the view once the handle is
-						// closed; that is the contract working, not corruption.
-						// (Counted as corruption, this failed ~1 run in 10
-						// under -race, before this change as well.)
+					rerr := buf.Read(func(slice []byte) error {
+						if len(slice) < 3 || slice[1] != byte(gid) || slice[2] != byte(i) {
+							t.Errorf("corrupted WaitBuffer response: %v", slice)
+						}
+						return nil
+					})
+					if rerr != nil {
 						_ = buf.Free()
 						closedCount.Add(1)
-						return
-					}
-					if len(slice) < 3 || slice[1] != byte(gid) || slice[2] != byte(i) {
-						t.Errorf("corrupted WaitBuffer response: %v", slice)
-						_ = buf.Free()
 						return
 					}
 					if err := buf.Free(); err != nil {

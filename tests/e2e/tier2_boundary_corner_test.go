@@ -17,21 +17,21 @@ func TestTier2_BufferAllocation_Limits(t *testing.T) {
 	defer h.Close()
 
 	// Zero-length buffer
-	_, errZero := h.NewBuffer(0)
+	_, errZero := h.NewStagingBuffer(0)
 	if !errors.Is(errZero, gusset.ErrBadArg) {
-		t.Errorf("expected NewBuffer(0) to match ErrBadArg, got: %v", errZero)
+		t.Errorf("expected NewStagingBuffer(0) to match ErrBadArg, got: %v", errZero)
 	}
 
 	// Negative-length buffer
-	_, errNeg := h.NewBuffer(-1)
+	_, errNeg := h.NewStagingBuffer(-1)
 	if !errors.Is(errNeg, gusset.ErrBadArg) {
-		t.Errorf("expected NewBuffer(-1) to match ErrBadArg, got: %v", errNeg)
+		t.Errorf("expected NewStagingBuffer(-1) to match ErrBadArg, got: %v", errNeg)
 	}
 
 	// Exceeding MaxBufferBytes (1 GiB)
-	_, errExceed := h.NewBuffer(gusset.MaxBufferBytes + 1)
+	_, errExceed := h.NewStagingBuffer(gusset.MaxBufferBytes + 1)
 	if !errors.Is(errExceed, gusset.ErrBadArg) {
-		t.Errorf("expected NewBuffer(MaxBufferBytes+1) to match ErrBadArg, got: %v", errExceed)
+		t.Errorf("expected NewStagingBuffer(MaxBufferBytes+1) to match ErrBadArg, got: %v", errExceed)
 	}
 
 	// Inline payload exceeding 4096-byte copy limit
@@ -51,15 +51,15 @@ func TestTier2_BufferBudget_Exhaustion_And_Reclaim(t *testing.T) {
 	defer h.Close()
 
 	// 1st allocation: 64 KiB (within budget)
-	buf1, err := h.NewBuffer(64 * 1024)
+	buf1, err := h.NewStagingBuffer(64 * 1024)
 	requireNoError(t, err, "1st 64 KiB buffer allocation")
 
 	// 2nd allocation: 64 KiB (at budget ceiling)
-	buf2, err := h.NewBuffer(64 * 1024)
+	buf2, err := h.NewStagingBuffer(64 * 1024)
 	requireNoError(t, err, "2nd 64 KiB buffer allocation")
 
 	// 3rd allocation: 1024 bytes (must be refused by budget)
-	buf3, errExhaust := h.NewBuffer(1024)
+	buf3, errExhaust := h.NewStagingBuffer(1024)
 	if !errors.Is(errExhaust, gusset.ErrBufferBudget) {
 		t.Fatalf("expected ErrBufferBudget when budget exhausted, got: %v", errExhaust)
 	}
@@ -73,7 +73,7 @@ func TestTier2_BufferBudget_Exhaustion_And_Reclaim(t *testing.T) {
 	requireNoError(t, err, "buf1.Free()")
 
 	// Now 3rd allocation should succeed
-	buf3, errRetry := h.NewBuffer(1024)
+	buf3, errRetry := h.NewStagingBuffer(1024)
 	requireNoError(t, errRetry, "allocating after freeing buf1")
 
 	// Clean up remaining buffers
@@ -252,9 +252,9 @@ func TestTier2_NilArguments_Refusal(t *testing.T) {
 	if !errors.Is(errNilHWait, gusset.ErrNilHandle) {
 		t.Errorf("expected nil Handle.Wait to return ErrNilHandle, got: %v", errNilHWait)
 	}
-	_, errNilHNewBuf := nilH.NewBuffer(16)
+	_, errNilHNewBuf := nilH.NewStagingBuffer(16)
 	if !errors.Is(errNilHNewBuf, gusset.ErrNilHandle) {
-		t.Errorf("expected nil Handle.NewBuffer to return ErrNilHandle, got: %v", errNilHNewBuf)
+		t.Errorf("expected nil Handle.NewStagingBuffer to return ErrNilHandle, got: %v", errNilHNewBuf)
 	}
 	errNilHClose := nilH.Close()
 	if !errors.Is(errNilHClose, gusset.ErrNilHandle) {
@@ -284,7 +284,7 @@ func TestTier2_NilArguments_Refusal(t *testing.T) {
 	}
 
 	// 4. Nil Buffer
-	var nilBuf *gusset.Buffer
+	var nilBuf *gusset.SealedBuffer
 	_, errNilBufCall := h.CallBuffer(ctx, nilBuf)
 	if !errors.Is(errNilBufCall, gusset.ErrNilBuffer) {
 		t.Errorf("expected CallBuffer(nil buffer) to return ErrNilBuffer, got: %v", errNilBufCall)

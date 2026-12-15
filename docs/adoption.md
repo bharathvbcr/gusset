@@ -570,11 +570,16 @@ Things worth knowing before you hit them:
 - **A ticket has exactly one waiter.** `Wait` on an unknown ticket returns
   `ErrUnknownTicket`; a second concurrent `Wait` on the same ticket returns
   `ErrTicketBusy`. Both used to park the caller forever, ignoring its context.
-- **`Buffer.Bytes()` returns Rust memory.** The Go garbage collector does not trace
-  it, and holding the slice does not keep the `Buffer` alive. Keep the `*Buffer`
-  reachable for as long as you use its bytes, and do not use a slice after `Free`
-  or `Handle.Close`. A `*Buffer` keeps its `*Handle` reachable, so a
-  handle cannot be collected, and closed, while one of its buffers is still in use.
+- **Buffers are split into writable `*StagingBuffer` and immutable `*SealedBuffer`.**
+  Allocate with `h.NewStagingBuffer(n)`, fill bytes inside a scoped
+  `Write(func([]byte) error)` callback, and call `Seal()` to obtain an immutable
+  `*SealedBuffer` for `CallBuffer` or `Submit`. Inspect output buffers from
+  `CallBuffer` and `WaitBuffer` inside a scoped `Read(func([]byte) error)`
+  callback; do not retain the slice past the callback return. `Write` and `Read`
+  keep the buffer and its `*Handle` reachable across GC and refuse concurrent
+  `Seal`, `Unseal`, or `Free` with `ErrBufferBorrowed`. While any active or
+  abandoned Rust job still references a `*SealedBuffer`, `Unseal` and `Free`
+  return `ErrBufferInFlight` until the job completes.
 - **Buffers are 64-byte aligned on every path.** That includes a `WaitBuffer`
   result of 4 KiB or less that the engine returned as bytes, which is carried in
   aligned Go memory (`ID() == 0`): it owns nothing in Rust, so

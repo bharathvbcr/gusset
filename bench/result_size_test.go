@@ -58,11 +58,20 @@ func echoInput(b *testing.B, h *gusset.Handle, n int) (in any, release func()) {
 	if n <= maxInlineInput {
 		return req, func() {}
 	}
-	buf, err := h.NewBuffer(n)
+	staging, err := h.NewStagingBuffer(n)
 	if err != nil {
-		b.Fatalf("NewBuffer(%d): %v", n, err)
+		b.Fatalf("NewStagingBuffer(%d): %v", n, err)
 	}
-	copy(buf.Bytes(), req)
+	if err := staging.Write(func(dst []byte) error {
+		copy(dst, req)
+		return nil
+	}); err != nil {
+		b.Fatalf("Write(%d): %v", n, err)
+	}
+	buf, err := staging.Seal()
+	if err != nil {
+		b.Fatalf("Seal(%d): %v", n, err)
+	}
 	return buf, func() { _ = buf.Free() }
 }
 
@@ -181,8 +190,13 @@ func BenchmarkGussetWaitBufferResultSize(b *testing.B) {
 			if err != nil {
 				b.Fatalf("WaitBuffer failed: %v", err)
 			}
-			if !bytes.Equal(first.Bytes(), want) {
-				b.Fatalf("WaitBuffer returned %d bytes, want the %d it sent", len(first.Bytes()), n)
+			if err := first.Read(func(got []byte) error {
+				if !bytes.Equal(got, want) {
+					b.Fatalf("WaitBuffer returned %d bytes, want the %d it sent", len(got), n)
+				}
+				return nil
+			}); err != nil {
+				b.Fatalf("Read failed: %v", err)
 			}
 			_ = first.Free()
 
@@ -197,8 +211,13 @@ func BenchmarkGussetWaitBufferResultSize(b *testing.B) {
 				if err != nil {
 					b.Fatalf("WaitBuffer failed: %v", err)
 				}
-				if len(out.Bytes()) != n {
-					b.Fatalf("WaitBuffer returned %d bytes, want %d", len(out.Bytes()), n)
+				if err := out.Read(func(got []byte) error {
+					if len(got) != n {
+						b.Fatalf("WaitBuffer returned %d bytes, want %d", len(got), n)
+					}
+					return nil
+				}); err != nil {
+					b.Fatalf("Read failed: %v", err)
 				}
 				_ = out.Free()
 			}

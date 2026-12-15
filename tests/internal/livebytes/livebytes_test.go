@@ -128,9 +128,9 @@ func TestProcessGaugeSeesAHeldBuffer(t *testing.T) {
 	defer h.Close()
 
 	baseline := Quiesce(t)
-	buf, err := h.NewBuffer(1 << 20)
+	buf, err := h.NewStagingBuffer(1 << 20)
 	if err != nil {
-		t.Fatalf("NewBuffer failed: %v", err)
+		t.Fatalf("NewStagingBuffer failed: %v", err)
 	}
 	held := process
 	held.timeout = 200 * time.Millisecond

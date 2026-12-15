@@ -92,6 +92,16 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
+	// inputBufs maps in-flight ticket -> Rust buffer ID (guarded by mu).
+	// bufInFlight maps Rust buffer ID -> count of active/abandoned Rust jobs
+	// referencing that buffer (guarded by mu). deferredFree holds forgotten
+	// buffer IDs (and their budget charges) whose AddCleanup fired while
+	// bufInFlight[id] > 0; they are freed as soon as the last job completes.
+	// Tracking by uint64 ID rather than *SealedBuffer avoids escaping Submit's
+	// `in any` parameter on the []byte hot path (make alloc-gate).
+	inputBufs    map[uint64]uint64
+	bufInFlight  map[uint64]int
+	deferredFree map[uint64]int64
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
@@ -223,6 +233,9 @@ func Open(opts ...Option) (*Handle, error) {
 		semTickets:    make(map[uint64]struct{}),
 		abandoned:     make(map[uint64]struct{}),
 		takeIDs:       make(map[uint64]uint64),
+		inputBufs:     make(map[uint64]uint64),
+		bufInFlight:   make(map[uint64]int),
+		deferredFree:  make(map[uint64]int64),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
@@ -328,6 +341,16 @@ func (s *handleState) close() error {
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
+	for ticket := range s.inputBufs {
+		delete(s.inputBufs, ticket)
+	}
+	for id := range s.bufInFlight {
+		delete(s.bufInFlight, id)
+	}
+	for id, charge := range s.deferredFree {
+		delete(s.deferredFree, id)
+		s.releaseBudget(charge)
+	}
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem

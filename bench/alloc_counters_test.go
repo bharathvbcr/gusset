@@ -47,9 +47,9 @@ func BenchmarkBufferAllocParallel(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		h := <-handles
 		for pb.Next() {
-			buf, err := h.NewBuffer(bufSize)
+			buf, err := h.NewStagingBuffer(bufSize)
 			if err != nil {
-				b.Errorf("NewBuffer failed: %v", err)
+				b.Errorf("NewStagingBuffer failed: %v", err)
 				return
 			}
 			if err := buf.Free(); err != nil {

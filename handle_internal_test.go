@@ -207,21 +207,31 @@ func TestDiscard_StoredResultLeavesNothingBehind(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	buf, err := h.NewBuffer(64 << 10)
+	staging, err := h.NewStagingBuffer(64 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf.Bytes()[0] = 0 // echo
+	if err := staging.Write(func(b []byte) error {
+		b[0] = 0 // echo
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := staging.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = buf.Free() }()
 	ticket, err := h.Submit(ctx, buf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = buf.Free()
 
 	discardTestWait(t, s, "the result to be stored", func() bool {
 		_, done := s.completed[ticket]
 		return done
 	})
+	_ = buf.Free()
 	s.mu.Lock()
 	if s.takeIDs[ticket] == 0 {
 		s.mu.Unlock()
@@ -418,7 +428,11 @@ func TestErrClosed_EveryEntryPointAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf, err := h.NewBuffer(8 << 10)
+	staging, err := h.NewStagingBuffer(8 << 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err := staging.Seal()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +444,7 @@ func TestErrClosed_EveryEntryPointAfterClose(t *testing.T) {
 	_, err = h.Submit(ctx, []byte{0})
 	wantClosed(t, "Submit([]byte)", err, is)
 	_, err = h.Submit(ctx, buf)
-	wantClosed(t, "Submit(*Buffer)", err, is)
+	wantClosed(t, "Submit(*SealedBuffer)", err, is)
 	_, err = h.Submit(ctx, nil)
 	wantClosed(t, "Submit(nil)", err, is)
 	_, err = h.Call(ctx, []byte{0})
@@ -443,14 +457,14 @@ func TestErrClosed_EveryEntryPointAfterClose(t *testing.T) {
 	wantClosed(t, "WaitBuffer(outstanding ticket)", err, is)
 	_, err = h.Wait(ctx, 1<<62)
 	wantClosed(t, "Wait(unknown ticket)", err, is)
-	_, err = h.NewBuffer(64)
-	wantClosed(t, "NewBuffer", err, is)
+	_, err = h.NewStagingBuffer(64)
+	wantClosed(t, "NewStagingBuffer", err, is)
 	wantClosed(t, "Discard(outstanding ticket)", h.Discard(outstanding), is)
 	wantClosed(t, "Discard(unknown ticket)", h.Discard(1<<62), is)
 
-	// Buffer operations after Close are contract, not errors.
-	if b := buf.Bytes(); b != nil {
-		t.Errorf("Bytes after Close returned %d bytes, want nil", len(b))
+	// Buffer operations after Close: Read returns ErrClosed, Free returns nil.
+	if err := buf.Read(func(b []byte) error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Errorf("Read after Close: %v, want ErrClosed", err)
 	}
 	if err := buf.Free(); err != nil {
 		t.Errorf("Free after Close: %v, want nil", err)
@@ -570,11 +584,20 @@ func TestErrClosed_CompletedTakeResultAfterCloseBegins(t *testing.T) {
 			}
 			s := h.state
 			ctx := context.Background()
-			in, err := h.NewBuffer(16 << 10)
+			staging, err := h.NewStagingBuffer(16 << 10)
 			if err != nil {
 				t.Fatal(err)
 			}
-			copy(in.Bytes(), bigInput(16<<10))
+			if err := staging.Write(func(dst []byte) error {
+				copy(dst, bigInput(16<<10))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			in, err := staging.Seal()
+			if err != nil {
+				t.Fatal(err)
+			}
 			tk, err := h.Submit(ctx, in)
 			if err != nil {
 				t.Fatal(err)
@@ -613,7 +636,11 @@ func TestErrClosed_BufferRefusalsOfAnOpenHandleAreNot(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 
-	freed, err := h.NewBuffer(64)
+	freedStaging, err := h.NewStagingBuffer(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freed, err := freedStaging.Seal()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +654,11 @@ func TestErrClosed_BufferRefusalsOfAnOpenHandleAreNot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreign, err := other.NewBuffer(64)
+	foreignStaging, err := other.NewStagingBuffer(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := foreignStaging.Seal()
 	if err != nil {
 		t.Fatal(err)
 	}
