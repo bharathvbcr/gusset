@@ -36,10 +36,12 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -253,6 +255,29 @@ func poolSize() int {
 	return n
 }
 
+// cpuTimeNs returns the process's accumulated user + system CPU time in
+// nanoseconds via getrusage(RUSAGE_SELF). Zero external dependencies.
+func cpuTimeNs() int64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0
+	}
+	return ru.Utime.Nano() + ru.Stime.Nano()
+}
+
+// reportCPUTime reports process CPU time per op as "cpu-ns/op".
+func reportCPUTime(b *testing.B, start int64) {
+	b.Helper()
+	if b.N <= 0 {
+		return
+	}
+	elapsed := cpuTimeNs() - start
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	b.ReportMetric(float64(elapsed)/float64(b.N), "cpu-ns/op")
+}
+
 // BenchmarkCrossoverSerial is the fixed-overhead view: one goroutine, one call
 // at a time. Gusset is slower here by construction; the sweep shows how quickly
 // that gap stops mattering.
@@ -264,10 +289,13 @@ func BenchmarkCrossoverSerial(b *testing.B) {
 		b.Run("RawCgo/"+name, func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
+			cpuStart := cpuTimeNs()
 			var acc uint64
 			for i := 0; i < b.N; i++ {
 				acc += Spin(uint64(iters))
 			}
+			b.StopTimer()
+			reportCPUTime(b, cpuStart)
 			runtime.KeepAlive(acc)
 		})
 
@@ -285,11 +313,14 @@ func BenchmarkCrossoverSerial(b *testing.B) {
 
 			b.ReportAllocs()
 			b.ResetTimer()
+			cpuStart := cpuTimeNs()
 			for i := 0; i < b.N; i++ {
 				if _, err := h.Call(ctx, payload); err != nil {
 					b.Fatalf("Call failed: %v", err)
 				}
 			}
+			b.StopTimer()
+			reportCPUTime(b, cpuStart)
 		})
 	}
 }
@@ -310,6 +341,7 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 			before := gusset.Threads()
 			b.ReportAllocs()
 			b.ResetTimer()
+			cpuStart := cpuTimeNs()
 			b.RunParallel(func(pb *testing.PB) {
 				var acc uint64
 				for pb.Next() {
@@ -318,6 +350,7 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 				runtime.KeepAlive(acc)
 			})
 			b.StopTimer()
+			reportCPUTime(b, cpuStart)
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
 
@@ -336,6 +369,7 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 			before := gusset.Threads()
 			b.ReportAllocs()
 			b.ResetTimer()
+			cpuStart := cpuTimeNs()
 			b.RunParallel(func(pb *testing.PB) {
 				for pb.Next() {
 					if _, err := h.Call(ctx, payload); err != nil {
@@ -345,8 +379,117 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 				}
 			})
 			b.StopTimer()
+			reportCPUTime(b, cpuStart)
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
 		})
+	}
+}
+
+// concurrencyWorkSizes are the representative work sizes for the 1/2/4/8/GOMAXPROCS
+// concurrency sweep: noop, ~0.7 us, ~7 us, and ~72 us.
+var concurrencyWorkSizes = []uint32{0, 1_000, 10_000, 100_000}
+
+// concurrencyLevels returns the deduplicated, sorted concurrency levels
+// 1, 2, 4, 8, and GOMAXPROCS.
+func concurrencyLevels() []int {
+	levels := []int{1, 2, 4, 8, runtime.GOMAXPROCS(0)}
+	slices.Sort(levels)
+	return slices.Compact(levels)
+}
+
+// runConcurrent executes b.N total calls across conc goroutines, excluding
+// goroutine spawn overhead from the timed region, and reports cpu-ns/op.
+func runConcurrent(b *testing.B, conc int, call func() error) {
+	b.Helper()
+	b.ReportAllocs()
+	if conc <= 1 {
+		b.ResetTimer()
+		cpuStart := cpuTimeNs()
+		for i := 0; i < b.N; i++ {
+			if err := call(); err != nil {
+				b.Fatalf("call failed: %v", err)
+			}
+		}
+		b.StopTimer()
+		reportCPUTime(b, cpuStart)
+		return
+	}
+
+	base := b.N / conc
+	rem := b.N % conc
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var firstErr atomic.Pointer[error]
+	for g := 0; g < conc; g++ {
+		n := base
+		if g < rem {
+			n++
+		}
+		wg.Add(1)
+		go func(iters int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < iters; i++ {
+				if err := call(); err != nil {
+					firstErr.CompareAndSwap(nil, &err)
+					return
+				}
+			}
+		}(n)
+	}
+	b.ResetTimer()
+	cpuStart := cpuTimeNs()
+	close(start)
+	wg.Wait()
+	b.StopTimer()
+	reportCPUTime(b, cpuStart)
+	if errPtr := firstErr.Load(); errPtr != nil {
+		b.Fatalf("call failed: %v", *errPtr)
+	}
+}
+
+// BenchmarkCrossoverConcurrency sweeps 1, 2, 4, 8, and GOMAXPROCS concurrent
+// callers for both raw blocking cgo and Gusset, reporting wall-clock ns/op and
+// process cpu-ns/op. This fills the gap between BenchmarkCrossoverSerial (1)
+// and BenchmarkCrossoverParallel (GOMAXPROCS) where low-concurrency polling
+// transitions happen.
+func BenchmarkCrossoverConcurrency(b *testing.B) {
+	names := labelsFor(concurrencyWorkSizes)
+	levels := concurrencyLevels()
+
+	for _, conc := range levels {
+		for i, iters := range concurrencyWorkSizes {
+			name := names[i]
+
+			b.Run(fmt.Sprintf("RawCgo/conc%d/%s", conc, name), func(b *testing.B) {
+				runConcurrent(b, conc, func() error {
+					runtime.KeepAlive(Spin(uint64(iters)))
+					return nil
+				})
+			})
+
+			b.Run(fmt.Sprintf("Gusset/conc%d/%s", conc, name), func(b *testing.B) {
+				ps := max(poolSize(), conc)
+				if ps > gusset.MaxPoolSize {
+					ps = gusset.MaxPoolSize
+				}
+				h, err := gusset.Open(gusset.WithPoolSize(ps), gusset.WithDiagnosticEngine())
+				if err != nil {
+					b.Fatalf("Open failed: %v", err)
+				}
+				defer h.Close()
+				ctx := context.Background()
+				payload := spinPayload(iters)
+				if _, err := h.Call(ctx, payload); err != nil {
+					b.Fatalf("warm-up Call failed: %v", err)
+				}
+
+				runConcurrent(b, conc, func() error {
+					_, err := h.Call(ctx, payload)
+					return err
+				})
+			})
+		}
 	}
 }
 

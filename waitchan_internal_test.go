@@ -886,7 +886,7 @@ func TestSerialCall_LeavesAPForOtherGoroutines(t *testing.T) {
 func TestPollResult_Gates(t *testing.T) {
 	newState := func(procs int, inFlight int) *handleState {
 		s := &handleState{sem: make(chan struct{}, 4)}
-		s.quietProcs.Store(quietAt(procs))
+		s.cachedProcs.Store(int32(procs))
 		for i := 0; i < inFlight; i++ {
 			s.sem <- struct{}{}
 		}
@@ -965,9 +965,14 @@ func minElapsed(n int, f func()) time.Duration {
 // CPU limit changes, so the gate is re-read on the reader's side every
 // gomaxprocsRefresh rather than fixed at Open.
 func TestQuietProcs_FollowsGOMAXPROCS(t *testing.T) {
-	for procs, want := range map[int]bool{1: false, 2: false, quietMinProcs: true, 8: true} {
+	for procs, want := range map[int]bool{1: false, 2: false, quietMinProcs: true, 4: true, 8: true} {
 		if got := quietAt(procs); got != want {
 			t.Errorf("quietAt(%d) = %v, want %v", procs, got, want)
+		}
+	}
+	for procs, want := range map[int]int{1: 0, 2: 0, 3: 1, 4: 2, 8: 2, 18: 2} {
+		if got := maxQuietCallers(procs); got != want {
+			t.Errorf("maxQuietCallers(%d) = %d, want %d", procs, got, want)
 		}
 	}
 
@@ -978,18 +983,18 @@ func TestQuietProcs_FollowsGOMAXPROCS(t *testing.T) {
 	}
 	defer h.Close()
 	s := h.state
-	if s.quietProcs.Load() {
-		t.Fatal("handle opened at GOMAXPROCS=2 runs the quiet handoff")
+	if got := s.cachedProcs.Load(); got != 2 || quietAt(int(got)) {
+		t.Fatalf("handle opened at GOMAXPROCS=2 cached %d (quiet=%v)", got, quietAt(int(got)))
 	}
 
 	ctx := context.Background()
 	in := []byte{0}
-	callUntil := func(want bool) {
+	callUntil := func(want int32) {
 		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); s.quietProcs.Load() != want; {
+		for deadline := time.Now().Add(5 * time.Second); s.cachedProcs.Load() != want; {
 			if time.Now().After(deadline) {
-				t.Fatalf("quiet handoff still %v at GOMAXPROCS=%d after 5s of Calls",
-					!want, runtime.GOMAXPROCS(0))
+				t.Fatalf("cachedProcs still %d at GOMAXPROCS=%d after 5s of Calls (want %d)",
+					s.cachedProcs.Load(), runtime.GOMAXPROCS(0), want)
 			}
 			if _, err := h.Call(ctx, in); err != nil {
 				t.Fatal(err)
@@ -998,7 +1003,9 @@ func TestQuietProcs_FollowsGOMAXPROCS(t *testing.T) {
 		}
 	}
 	runtime.GOMAXPROCS(quietMinProcs)
-	callUntil(true)
+	callUntil(quietMinProcs)
+	runtime.GOMAXPROCS(4)
+	callUntil(4)
 	runtime.GOMAXPROCS(2)
-	callUntil(false)
+	callUntil(2)
 }

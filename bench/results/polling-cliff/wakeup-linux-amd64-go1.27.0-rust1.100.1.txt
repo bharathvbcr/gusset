@@ -1,0 +1,252 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T21:26:11Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: each variant's directory, ./bench/...
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 2
+# gusset-bench-arms: ^BenchmarkCoLocatedWakeup$
+# gusset-bench-benchtime: 100ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: 2,3,4,8
+# gusset-bench-order: 6 rounds; each round ran every arm once (-count=1); variant order alternates (odd rounds listed, even rounds reversed)
+# gusset-bench-round-1: before after
+# gusset-bench-round-2: after before
+# gusset-bench-round-3: before after
+# gusset-bench-round-4: after before
+# gusset-bench-round-5: before after
+# gusset-bench-round-6: after before
+# gusset-bench-variant-before: 4bf426a, 2 tracked path(s) modified, /tmp/gusset-before
+# gusset-bench-variant-after: 4bf426a, 10 tracked path(s) modified, /app/gusset
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+variant: before
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	     103	   1172840 ns/op	    112427 cpu-ns/op	    981230 wake-late-p50-ns	   1096119 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      93	   1219941 ns/op	    143559 cpu-ns/op	   1019761 wake-late-p50-ns	   1131723 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      99	   1160593 ns/op	    103687 cpu-ns/op	    976370 wake-late-p50-ns	   1090845 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	      91	   1158632 ns/op	    112956 cpu-ns/op	    978128 wake-late-p50-ns	   1164374 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     528	    306726 ns/op	    631716 cpu-ns/op	      8075 wake-late-p50-ns	   2909903 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     175	    810381 ns/op	   2279503 cpu-ns/op	    466824 wake-late-p50-ns	   3596057 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     133	    770410 ns/op	   2005338 cpu-ns/op	    237383 wake-late-p50-ns	   5048192 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     180	    799676 ns/op	   2264272 cpu-ns/op	    594567 wake-late-p50-ns	   3625457 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     394	    270863 ns/op	    623843 cpu-ns/op	      1951 wake-late-p50-ns	   2351313 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     373	    340853 ns/op	    825003 cpu-ns/op	     21835 wake-late-p50-ns	   1555199 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     340	    325568 ns/op	    765603 cpu-ns/op	     18881 wake-late-p50-ns	   1165980 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     339	    367779 ns/op	    858100 cpu-ns/op	     19368 wake-late-p50-ns	   1604764 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.655s
+variant: before
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	      94	   1146805 ns/op	    126649 cpu-ns/op	    957909 wake-late-p50-ns	   1047766 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      99	   1161215 ns/op	    105434 cpu-ns/op	    965638 wake-late-p50-ns	   1058563 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	     100	   1173854 ns/op	    102250 cpu-ns/op	    969813 wake-late-p50-ns	   1088648 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	      98	   1173839 ns/op	    106459 cpu-ns/op	    985809 wake-late-p50-ns	   1125387 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     441	    331436 ns/op	    692306 cpu-ns/op	     10811 wake-late-p50-ns	   2819966 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     147	    841155 ns/op	   2357755 cpu-ns/op	    327303 wake-late-p50-ns	   3869820 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     232	    812883 ns/op	   2262599 cpu-ns/op	    560201 wake-late-p50-ns	   3311617 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     174	    812004 ns/op	   2325822 cpu-ns/op	    229256 wake-late-p50-ns	   4386708 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     510	    261104 ns/op	    615722 cpu-ns/op	      3040 wake-late-p50-ns	   1620345 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     409	    360836 ns/op	    846621 cpu-ns/op	     28212 wake-late-p50-ns	   2325348 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     355	    349191 ns/op	    801800 cpu-ns/op	     17363 wake-late-p50-ns	   1332021 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     354	    331813 ns/op	    787819 cpu-ns/op	     20413 wake-late-p50-ns	   1223807 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.451s
+variant: before
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	      97	   1180263 ns/op	    122186 cpu-ns/op	    976232 wake-late-p50-ns	   1070316 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	     100	   1173818 ns/op	    112020 cpu-ns/op	    985348 wake-late-p50-ns	   1464496 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      92	   1174139 ns/op	    104380 cpu-ns/op	    981078 wake-late-p50-ns	   1125276 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	     100	   1155971 ns/op	    106600 cpu-ns/op	    962055 wake-late-p50-ns	   1402483 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     458	    269923 ns/op	    546672 cpu-ns/op	      2258 wake-late-p50-ns	   1588561 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     192	    793970 ns/op	   2170693 cpu-ns/op	    247560 wake-late-p50-ns	   3377179 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     159	    662966 ns/op	   1666811 cpu-ns/op	    198694 wake-late-p50-ns	   3805383 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     200	    637022 ns/op	   1656505 cpu-ns/op	    169493 wake-late-p50-ns	   3683352 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     304	    334605 ns/op	    792220 cpu-ns/op	      1833 wake-late-p50-ns	   3717492 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     348	    329365 ns/op	    795833 cpu-ns/op	     26869 wake-late-p50-ns	   1402301 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     390	    356828 ns/op	    831954 cpu-ns/op	     27215 wake-late-p50-ns	   1528813 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     375	    354036 ns/op	    837429 cpu-ns/op	     19150 wake-late-p50-ns	   1884969 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.839s
+variant: before
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	      94	   1144017 ns/op	    124734 cpu-ns/op	    977655 wake-late-p50-ns	   1061252 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      98	   1191640 ns/op	    129163 cpu-ns/op	   1005663 wake-late-p50-ns	   1278353 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      88	   1161370 ns/op	    112500 cpu-ns/op	    980148 wake-late-p50-ns	   1159215 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	     100	   1193643 ns/op	    112380 cpu-ns/op	    985740 wake-late-p50-ns	   1226875 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     394	    309649 ns/op	    639102 cpu-ns/op	      4601 wake-late-p50-ns	   2668171 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     157	    851425 ns/op	   2270586 cpu-ns/op	    283817 wake-late-p50-ns	   4346257 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     166	    688976 ns/op	   1860042 cpu-ns/op	    205027 wake-late-p50-ns	   3415061 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     238	    705904 ns/op	   1883050 cpu-ns/op	    244753 wake-late-p50-ns	   3441056 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     550	    274637 ns/op	    667891 cpu-ns/op	      2341 wake-late-p50-ns	   2275993 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     294	    341902 ns/op	    801224 cpu-ns/op	     18632 wake-late-p50-ns	   2927882 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     345	    365451 ns/op	    853852 cpu-ns/op	     32084 wake-late-p50-ns	   1169455 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     386	    339082 ns/op	    783889 cpu-ns/op	     25005 wake-late-p50-ns	   1240937 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.262s
+variant: before
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	      94	   1199071 ns/op	    123245 cpu-ns/op	    996615 wake-late-p50-ns	   1089994 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      99	   1190346 ns/op	    105273 cpu-ns/op	    987620 wake-late-p50-ns	   1087180 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      94	   1136270 ns/op	    105000 cpu-ns/op	    951376 wake-late-p50-ns	   1105271 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	      99	   1150356 ns/op	    106545 cpu-ns/op	    976657 wake-late-p50-ns	   1137378 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     404	    323909 ns/op	    656540 cpu-ns/op	     13839 wake-late-p50-ns	   3076972 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     145	    849505 ns/op	   2419372 cpu-ns/op	    290767 wake-late-p50-ns	   5193262 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     188	    691507 ns/op	   1883436 cpu-ns/op	    274638 wake-late-p50-ns	   3056491 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     199	    681202 ns/op	   1863005 cpu-ns/op	    224143 wake-late-p50-ns	   2448725 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     428	    300229 ns/op	    687037 cpu-ns/op	      2303 wake-late-p50-ns	   2932034 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     340	    301310 ns/op	    725221 cpu-ns/op	     19572 wake-late-p50-ns	   1100824 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     361	    378247 ns/op	    861518 cpu-ns/op	     30800 wake-late-p50-ns	   1910457 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     304	    354438 ns/op	    811855 cpu-ns/op	     22087 wake-late-p50-ns	   1222764 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.384s
+variant: before
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	     100	   1161137 ns/op	    115460 cpu-ns/op	    951341 wake-late-p50-ns	   1071044 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      97	   1176952 ns/op	    110330 cpu-ns/op	    978086 wake-late-p50-ns	   1167458 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      97	   1164005 ns/op	    109402 cpu-ns/op	    986250 wake-late-p50-ns	   1110916 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	      86	   1177770 ns/op	    110674 cpu-ns/op	    988453 wake-late-p50-ns	   1134787 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     328	    307172 ns/op	    634009 cpu-ns/op	      4283 wake-late-p50-ns	   3864351 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     139	    741815 ns/op	   1851712 cpu-ns/op	    280087 wake-late-p50-ns	   3457088 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     141	    769445 ns/op	   2093709 cpu-ns/op	    253367 wake-late-p50-ns	   3077833 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     166	    724347 ns/op	   1967319 cpu-ns/op	    328816 wake-late-p50-ns	   3854953 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     432	    327756 ns/op	    758442 cpu-ns/op	      1990 wake-late-p50-ns	   3892139 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     428	    351788 ns/op	    850808 cpu-ns/op	     23706 wake-late-p50-ns	   2475675 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     376	    339002 ns/op	    794085 cpu-ns/op	     22377 wake-late-p50-ns	   1180223 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     410	    375082 ns/op	    884744 cpu-ns/op	     25144 wake-late-p50-ns	   2062141 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.428s
+variant: after
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	      97	   1160365 ns/op	    134103 cpu-ns/op	    963913 wake-late-p50-ns	   1071455 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      91	   1154937 ns/op	    101055 cpu-ns/op	    954747 wake-late-p50-ns	   1336249 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	     100	   1188732 ns/op	    125250 cpu-ns/op	    986353 wake-late-p50-ns	   1149032 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	     100	   1185413 ns/op	    112490 cpu-ns/op	    979748 wake-late-p50-ns	   1113826 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     452	    303105 ns/op	    655038 cpu-ns/op	      3352 wake-late-p50-ns	   2633832 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     242	    509526 ns/op	   1409095 cpu-ns/op	    147837 wake-late-p50-ns	   2548530 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     217	    541514 ns/op	   1475866 cpu-ns/op	    136833 wake-late-p50-ns	   2527123 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     223	    478712 ns/op	   1228686 cpu-ns/op	    128583 wake-late-p50-ns	   2279974 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     402	    315526 ns/op	    722127 cpu-ns/op	      2175 wake-late-p50-ns	   3525161 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     396	    310074 ns/op	    725225 cpu-ns/op	     20546 wake-late-p50-ns	   1117566 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     309	    401995 ns/op	    918867 cpu-ns/op	     28568 wake-late-p50-ns	   3654046 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     361	    343729 ns/op	    792396 cpu-ns/op	     24701 wake-late-p50-ns	   1150846 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.200s
+variant: after
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	     100	   1169021 ns/op	    126560 cpu-ns/op	    981439 wake-late-p50-ns	   1106699 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	     100	   1156622 ns/op	    110450 cpu-ns/op	    967218 wake-late-p50-ns	   1163539 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      92	   1193722 ns/op	    135641 cpu-ns/op	   1005980 wake-late-p50-ns	   1145459 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	     100	   1194732 ns/op	    105500 cpu-ns/op	    988614 wake-late-p50-ns	   1101424 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     388	    314062 ns/op	    645147 cpu-ns/op	      3213 wake-late-p50-ns	   3647218 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     301	    470623 ns/op	   1179415 cpu-ns/op	     87601 wake-late-p50-ns	   2432580 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     228	    523513 ns/op	   1385333 cpu-ns/op	    138576 wake-late-p50-ns	   3224896 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     225	    514299 ns/op	   1396556 cpu-ns/op	    112195 wake-late-p50-ns	   3418361 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     429	    255040 ns/op	    594711 cpu-ns/op	      3131 wake-late-p50-ns	   1612671 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     334	    312479 ns/op	    730886 cpu-ns/op	     19778 wake-late-p50-ns	   1122208 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     370	    301940 ns/op	    681568 cpu-ns/op	     21300 wake-late-p50-ns	   1123797 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     362	    339322 ns/op	    781050 cpu-ns/op	     22995 wake-late-p50-ns	   1120885 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.370s
+variant: after
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	      99	   1156393 ns/op	    123838 cpu-ns/op	    962439 wake-late-p50-ns	   1153444 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      99	   1178851 ns/op	    114242 cpu-ns/op	    981653 wake-late-p50-ns	   1126584 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      94	   1180312 ns/op	    128574 cpu-ns/op	    973473 wake-late-p50-ns	   1115708 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	      92	   1177650 ns/op	    113880 cpu-ns/op	    980535 wake-late-p50-ns	   1176742 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     450	    262780 ns/op	    546451 cpu-ns/op	     10535 wake-late-p50-ns	   1238058 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     238	    461104 ns/op	   1130130 cpu-ns/op	     57234 wake-late-p50-ns	   3546936 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     254	    514687 ns/op	   1450453 cpu-ns/op	    116383 wake-late-p50-ns	   1581968 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     288	    496371 ns/op	   1289465 cpu-ns/op	     91443 wake-late-p50-ns	   3377661 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     351	    308209 ns/op	    735234 cpu-ns/op	      7377 wake-late-p50-ns	   2785360 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     363	    357570 ns/op	    807956 cpu-ns/op	     17090 wake-late-p50-ns	   2979943 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     370	    330565 ns/op	    748968 cpu-ns/op	     18321 wake-late-p50-ns	   1091508 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     264	    381833 ns/op	    874178 cpu-ns/op	     23116 wake-late-p50-ns	   1965941 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.172s
+variant: after
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	     102	   1202746 ns/op	    144755 cpu-ns/op	   1011267 wake-late-p50-ns	   1113357 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      99	   1200206 ns/op	    144061 cpu-ns/op	   1001507 wake-late-p50-ns	   1178880 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      99	   1174702 ns/op	    111899 cpu-ns/op	    980909 wake-late-p50-ns	   1062824 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	     100	   1188630 ns/op	    122150 cpu-ns/op	    996849 wake-late-p50-ns	   1128508 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     420	    325627 ns/op	    698069 cpu-ns/op	     11256 wake-late-p50-ns	   3524169 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     228	    463181 ns/op	   1188921 cpu-ns/op	     92043 wake-late-p50-ns	   2160391 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     243	    439616 ns/op	   1144148 cpu-ns/op	     81457 wake-late-p50-ns	   1965363 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     272	    511910 ns/op	   1298129 cpu-ns/op	    127475 wake-late-p50-ns	   2867422 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     382	    274975 ns/op	    651597 cpu-ns/op	      4403 wake-late-p50-ns	   2608693 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     410	    314973 ns/op	    746017 cpu-ns/op	     19687 wake-late-p50-ns	   1479256 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     386	    331711 ns/op	    757668 cpu-ns/op	     24541 wake-late-p50-ns	   1119591 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     397	    344639 ns/op	    787360 cpu-ns/op	     27861 wake-late-p50-ns	   1351579 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.428s
+variant: after
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	      92	   1183027 ns/op	    128196 cpu-ns/op	    980122 wake-late-p50-ns	   1113705 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      99	   1176765 ns/op	    132263 cpu-ns/op	    978899 wake-late-p50-ns	   1151088 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	      99	   1155060 ns/op	    110273 cpu-ns/op	    987744 wake-late-p50-ns	   1080034 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	     100	   1140954 ns/op	    102250 cpu-ns/op	    965442 wake-late-p50-ns	   1086510 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     373	    284014 ns/op	    604292 cpu-ns/op	      3209 wake-late-p50-ns	   3078516 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     219	    545297 ns/op	   1444352 cpu-ns/op	     94147 wake-late-p50-ns	   2348048 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     268	    506729 ns/op	   1317705 cpu-ns/op	     99382 wake-late-p50-ns	   2721337 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     290	    462002 ns/op	   1191507 cpu-ns/op	     87833 wake-late-p50-ns	   1563679 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     500	    266946 ns/op	    611200 cpu-ns/op	      2779 wake-late-p50-ns	   2383829 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     345	    329418 ns/op	    767881 cpu-ns/op	     23569 wake-late-p50-ns	   1146363 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     367	    356645 ns/op	    821292 cpu-ns/op	     26930 wake-late-p50-ns	   1576505 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     379	    327647 ns/op	    758443 cpu-ns/op	     22068 wake-late-p50-ns	   1188662 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.180s
+variant: after
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/Idle-2         	      98	   1155250 ns/op	    109918 cpu-ns/op	    980327 wake-late-p50-ns	   1151696 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-3         	      94	   1204360 ns/op	    136564 cpu-ns/op	   1009523 wake-late-p50-ns	   1227169 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-4         	     100	   1140778 ns/op	    107050 cpu-ns/op	    965602 wake-late-p50-ns	   1072470 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Idle-8         	      97	   1164064 ns/op	    106546 cpu-ns/op	    964601 wake-late-p50-ns	   1201702 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-2       	     482	    267729 ns/op	    539210 cpu-ns/op	      3225 wake-late-p50-ns	   1834954 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-3       	     258	    493563 ns/op	   1360376 cpu-ns/op	    142194 wake-late-p50-ns	   2854790 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-4       	     252	    549266 ns/op	   1404615 cpu-ns/op	    127946 wake-late-p50-ns	   3137139 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/Serial-8       	     223	    530509 ns/op	   1387130 cpu-ns/op	    137939 wake-late-p50-ns	   2542346 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-2   	     518	    308874 ns/op	    716819 cpu-ns/op	      3050 wake-late-p50-ns	   2750093 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-3   	     345	    322324 ns/op	    768119 cpu-ns/op	     20818 wake-late-p50-ns	   1140354 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-4   	     406	    350534 ns/op	    794968 cpu-ns/op	     24244 wake-late-p50-ns	   2606969 wake-late-p99-ns
+BenchmarkCoLocatedWakeup/TwoCallers-8   	     368	    331618 ns/op	    744413 cpu-ns/op	     18827 wake-late-p50-ns	   1096837 wake-late-p99-ns
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.469s

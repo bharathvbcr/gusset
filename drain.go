@@ -19,15 +19,21 @@ func drainPipe(s *handleState) {
 		// time it returns nothing reads the ring any more.
 		defer ffi.RingRelease(s.ring.Owner)
 	}
-	// Only a lone in-flight job earns the longer poll: under parallel load a
-	// completion is always pending, and polling between them took a core the
-	// workers needed (1 ms parallel jobs +18% on 4 vCPUs).
-	tr.inFlight = func() bool { return len(s.sem) == 1 }
-	// At most one call in flight with a P to spare is the case the poll is
-	// quiet for (see ticketReader.pollPause and quietAt): a serial caller's
-	// next call comes while the reader still polls after the last. Otherwise
-	// the reader yields on every poll.
-	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
+	// Lone calls and low-concurrency calls with spare Ps earn the longer poll:
+	// under higher parallel load a completion is always pending, and polling
+	// between them took a core the workers needed (1 ms parallel jobs +18% on 4 vCPUs).
+	tr.inFlight = func() bool {
+		n := len(s.sem)
+		return n == 1 || (n > 1 && n <= maxQuietCallers(int(s.cachedProcs.Load())))
+	}
+	// While spare Ps exist (procs >= quietMinProcs and len(s.sem) <= maxQuietCallers),
+	// the reader uses a two-stage poll (short hot burst, then yield every N polls)
+	// instead of yielding on every single poll. Otherwise (GOMAXPROCS <= 2 or
+	// higher concurrency) the reader yields on every poll.
+	tr.yieldEachPoll = func() bool {
+		procs := int(s.cachedProcs.Load())
+		return !quietAt(procs) || len(s.sem) > maxQuietCallers(procs)
+	}
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
 	handOff := func(ticket uint64, res callResult, takeID uint64) {
@@ -41,7 +47,7 @@ func drainPipe(s *handleState) {
 		ticket, inlineData, inline, err := tr.next()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
-			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+			s.cachedProcs.Store(int32(runtime.GOMAXPROCS(0)))
 		}
 		if err != nil {
 			// Close sets closed before it stops the reader, so an error with
@@ -143,19 +149,19 @@ func drainPipe(s *handleState) {
 }
 
 // gomaxprocsRefresh is how often drainPipe re-reads GOMAXPROCS into
-// quietProcs. The runtime can change it while the process runs (container CPU
+// cachedProcs. The runtime can change it while the process runs (container CPU
 // limits), and reading it takes the scheduler's global lock, so once per
 // completion is too often.
 const gomaxprocsRefresh = 10 * time.Millisecond
 
-// quietMinProcs is the fewest Ps a lone call's handoff runs quietly on: the
-// waiter polling its result (handleState.pollResult) and the reader polling
-// without yielding (ticketReader.pollPause).
+// quietMinProcs is the fewest Ps a low-concurrency call's handoff runs quietly
+// on: the waiter polling its result (handleState.pollResult) and the reader
+// polling without yielding every iteration (ticketReader.pollPause).
 //
-// Neither loop passes through the scheduler, so together they hold two Ps,
-// and the quiet handoff is only cheap while a third is left for everything
-// else. With two Ps they held both: a goroutine sleeping 200 us between
-// serial Calls woke 0.3-3.5 ms late at the median on an M5 Pro, against
+// Neither loop passes through the scheduler during its hot window, so together
+// they hold two Ps, and the quiet handoff is only cheap while a third is left
+// for everything else. With two Ps they held both: a goroutine sleeping 200 us
+// between serial Calls woke 0.3-3.5 ms late at the median on an M5 Pro, against
 // 2-8 us yielding, and under a Linux 2-CPU quota serial Calls themselves
 // slowed (2.6-5.6 us against 2.0-2.7 us), the two pollers and the Rust worker
 // contending for two CPUs. With three, that goroutine woke about as late as
@@ -166,8 +172,21 @@ const gomaxprocsRefresh = 10 * time.Millisecond
 // The record is bench/results/handoff-gomaxprocs/.
 const quietMinProcs = 3
 
-// quietAt reports whether a lone call's handoff runs quietly at procs Ps.
+// quietAt reports whether quiet polling is enabled at procs Ps.
+// Quiet polling stays completely disabled at GOMAXPROCS <= 2.
 func quietAt(procs int) bool { return procs >= quietMinProcs }
+
+// maxQuietCallers returns the maximum number of concurrent in-flight callers
+// for which the reader uses two-stage quiet polling instead of yielding on
+// every poll. At procs < quietMinProcs (<= 2) it returns 0 (always yield);
+// at procs == 3 it returns 1 (leaving 1 P for the reader and 1 spare P);
+// at procs >= 4 it returns 2 (leaving 1 P for the reader and at least 1 spare P).
+func maxQuietCallers(procs int) int {
+	if procs < quietMinProcs {
+		return 0
+	}
+	return min(procs-2, 2)
+}
 
 // deliver routes one completion: to its waiter, to the completed map for a
 // waiter yet to arrive, or straight to the bin when the owner has abandoned the
