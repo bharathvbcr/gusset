@@ -8,15 +8,10 @@ package main
 // raw output, every file goes through mustLoad (so one without a provenance
 // header is fatal, not charted), and `-check` fails when an SVG drifts.
 //
-// What is deliberately absent: the linux-amd64-vm files with no header
-// (inline-*, ring-*, waitchan-*, seed-micro, simd*). They were run by hand, so
+// What is deliberately absent: the 8 historical linux-amd64-vm files with no
+// provenance header (inline-*, ring-*, waitchan-*). They were run by hand, so
 // nothing certifies the machine was idle, and charting them would present an
 // unverified run as a measurement. docs/benchmarks.md names them instead.
-//
-// Also absent: the VM's transport (crossover) recording. It has a header, but
-// checkCalibrationAgreement refuses it: the arms disagree by 11% about how long
-// the same Rust loop takes, over the 10% tolerance. The check is not loosened
-// to get a chart; the file needs re-recording on that host.
 
 import (
 	"fmt"
@@ -266,7 +261,7 @@ func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]b
 	}
 	return barChart(
 		"Peak OS threads with 512 calls in flight",
-		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. A single run per bar, so a gap of a few threads is not resolved.",
+		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. Linux VM bars are medians of isolated processes; darwin is single-run.",
 		"peak OS threads",
 		[]string{"darwin arm64, 18 cores", "linux amd64 VM, 4 vCPU"},
 		[]barSeries{
@@ -300,13 +295,24 @@ func galleryCharts() map[string]string {
 
 	vm := func(name string) map[string][]benchfile.Sample { return mustLoad(filepath.Join(vmResultsDir, name)) }
 	mainBefore, mainAfter := vm("main-before.txt"), vm("main-after.txt")
+	vmTransport := vm("transport-after.txt")
+	vmWorks := discoverWorks(vmTransport)
+	if err := checkCalibrationAgreement(vmTransport); err != nil {
+		fatal(err)
+	}
+	if err := checkTransportOrdering(vmTransport, vmWorks); err != nil {
+		fatal(err)
+	}
 	scRaw, scBefore, scAfter := vm("scaling-rawcgo.txt"), vm("scaling-gusset-before.txt"), vm("scaling-gusset-after.txt")
 	thRaw, thBefore, thAfter := vm("threads-rawcgo.txt"), vm("threads-gusset-before.txt"), vm("threads-gusset-after.txt")
 
 	concs := discoverConcurrencies(scRaw)
 	return map[string]string{
-		"darwin-suite.svg":    darwinSuiteChart(darwin),
-		"vm-suite.svg":        vmSuiteChart(mainBefore, mainAfter),
+		"darwin-suite.svg": darwinSuiteChart(darwin),
+		"vm-suite.svg":     vmSuiteChart(mainBefore, mainAfter),
+		"vm-crossover.svg": crossoverChartTitled(vmTransport, vmWorks,
+			"What Gusset's coordination costs on a 4 vCPU Linux VM",
+			"Gusset ÷ one blocking cgo call, same Rust loop on both sides (interleaved ABBA rounds). Lower is better; 1× is break-even."),
 		"vm-scaling-time.svg": scalingTimeChart(scRaw, scBefore, scAfter, concs),
 		"vm-threads.svg":      scalingThreadsChart(scRaw, scBefore, scAfter, concs),
 		"vm-memory.svg": memChart(scRaw, scAfter, concs,

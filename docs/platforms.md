@@ -22,7 +22,7 @@ completion path works there.
 | `x86_64-unknown-linux-gnu` | supported | `unit`, `race`, `soak`, `cgocheck2`, `memlimit`, `lint`, `bench`, `fuzz`, `r14`, `adopter`, the two floor jobs; nightly `sanitizer` (ASan), `miri`, `hammer`, `hammer-heap` (runtime) |
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
 | `x86_64-unknown-linux-musl` | supported for what CI checks: a release build, the deep-recursion and thread-cap soak tests, the worker stack-size read-back, and the R14 sealed-staticlib harness. The rest of the Go and Rust suites does not run on musl | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `worker_stack_is_explicitly_sized_not_inherited`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (runtime); `cross` (compile) |
-| `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error |
+| `*-pc-windows-*` | **not supported** | `cross` CI job asserts Rust `x86_64-pc-windows-msvc` fails with `compile_error!` and Go `GOOS=windows` fails with `gusset requires cgo on a unix target` |
 | other unix (FreeBSD, OpenBSD, illumos, …) | **not supported** | Rust build fails with the same named error |
 
 A job runs only where this table says. In particular macOS does not run
@@ -126,3 +126,20 @@ flowchart TD
   not an additive change.
 
 Until those exist, the build failing with a named error is the correct behaviour.
+
+## Windows alternatives and baseline guidance
+
+If you must call Rust from Go on Windows, choose between three non-Gusset
+architectures based on your call duration, concurrency, and fault-isolation
+requirements (the same decision axes as [Should you adopt Gusset?](choosing.md)):
+
+| Alternative on Windows | Typical per-call transport floor | Concurrency / thread behavior | When to choose it |
+| :--- | :--- | :--- | :--- |
+| **Raw blocking cgo** (MinGW-w64 `x86_64-pc-windows-gnu` staticlib or DLL) | Tens of nanoseconds (~40–80 ns per no-op call, comparable to Unix cgo) | Each in-flight call pins a Go OS thread (M); no cooperative cancellation across the call | Short calls (under ~100 µs) or concurrency bounded at or below `GOMAXPROCS`. Note: match the C ABI toolchain — Go cgo on Windows uses MinGW-w64 (`-gnu`), not MSVC (`-msvc`). |
+| **Out-of-process sidecar** (gRPC over loopback, Windows named pipes, or shared memory) | ~100 µs – 1 ms round trip (serialization + IPC hop) | Fully decoupled OS processes; Go callers park on standard I/O with full `context.Context` cancellation and process-level crash isolation | High-concurrency services (> `GOMAXPROCS`), millisecond-scale Rust work, or any engine containing `unsafe`/C/C++/GPU code that could fault. |
+| **WebAssembly** (`wazero` in pure Go) | Sub-microsecond to low-microsecond host-to-guest call (no cgo required) | Pure Go execution with cooperative context cancellation and memory sandboxing; ~1.5–3× compute overhead vs native depending on workload | Pure-Go `CGO_ENABLED=0` Windows builds where you need cross-platform portability and sandboxing without managing native toolchains. |
+
+These baselines describe the non-Gusset alternatives available on Windows today;
+Gusset itself does not run or benchmark on Windows, and CI (`cross` job in
+`.github/workflows/matrix.yml`) continuously verifies that both Rust and Go
+refuse Windows targets with their declared errors.

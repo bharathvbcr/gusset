@@ -455,9 +455,13 @@ func mustLoadFile(path string) *benchfile.File {
 // own workload. The break-even line is drawn because crossing it is the whole
 // point — below it, the safer transport is also the faster one.
 func crossoverChart(m map[string][]benchfile.Sample, works []workPoint) string {
-	c := newChart(780, 430,
+	return crossoverChartTitled(m, works,
 		"What Gusset's coordination costs, against how much work a call does",
 		"Gusset ÷ one blocking cgo call, same Rust loop on both sides. Lower is better; 1× is break-even.")
+}
+
+func crossoverChartTitled(m map[string][]benchfile.Sample, works []workPoint, title, sub string) string {
+	c := newChart(780, 430, title, sub)
 
 	// Ceiling above the largest measured ratio, so the noop point — which is
 	// the whole point of the left-hand end — is on the chart rather than
@@ -727,6 +731,9 @@ func main() {
 			fatal(err)
 		}
 		fmt.Printf("benchplot: wrote %s\n", path)
+	}
+	if err := checkDocProvenance("."); err != nil {
+		fatal(err)
 	}
 	if stale {
 		os.Exit(1)

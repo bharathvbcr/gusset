@@ -18,9 +18,10 @@ Two hosts are recorded, and charts from different hosts are not comparable:
 - **darwin/arm64** — Apple M5 Pro, 18 cores. The suite and the crossover and
   thread-pressure files are Go 1.27.2, Rust 1.99.0; the concurrency sweep is
   Go 1.27.1, Rust 1.98.0.
-- **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Its "before" files
-  are the original `main`; its "after" files are the spin-then-park completion
-  path. Compare a before bar with its after bar, never a VM bar with a darwin one.
+- **linux/amd64 VM** — 4 vCPU Xeon. Its "before" files are the original `main`
+  (Go 1.27.1, Rust 1.98.1); its refreshed "after" files are the completion-ring
+  path (Go 1.27.0, Rust 1.100.1). Compare a before bar with its after bar, never
+  a VM bar with a darwin one.
 
 ## Gusset's own suite
 
@@ -43,6 +44,12 @@ difference is transport. See [Should you adopt Gusset?](choosing.md) for how to
 read it.
 
 ![Serial and parallel cost against work size](img/crossover.svg)
+
+The same crossover sweep on the 4 vCPU Linux VM, recorded with interleaved ABBA
+rounds (`RECORD_INTERLEAVE=1`) so all four arms agree within the 10% calibration
+tolerance.
+
+![Serial and parallel cost against work size on the Linux VM](img/vm-crossover.svg)
 
 ## Threads and memory under concurrency
 
@@ -71,14 +78,15 @@ that difference is consistent across its six samples per level and does not move
 with concurrency. The recordings do not say why, and this page does not guess.
 
 `ThreadPressure` is the single-point version: 512 calls in flight at once, each
-transport in its own process. Each bar is **one run**, because a thread count is
-only attributable to the first transport sampled in a process, so these files are
-recorded at `-count=1`. On the VM the "before" run peaks lower than the current
-code. One run per bar cannot say whether that is a regression or noise, and
-blocking cgo's count is several times either, so read the chart as "bounded
-against unbounded", not as a ranking of the two Gusset builds. The scaling sweep
-above, with six samples per level, is the better evidence for the before/after
-comparison.
+transport in its own process. Because Go never destroys an OS thread created
+during an earlier in-process repetition, `make bench-crossover` now runs
+`ThreadPressure` with `RECORD_ISOLATE_SAMPLES=1` so each sample runs in its own
+fresh OS process. The refreshed Linux VM files (`threads-rawcgo.txt` and
+`threads-gusset-after.txt`) carry 6 isolated samples per transport with
+`benchstat` confidence intervals; the historical "before" snapshot and the
+darwin arm64 recording remain single-run (`-count=1`) until re-recorded on
+Apple Silicon. Read the chart as "bounded against unbounded"; the scaling sweep
+above is the full before/after curve.
 
 ![Peak threads at 512 in flight](img/thread-pressure.svg)
 
@@ -87,11 +95,11 @@ comparison.
 | Benchmark | Where it is defined | Chart |
 | --- | --- | --- |
 | `GussetCallNoop`, `GussetCallParallel`, `GussetSubmitWait`, `GussetBufferLarge`, `GussetBufferLargeZeroCopy`, `ChannelHop` | `bench/bench_test.go` | darwin suite, VM suite. `GussetCallNoop` at GOMAXPROCS 2-8 across three builds: tables only, see below |
-| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin). **VM: refused, see below** |
+| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin), VM crossover |
 | `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
 | `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
-| `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: only an uncertified VM file exists |
-| `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: only uncertified VM files exist |
+| `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: certified VM file (`bench/results/linux-amd64-vm/seed-micro.txt`), not in gallery |
+| `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: certified VM files (`bench/results/linux-amd64-vm/simd*.txt`), not in gallery |
 | `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | none: no committed results file |
 | `CallNoopBare`, `CallNoopTraced` | `handle_internal_test.go` | none: no committed results file |
 | `Plain`, `NoEscape` | `bench/seed/esc/esc_test.go` | none: no committed results file |
@@ -105,16 +113,6 @@ comparison.
 
 ## What is not charted, and why
 
-**Refused by a check.** `linux-amd64-vm/transport-after.txt` has a provenance
-header, but its arms disagree by 11% about how long 100,000 iterations of the same
-deterministic Rust loop take, against a 10% tolerance. That means the arms did
-not run under the same machine conditions, so a ratio between them would describe
-the load as much as the code. The tolerance is not loosened to draw the chart.
-The VM crossover therefore has no chart, and the table of it in
-[`bench/results/linux-amd64-vm/README.md`](../bench/results/linux-amd64-vm/README.md)
-is hand-typed from the same file; treat it with the same suspicion until it is
-re-recorded.
-
 **Refused by a check: `handoff-gomaxprocs/crossover-serial-*.txt`.** Serial
 `CrossoverSerial/Gusset` at GOMAXPROCS 2, 3, 4 and 8 for three builds, recorded
 in 30 interleaved processes. Each process calibrates its own job time into the
@@ -126,11 +124,15 @@ gives the command and the benchstat tables. Its sibling
 `serial-call-*.txt` passes every check; neither is charted yet, because the
 gallery has no chart for one benchmark across builds and GOMAXPROCS values.
 
-**No provenance header.** These were run by hand, so nothing certifies that the
-machine was idle: `inline-*`, `ring-*`, `waitchan-*`, `seed-micro`, `simd` and
-`simd-ring-multiversion`, all in `bench/results/linux-amd64-vm/`. They carry the
-ring, inline-record and reused-channel rounds, the cgo floor and the SIMD
-crossover.
+**No provenance header.** These 8 historical snapshots were run by hand without
+`bench/record.sh`, so nothing certifies that the machine was idle: `inline-*`,
+`ring-*`, and `waitchan-*`, all in `bench/results/linux-amd64-vm/`. They carry
+the historical ring, inline-record, and reused-channel A/B rounds.
+
+**Certified but not in the gallery.** `seed-micro.txt`, `simd.txt`, and
+`simd-ring-multiversion.txt` in `bench/results/linux-amd64-vm/` carry authentic
+`bench/record.sh` provenance headers, and are documented in
+[`bench/results/linux-amd64-vm/README.md`](../bench/results/linux-amd64-vm/README.md).
 
 **Never recorded.** `CompletionTransport`, `CallNoopBare`/`CallNoopTraced`, the
 `esc` pair and the r14 host have no committed output at all.

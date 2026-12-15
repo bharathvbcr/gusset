@@ -207,22 +207,24 @@ bench-crossover: linked-target-dir
 	@# arm and the alternative is unfalsifiable.
 	@#
 	@# One output file rather than four because benchplot and benchstat both take
-	@# a set of benchmarks; record.sh assembles the arms after they all pass.
-	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
+	@# a set of benchmarks; record.sh interleaves the arms across rounds (ABBA)
+	@# and assembles them grouped by arm after every round passes.
+	RECORD_INTERLEAVE=1 bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
 		CrossoverParallel/RawCgo CrossoverParallel/Gusset
-	@# One transport per file, and count=1.
+	@# One transport per file, and one fresh OS process per sample.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
 	@# thread a run creates is still there for the next one. Both transports in
 	@# one file would make the Gusset figure inherit the ~200 threads blocking
-	@# cgo just created, and count>1 would make every repetition after the first
-	@# read a delta of zero against threads its own predecessor made. Either way
-	@# the measurement reports that nothing happened. Isolation is the
-	@# measurement.
-	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
+	@# cgo just created, and in-process -count>1 would make every repetition
+	@# after the first read a delta of zero against threads its own predecessor
+	@# made. RECORD_ISOLATE_SAMPLES=1 runs each of the SCALING_COUNT (>= 6)
+	@# samples in its own fresh process so benchstat gets confidence intervals
+	@# without inheriting threads across samples.
+	RECORD_ISOLATE_SAMPLES=1 bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x $(SCALING_COUNT) \
 		'ThreadPressure/10000000it/RawCgo'
-	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
+	RECORD_ISOLATE_SAMPLES=1 bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x $(SCALING_COUNT) \
 		'ThreadPressure/10000000it/Gusset'
 
 # The concurrency sweep the thread-cost chart is drawn from.

@@ -657,6 +657,136 @@ order_case() {
 	echo "ok variant order"
 }
 
+# --- interleaved arms: round 1 A B, round 2 B A, grouped by arm, calibration checked ---
+interleave_case() {
+	new_case interleave fast
+	# Replace go stub so it logs each -bench arm and -count, and emits calibrated
+	# rows whose round-2 duration wobbles by 1us (within 10%, unified to round 1).
+	printf '%s\n' '#!/bin/sh' \
+		'arm=; count=; prev=' \
+		'for a in "$@"; do' \
+		'	if [ "$prev" = "-bench" ]; then arm=$a; fi' \
+		'	case $a in -count=*) count=${a#-count=} ;; esac' \
+		'	prev=$a' \
+		'done' \
+		'echo "$arm $count" >> "$ORDER_LOG"' \
+		'n=$(wc -l < "$ORDER_LOG" | tr -d " ")' \
+		'if [ "$n" -le 3 ]; then dur=100us; else dur=101us; fi' \
+		'echo "Benchmark${arm}/100000it-${dur}-4 100 100000 ns/op"' \
+		'echo PASS' >"$D/bin/go"
+	chmod +x "$D/bin/go"
+	rec "$D" "RECORD_INTERLEAVE=1" -- "$D/out.txt" 1x 2 "Serial/RawCgo" "Serial/Gusset"
+	if [ "$REC_RC" != 0 ]; then
+		echo "--- interleave stderr ---" >&2
+		cat "$D/stderr" >&2
+		fail "interleave recording exited $REC_RC"
+	fi
+	grep -q "gusset-bench-round-1: Serial/RawCgo Serial/Gusset" "$D/out.txt" || {
+		cat "$D/out.txt" >&2
+		fail "interleave round 1 order wrong"
+	}
+	grep -q "gusset-bench-round-2: Serial/Gusset Serial/RawCgo" "$D/out.txt" || {
+		cat "$D/out.txt" >&2
+		fail "interleave round 2 order was not reversed"
+	}
+	got=$(cat "$D/order.log")
+	want="Serial/RawCgo 1
+Serial/RawCgo 1
+Serial/Gusset 1
+Serial/Gusset 1
+Serial/RawCgo 1"
+	if [ "$got" != "$want" ]; then
+		echo "interleave order log:" >&2
+		printf '%s\n' "$got" >&2
+		fail "interleave run order was not warmup, A B, B A with -count=1"
+	fi
+	# Output must be grouped by arm (all RawCgo before all Gusset) with unified calibration.
+	rows=$(grep '^Benchmark' "$D/out.txt" | awk '{print $1}')
+	want_rows="BenchmarkSerial/RawCgo/100000it-100us-4
+BenchmarkSerial/RawCgo/100000it-100us-4
+BenchmarkSerial/Gusset/100000it-100us-4
+BenchmarkSerial/Gusset/100000it-100us-4"
+	if [ "$rows" != "$want_rows" ]; then
+		echo "interleave rows:" >&2
+		printf '%s\n' "$rows" >&2
+		fail "interleave rows were not grouped by arm with unified within-arm calibration"
+	fi
+	# Refuses >10% within-arm calibration drift.
+	printf '%s\n' '#!/bin/sh' \
+		'arm=; prev=' \
+		'for a in "$@"; do if [ "$prev" = "-bench" ]; then arm=$a; fi; prev=$a; done' \
+		'echo "$arm" >> "$ORDER_LOG"' \
+		'n=$(wc -l < "$ORDER_LOG" | tr -d " ")' \
+		'if [ "$n" -le 2 ]; then dur=100us; else dur=125us; fi' \
+		'echo "Benchmark${arm}/100000it-${dur}-4 100 100000 ns/op"' \
+		'echo PASS' >"$D/bin/go"
+	chmod +x "$D/bin/go"
+	: >"$D/order.log"
+	rm -f "$D/out.txt"
+	rec "$D" "RECORD_INTERLEAVE=1" -- "$D/out.txt" 1x 2 "Serial/RawCgo"
+	if [ "$REC_RC" = 0 ] || [ -e "$D/out.txt" ]; then
+		fail "interleave accepted >10% within-arm calibration drift"
+	fi
+	grep -q "within-arm calibration drifted" "$D/stderr" || {
+		cat "$D/stderr" >&2
+		fail "interleave drift refusal did not name the cause"
+	}
+	# Refuses incompatible option combinations.
+	rec "$D" "RECORD_INTERLEAVE=1" "RECORD_ISOLATE_SAMPLES=1" -- "$D/out.txt" 1x 2 "Serial/RawCgo"
+	if [ "$REC_RC" != 2 ]; then
+		fail "interleave + isolate exited $REC_RC, want 2"
+	fi
+	assert_no_lock "$D" "interleave"
+	echo "ok interleaved rounds"
+}
+
+# --- isolated samples: fresh process (-count=1) per sample ---
+isolate_samples_case() {
+	new_case isolate fast
+	printf '%s\n' '#!/bin/sh' \
+		'arm=; count=; prev=' \
+		'for a in "$@"; do' \
+		'	if [ "$prev" = "-bench" ]; then arm=$a; fi' \
+		'	case $a in -count=*) count=${a#-count=} ;; esac' \
+		'	prev=$a' \
+		'done' \
+		'echo "$arm $count $$" >> "$ORDER_LOG"' \
+		'n=$(wc -l < "$ORDER_LOG" | tr -d " ")' \
+		'dur=$((10000 + n))us' \
+		'echo "BenchmarkThreadPressure/10000000it-${dur}/RawCgo/conc512-4 5 100000000 ns/op 47.00 peakThreads"' \
+		'echo PASS' >"$D/bin/go"
+	chmod +x "$D/bin/go"
+	rec "$D" "RECORD_ISOLATE_SAMPLES=1" -- "$D/out.txt" 5x 6 "ThreadPressure/10000000it/RawCgo"
+	if [ "$REC_RC" != 0 ]; then
+		echo "--- isolate stderr ---" >&2
+		cat "$D/stderr" >&2
+		fail "isolate_samples recording exited $REC_RC"
+	fi
+	grep -q "gusset-bench-isolated-samples: yes" "$D/out.txt" || {
+		cat "$D/out.txt" >&2
+		fail "isolate_samples missing provenance header"
+	}
+	grep -q "gusset-bench-count: 6" "$D/out.txt" || {
+		cat "$D/out.txt" >&2
+		fail "isolate_samples missing count=6 header"
+	}
+	# 1 warm-up + 6 isolated samples = 7 distinct processes, all with -count=1.
+	invocations=$(wc -l < "$D/order.log" | tr -d ' ')
+	unique_pids=$(awk '{print $3}' "$D/order.log" | sort -u | wc -l | tr -d ' ')
+	bad_counts=$(awk '$2 != "1" {print}' "$D/order.log" | wc -l | tr -d ' ')
+	if [ "$invocations" != 7 ] || [ "$unique_pids" != 7 ] || [ "$bad_counts" != 0 ]; then
+		cat "$D/order.log" >&2
+		fail "isolate_samples expected 7 distinct processes with -count=1 (got inv=$invocations pids=$unique_pids bad=$bad_counts)"
+	fi
+	row_count=$(grep -c '^BenchmarkThreadPressure/10000000it-10004us/RawCgo/conc512-4 ' "$D/out.txt" || true)
+	if [ "$row_count" != 6 ]; then
+		cat "$D/out.txt" >&2
+		fail "isolate_samples expected 6 unified rows, got $row_count"
+	fi
+	assert_no_lock "$D" "isolate_samples"
+	echo "ok isolated samples"
+}
+
 # --- a lock with no pgid is not stolen immediately ---
 grace_case() {
 	new_case grace slow
@@ -1479,6 +1609,8 @@ run_case count_case
 run_case dup_variant_case
 run_case norows_case
 run_case order_case
+run_case interleave_case
+run_case isolate_samples_case
 run_case grace_case
 run_case grace_expiry_case
 run_case stale_case

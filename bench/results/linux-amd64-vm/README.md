@@ -155,11 +155,11 @@ The allocation left on `Call` is the result slice returned to the caller.
 
 ## Against one blocking cgo call per request (`transport-*.txt`, median of 6)
 
-> **Not certified.** `tools/benchplot` refuses `transport-after.txt`: its arms
-> disagree by 11% about how long 100,000 iterations of the same Rust loop take,
-> over the 10% tolerance, so the arms did not run under the same conditions. The
-> table below is hand-typed from that file and has no chart. Re-record it with
-> `make bench-crossover` on this host before relying on the ratios.
+`transport-after.txt` has been re-recorded through `bench/record.sh` with
+`RECORD_INTERLEAVE=1` (6 ABBA rounds, Go 1.27.0, Rust 1.100.1, 7 work sizes),
+passes `tools/benchplot`'s 10% `checkCalibrationAgreement`, and is charted as
+[`docs/img/vm-crossover.svg`](../../../docs/img/vm-crossover.svg). The historical
+before/after table below is kept for reference against the pre-ring VM baseline.
 
 The same integer loop on both transports (`rs_spin` and diagnostic mode 11), so
 the difference is transport alone. The `×` columns are Gusset time over raw-cgo
