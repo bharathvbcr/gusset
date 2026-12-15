@@ -1,5 +1,6 @@
 //! CallHeader and job context tracking trace context, timeout, and cancellation.
 
+use crate::pool::cancel::CancelTable;
 use static_assertions::{assert_eq_align, assert_eq_size};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -90,13 +91,40 @@ impl From<CancelReason> for String {
     }
 }
 
+/// Backing cancellation source for a [`JobContext`].
+#[derive(Debug, Clone)]
+enum CancelSource {
+    /// Standalone flag for external callers and unit tests (`JobContext::new`).
+    Flag(Arc<AtomicBool>),
+    /// Slot in the handle's fixed-size atomic cancel table (zero per-call allocation).
+    Slot {
+        table: Arc<CancelTable>,
+        slot: usize,
+        ticket: u64,
+    },
+}
+
+impl CancelSource {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        match self {
+            CancelSource::Flag(flag) => flag.load(Ordering::Acquire),
+            CancelSource::Slot {
+                table,
+                slot,
+                ticket,
+            } => table.is_cancelled(*slot, *ticket),
+        }
+    }
+}
+
 /// Context for a job executing in the worker pool.
 #[derive(Debug, Clone)]
 pub struct JobContext {
     header: CallHeader,
     submit_instant: Instant,
     deadline: Option<Instant>,
-    cancel_flag: Arc<AtomicBool>,
+    cancel_source: CancelSource,
     dequeued_at: Option<Instant>,
 }
 
@@ -109,7 +137,29 @@ impl JobContext {
             header,
             submit_instant,
             deadline,
-            cancel_flag,
+            cancel_source: CancelSource::Flag(cancel_flag),
+            dequeued_at: None,
+        }
+    }
+
+    /// Creates a new job context backed by a slot in the handle's [`CancelTable`].
+    pub(crate) fn with_cancel_slot(
+        header: CallHeader,
+        table: Arc<CancelTable>,
+        slot: usize,
+        ticket: u64,
+    ) -> Self {
+        let submit_instant = Instant::now();
+        let deadline = resolve_deadline(submit_instant, header.timeout_ns);
+        Self {
+            header,
+            submit_instant,
+            deadline,
+            cancel_source: CancelSource::Slot {
+                table,
+                slot,
+                ticket,
+            },
             dequeued_at: None,
         }
     }
@@ -145,7 +195,7 @@ impl JobContext {
 
     /// Checks whether the job has been cancelled or exceeded its deadline (R9).
     pub fn check(&self) -> Result<(), CancelReason> {
-        if self.cancel_flag.load(Ordering::Acquire) {
+        if self.cancel_source.is_cancelled() {
             return Err(CancelReason::Explicit);
         }
         if let Some(dl) = self.deadline {
