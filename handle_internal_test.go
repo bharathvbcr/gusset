@@ -984,13 +984,17 @@ func TestWaitInternalFastPathSkipsCancelWhenResultReady(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		// Simulate completion arriving while waiter is registered and ctx is already cancelled.
+		// Simulate completion arriving while waiter is registered (or after it
+		// already abandoned the ticket under an already-cancelled ctx).
+		delivered := make(chan struct{})
 		go func() {
+			defer close(delivered)
 			for {
 				s.mu.Lock()
-				_, ok := s.pending[ticket]
+				_, inPending := s.pending[ticket]
+				_, inAbandoned := s.abandoned[ticket]
 				s.mu.Unlock()
-				if ok {
+				if inPending || inAbandoned {
 					s.deliver(ticket, callResult{data: []byte("ok")}, 0, false)
 					return
 				}
@@ -1002,11 +1006,7 @@ func TestWaitInternalFastPathSkipsCancelWhenResultReady(t *testing.T) {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("got unexpected err: %v", err)
 		}
-		// Wait until permit is released (either by waitInternal fast path or deliver on abandoned).
-		deadline := time.Now().Add(time.Second)
-		for len(s.sem) != 0 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
+		<-delivered
 		if len(s.sem) != 0 {
 			t.Fatalf("permit leaked: len(sem)=%d", len(s.sem))
 		}
