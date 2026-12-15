@@ -474,7 +474,14 @@ func (f *File) checkRecordedCount() error {
 			variants++
 		}
 	}
-	want := count * max(variants, 1)
+	cpus := 1
+	if cpuSpec := strings.TrimSpace(f.Env.Raw["cpu"]); cpuSpec != "" && cpuSpec != "default" {
+		parts := strings.Split(cpuSpec, ",")
+		if len(parts) > 1 {
+			cpus = len(parts)
+		}
+	}
+	want := count * max(variants, 1) * cpus
 
 	names := make([]string, 0, len(f.ByName))
 	for name := range f.ByName {

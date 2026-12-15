@@ -1,0 +1,75 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T21:11:47Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 5
+# gusset-bench-arms: CoLocatedWakeup/callers1 CoLocatedWakeup/callers2
+# gusset-bench-benchtime: 500x
+# gusset-bench-count: 6
+# gusset-bench-cpu: 2,3,4,8
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/callers1-2         	     500	    303700 ns/op	    644080 cpu-ns/op	      3779 p50-late-ns/op	    176777 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-2         	     500	    282621 ns/op	    610490 cpu-ns/op	      5484 p50-late-ns/op	    136915 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-2         	     500	    312303 ns/op	    641036 cpu-ns/op	      2098 p50-late-ns/op	    277329 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-2         	     500	    302416 ns/op	    642468 cpu-ns/op	      2374 p50-late-ns/op	    199423 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-2         	     500	    293665 ns/op	    634526 cpu-ns/op	      6887 p50-late-ns/op	    208451 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-2         	     500	    257417 ns/op	    561698 cpu-ns/op	      5234 p50-late-ns/op	    147658 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-3         	     500	    825237 ns/op	   2233552 cpu-ns/op	    348543 p50-late-ns/op	   2268702 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-3         	     500	    757251 ns/op	   2013556 cpu-ns/op	    309806 p50-late-ns/op	   1424510 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-3         	     500	    757364 ns/op	   2076666 cpu-ns/op	    331259 p50-late-ns/op	   1502944 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-3         	     500	    737735 ns/op	   2070654 cpu-ns/op	    374990 p50-late-ns/op	   1089880 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-3         	     500	    711387 ns/op	   1932764 cpu-ns/op	    306184 p50-late-ns/op	   1087303 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-3         	     500	    647523 ns/op	   1717394 cpu-ns/op	    207750 p50-late-ns/op	   1134973 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-4         	     500	    613784 ns/op	   1619832 cpu-ns/op	    160700 p50-late-ns/op	   1106680 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-4         	     500	    556630 ns/op	   1465912 cpu-ns/op	    132292 p50-late-ns/op	   1029660 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-4         	     500	    717990 ns/op	   1946878 cpu-ns/op	    287193 p50-late-ns/op	   1117459 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-4         	     500	    665894 ns/op	   1716260 cpu-ns/op	    220160 p50-late-ns/op	   1121015 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-4         	     500	    698452 ns/op	   1931964 cpu-ns/op	    317799 p50-late-ns/op	   1058709 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-4         	     500	    717176 ns/op	   1906078 cpu-ns/op	    168450 p50-late-ns/op	   1565918 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-8         	     500	    529133 ns/op	   1319590 cpu-ns/op	    114628 p50-late-ns/op	   1009168 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-8         	     500	    639431 ns/op	   1614762 cpu-ns/op	    135971 p50-late-ns/op	   1173078 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-8         	     500	    671396 ns/op	   1706052 cpu-ns/op	    149873 p50-late-ns/op	   1472154 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-8         	     500	    520950 ns/op	   1358132 cpu-ns/op	     98356 p50-late-ns/op	   1028446 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-8         	     500	    574589 ns/op	   1510886 cpu-ns/op	    140937 p50-late-ns/op	   1033234 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-8         	     500	    647952 ns/op	   1676456 cpu-ns/op	    134509 p50-late-ns/op	   1148904 p95-late-ns/op
+PASS
+ok  	ffibench	7.037s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/callers2-2         	     500	    332350 ns/op	    850544 cpu-ns/op	      1656 p50-late-ns/op	    274475 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-2         	     500	    303897 ns/op	    758000 cpu-ns/op	      1824 p50-late-ns/op	    305500 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-2         	     500	    348562 ns/op	    912346 cpu-ns/op	      1591 p50-late-ns/op	    783164 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-2         	     500	    308963 ns/op	    772102 cpu-ns/op	      1706 p50-late-ns/op	    134929 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-2         	     500	    335862 ns/op	    899924 cpu-ns/op	      1674 p50-late-ns/op	    123432 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-2         	     500	    321035 ns/op	    832620 cpu-ns/op	      1605 p50-late-ns/op	    211588 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-3         	     500	    334827 ns/op	    906606 cpu-ns/op	     22216 p50-late-ns/op	    852566 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-3         	     500	    311227 ns/op	    856698 cpu-ns/op	     13568 p50-late-ns/op	    798218 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-3         	     500	    365177 ns/op	    957510 cpu-ns/op	     19514 p50-late-ns/op	    980831 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-3         	     500	    332121 ns/op	    851796 cpu-ns/op	     21786 p50-late-ns/op	    823974 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-3         	     500	    356462 ns/op	    971352 cpu-ns/op	     14618 p50-late-ns/op	    916289 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-3         	     500	    370979 ns/op	    996314 cpu-ns/op	     18727 p50-late-ns/op	    937035 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-4         	     500	    344488 ns/op	    876264 cpu-ns/op	     18196 p50-late-ns/op	    930756 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-4         	     500	    376560 ns/op	   1016516 cpu-ns/op	     24084 p50-late-ns/op	   1027922 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-4         	     500	    349880 ns/op	    923922 cpu-ns/op	     23995 p50-late-ns/op	    935129 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-4         	     500	    374022 ns/op	   1015528 cpu-ns/op	     17147 p50-late-ns/op	    944749 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-4         	     500	    346472 ns/op	    883598 cpu-ns/op	     21735 p50-late-ns/op	    917845 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-4         	     500	    370736 ns/op	    984046 cpu-ns/op	     19611 p50-late-ns/op	    928095 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-8         	     500	    387679 ns/op	   1026002 cpu-ns/op	     32494 p50-late-ns/op	    927346 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-8         	     500	    320969 ns/op	    781752 cpu-ns/op	     16926 p50-late-ns/op	    795701 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-8         	     500	    365927 ns/op	    923362 cpu-ns/op	     18706 p50-late-ns/op	    934064 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-8         	     500	    381845 ns/op	    977258 cpu-ns/op	     12864 p50-late-ns/op	    933303 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-8         	     500	    352151 ns/op	    907290 cpu-ns/op	     20392 p50-late-ns/op	    884131 p95-late-ns/op
+BenchmarkCoLocatedWakeup/callers2-8         	     500	    380648 ns/op	   1014320 cpu-ns/op	     13239 p50-late-ns/op	    987024 p95-late-ns/op
+PASS
+ok  	ffibench	4.327s

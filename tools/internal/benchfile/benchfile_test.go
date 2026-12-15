@@ -385,3 +385,22 @@ func TestParseRejectsAnOddTrailingToken(t *testing.T) {
 		t.Errorf("a whole row was rejected: %v", err)
 	}
 }
+
+func TestRequireProvenanceAccountsForMultiCPUList(t *testing.T) {
+	header := goodHeader + "# gusset-bench-cpu: 2,3\n"
+	body := `goos: linux
+goarch: amd64
+BenchmarkCoLocatedWakeup/callers1-2 	 500	 300000 ns/op	 4000 p50-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-2 	 500	 305000 ns/op	 4100 p50-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-3 	 500	 750000 ns/op	 320000 p50-late-ns/op
+BenchmarkCoLocatedWakeup/callers1-3 	 500	 760000 ns/op	 330000 p50-late-ns/op
+PASS
+`
+	f, err := Parse(writeTemp(t, header+body))
+	if err != nil {
+		t.Fatalf("multi-cpu recording failed to parse: %v", err)
+	}
+	if err := f.RequireProvenance(); err != nil {
+		t.Fatalf("multi-cpu recording rejected by RequireProvenance: %v", err)
+	}
+}

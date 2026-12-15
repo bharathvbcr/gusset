@@ -142,6 +142,47 @@ counts three recordings out of date.
 
 The arms recorded are noop, 718 ns, 7 µs, 72 µs and 720 µs, 10 repetitions each. A crossover is bracketed by those arms, not interpolated between them.
 
+**Process CPU time vs wall-clock latency (1 caller).** Wall-clock `ns/op` hides spin-wait CPU burn across the Go caller, completion reader, and Rust worker pool. Process CPU time (`cpu-ns/op` via `getrusage`) shows the cores actively spent per call.
+
+| work per call | cgo wall | cgo CPU | Gusset wall | Gusset CPU | Gusset CPU ÷ wall | CPU ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| noop | 63.05 ns | 63.08 ns | 3.76 µs | 10.58 µs | 2.82 cores | 168× |
+| 1 µs | 1.32 µs | 1.42 µs | 5.00 µs | 14.27 µs | 2.86 cores | 10.0× |
+| 12 µs | 12.76 µs | 14.59 µs | 19.03 µs | 53.34 µs | 2.80 cores | 3.66× |
+| 124 µs | 130.62 µs | 171.68 µs | 165.85 µs | 361.21 µs | 2.18 cores | 2.10× |
+
+![Wall-clock latency vs process CPU time across low concurrency](img/concurrency.svg)
+
+**Low-concurrency latency and CPU-time sweep.** Isolated per-transport runs across low caller counts, showing both wall-clock `ns/op` and process `cpu-ns/op` through the 1-to-2-caller quiet-polling transition.
+
+| work per call | callers | cgo ns/op | cgo cpu-ns/op | Gusset ns/op | Gusset cpu-ns/op | wall ratio | CPU ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| noop | 1 | 63.05 ns | 63.08 ns | 3.76 µs | 10.58 µs | 59.6× | 168× |
+| noop | 2 | 31.30 ns | 62.91 ns | 2.85 µs | 6.39 µs | 90.9× | 102× |
+| noop | 4 | 19.51 ns | 67.19 ns | 2.80 µs | 6.97 µs | 144× | 104× |
+| noop | 8 | 18.49 ns | 66.68 ns | 3.09 µs | 7.63 µs | 167× | 114× |
+| 1 µs | 1 | 1.32 µs | 1.42 µs | 5.00 µs | 14.27 µs | 3.78× | 10.0× |
+| 1 µs | 2 | 701.30 ns | 1.43 µs | 3.26 µs | 8.54 µs | 4.65× | 5.97× |
+| 1 µs | 4 | 436.80 ns | 1.47 µs | 2.70 µs | 7.92 µs | 6.18× | 5.40× |
+| 1 µs | 8 | 405.15 ns | 1.46 µs | 3.09 µs | 8.97 µs | 7.64× | 6.14× |
+| 12 µs | 1 | 12.76 µs | 14.59 µs | 19.03 µs | 53.34 µs | 1.49× | 3.66× |
+| 12 µs | 2 | 6.52 µs | 14.23 µs | 10.42 µs | 28.96 µs | 1.60× | 2.04× |
+| 12 µs | 4 | 4.24 µs | 14.17 µs | 6.03 µs | 22.19 µs | 1.42× | 1.57× |
+| 12 µs | 8 | 3.85 µs | 14.01 µs | 5.56 µs | 21.37 µs | 1.44× | 1.53× |
+| 124 µs | 1 | 130.62 µs | 171.68 µs | 165.85 µs | 361.21 µs | 1.27× | 2.10× |
+| 124 µs | 2 | 65.57 µs | 148.52 µs | 113.03 µs | 278.02 µs | 1.72× | 1.87× |
+| 124 µs | 4 | 42.80 µs | 144.90 µs | 59.60 µs | 223.98 µs | 1.39× | 1.55× |
+| 124 µs | 8 | 37.28 µs | 138.61 µs | 62.60 µs | 224.46 µs | 1.68× | 1.62× |
+
+**Co-located goroutine wakeup lateness.** Median (p50) and p95 wakeup lateness of a co-located 200 µs sleeper running beside 1-caller and 2-caller Gusset streams across `GOMAXPROCS` values.
+
+| GOMAXPROCS | 1 caller p50 late | 1 caller p95 late | 2 callers p50 late | 2 callers p95 late |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 4.51 µs | 188.10 µs | 1.67 µs | 243.03 µs |
+| 3 | 320.53 µs | 1.3 ms | 19.12 µs | 884.43 µs |
+| 4 | 194.31 µs | 1.1 ms | 20.67 µs | 932.94 µs |
+| 8 | 135.24 µs | 1.1 ms | 17.82 µs | 930.32 µs |
+
 **Cost of concurrency.** Medians over the committed sweep, each transport in its own process.
 
 | in-flight calls | peak threads, cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, Gusset | wall clock, cgo | wall clock, Gusset |
@@ -231,8 +272,14 @@ Not compute, and not memory. Be blunt about this, because most write-ups of
 bounded-thread-pool designs are not.
 
 At 2048 in-flight calls the two transports finish the same work within a few
-percent of each other, and which one is ahead depends on the recording. Same
-cores, no reliable throughput difference, so **the same number of instances**.
+percent of each other, and which one is ahead depends on the recording. That
+"same cores" parity applies to **saturated high-concurrency throughput**, where
+workers stay busy doing real engine work — so **the same number of instances**
+handles peak load. For **serial and low-concurrency calls**, Gusset spends
+extra spin-wait CPU time across the caller, completion reader, and Rust worker
+pool (check the `cpu-ns/op` and low-concurrency sweep tables above when sizing
+under tight container CPU quotas, as well as the co-located sleeper wakeup
+lateness rows at low `GOMAXPROCS`).
 Peak RSS differs by a little over ten megabytes. There is no line in a cloud
 bill that moves because you adopted Gusset. If someone shows you a business case
 built on RAM savings, check which quantity they measured: a per-thread stack
