@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 use gusset::ffi::guard::extract_panic_payload;
 use gusset::ffi::{gusset_drain_logs, log_event};
 use gusset::header::{CallHeader, JobContext};
-use gusset::pool::ring::{Ring, RING_SLOT_BYTES, RING_SLOT_OFF_RECORD};
+use gusset::pool::ring::{
+    Ring, RING_INLINE_RECORD_MAX, RING_INLINE_RESULT_MAX, RING_SLOT_BYTES, RING_SLOT_OFF_RECORD,
+};
 use gusset::pool::{Handle, JobResult, INLINE_RECORD_FLAG, INLINE_RESULT_MAX};
 
 /// Small deterministic PRNG (xorshift64*) for the seeded loops.
@@ -295,7 +297,7 @@ pub fn check_log_ring(ops: &[u8]) {
 // ------------------------------------------------------------ completion ring
 
 /// Reads the next published record the way the Go reader does (gusset.h).
-fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; 8]> {
+fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; RING_INLINE_RECORD_MAX / 8]> {
     let cap = ring.shared().capacity;
     let base = ring.slots_ptr() as *const u8;
     let slot = unsafe { base.add(((*head & (cap - 1)) as usize) * RING_SLOT_BYTES) };
@@ -303,7 +305,7 @@ fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; 8]> {
     if seq.load(Ordering::Acquire) != *head + 1 {
         return None;
     }
-    let mut words = [0u64; 8];
+    let mut words = [0u64; RING_INLINE_RECORD_MAX / 8];
     for (i, w) in words.iter_mut().enumerate() {
         let a = unsafe { &*(slot.add(RING_SLOT_OFF_RECORD + i * 8) as *const AtomicU64) };
         *w = a.load(Ordering::Relaxed);
@@ -500,8 +502,13 @@ fn next_completion(rig: &mut Rig) -> (u64, Option<Vec<u8>>) {
     if w0 & INLINE_RECORD_FLAG == 0 {
         return (w0, None);
     }
+    let max_inline = if rig.ring.is_some() {
+        RING_INLINE_RESULT_MAX
+    } else {
+        INLINE_RESULT_MAX
+    };
     let n = words[1] as usize;
-    assert!(n <= INLINE_RESULT_MAX, "inline length {n} > max");
+    assert!(n <= max_inline, "inline length {n} > max {max_inline}");
     let bytes: Vec<u8> = words[2..].iter().flat_map(|w| w.to_ne_bytes()).collect();
     let padded = n.div_ceil(8) * 8;
     assert!(
@@ -556,7 +563,12 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
     let wants_inline = h.flags & 2 != 0;
     let (got, inline) = next_completion(&mut rig);
     assert_eq!(got, ticket, "completion for another ticket");
-    let expect_inline = diag && wants_inline && input.len() <= INLINE_RESULT_MAX;
+    let max_inline = if with_ring {
+        RING_INLINE_RESULT_MAX
+    } else {
+        INLINE_RESULT_MAX
+    };
+    let expect_inline = diag && wants_inline && input.len() <= max_inline;
     match inline {
         Some(data) => {
             assert!(

@@ -927,3 +927,234 @@ func sizeName(n int) string {
 	}
 	return "16KiB"
 }
+
+// WaitBufferFunc delivers a 64-byte aligned slice for every size (empty,
+// inline <= 4 KiB, and Rust-owned > 4 KiB), propagates callback errors, and
+// refuses nil handle, nil context, and nil callback cleanly.
+func TestWaitBufferFunc_AlignmentAndContract(t *testing.T) {
+	var nilH *Handle
+	if err := nilH.WaitBufferFunc(context.Background(), 1, func([]byte) error { return nil }); !errors.Is(err, ErrNilHandle) {
+		t.Fatalf("nil handle: got %v, want ErrNilHandle", err)
+	}
+
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	//lint:ignore SA1012 a nil context is the input under test
+	if err := h.WaitBufferFunc(nil, 1, func([]byte) error { return nil }); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("nil ctx: got %v, want ErrNilContext", err)
+	}
+	if err := h.WaitBufferFunc(context.Background(), 1, nil); !errors.Is(err, ErrBadArg) {
+		t.Fatalf("nil fn: got %v, want ErrBadArg", err)
+	}
+
+	ctx := context.Background()
+	for _, n := range []int{0, 1, 48, 49, 100, 256, 257, inlineResultBytes, inlineResultBytes + 1, 64 << 10} {
+		t.Run(fmt.Sprintf("%dB", n), func(t *testing.T) {
+			want := echoInput(n)
+			var in any = want
+			var inBuf *Buffer
+			if n > inlineResultBytes {
+				inBuf, err = h.NewBuffer(n)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer inBuf.Free()
+				copy(inBuf.Bytes(), want)
+				in = inBuf
+			}
+			tk, err := h.Submit(ctx, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			err = h.WaitBufferFunc(ctx, tk, func(b []byte) error {
+				called = true
+				if !isAligned64(b) {
+					return fmt.Errorf("slice of %d bytes is not 64-byte aligned", len(b))
+				}
+				if !bytes.Equal(b, want) {
+					return fmt.Errorf("got %d bytes, want %d", len(b), len(want))
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("WaitBufferFunc: %v", err)
+			}
+			if !called {
+				t.Fatal("callback was not invoked")
+			}
+		})
+	}
+
+	// Callback error is returned verbatim.
+	sentinel := errors.New("callback failed")
+	tk, err := h.Submit(ctx, echoInput(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.WaitBufferFunc(ctx, tk, func([]byte) error { return sentinel }); !errors.Is(err, sentinel) {
+		t.Fatalf("callback error: got %v, want %v", err, sentinel)
+	}
+}
+
+// If the caller's callback panics inside WaitBufferFunc on a Rust-backed
+// result, the defer must still free the Rust buffer and release cgoMu so
+// neither memory nor Handle.Close deadlocks or leaks.
+func TestWaitBufferFunc_PanicRecoveryReleasesLockAndBuffer(t *testing.T) {
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const n = 64 << 10
+	in, err := h.NewBuffer(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(in.Bytes(), echoInput(n))
+
+	beforeLive := Stats().LiveBytes
+	tk, err := h.Submit(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = h.WaitBufferFunc(ctx, tk, func(b []byte) error {
+			if len(b) != n || !isAligned64(b) {
+				t.Errorf("unexpected slice len=%d aligned=%v", len(b), isAligned64(b))
+			}
+			panic("boom inside WaitBufferFunc")
+		})
+	}()
+	if recovered != "boom inside WaitBufferFunc" {
+		t.Fatalf("panic not propagated: recovered=%v", recovered)
+	}
+
+	// The Rust result buffer must have been freed by the defer.
+	if live := Stats().LiveBytes; live > beforeLive {
+		t.Fatalf("WaitBufferFunc leaked Rust buffer on panic: before=%d after=%d", beforeLive, live)
+	}
+
+	_ = in.Free()
+
+	// Handle.Close must acquire cgoMu without deadlocking.
+	closed := make(chan error, 1)
+	go func() { closed <- h.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close after panic: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close deadlocked: WaitBufferFunc did not release cgoMu on panic")
+	}
+}
+
+// Handle.Close cannot free the Rust buffer while WaitBufferFunc's callback is
+// executing, and finishes promptly once the callback returns.
+func TestWaitBufferFunc_CloseWaitsForCallback(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const n = 16 << 10
+	want := echoInput(n)
+	in, err := h.NewBuffer(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(in.Bytes(), want)
+	tk, err := h.Submit(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := h.state
+	closeStarted := make(chan struct{})
+	closeFinishedDuringCallback := false
+	err = h.WaitBufferFunc(ctx, tk, func(b []byte) error {
+		go func() {
+			close(closeStarted)
+			_ = h.Close()
+		}()
+		<-closeStarted
+		select {
+		case <-s.closeDone:
+			closeFinishedDuringCallback = true
+		case <-time.After(15 * time.Millisecond):
+		}
+		if !isAligned64(b) || !bytes.Equal(b, want) {
+			return fmt.Errorf("callback saw corrupted or unaligned slice")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WaitBufferFunc: %v", err)
+	}
+	if closeFinishedDuringCallback {
+		t.Fatal("Handle.Close finished while WaitBufferFunc callback was still reading Rust memory")
+	}
+	select {
+	case <-s.closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Handle.Close did not finish after WaitBufferFunc callback returned")
+	}
+	_ = in.Free()
+}
+
+// WaitBufferFunc performs 0 Go heap allocations per op on 64 KiB zero-copy reads.
+func TestWaitBufferFunc_LargeZeroCopyIsZeroAlloc(t *testing.T) {
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	const n = 64 << 10
+	in, err := h.NewBuffer(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Free()
+	copy(in.Bytes(), echoInput(n))
+	ctx := context.Background()
+
+	var sink byte
+	consume := func(b []byte) error {
+		sink = b[0]
+		return nil
+	}
+
+	// Warm up pool and reader.
+	for i := 0; i < 4; i++ {
+		tk, err := h.Submit(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.WaitBufferFunc(ctx, tk, consume); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		tk, err := h.Submit(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.WaitBufferFunc(ctx, tk, consume); err != nil {
+			t.Fatal(err)
+		}
+	})
+	_ = sink
+	if allocs != 0 {
+		t.Fatalf("WaitBufferFunc 64 KiB zero-copy allocated %v allocs/op, want 0", allocs)
+	}
+}

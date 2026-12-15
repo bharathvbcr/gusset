@@ -29,20 +29,31 @@
 
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
-use super::INLINE_RECORD_MAX;
+/// Largest successful result carried inline in a completion ring slot.
+///
+/// Pipe records stay capped at [`super::INLINE_RESULT_MAX`] (48 bytes) so pipe
+/// writes remain well below `PIPE_BUF`, while ring slots live in shared memory
+/// and can carry larger small results without `gusset_take` / `gusset_buf_free`.
+pub const RING_INLINE_RESULT_MAX: usize = 256;
 
-/// Bytes per slot: the sequence word and up to [`INLINE_RECORD_MAX`] bytes
-/// of record, padded to two cache lines so neighbouring slots written by
-/// different workers never share a line.
-pub const RING_SLOT_BYTES: usize = 128;
+/// Largest completion record carried in a ring slot: ticket word, length word,
+/// and up to [`RING_INLINE_RESULT_MAX`] bytes padded to 8.
+pub const RING_INLINE_RECORD_MAX: usize = 16 + RING_INLINE_RESULT_MAX;
 
-/// Record words per slot (the record format of the pipe protocol).
-const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
+/// Bytes per slot: the sequence word and up to [`RING_INLINE_RECORD_MAX`] bytes
+/// of record, padded to five 64-byte cache lines (320 bytes) so neighbouring
+/// slots written by different workers never share a line.
+pub const RING_SLOT_BYTES: usize = 320;
 
-/// One slot. `words` holds a completion record exactly as the pipe protocol
-/// would carry it: `[ticket | INLINE_RECORD_FLAG][len][data padded to 8]`, or a
-/// bare ticket in word 0.
-#[repr(C, align(128))]
+/// Record words per slot (the record format of the pipe protocol, enlarged for
+/// the ring).
+const RECORD_WORDS: usize = RING_INLINE_RECORD_MAX / 8;
+
+/// One slot. `words` holds a completion record in the pipe protocol format:
+/// `[ticket | INLINE_RECORD_FLAG][len][data padded to 8]`, or a bare ticket in
+/// word 0. Aligned to a 64-byte cache line; since `RING_SLOT_BYTES` is a
+/// multiple of 64, adjacent slots never share a cache line.
+#[repr(C, align(64))]
 pub struct Slot {
     seq: AtomicU64,
     words: [AtomicU64; RECORD_WORDS],
@@ -115,10 +126,10 @@ impl Ring {
         self.slots.as_ptr()
     }
 
-    /// Publishes `record` (at most `INLINE_RECORD_MAX` bytes, a multiple of
+    /// Publishes `record` (at most `RING_INLINE_RECORD_MAX` bytes, a multiple of
     /// 8), or returns false when the ring is full.
     pub fn try_publish(&self, record: &[u8]) -> bool {
-        debug_assert!(record.len() <= INLINE_RECORD_MAX && record.len().is_multiple_of(8));
+        debug_assert!(record.len() <= RING_INLINE_RECORD_MAX && record.len().is_multiple_of(8));
         let mut pos = self.shared.tail.load(Ordering::Relaxed);
         loop {
             let slot = &self.slots[(pos & self.mask) as usize];

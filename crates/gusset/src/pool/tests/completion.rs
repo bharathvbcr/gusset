@@ -732,3 +732,176 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
         libc::close(r);
     }
 }
+
+/// With a ring attached, results up to RING_INLINE_RESULT_MAX (256 B) travel
+/// inline in the ring; 257 B falls back to a bare ticket; and when a ring
+/// overflows with a 49..=256 B result, the pipe receives a bare ticket (never
+/// an oversized inline record) and the result is stored for take().
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ring_inlines_up_to_256_bytes_and_spills_over_48_as_bare_tickets() {
+    use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
+    use crate::pool::ring::{RING_INLINE_RESULT_MAX, RING_SLOT_BYTES};
+    use std::sync::atomic::Ordering::SeqCst;
+
+    assert_eq!(RING_SLOT_BYTES, 320);
+    assert_eq!(RING_INLINE_RESULT_MAX, 256);
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let ring = handle.attach_ring().must("attach_ring");
+    assert_eq!(ring.shared().slot_bytes, RING_SLOT_BYTES as u64);
+
+    let header = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
+        ..Default::default()
+    };
+    let settle = |h: &Handle| {
+        let start = std::time::Instant::now();
+        while !lock_recover(&h.cancel_flags).is_empty() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+    };
+    let mut head = 0u64;
+
+    // 49 B and 256 B travel inline in the ring and are not stored for take().
+    for len in [INLINE_RESULT_MAX + 1, 128, RING_INLINE_RESULT_MAX] {
+        let mut input: Vec<u8> = (0..len).map(|i| (i & 0xff) as u8).collect();
+        input[0] = 0;
+        let ticket = handle.submit(header, &input, 0).must("submit");
+        settle(&handle);
+        let words = match ring.pop_for_test(&mut head) {
+            Some(w) => w,
+            None => panic!("expected inline ring completion for len {len}"),
+        };
+        assert_eq!(words[0], ticket | INLINE_RECORD_FLAG, "len {len}");
+        assert_eq!(words[1], len as u64, "len {len}");
+        let bytes: Vec<u8> = words[2..].iter().flat_map(|w| w.to_ne_bytes()).collect();
+        assert_eq!(&bytes[..len], &input[..], "len {len}");
+        assert!(
+            handle.take(ticket).is_err(),
+            "len {len} should not be stored"
+        );
+    }
+
+    // 257 B exceeds RING_INLINE_RESULT_MAX: bare ticket in the ring, stored for take().
+    let mut big = vec![0x5Au8; RING_INLINE_RESULT_MAX + 1];
+    big[0] = 0;
+    let ticket = handle.submit(header, &big, 0).must("submit 257B");
+    settle(&handle);
+    let words = match ring.pop_for_test(&mut head) {
+        Some(w) => w,
+        None => panic!("expected bare ring completion for 257B"),
+    };
+    assert_eq!(words[0], ticket, "257B must be a bare ticket");
+    assert!(matches!(handle.take(ticket), Ok(JobResult::Ok(ref v)) if v == &big));
+
+    // Overflow: fill the 2-slot ring, then submit a 100-byte echo (> 48 B).
+    // The spilled record must arrive on the pipe as a bare 8-byte ticket and
+    // be stored in handle.results so pipe writes never exceed INLINE_RECORD_MAX.
+    let mut overflow_in = vec![0x33u8; 100];
+    overflow_in[0] = 0;
+    let t0 = handle.submit(header, &[0, 1], 0).must("submit 0");
+    settle(&handle);
+    let t1 = handle.submit(header, &[0, 2], 0).must("submit 1");
+    settle(&handle);
+    let t2 = handle
+        .submit(header, &overflow_in, 0)
+        .must("submit overflow");
+    settle(&handle);
+
+    assert_eq!(ring.shared().overflow.load(SeqCst), 1);
+    let spilled = read_exact_fd(r, 8);
+    assert_eq!(
+        word(&spilled),
+        t2,
+        "overflow > 48B must be a bare ticket on the pipe"
+    );
+    assert!(matches!(handle.take(t2), Ok(JobResult::Ok(ref v)) if v == &overflow_in));
+
+    let w0 = match ring.pop_for_test(&mut head) {
+        Some(w) => w,
+        None => panic!("missing slot 0"),
+    };
+    let w1 = match ring.pop_for_test(&mut head) {
+        Some(w) => w,
+        None => panic!("missing slot 1"),
+    };
+    assert_eq!(w0[0] & !INLINE_RECORD_FLAG, t0);
+    assert_eq!(w1[0] & !INLINE_RECORD_FLAG, t1);
+
+    handle.close().must("close");
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// Per-handle RawBuffer pool recycles uniquely owned 4 KiB..=1 MiB blocks,
+/// zeroes recycled blocks for buf_alloc, respects the 4 MiB cap, and drains
+/// completely on Handle::close.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn raw_buffer_pool_recycles_zeroes_caps_and_drains_on_close() {
+    use crate::pool::buffers::POOL_CAP_BYTES;
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+
+    // Allocate 64 KiB, scribble non-zero bytes, free into pool, then re-allocate.
+    let (id1, ptr1) = handle.buf_alloc(64 * 1024).must("buf_alloc 1");
+    assert_eq!(ptr1 as usize % 64, 0, "64-byte aligned");
+    unsafe {
+        std::ptr::write_bytes(ptr1, 0xAB, 64 * 1024);
+    }
+    handle.buf_free(id1).must("buf_free 1");
+    assert_eq!(
+        lock_recover(&handle.buffer_pool).total_bytes(),
+        64 * 1024,
+        "freed 64 KiB buffer should be cached in the pool"
+    );
+
+    // Re-allocating 64 KiB via buf_alloc must reuse the block and zero it.
+    let (id2, ptr2) = handle.buf_alloc(64 * 1024).must("buf_alloc 2");
+    assert_eq!(ptr2, ptr1, "pool should recycle the freed 64 KiB block");
+    assert_eq!(lock_recover(&handle.buffer_pool).total_bytes(), 0);
+    let slice2 = unsafe { std::slice::from_raw_parts(ptr2, 64 * 1024) };
+    assert!(
+        slice2.iter().all(|&b| b == 0),
+        "recycled buf_alloc block must be zero-filled"
+    );
+    handle.buf_free(id2).must("buf_free 2");
+
+    // buf_from_bytes reuses the same block and overwrites it with payload bytes.
+    let payload = vec![0xCDu8; 64 * 1024];
+    let (id3, ptr3) = handle.buf_from_bytes(&payload).must("buf_from_bytes");
+    assert_eq!(ptr3, ptr1, "buf_from_bytes should recycle the 64 KiB block");
+    let slice3 = unsafe { std::slice::from_raw_parts(ptr3, 64 * 1024) };
+    assert_eq!(slice3, &payload[..]);
+    handle.buf_free(id3).must("buf_free 3");
+
+    // Cap enforcement: freeing five 1 MiB buffers must retain at most POOL_CAP_BYTES (4 MiB).
+    handle.drain_buffer_pool();
+    let ids: Vec<u64> = (0..5)
+        .map(|_| handle.buf_alloc(1024 * 1024).must("alloc 1MiB").0)
+        .collect();
+    for id in ids {
+        handle.buf_free(id).must("free 1MiB");
+    }
+    assert_eq!(
+        lock_recover(&handle.buffer_pool).total_bytes(),
+        POOL_CAP_BYTES,
+        "pool must cap cached bytes at 4 MiB"
+    );
+
+    // Close drains the pool completely.
+    handle.close().must("close");
+    assert_eq!(
+        lock_recover(&handle.buffer_pool).total_bytes(),
+        0,
+        "Handle::close must drain the buffer pool"
+    );
+    unsafe {
+        libc::close(r);
+    }
+}

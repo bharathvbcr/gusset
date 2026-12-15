@@ -107,6 +107,111 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 	}
 }
 
+// Ring slots are 320 bytes and carry inline results up to 256 bytes; a result
+// over 48 bytes that overflows to the pipe drops back to a bare ticket so pipe
+// records stay capped at 64 bytes.
+func TestRingSlot320Inlines256BytesAndSpillsAsBareTicket(t *testing.T) {
+	if ffi.RingSlotBytes != 320 {
+		t.Fatalf("RingSlotBytes = %d, want 320", ffi.RingSlotBytes)
+	}
+	if ffi.RingInlineResultMax != 256 {
+		t.Fatalf("RingInlineResultMax = %d, want 256", ffi.RingInlineResultMax)
+	}
+
+	h, ring, r := rawRingHandle(t)
+	tr := newTicketReader(r)
+	tr.attachRing(ring)
+
+	// 49 B and 256 B arrive inline through the ring.
+	for _, n := range []int{ffi.InlineResultMax + 1, 128, ffi.RingInlineResultMax} {
+		in := echoInput(n)
+		tk, err := ffi.Submit(h, inlineEcho, in, 0)
+		if err != nil {
+			t.Fatalf("Submit %dB: %v", n, err)
+		}
+		got, data, inline, err := tr.next()
+		if err != nil {
+			t.Fatalf("next %dB: %v", n, err)
+		}
+		if got != tk || !inline || !bytes.Equal(data, in) {
+			t.Fatalf("%dB: got (tk=%d inline=%v len=%d), want (tk=%d inline=true len=%d)", n, got, inline, len(data), tk, n)
+		}
+	}
+
+	// 257 B arrives as a bare ticket through the ring.
+	over := echoInput(ffi.RingInlineResultMax + 1)
+	tkOver, err := ffi.Submit(h, inlineEcho, over, 0)
+	if err != nil {
+		t.Fatalf("Submit 257B: %v", err)
+	}
+	got, _, inline, err := tr.next()
+	if err != nil {
+		t.Fatalf("next 257B: %v", err)
+	}
+	if got != tkOver || inline {
+		t.Fatalf("257B: got (tk=%d inline=%v), want bare ticket %d", got, inline, tkOver)
+	}
+	id, out, err := ffi.Take(h, tkOver)
+	if err != nil {
+		t.Fatalf("Take 257B: %v", err)
+	}
+	if !bytes.Equal(out, over) {
+		t.Fatalf("Take 257B mismatch")
+	}
+	if id != 0 {
+		_ = ffi.BufFree(h, id&^ffi.TakeOwnedFlag)
+	}
+
+	// Overflow a 100-byte result (> 48 B) to the pipe: it must arrive as a bare
+	// ticket, never an oversized pipe record.
+	overflow := (*uint64)(unsafe.Add(ring.Shared, ffi.RingOffOverflow))
+	slotSeq := func(i uintptr) uint64 {
+		return atomic.LoadUint64((*uint64)(unsafe.Add(ring.Slots, i*ffi.RingSlotBytes)))
+	}
+	baseHead := tr.head
+	t0, err := ffi.Submit(h, inlineEcho, []byte{0, 1}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "slot 0", func() bool { return slotSeq(uintptr(baseHead&tr.mask)) == baseHead+1 })
+	t1, err := ffi.Submit(h, inlineEcho, []byte{0, 2}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "slot 1", func() bool { return slotSeq(uintptr((baseHead+1)&tr.mask)) == baseHead+2 })
+
+	spillPayload := echoInput(100)
+	t2, err := ffi.Submit(h, inlineEcho, spillPayload, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "overflow", func() bool { return atomic.LoadUint64(overflow) == 1 })
+
+	for _, wantTk := range []uint64{t0, t1} {
+		tk, _, inl, err := tr.next()
+		if err != nil || tk != wantTk || !inl {
+			t.Fatalf("ring slot: got (%d, inline=%v, err=%v), want (%d, true, nil)", tk, inl, err, wantTk)
+		}
+	}
+	tk, _, inl, err := tr.next()
+	if err != nil {
+		t.Fatalf("spilled next: %v", err)
+	}
+	if tk != t2 || inl {
+		t.Fatalf("spilled 100B: got (tk=%d inline=%v), want bare ticket %d", tk, inl, t2)
+	}
+	id, out, err = ffi.Take(h, t2)
+	if err != nil {
+		t.Fatalf("Take spilled 100B: %v", err)
+	}
+	if !bytes.Equal(out, spillPayload) {
+		t.Fatalf("Take spilled 100B mismatch")
+	}
+	if id != 0 {
+		_ = ffi.BufFree(h, id&^ffi.TakeOwnedFlag)
+	}
+}
+
 // A reader with nothing to poll for parks on the pipe behind the waiting
 // flag; the next publish writes one wake token, and the reader delivers the
 // completion and pays the token off.

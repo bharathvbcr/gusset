@@ -39,6 +39,10 @@ pub struct RawBuffer {
     ptr: *mut u8,
     len: usize,
     layout: Layout,
+    /// True while this buffer is counted in `AllocStats.live_bytes`. Cleared
+    /// when parked in a handle's free list so freed buffers immediately return
+    /// `live_bytes` to baseline, and restored when popped for reuse.
+    counted: bool,
 }
 
 unsafe impl Send for RawBuffer {}
@@ -53,12 +57,19 @@ impl RawBuffer {
     /// (a previous request's payload, a key) to a caller that never wrote it.
     /// Go's own `make` zeroes, so callers reasonably assumed this did too.
     pub fn allocate(len: usize) -> std::result::Result<Self, String> {
-        Self::allocate_with(len, true)
+        Self::allocate_with_cap(len, len, true)
     }
 
-    fn allocate_with(len: usize, zeroed: bool) -> std::result::Result<Self, String> {
+    /// Allocates 64-byte aligned memory of `cap` bytes with logical length `len`.
+    pub(crate) fn allocate_with_cap(
+        len: usize,
+        cap: usize,
+        zeroed: bool,
+    ) -> std::result::Result<Self, String> {
         check_buffer_len(len)?;
-        let layout = Layout::from_size_align(len, BUFFER_ALIGN)
+        check_buffer_len(cap)?;
+        debug_assert!(cap >= len);
+        let layout = Layout::from_size_align(cap, BUFFER_ALIGN)
             .map_err(|e| format!("invalid layout: {}", e))?;
         // System, not the global allocator: buffer memory is counted by Gusset
         // alone (see count_buffer_alloc), so it must not also pass through an
@@ -73,8 +84,13 @@ impl RawBuffer {
         if ptr.is_null() {
             return Err("allocation failed".to_string());
         }
-        count_buffer_alloc(len);
-        Ok(Self { ptr, len, layout })
+        count_buffer_alloc(cap);
+        Ok(Self {
+            ptr,
+            len,
+            layout,
+            counted: true,
+        })
     }
 
     /// Copies `src` into a newly allocated buffer.
@@ -83,8 +99,13 @@ impl RawBuffer {
     /// thread so `gusset_take` is a pointer return rather than a memcpy on the
     /// cgo thread (R16 egress).
     pub fn from_bytes(src: &[u8]) -> std::result::Result<Self, String> {
-        // Every byte is overwritten below, so zeroing first would be waste.
-        let buf = Self::allocate_with(src.len(), false)?;
+        Self::from_bytes_with_cap(src, src.len())
+    }
+
+    /// Copies `src` into a newly allocated buffer of `cap` bytes.
+    pub(crate) fn from_bytes_with_cap(src: &[u8], cap: usize) -> std::result::Result<Self, String> {
+        // Every byte up to src.len() is overwritten below, so zeroing first would be waste.
+        let buf = Self::allocate_with_cap(src.len(), cap, false)?;
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len());
         }
@@ -124,7 +145,50 @@ impl RawBuffer {
             ptr: v.as_mut_ptr(),
             len: v.len(),
             layout,
+            counted: true,
         })
+    }
+
+    /// Marks this buffer as idle in a per-handle free list, removing its bytes
+    /// from `AllocStats.live_bytes` without calling `System.dealloc`.
+    pub(crate) fn park_in_pool(&mut self) {
+        if self.counted {
+            count_buffer_dealloc(self.layout.size());
+            self.counted = false;
+        }
+    }
+
+    /// Re-activates a pooled buffer for `len` bytes, zero-filling `0..len` and
+    /// re-counting it in `AllocStats.live_bytes`.
+    pub(crate) fn reuse_zeroed(&mut self, len: usize) {
+        debug_assert!(len <= self.layout.size());
+        unsafe {
+            std::ptr::write_bytes(self.ptr, 0, len);
+        }
+        self.len = len;
+        if !self.counted {
+            count_buffer_alloc(self.layout.size());
+            self.counted = true;
+        }
+    }
+
+    /// Re-activates a pooled buffer by copying `src` into `0..src.len()`
+    /// without pre-zeroing, and re-counting it in `AllocStats.live_bytes`.
+    pub(crate) fn reuse_from_bytes(&mut self, src: &[u8]) {
+        debug_assert!(src.len() <= self.layout.size());
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len());
+        }
+        self.len = src.len();
+        if !self.counted {
+            count_buffer_alloc(self.layout.size());
+            self.counted = true;
+        }
+    }
+
+    /// Returns the allocated capacity in bytes.
+    pub(crate) fn capacity(&self) -> usize {
+        self.layout.size()
     }
 
     /// Returns the raw pointer.
@@ -154,7 +218,9 @@ impl Drop for RawBuffer {
             unsafe {
                 System.dealloc(self.ptr, self.layout);
             }
-            count_buffer_dealloc(self.layout.size());
+            if self.counted {
+                count_buffer_dealloc(self.layout.size());
+            }
         }
     }
 }

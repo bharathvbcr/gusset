@@ -100,6 +100,14 @@ fn constants_agree_across_rust_c_and_go() {
             "GUSSET_RING_SLOT_OFF_RECORD",
             ring::RING_SLOT_OFF_RECORD as u64,
         ),
+        (
+            "GUSSET_RING_INLINE_RESULT_MAX",
+            ring::RING_INLINE_RESULT_MAX as u64,
+        ),
+        (
+            "GUSSET_RING_INLINE_RECORD_MAX",
+            ring::RING_INLINE_RECORD_MAX as u64,
+        ),
     ];
     for &(name, want) in rust_c {
         assert_eq!(

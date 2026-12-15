@@ -165,6 +165,47 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 	}
 }
 
+func BenchmarkGussetBufferLargeZeroCopyScoped(b *testing.B) {
+	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+	if err != nil {
+		b.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	const bufSize = 64 * 1024
+	buf, err := h.NewBuffer(bufSize)
+	if err != nil {
+		b.Fatalf("NewBuffer failed: %v", err)
+	}
+	defer buf.Free()
+	data := buf.Bytes()
+	for i := range data {
+		data[i] = byte(i)
+	}
+	data[0] = 0
+
+	ctx := context.Background()
+	var sink byte
+	consume := func(out []byte) error {
+		sink = out[0]
+		return nil
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		ticket, err := h.Submit(ctx, buf)
+		if err != nil {
+			b.Fatalf("Submit failed: %v", err)
+		}
+		if err := h.WaitBufferFunc(ctx, ticket, consume); err != nil {
+			b.Fatalf("WaitBufferFunc failed: %v", err)
+		}
+	}
+	_ = sink
+}
+
 func BenchmarkChannelHop(b *testing.B) {
 	ch := make(chan uint64, 256)
 	done := make(chan struct{})

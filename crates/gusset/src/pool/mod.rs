@@ -29,7 +29,7 @@ pub use worker::WORKER_STACK_SIZE;
 
 use crate::ffi::guard::install_panic_hook;
 use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
-use buffers::BufferSlot;
+use buffers::{BufferPool, BufferSlot};
 use completion::size_completion_pipe;
 use lifecycle::LIVE_HANDLES;
 use queue::{JobQueue, PushError, QueueSender};
@@ -231,6 +231,9 @@ pub struct Handle {
     results: Mutex<IdMap<u64, JobResult>>,
     cancel_flags: Mutex<IdMap<u64, Arc<AtomicBool>>>,
     buffers: Mutex<IdMap<u64, BufferSlot>>,
+    /// Bounded power-of-two free list (4 KiB ..= 1 MiB, 4 MiB cap) for recycling
+    /// uniquely owned `RawBuffer` allocations without hitting `System.alloc`/`dealloc`.
+    buffer_pool: Mutex<BufferPool>,
     next_worker_id: AtomicU64,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     receiver: Arc<JobQueue<WorkUnit>>,
@@ -418,6 +421,7 @@ impl Handle {
             results: Mutex::new(IdMap::default()),
             cancel_flags: Mutex::new(IdMap::default()),
             buffers: Mutex::new(IdMap::default()),
+            buffer_pool: Mutex::new(BufferPool::default()),
             next_worker_id: AtomicU64::new(0),
             workers: Mutex::new(Vec::with_capacity(pool_size)),
             receiver,
