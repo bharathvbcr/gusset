@@ -54,6 +54,7 @@ func drainPipe(s *handleState) {
 				waiterErr = &drainExitError{prefix: errDrainClosed.Error(), cause: err}
 			}
 			s.mu.Lock()
+			s.drainExited.Store(true)
 			for t, ch := range s.pending {
 				if ch != nil { // nil: already delivered, its waiter is collecting
 					s.pending[t] = nil
@@ -64,7 +65,6 @@ func drainPipe(s *handleState) {
 			if !s.closed.Load() {
 				toFree = s.takeUnclaimedLocked()
 			}
-			s.drainExited.Store(true)
 			// Permits held by abandoned tickets are returned by close, which
 			// drains every entry in semTickets. Clearing the set here only stops
 			// a late completion from being treated as abandoned after the drain
@@ -102,7 +102,8 @@ func drainPipe(s *handleState) {
 		// under memory pressure) workers then sat in the 10 s write backoff and
 		// Close took that long. During a close every result is discarded
 		// anyway, so keep reading and hand each waiter "closed".
-		if !s.enterCgo() {
+		stripe, ok := s.enterCgoHint(ticket)
+		if !ok {
 			handOff(ticket, callResult{err: errDrainClosed}, 0)
 			continue
 		}
@@ -136,7 +137,7 @@ func drainPipe(s *handleState) {
 			}
 			res = callResult{data: out}
 		}
-		s.cgoMu.RUnlock()
+		s.leaveCgo(stripe)
 
 		handOff(ticket, res, takeID)
 	}
@@ -224,6 +225,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		return s.parkedWaiters.Load() > 0
 	}
 	s.completed[ticket] = res
+	s.uncollectedCount.Store(int64(len(s.completed)))
 	// The worker is done and no waiter is registered. The result stays until
 	// Wait or Close. The permit does not: leaving it in semTickets wedged the
 	// handle after pool_size Submits that nobody waited on.
