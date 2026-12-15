@@ -1,7 +1,5 @@
 use std::env;
 
-include!("allocator_probe.rs");
-
 fn main() {
     // R2: Ensure panic strategy is "unwind". Abort silently disables the panic firewall.
     if let Ok(panic_strategy) = env::var("CARGO_CFG_PANIC") {
@@ -12,5 +10,8 @@ fn main() {
         }
     }
 
-    probe_allocator_api();
+    // `std::alloc::Allocator` is always available under `rust-version = "1.100"`.
+    // Keep publishing `DEP_GUSSET_ALLOCATOR_API=1` (via `links = "gusset"`) so
+    // downstream crates that still check it keep building with it enabled.
+    println!("cargo::metadata=allocator_api=1");
 }
