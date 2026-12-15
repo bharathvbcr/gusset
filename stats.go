@@ -40,6 +40,13 @@ func Stats() AllocStats {
 // allocated outside that — a Metal heap, an mmap the engine made itself — is
 // invisible here. Callers that park GPU or file mappings must subtract those
 // themselves; this function does not grow an API to observe them.
+//
+// On Go 1.28+, the /debug/pprof/procmem profile (pprof.Lookup("procmem"),
+// Go issues #79179 and #83336) breaks down total process RSS into Go heap
+// memory and "Non-Go Memory", complementing [Stats] and AdviseMemoryLimit when
+// diagnosing uncounted native allocations. AdviseMemoryLimit deliberately does
+// not parse procmem at runtime because procmem is an observability profile
+// rather than a fast allocation counter.
 func AdviseMemoryLimit(total int64) int64 {
 	if total < 0 {
 		return debug.SetMemoryLimit(-1)

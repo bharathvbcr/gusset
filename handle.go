@@ -138,6 +138,13 @@ var setNonblock = syscall.SetNonblock
 // A nil Option, a [WithPoolSize] outside 1 to [MaxPoolSize] and a negative
 // [WithBufferBudget] are refused with an error matching [ErrBadArg]; see
 // [Option].
+//
+// On Go versions before Go 1.27.6 (affected by Go issues #81759 and #83882),
+// Open fails closed if the completion pipe does not expose a netpoller-backed
+// syscall.RawConn instead of falling back to blocking pipe reads that can hang
+// stop-the-world GC. Deployments using dynamic container CPU quotas should run
+// Go 1.27.6+ so the runtime.AddCleanup leak backstop cannot stall when
+// GOMAXPROCS is lowered during GC sweeps (Go issue #83389).
 func Open(opts ...Option) (*Handle, error) {
 	cfg := handleConfig{poolSize: 4}
 	for _, opt := range opts {
@@ -196,9 +203,17 @@ func Open(opts ...Option) (*Handle, error) {
 
 	// Completions go through shared memory; the pipe only wakes a parked
 	// reader. The ring reader needs non-blocking reads through the RawConn,
-	// so without one it stays on the pipe.
+	// so without one it would fall back to blocking pipe reads. On Go versions
+	// before Go 1.27.6 (Go issues #81759 and #83882), blocking pipe reads can
+	// hang stop-the-world GC, so Open fails closed instead of using that path.
+	_, rcErr := pipeSyscallConn(r)
+	if rcErr != nil && blockingPipeFallbackUnsafe() {
+		_ = ffi.HandleClose(hPtr) // owns and closes writeFD
+		_ = r.Close()
+		return nil, fmt.Errorf("gusset: completion pipe lacks RawConn support (blocking pipe fallback disabled on %s; Go issues #81759/#83882): %w", runtime.Version(), rcErr)
+	}
 	var ring ffi.Ring
-	if _, rcErr := r.SyscallConn(); rcErr == nil && !cfg.pipeOnly {
+	if rcErr == nil && !cfg.pipeOnly {
 		ring, err = ffi.HandleRing(hPtr)
 		if err != nil {
 			_ = ffi.HandleClose(hPtr) // owns and closes writeFD
@@ -245,6 +260,10 @@ func Open(opts ...Option) (*Handle, error) {
 	// unbounded for an engine that never calls JobContext::check — so running it
 	// inline stalled every cleanup queued behind it, Gusset's own Buffer
 	// backstops included.
+	//
+	// Patch advisory: Go 1.25 through 1.27.5 can stall runtime.AddCleanup
+	// progress when GOMAXPROCS is lowered during GC sweeps (Go issue #83389);
+	// containerized deployments with dynamic CPU quotas should run Go 1.27.6+.
 	h.cleanup = runtime.AddCleanup(h, func(s *handleState) {
 		slog.Warn("gusset: handle was garbage collected without explicit Close()")
 		go backstopClose(s)

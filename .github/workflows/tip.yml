@@ -98,6 +98,8 @@ jobs:
       # default run, and I4 is the property most likely to move under a scheduler
       # or cgo change.
       - name: Run Tests on Go Tip
+        env:
+          GUSSET_REQUIRE_PROCMEM_PROFILE: '1'
         run: go test -v -timeout 30m ./...
 
       - name: Soak on Go Tip
@@ -107,6 +109,17 @@ jobs:
           go test -v -timeout 20m \
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
+
+      # Tracks Go issue #81662 (GOEXPERIMENT=cgobindings) against the 17
+      # #cgo noescape and #cgo nocallback exports in internal/ffi/ffi.go.
+      - name: Check GOEXPERIMENT=cgobindings on Go Tip
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: |
+          go vet ./...
+          go run ./tools/gussetvet
+          go test -v -timeout 20m . ./internal/ffi ./tests/e2e/... ./tests/panic_zoo/...
 
   # The matrix said failure here opens an issue tagged `toolchain`. It did not:
   # the job just went red on a schedule nobody watches, which is the same as
@@ -147,8 +160,9 @@ jobs:
               `Commit: ${context.sha}`,
               '',
               'This is an upstream-compatibility signal, not necessarily a defect in',
-              'this revision: Gusset pins cgo behaviour (`#cgo noescape`/`nocallback`),',
-              'the `/sched/threads/total:threads` metric and the `goroutineleak` profile, and',
+              'this revision: Gusset pins cgo behaviour (`#cgo noescape`/`nocallback`',
+              'and `GOEXPERIMENT=cgobindings`), the `/sched/threads/total:threads`',
+              'metric, the `goroutineleak` profile, and `/debug/pprof/procmem`, and',
               'any of those can move at tip.',
             ].join('\n');
 

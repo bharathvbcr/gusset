@@ -31,6 +31,11 @@ package ffi
 // crate pulling in both Gusset and their engine. Because the library name below is
 // fixed, that umbrella crate must set [lib] name = "gusset" so its output is
 // libgusset.a whatever the package is called.
+//
+// Under R5, every one of the 17 Rust exports below carries both #cgo noescape
+// and #cgo nocallback (enforced by tools/gussetvet). The weekly Go tip workflow
+// (.github/workflows/tip.yml) validates these directives and static archive
+// linking under GOEXPERIMENT=cgobindings (Go issue #81662).
 
 #cgo CFLAGS: -I${SRCDIR}
 #cgo !gusset_pkgconfig LDFLAGS: -L${SRCDIR}/../../target/gusset -lgusset -lpthread -lm -ldl
