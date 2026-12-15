@@ -1,0 +1,15 @@
+[package]
+name = "gusset-uniffi-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "UniFFI scaffolding bridge macro and BufferAlloc wire codecs for the Gusset Go-Rust runtime contract"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+publish = false
+
+[dependencies]
+gusset = { path = "../gusset" }

@@ -1,0 +1,16 @@
+# Upstream UniFFI and uniffi-bindgen-go compatibility pins.
+#
+# Guardrail: pin exact upstream release tags so upstream UDL or wire-format
+# template changes cannot silently break code generation. Update these pins
+# explicitly and re-run the CI compatibility job after verifying golden vectors.
+
+[upstream.uniffi]
+repo = "https://github.com/mozilla/uniffi-rs"
+tag = "v0.28.3"
+wire_protocol_version = 1
+endianness = "big-endian"
+
+[upstream.uniffi_bindgen_go]
+repo = "https://github.com/NordSecurity/uniffi-bindgen-go"
+tag = "v0.3.0+v0.28.3"
+backend = "gusset"

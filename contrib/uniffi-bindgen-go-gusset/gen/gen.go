@@ -1,0 +1,942 @@
+// Package gen emits Go bindings, typed Gusset clients, wire codecs, cgo
+// init/reset shims, and gussetvet export lists from a parsed UniFFI UDL schema.
+package gen
+
+import (
+	"bytes"
+	"fmt"
+	"go/format"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/bharathvbcr/gusset/contrib/uniffi-bindgen-go-gusset/udl"
+)
+
+// Options controls code generation output.
+type Options struct {
+	// PackageName is the Go package name for generated files.
+	PackageName string
+	// InitFn is the C symbol name for engine registration (e.g. "init_uniffi_engine").
+	InitFn string
+	// ResetFn is the C symbol name for engine state reset (e.g. "reset_uniffi_engine").
+	ResetFn string
+	// BuildTag is an optional //go:build tag placed on engine_link.go.
+	BuildTag string
+	// StaticLibDir, if non-empty, emits `#cgo LDFLAGS: -L<dir> -lgusset` in engine_link.go
+	// replacing UniFFI's default dlopen loader (R14). When empty, linking uses
+	// CGO_LDFLAGS or pkg-config (`-tags gusset_pkgconfig`).
+	StaticLibDir string
+	// TransportImport, if non-empty, imports Transport/RustBuffer types from an
+	// external package (e.g. "github.com/bharathvbcr/gusset/contrib/uniffi-transport")
+	// instead of emitting rustbuffer.go in the target package.
+	TransportImport string
+	// EnumPrefix overrides the constant prefix for non-error enums (e.g. "Op" for MathOperation).
+	EnumPrefixes map[string]string
+	// ErrorPrefixes overrides the constant prefix for [Error] enums (e.g. "MathErr" for MathError).
+	ErrorPrefixes map[string]string
+}
+
+// GeneratedFiles maps relative file names to their generated contents.
+type GeneratedFiles map[string][]byte
+
+// Generate produces all Go source files and exports.txt for schema.
+func Generate(schema *udl.Schema, opts Options) (GeneratedFiles, error) {
+	if opts.PackageName == "" {
+		opts.PackageName = schema.Namespace
+	}
+	if opts.InitFn == "" {
+		opts.InitFn = "init_" + schema.Namespace + "_engine"
+	}
+	if opts.ResetFn == "" {
+		opts.ResetFn = "reset_" + schema.Namespace + "_engine"
+	}
+
+	g := &generator{
+		schema: schema,
+		opts:   opts,
+		dicts:  make(map[string]udl.Dictionary),
+		enums:  make(map[string]udl.Enum),
+	}
+	for _, d := range schema.Dictionaries {
+		g.dicts[d.Name] = d
+	}
+	for _, e := range schema.Enums {
+		g.enums[e.Name] = e
+	}
+
+	out := make(GeneratedFiles)
+
+	bindingsSrc, err := g.genBindings()
+	if err != nil {
+		return nil, fmt.Errorf("generate bindings.go: %w", err)
+	}
+	out["bindings.go"] = bindingsSrc
+
+	clientSrc, err := g.genClient()
+	if err != nil {
+		return nil, fmt.Errorf("generate client.go: %w", err)
+	}
+	out["client.go"] = clientSrc
+
+	if opts.TransportImport == "" {
+		rbSrc, err := g.genRustBuffer()
+		if err != nil {
+			return nil, fmt.Errorf("generate rustbuffer.go: %w", err)
+		}
+		out["rustbuffer.go"] = rbSrc
+	}
+
+	linkSrc, err := g.genEngineLink()
+	if err != nil {
+		return nil, fmt.Errorf("generate engine_link.go: %w", err)
+	}
+	out["engine_link.go"] = linkSrc
+
+	out["exports.txt"] = g.genExportsTxt()
+
+	return out, nil
+}
+
+// WriteFiles writes generated files to outDir.
+func WriteFiles(outDir string, files GeneratedFiles) error {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(outDir, name), data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type generator struct {
+	schema *udl.Schema
+	opts   Options
+	dicts  map[string]udl.Dictionary
+	enums  map[string]udl.Enum
+}
+
+func (g *generator) hasDurationParam() bool {
+	for _, fn := range g.schema.Functions {
+		for _, p := range fn.Params {
+			if p.DurationMillis {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g *generator) hasErrorEnum() bool {
+	for _, e := range g.schema.Enums {
+		if e.IsError {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *generator) enumPrefix(name string) string {
+	if p, ok := g.opts.EnumPrefixes[name]; ok {
+		return p
+	}
+	if strings.HasSuffix(name, "Operation") {
+		return "Op"
+	}
+	return name
+}
+
+func (g *generator) errorPrefix(name string) string {
+	if p, ok := g.opts.ErrorPrefixes[name]; ok {
+		return p
+	}
+	if strings.HasSuffix(name, "Error") {
+		return strings.TrimSuffix(name, "Error") + "Err"
+	}
+	return name
+}
+
+func (g *generator) goType(udlType string) string {
+	switch udlType {
+	case "i8":
+		return "int8"
+	case "u8":
+		return "uint8"
+	case "i16":
+		return "int16"
+	case "u16":
+		return "uint16"
+	case "i32":
+		return "int32"
+	case "u32":
+		return "uint32"
+	case "i64":
+		return "int64"
+	case "u64":
+		return "uint64"
+	case "f32":
+		return "float32"
+	case "f64":
+		return "float64"
+	case "boolean":
+		return "bool"
+	case "string":
+		return "string"
+	case "bytes":
+		return "[]byte"
+	default:
+		return udlType
+	}
+}
+
+func (g *generator) isStringEnum(udlType string) bool {
+	e, ok := g.enums[udlType]
+	return ok && !e.IsError
+}
+
+func (g *generator) genBindings() ([]byte, error) {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "// Code generated by uniffi-bindgen-go-gusset from UDL schema. DO NOT EDIT.\n\n")
+	fmt.Fprintf(&b, "package %s\n\n", g.opts.PackageName)
+
+	fmt.Fprintf(&b, "import (\n")
+	fmt.Fprintf(&b, "\t\"context\"\n")
+	if g.hasErrorEnum() {
+		fmt.Fprintf(&b, "\t\"fmt\"\n")
+	}
+	if g.hasDurationParam() {
+		fmt.Fprintf(&b, "\t\"time\"\n")
+	}
+	fmt.Fprintf(&b, ")\n\n")
+
+	// Non-error enums
+	for _, e := range g.schema.Enums {
+		if e.IsError {
+			continue
+		}
+		prefix := g.enumPrefix(e.Name)
+		fmt.Fprintf(&b, "// %s is a UniFFI enum.\n", e.Name)
+		fmt.Fprintf(&b, "type %s string\n\n", e.Name)
+		fmt.Fprintf(&b, "const (\n")
+		for _, v := range e.Variants {
+			fmt.Fprintf(&b, "\t%s%s %s = %q\n", prefix, v, e.Name, v)
+		}
+		fmt.Fprintf(&b, ")\n\n")
+	}
+
+	// Error enums
+	for _, e := range g.schema.Enums {
+		if !e.IsError {
+			continue
+		}
+		codeType := e.Name + "Code"
+		prefix := g.errorPrefix(e.Name)
+		fmt.Fprintf(&b, "// %s defines domain error codes returned by the Rust engine.\n", codeType)
+		fmt.Fprintf(&b, "type %s int32\n\n", codeType)
+		fmt.Fprintf(&b, "const (\n")
+		for idx, v := range e.Variants {
+			fmt.Fprintf(&b, "\t%s%s %s = %d\n", prefix, v, codeType, idx+1)
+		}
+		fmt.Fprintf(&b, ")\n\n")
+
+		fmt.Fprintf(&b, "// %s is a typed error returned across the UniFFI boundary.\n", e.Name)
+		fmt.Fprintf(&b, "type %s struct {\n", e.Name)
+		fmt.Fprintf(&b, "\tCode    %s\n", codeType)
+		fmt.Fprintf(&b, "\tMessage string\n")
+		fmt.Fprintf(&b, "}\n\n")
+		label := strings.ToLower(strings.TrimSuffix(e.Name, "Error"))
+		fmt.Fprintf(&b, "func (e *%s) Error() string {\n", e.Name)
+		fmt.Fprintf(&b, "\treturn fmt.Sprintf(\"uniffi %s error [%%d]: %%s\", e.Code, e.Message)\n", label)
+		fmt.Fprintf(&b, "}\n\n")
+	}
+
+	// Dictionaries
+	for _, d := range g.schema.Dictionaries {
+		fmt.Fprintf(&b, "// %s is a UniFFI record.\n", d.Name)
+		fmt.Fprintf(&b, "type %s struct {\n", d.Name)
+		for _, f := range d.Fields {
+			fmt.Fprintf(&b, "\t%s %s\n", udl.ToPascal(f.Name), g.goType(f.Type))
+		}
+		fmt.Fprintf(&b, "}\n\n")
+	}
+
+	// Client interface
+	ifaceName := udl.ToPascal(g.schema.Namespace) + "Client"
+	fmt.Fprintf(&b, "// %s is the typed client interface generated by uniffi-bindgen-go-gusset,\n", ifaceName)
+	fmt.Fprintf(&b, "// backed by Gusset's runtime execution contract.\n")
+	fmt.Fprintf(&b, "type %s interface {\n", ifaceName)
+	for _, fn := range g.schema.Functions {
+		fmt.Fprintf(&b, "\t%s\n", g.methodSignature(fn))
+	}
+	fmt.Fprintf(&b, "}\n")
+
+	return formatGo(b.Bytes())
+}
+
+func (g *generator) methodSignature(fn udl.Function) string {
+	var params []string
+	params = append(params, "ctx context.Context")
+	for _, p := range fn.Params {
+		ty := g.goType(p.Type)
+		if p.DurationMillis {
+			ty = "time.Duration"
+		}
+		params = append(params, fmt.Sprintf("%s %s", p.Name, ty))
+	}
+	name := udl.ToPascal(fn.Name)
+	if fn.ReturnType == "void" {
+		return fmt.Sprintf("%s(%s) error", name, strings.Join(params, ", "))
+	}
+	ret := g.goType(fn.ReturnType)
+	if _, isDict := g.dicts[fn.ReturnType]; isDict {
+		ret = "*" + ret
+	}
+	return fmt.Sprintf("%s(%s) (%s, error)", name, strings.Join(params, ", "), ret)
+}
+
+func (g *generator) genClient() ([]byte, error) {
+	var b bytes.Buffer
+	trQual := ""
+	if g.opts.TransportImport != "" {
+		trQual = "uniffitransport."
+	}
+
+	fmt.Fprintf(&b, "// Code generated by uniffi-bindgen-go-gusset from UDL schema. DO NOT EDIT.\n\n")
+	fmt.Fprintf(&b, "package %s\n\n", g.opts.PackageName)
+
+	needErrors := g.hasDurationParam()
+	needMath := g.hasDurationParam()
+	needTime := g.hasDurationParam()
+	needFmt := g.hasDurationParam()
+	for _, fn := range g.schema.Functions {
+		if fn.ReturnType != "void" {
+			needFmt = true
+		}
+	}
+
+	fmt.Fprintf(&b, "import (\n")
+	fmt.Fprintf(&b, "\t\"context\"\n")
+	if needErrors {
+		fmt.Fprintf(&b, "\t\"errors\"\n")
+	}
+	if needFmt {
+		fmt.Fprintf(&b, "\t\"fmt\"\n")
+	}
+	if needMath {
+		fmt.Fprintf(&b, "\t\"math\"\n")
+	}
+	if needTime {
+		fmt.Fprintf(&b, "\t\"time\"\n")
+	}
+	if g.opts.TransportImport != "" {
+		fmt.Fprintf(&b, "\n\tuniffitransport %q\n", g.opts.TransportImport)
+	}
+	fmt.Fprintf(&b, ")\n\n")
+
+	if g.hasDurationParam() {
+		fmt.Fprintf(&b, "// ErrDelayOutOfRange is returned for a delay whose millisecond count does not\n")
+		fmt.Fprintf(&b, "// fit the engine's signed 32-bit field (about 24.8 days).\n")
+		fmt.Fprintf(&b, "var ErrDelayOutOfRange = errors.New(\"uniffi: delay exceeds the engine's 32-bit millisecond range\")\n\n")
+		fmt.Fprintf(&b, "func delayMillis(d time.Duration) (int32, error) {\n")
+		fmt.Fprintf(&b, "\tms := d.Milliseconds()\n")
+		fmt.Fprintf(&b, "\tif ms < 0 {\n\t\treturn 0, nil\n\t}\n")
+		fmt.Fprintf(&b, "\tif ms > math.MaxInt32 {\n\t\treturn 0, fmt.Errorf(\"%%w: %%v\", ErrDelayOutOfRange, d)\n\t}\n")
+		fmt.Fprintf(&b, "\treturn int32(ms), nil\n")
+		fmt.Fprintf(&b, "}\n\n")
+	}
+
+	fmt.Fprintf(&b, "// Function IDs / opcodes for UniFFI dispatch.\n")
+	fmt.Fprintf(&b, "const (\n")
+	for _, fn := range g.schema.Functions {
+		fmt.Fprintf(&b, "\tFn%s uint8 = %d\n", udl.ToPascal(fn.Name), fn.Opcode)
+	}
+	fmt.Fprintf(&b, ")\n\n")
+
+	fmt.Fprintf(&b, "// Status codes returned by the UniFFI engine.\n")
+	fmt.Fprintf(&b, "const (\n")
+	fmt.Fprintf(&b, "\tStatusSuccess uint8 = 0\n")
+	fmt.Fprintf(&b, "\tStatusError   uint8 = 1\n")
+	fmt.Fprintf(&b, ")\n\n")
+
+	ifaceName := udl.ToPascal(g.schema.Namespace) + "Client"
+	fmt.Fprintf(&b, "// Client implements %s by marshalling requests to RustBuffer format\n", ifaceName)
+	fmt.Fprintf(&b, "// and delivering them across the adaptive Gusset transport.\n")
+	fmt.Fprintf(&b, "type Client struct {\n")
+	fmt.Fprintf(&b, "\ttransport %sTransport\n", trQual)
+	fmt.Fprintf(&b, "}\n\n")
+
+	fmt.Fprintf(&b, "// NewClient returns a new Client configured with transport.\n")
+	fmt.Fprintf(&b, "func NewClient(transport %sTransport) *Client {\n", trQual)
+	fmt.Fprintf(&b, "\treturn &Client{transport: transport}\n")
+	fmt.Fprintf(&b, "}\n\n")
+
+	for _, fn := range g.schema.Functions {
+		g.genMethod(&b, fn, trQual)
+	}
+
+	return formatGo(b.Bytes())
+}
+
+func (g *generator) genMethod(b *bytes.Buffer, fn udl.Function, trQual string) {
+	sig := g.methodSignature(fn)
+	fnConst := "Fn" + udl.ToPascal(fn.Name)
+	zeroRet := "nil, "
+	if fn.ReturnType == "void" {
+		zeroRet = ""
+	} else if _, isDict := g.dicts[fn.ReturnType]; !isDict {
+		zeroRet = "zero, "
+	}
+
+	fmt.Fprintf(b, "// %s invokes UniFFI opcode %d over the Gusset transport.\n", udl.ToPascal(fn.Name), fn.Opcode)
+	fmt.Fprintf(b, "func (c *Client) %s {\n", sig)
+
+	if fn.ReturnType != "void" {
+		if _, isDict := g.dicts[fn.ReturnType]; !isDict {
+			fmt.Fprintf(b, "\tvar zero %s\n", g.goType(fn.ReturnType))
+		}
+	}
+
+	// Validate duration params first before allocating or calling transport.
+	for _, p := range fn.Params {
+		if p.DurationMillis {
+			fmt.Fprintf(b, "\t%sMs, err := delayMillis(%s)\n", p.Name, p.Name)
+			fmt.Fprintf(b, "\tif err != nil {\n\t\treturn %serr\n\t}\n", zeroRet)
+		}
+	}
+
+	// Estimate capacity.
+	capExpr := "32"
+	for _, p := range fn.Params {
+		if d, ok := g.dicts[p.Type]; ok {
+			for _, f := range d.Fields {
+				if f.Type == "string" || f.Type == "bytes" {
+					capExpr = fmt.Sprintf("16 + len(%s.%s)", p.Name, udl.ToPascal(f.Name))
+					break
+				}
+			}
+		} else if p.Type == "string" || p.Type == "bytes" {
+			capExpr = fmt.Sprintf("16 + len(%s)", p.Name)
+		}
+	}
+
+	fmt.Fprintf(b, "\tw := %sNewWriter(%s)\n", trQual, capExpr)
+	fmt.Fprintf(b, "\tw.WriteUint8(%s)\n", fnConst)
+
+	// Encode parameters.
+	for _, p := range fn.Params {
+		if p.DurationMillis {
+			fmt.Fprintf(b, "\tw.WriteInt32(%sMs)\n", p.Name)
+			continue
+		}
+		if d, ok := g.dicts[p.Type]; ok {
+			for _, f := range d.Fields {
+				g.emitWrite(b, p.Name+"."+udl.ToPascal(f.Name), f.Type, zeroRet)
+			}
+		} else {
+			g.emitWrite(b, p.Name, p.Type, zeroRet)
+		}
+	}
+
+	if fn.ReturnType == "void" {
+		fmt.Fprintf(b, "\n\t_, err := c.transport.Call(ctx, w.Bytes())\n")
+		fmt.Fprintf(b, "\treturn err\n")
+		fmt.Fprintf(b, "}\n\n")
+		return
+	}
+
+	fmt.Fprintf(b, "\n\tout, err := c.transport.Call(ctx, w.Bytes())\n")
+	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn %serr\n\t}\n\n", zeroRet)
+
+	fmt.Fprintf(b, "\tr := %sNewReader(out)\n", trQual)
+	fmt.Fprintf(b, "\tstatus, err := r.ReadUint8()\n")
+	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn %serr\n\t}\n\n", zeroRet)
+
+	fmt.Fprintf(b, "\tif status == StatusError {\n")
+	if fn.Throws != "" {
+		fmt.Fprintf(b, "\t\tcode, err := r.ReadInt32()\n")
+		fmt.Fprintf(b, "\t\tif err != nil {\n\t\t\treturn %serr\n\t\t}\n", zeroRet)
+		fmt.Fprintf(b, "\t\tmsg, err := r.ReadString()\n")
+		fmt.Fprintf(b, "\t\tif err != nil {\n\t\t\treturn %serr\n\t\t}\n", zeroRet)
+		fmt.Fprintf(b, "\t\treturn %s&%s{Code: %sCode(code), Message: msg}\n", zeroRet, fn.Throws, fn.Throws)
+	} else {
+		fmt.Fprintf(b, "\t\tmsg, err := r.ReadString()\n")
+		fmt.Fprintf(b, "\t\tif err != nil {\n\t\t\treturn %serr\n\t\t}\n", zeroRet)
+		fmt.Fprintf(b, "\t\treturn %sfmt.Errorf(\"uniffi %s error: %%s\", msg)\n", zeroRet, fn.Name)
+	}
+	fmt.Fprintf(b, "\t}\n")
+	fmt.Fprintf(b, "\tif status != StatusSuccess {\n")
+	fmt.Fprintf(b, "\t\treturn %sfmt.Errorf(\"uniffi %s: unexpected status byte %%d\", status)\n", zeroRet, fn.Name)
+	fmt.Fprintf(b, "\t}\n\n")
+
+	if d, ok := g.dicts[fn.ReturnType]; ok {
+		for _, f := range d.Fields {
+			varName := "f" + udl.ToPascal(f.Name)
+			g.emitRead(b, varName, f.Type, zeroRet)
+		}
+		fmt.Fprintf(b, "\n\treturn &%s{\n", d.Name)
+		for _, f := range d.Fields {
+			fmt.Fprintf(b, "\t\t%s: f%s,\n", udl.ToPascal(f.Name), udl.ToPascal(f.Name))
+		}
+		fmt.Fprintf(b, "\t}, nil\n")
+	} else {
+		g.emitRead(b, "res", fn.ReturnType, zeroRet)
+		fmt.Fprintf(b, "\treturn res, nil\n")
+	}
+	fmt.Fprintf(b, "}\n\n")
+}
+
+func (g *generator) emitWrite(b *bytes.Buffer, expr, udlType, zeroRet string) {
+	if g.isStringEnum(udlType) {
+		fmt.Fprintf(b, "\tif err := w.WriteString(string(%s)); err != nil {\n\t\treturn %serr\n\t}\n", expr, zeroRet)
+		return
+	}
+	switch udlType {
+	case "i8":
+		fmt.Fprintf(b, "\tw.WriteInt8(%s)\n", expr)
+	case "u8":
+		fmt.Fprintf(b, "\tw.WriteUint8(%s)\n", expr)
+	case "i16":
+		fmt.Fprintf(b, "\tw.WriteInt16(%s)\n", expr)
+	case "u16":
+		fmt.Fprintf(b, "\tw.WriteUint16(%s)\n", expr)
+	case "i32":
+		fmt.Fprintf(b, "\tw.WriteInt32(%s)\n", expr)
+	case "u32":
+		fmt.Fprintf(b, "\tw.WriteUint32(%s)\n", expr)
+	case "i64":
+		fmt.Fprintf(b, "\tw.WriteInt64(%s)\n", expr)
+	case "u64":
+		fmt.Fprintf(b, "\tw.WriteUint64(%s)\n", expr)
+	case "f32":
+		fmt.Fprintf(b, "\tw.WriteFloat32(%s)\n", expr)
+	case "f64":
+		fmt.Fprintf(b, "\tw.WriteFloat64(%s)\n", expr)
+	case "boolean":
+		fmt.Fprintf(b, "\tw.WriteBool(%s)\n", expr)
+	case "string":
+		fmt.Fprintf(b, "\tif err := w.WriteString(%s); err != nil {\n\t\treturn %serr\n\t}\n", expr, zeroRet)
+	case "bytes":
+		fmt.Fprintf(b, "\tif err := w.WriteBytes(%s); err != nil {\n\t\treturn %serr\n\t}\n", expr, zeroRet)
+	}
+}
+
+func (g *generator) emitRead(b *bytes.Buffer, varName, udlType, zeroRet string) {
+	if g.isStringEnum(udlType) {
+		fmt.Fprintf(b, "\t%sRaw, err := r.ReadString()\n", varName)
+		fmt.Fprintf(b, "\tif err != nil {\n\t\treturn %serr\n\t}\n", zeroRet)
+		fmt.Fprintf(b, "\t%s := %s(%sRaw)\n", varName, udlType, varName)
+		return
+	}
+	var fn string
+	switch udlType {
+	case "i8":
+		fn = "ReadInt8"
+	case "u8":
+		fn = "ReadUint8"
+	case "i16":
+		fn = "ReadInt16"
+	case "u16":
+		fn = "ReadUint16"
+	case "i32":
+		fn = "ReadInt32"
+	case "u32":
+		fn = "ReadUint32"
+	case "i64":
+		fn = "ReadInt64"
+	case "u64":
+		fn = "ReadUint64"
+	case "f32":
+		fn = "ReadFloat32"
+	case "f64":
+		fn = "ReadFloat64"
+	case "boolean":
+		fn = "ReadBool"
+	case "string":
+		fn = "ReadString"
+	case "bytes":
+		fn = "ReadBytes"
+	}
+	fmt.Fprintf(b, "\t%s, err := r.%s()\n", varName, fn)
+	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn %serr\n\t}\n", zeroRet)
+}
+
+func (g *generator) genEngineLink() ([]byte, error) {
+	var b bytes.Buffer
+	if g.opts.BuildTag != "" {
+		fmt.Fprintf(&b, "//go:build %s\n\n", g.opts.BuildTag)
+	}
+	fmt.Fprintf(&b, "// Code generated by uniffi-bindgen-go-gusset from UDL schema. DO NOT EDIT.\n\n")
+	fmt.Fprintf(&b, "package %s\n\n", g.opts.PackageName)
+
+	fmt.Fprintf(&b, "/*\n")
+	fmt.Fprintf(&b, "// Static libgusset.a umbrella linkage (R14), replacing UniFFI's default dlopen loader.\n")
+	if g.opts.StaticLibDir != "" {
+		fmt.Fprintf(&b, "#cgo LDFLAGS: -L%s -lgusset\n", g.opts.StaticLibDir)
+	}
+	fmt.Fprintf(&b, "#cgo noescape %s\n", g.opts.InitFn)
+	fmt.Fprintf(&b, "#cgo nocallback %s\n", g.opts.InitFn)
+	fmt.Fprintf(&b, "#cgo noescape %s\n", g.opts.ResetFn)
+	fmt.Fprintf(&b, "#cgo nocallback %s\n", g.opts.ResetFn)
+	fmt.Fprintf(&b, "#include <stdint.h>\n")
+	fmt.Fprintf(&b, "int32_t %s(uint32_t opcode);\n", g.opts.InitFn)
+	fmt.Fprintf(&b, "int32_t %s(void);\n", g.opts.ResetFn)
+	fmt.Fprintf(&b, "*/\n")
+	fmt.Fprintf(&b, "import \"C\"\n\n")
+	fmt.Fprintf(&b, "import \"fmt\"\n\n")
+
+	fmt.Fprintf(&b, "// RegisterCompiledEngine registers the compiled Rust engine with Gusset under\n")
+	fmt.Fprintf(&b, "// opcode. Open the handle that reaches it with gusset.WithOpcode(opcode).\n")
+	fmt.Fprintf(&b, "func RegisterCompiledEngine(opcode uint32) error {\n")
+	fmt.Fprintf(&b, "\tif rc := C.%s(C.uint32_t(opcode)); rc != 0 {\n", g.opts.InitFn)
+	fmt.Fprintf(&b, "\t\treturn fmt.Errorf(\"uniffi: %s(%%d) returned %%d: opcode 0, or opcode already registered\", opcode, int32(rc))\n", g.opts.InitFn)
+	fmt.Fprintf(&b, "\t}\n")
+	fmt.Fprintf(&b, "\treturn nil\n")
+	fmt.Fprintf(&b, "}\n\n")
+
+	fmt.Fprintf(&b, "// ResetCompiledEngine resets engine-scoped state in the compiled Rust engine.\n")
+	fmt.Fprintf(&b, "func ResetCompiledEngine() error {\n")
+	fmt.Fprintf(&b, "\tif rc := C.%s(); rc != 0 {\n", g.opts.ResetFn)
+	fmt.Fprintf(&b, "\t\treturn fmt.Errorf(\"uniffi: %s() returned %%d\", int32(rc))\n", g.opts.ResetFn)
+	fmt.Fprintf(&b, "\t}\n")
+	fmt.Fprintf(&b, "\treturn nil\n")
+	fmt.Fprintf(&b, "}\n")
+
+	return formatGo(b.Bytes())
+}
+
+func (g *generator) genExportsTxt() []byte {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "# Code generated by uniffi-bindgen-go-gusset from UDL schema. DO NOT EDIT.\n")
+	fmt.Fprintf(&b, "# Checked by tools/gussetvet (R5: noescape and nocallback on each; R1: Go wrapper).\n")
+	fmt.Fprintf(&b, "%s\n", g.opts.InitFn)
+	fmt.Fprintf(&b, "%s\n", g.opts.ResetFn)
+	return b.Bytes()
+}
+
+func (g *generator) genRustBuffer() ([]byte, error) {
+	src := fmt.Sprintf(rustBufferTemplate, g.opts.PackageName)
+	return formatGo([]byte(src))
+}
+
+func formatGo(src []byte) ([]byte, error) {
+	formatted, err := format.Source(src)
+	if err != nil {
+		return nil, fmt.Errorf("gofmt: %w\n%s", err, string(src))
+	}
+	return formatted, nil
+}
+
+const rustBufferTemplate = `// Code generated by uniffi-bindgen-go-gusset from UDL schema. DO NOT EDIT.
+
+package %s
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"unicode/utf8"
+)
+
+var (
+	// ErrBufferUnderflow is returned when reading past the end of a RustBuffer.
+	ErrBufferUnderflow = errors.New("uniffi: buffer underflow reading serialized data")
+	// ErrStringTooLong is returned when WriteString or WriteBytes is given a value
+	// whose length does not fit the signed 32-bit length prefix (over math.MaxInt32
+	// bytes). Nothing is written in that case.
+	ErrStringTooLong = errors.New("uniffi: string length exceeds maximum allowable capacity")
+	// ErrInvalidEncoding is returned by ReadString when the bytes are not valid
+	// UTF-8. The Rust engine rejects the same input.
+	ErrInvalidEncoding = errors.New("uniffi: invalid UTF-8 string encoding")
+)
+
+// RustBufferWriter encodes typed primitives into the big-endian wire format expected by UniFFI.
+type RustBufferWriter struct {
+	buf []byte
+}
+
+// NewWriter returns a new RustBufferWriter with initial capacity.
+func NewWriter(initialCapacity int) *RustBufferWriter {
+	return &RustBufferWriter{
+		buf: make([]byte, 0, initialCapacity),
+	}
+}
+
+// Bytes returns the serialized byte slice.
+func (w *RustBufferWriter) Bytes() []byte {
+	return w.buf
+}
+
+// WriteInt8 writes a signed 8-bit integer.
+func (w *RustBufferWriter) WriteInt8(v int8) {
+	w.buf = append(w.buf, byte(v))
+}
+
+// WriteUint8 writes an unsigned 8-bit integer.
+func (w *RustBufferWriter) WriteUint8(v uint8) {
+	w.buf = append(w.buf, v)
+}
+
+// WriteInt16 writes a signed 16-bit integer in big-endian order.
+func (w *RustBufferWriter) WriteInt16(v int16) {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], uint16(v))
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteUint16 writes an unsigned 16-bit integer in big-endian order.
+func (w *RustBufferWriter) WriteUint16(v uint16) {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteInt32 writes a signed 32-bit integer in big-endian order.
+func (w *RustBufferWriter) WriteInt32(v int32) {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], uint32(v))
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteUint32 writes an unsigned 32-bit integer in big-endian order.
+func (w *RustBufferWriter) WriteUint32(v uint32) {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], v)
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteInt64 writes a signed 64-bit integer in big-endian order.
+func (w *RustBufferWriter) WriteInt64(v int64) {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(v))
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteUint64 writes an unsigned 64-bit integer in big-endian order.
+func (w *RustBufferWriter) WriteUint64(v uint64) {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], v)
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteFloat32 writes a 32-bit IEEE float in big-endian order.
+func (w *RustBufferWriter) WriteFloat32(v float32) {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], math.Float32bits(v))
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteFloat64 writes a 64-bit IEEE float in big-endian order.
+func (w *RustBufferWriter) WriteFloat64(v float64) {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], math.Float64bits(v))
+	w.buf = append(w.buf, b[:]...)
+}
+
+// WriteBool writes a boolean (1 for true, 0 for false).
+func (w *RustBufferWriter) WriteBool(v bool) {
+	if v {
+		w.buf = append(w.buf, 1)
+	} else {
+		w.buf = append(w.buf, 0)
+	}
+}
+
+func lengthPrefix(n int) (int32, error) {
+	if int64(n) > math.MaxInt32 {
+		return 0, fmt.Errorf("%%w: %%d bytes, limit %%d", ErrStringTooLong, n, math.MaxInt32)
+	}
+	return int32(n), nil
+}
+
+// WriteString writes a length-prefixed UTF-8 string (4-byte big-endian length + bytes).
+func (w *RustBufferWriter) WriteString(s string) error {
+	n, err := lengthPrefix(len(s))
+	if err != nil {
+		return err
+	}
+	w.WriteInt32(n)
+	w.buf = append(w.buf, s...)
+	return nil
+}
+
+// WriteBytes writes a length-prefixed byte array (4-byte big-endian length + bytes).
+func (w *RustBufferWriter) WriteBytes(b []byte) error {
+	n, err := lengthPrefix(len(b))
+	if err != nil {
+		return err
+	}
+	w.WriteInt32(n)
+	w.buf = append(w.buf, b...)
+	return nil
+}
+
+// RustBufferReader decodes big-endian typed primitives from a serialized byte stream.
+type RustBufferReader struct {
+	buf    []byte
+	offset int
+}
+
+// NewReader constructs a new reader over data.
+func NewReader(data []byte) *RustBufferReader {
+	return &RustBufferReader{
+		buf:    data,
+		offset: 0,
+	}
+}
+
+// Remaining returns the number of unconsumed bytes.
+func (r *RustBufferReader) Remaining() int {
+	return len(r.buf) - r.offset
+}
+
+// ReadInt8 reads an int8.
+func (r *RustBufferReader) ReadInt8() (int8, error) {
+	if r.Remaining() < 1 {
+		return 0, ErrBufferUnderflow
+	}
+	v := int8(r.buf[r.offset])
+	r.offset++
+	return v, nil
+}
+
+// ReadUint8 reads a uint8.
+func (r *RustBufferReader) ReadUint8() (uint8, error) {
+	if r.Remaining() < 1 {
+		return 0, ErrBufferUnderflow
+	}
+	v := r.buf[r.offset]
+	r.offset++
+	return v, nil
+}
+
+// ReadInt16 reads an int16 in big-endian order.
+func (r *RustBufferReader) ReadInt16() (int16, error) {
+	if r.Remaining() < 2 {
+		return 0, ErrBufferUnderflow
+	}
+	v := int16(binary.BigEndian.Uint16(r.buf[r.offset : r.offset+2]))
+	r.offset += 2
+	return v, nil
+}
+
+// ReadUint16 reads a uint16 in big-endian order.
+func (r *RustBufferReader) ReadUint16() (uint16, error) {
+	if r.Remaining() < 2 {
+		return 0, ErrBufferUnderflow
+	}
+	v := binary.BigEndian.Uint16(r.buf[r.offset : r.offset+2])
+	r.offset += 2
+	return v, nil
+}
+
+// ReadInt32 reads an int32 in big-endian order.
+func (r *RustBufferReader) ReadInt32() (int32, error) {
+	if r.Remaining() < 4 {
+		return 0, ErrBufferUnderflow
+	}
+	v := int32(binary.BigEndian.Uint32(r.buf[r.offset : r.offset+4]))
+	r.offset += 4
+	return v, nil
+}
+
+// ReadUint32 reads a uint32 in big-endian order.
+func (r *RustBufferReader) ReadUint32() (uint32, error) {
+	if r.Remaining() < 4 {
+		return 0, ErrBufferUnderflow
+	}
+	v := binary.BigEndian.Uint32(r.buf[r.offset : r.offset+4])
+	r.offset += 4
+	return v, nil
+}
+
+// ReadInt64 reads an int64 in big-endian order.
+func (r *RustBufferReader) ReadInt64() (int64, error) {
+	if r.Remaining() < 8 {
+		return 0, ErrBufferUnderflow
+	}
+	v := int64(binary.BigEndian.Uint64(r.buf[r.offset : r.offset+8]))
+	r.offset += 8
+	return v, nil
+}
+
+// ReadUint64 reads a uint64 in big-endian order.
+func (r *RustBufferReader) ReadUint64() (uint64, error) {
+	if r.Remaining() < 8 {
+		return 0, ErrBufferUnderflow
+	}
+	v := binary.BigEndian.Uint64(r.buf[r.offset : r.offset+8])
+	r.offset += 8
+	return v, nil
+}
+
+// ReadFloat32 reads a 32-bit IEEE float in big-endian order.
+func (r *RustBufferReader) ReadFloat32() (float32, error) {
+	if r.Remaining() < 4 {
+		return 0, ErrBufferUnderflow
+	}
+	bits := binary.BigEndian.Uint32(r.buf[r.offset : r.offset+4])
+	r.offset += 4
+	return math.Float32frombits(bits), nil
+}
+
+// ReadFloat64 reads a 64-bit IEEE float in big-endian order.
+func (r *RustBufferReader) ReadFloat64() (float64, error) {
+	if r.Remaining() < 8 {
+		return 0, ErrBufferUnderflow
+	}
+	bits := binary.BigEndian.Uint64(r.buf[r.offset : r.offset+8])
+	r.offset += 8
+	return math.Float64frombits(bits), nil
+}
+
+// ReadBool reads a boolean.
+func (r *RustBufferReader) ReadBool() (bool, error) {
+	if r.Remaining() < 1 {
+		return false, ErrBufferUnderflow
+	}
+	v := r.buf[r.offset] != 0
+	r.offset++
+	return v, nil
+}
+
+// ReadString reads a 4-byte length-prefixed UTF-8 string.
+func (r *RustBufferReader) ReadString() (string, error) {
+	l, err := r.ReadInt32()
+	if err != nil {
+		return "", err
+	}
+	if l < 0 {
+		return "", ErrBufferUnderflow
+	}
+	if int(l) > r.Remaining() {
+		return "", fmt.Errorf("%%w: requested string of %%d bytes, only %%d available", ErrBufferUnderflow, l, r.Remaining())
+	}
+	raw := r.buf[r.offset : r.offset+int(l)]
+	if !utf8.Valid(raw) {
+		return "", fmt.Errorf("%%w: %%d-byte string", ErrInvalidEncoding, l)
+	}
+	r.offset += int(l)
+	return string(raw), nil
+}
+
+// ReadBytes reads a 4-byte length-prefixed byte slice.
+func (r *RustBufferReader) ReadBytes() ([]byte, error) {
+	l, err := r.ReadInt32()
+	if err != nil {
+		return nil, err
+	}
+	if l < 0 {
+		return nil, ErrBufferUnderflow
+	}
+	if int(l) > r.Remaining() {
+		return nil, fmt.Errorf("%%w: requested %%d bytes, only %%d available", ErrBufferUnderflow, l, r.Remaining())
+	}
+	out := make([]byte, l)
+	copy(out, r.buf[r.offset:r.offset+int(l)])
+	r.offset += int(l)
+	return out, nil
+}
+`
