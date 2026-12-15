@@ -152,25 +152,36 @@ The arms recorded are noop, 718 ns, 7 µs, 72 µs and 720 µs, 10 repetitions ea
 | 2048 | 255 | 21 | 33.4 MiB | 24.4 MiB | 874.5 ms | 962.2 ms |
 
 Across that sweep (32 → 2048 in-flight calls) reserved *virtual* address space grew by **14.2 GiB** for blocking cgo and **643 MiB** for Gusset, over 226 and 10 extra OS threads — **64 MiB and 64 MiB per thread** respectively.
+
+**Cancellation under load.** Medians over `BenchmarkCancelUnderLoad` (10M-iteration Rust spin with a `context.WithTimeout` deadline).
+
+| deadline | caller return, bounded cgo | caller return, Gusset | bounded cgo ÷ Gusset |
+| ---: | ---: | ---: | ---: |
+| 1.0 ms | 14.0 ms | 2.1 ms | 6.66× |
 <!-- BENCHPLOT:END -->
 
-Two things to read off the concurrency table. Blocking cgo's thread count tracks
-concurrency; Gusset's tracks its pool, which is why the 2048 row costs Gusset
-far fewer peak threads than it costs blocking cgo. Read both counts off that
-row of the table; they are not typed here.
+Two things to read off the concurrency table — and one caveat that changes the
+decision.
 
-The wall-clock columns are the ones to be careful with. Across the recordings
-taken while writing this page the two transports landed within about ten percent
-of each other at every concurrency level, and **which one was ahead changed from
-recording to recording** — sometimes at the same concurrency, on the same
-machine, minutes apart. Run `benchstat` over the committed files yourself and
-read the ± column before the median: at low concurrency the intervals are wide
-enough to swallow the difference entirely.
+First, unbounded blocking cgo's thread count tracks concurrency, while Gusset's
+tracks its pool (read both counts off the 2048 row of the table above; they are
+not typed here). Second, the wall-clock columns land within about ten percent
+of each other across recordings, and **which one is ahead changes from recording
+to recording** — run `benchstat` over the committed files and read the `±`
+column before the median: at low concurrency the intervals swallow the
+difference.
 
-So do not take a throughput ratio from this table, in either direction. The
-honest summary is that the two are the same speed to within the noise of the
-measurement, and the reason to choose between them is the thread column, which
-is not noisy at all: one tracks your concurrency and the other tracks your pool.
+The caveat is **semaphore-bounded raw cgo** (`RawCgoBounded`). Gusset's own
+semaphore is a buffered Go channel (`make(chan struct{}, poolSize)` in
+`handle.go`, acquired in `submit.go` before entering cgo). Putting that same
+five-line Go channel semaphore in front of a raw cgo call caps OS threads to
+`poolSize` as well — **a flat thread curve does not require Gusset's worker
+pool, completion ring, or lifecycle**. `bench/seed/go/crossover_test.go`
+includes `RawCgoBounded` alongside `RawCgo` and `Gusset`, and
+`make bench-scaling` runs every `(transport, concurrency, sample)` cell in its
+own `-count=1` process (`RECORD_ISOLATE_SAMPLES=1`, provenance header
+`# gusset-bench-isolation: per-cell`) so no concurrency level or repetition
+inherits OS threads created by an earlier one.
 
 Thread high-water marks and RSS also move between recordings, so read the shape
 rather than the digits there too.
@@ -208,10 +219,21 @@ those, not for the RAM.
 
 ---
 
-## The decision, in one rule
+## The decision: a three-transport matrix
 
-> Use Gusset when per-call Rust work is **≥ ~100 µs** *and* in-flight concurrency
-> can exceed `GOMAXPROCS`. Otherwise use raw cgo and keep the simplicity.
+Because a Go channel semaphore already caps OS threads for raw cgo, the choice
+is three-way, not two-way:
+
+| Transport | OS threads | Caller-side `context` cancellation | Panic firewall (`catch_unwind` + poison) | Complexity |
+| --- | --- | --- | --- | --- |
+| **Raw cgo** (`RawCgo`) | Unbounded (tracks concurrency) | No — blocks until Rust returns | No (Rust panic across FFI aborts Go) | Minimal |
+| **Bounded raw cgo** (`RawCgoBounded`) | Capped at `poolSize` | Only while queued; **no** once in Rust | No | ~5 lines of Go (`chan struct{}`) |
+| **Gusset** | Capped at `poolSize` | **Yes** — caller returns on deadline | **Yes** — worker catches panic, handle poisons | Pool, ring, lifecycle |
+
+> **Rule of thumb:**
+> - **Work < ~100 µs or concurrency ≤ `GOMAXPROCS`:** use **raw cgo** (or pure Go).
+> - **Work ≥ ~100 µs, concurrency > `GOMAXPROCS`, and you only need a thread cap:** use **semaphore-bounded raw cgo** (`make(chan struct{}, N)`). Keep the simplicity.
+> - **Work ≥ ~100 µs, concurrency > `GOMAXPROCS`, and you need caller-side `context` deadlines, Rust panic containment, or explicit worker stack sizing / memory accounting:** use **Gusset**.
 
 100 µs is not a cliff — it is where the trade stops being obviously bad. Gusset's
 fixed cost is the noop row of the table above, serial and under parallel load,
@@ -227,10 +249,11 @@ Everything below is refinement of that rule.
 
 ## What switching actually saves
 
-Not compute, and not memory. Be blunt about this, because most write-ups of
-bounded-thread-pool designs are not.
+Not compute, not memory, and not even the thread cap by itself (a Go channel
+semaphore gives you the thread cap in five lines). Be blunt about this, because
+most write-ups of bounded-thread-pool designs are not.
 
-At 2048 in-flight calls the two transports finish the same work within a few
+At 2048 in-flight calls the transports finish the same work within a few
 percent of each other, and which one is ahead depends on the recording. Same
 cores, no reliable throughput difference, so **the same number of instances**.
 Peak RSS differs by a little over ten megabytes. There is no line in a cloud
@@ -240,16 +263,23 @@ figure estimates *reserved address space*, and address space is not memory. The
 resident figure is the one your container limit enforces, and it moves by tens
 of megabytes.
 
-What you are buying is the failure mode. And the sharp edge is not the thread
-count — it is this:
+What you are buying over semaphore-bounded raw cgo is the failure mode. And the
+sharp edge is measurable:
+
+![Caller return latency under context.WithTimeout: bounded cgo vs Gusset](img/cancel.svg)
 
 > **A goroutine inside a blocking cgo call cannot be cancelled.** Not by
 > `context`, not by a deadline, not by `Close`. Go has no mechanism to interrupt
-> it. It returns when Rust returns, and until then it holds a goroutine, an OS
-> thread, and whatever request is waiting on it.
+> it. Even behind a Go semaphore (`RawCgoBounded`), once a caller acquires a
+> permit and enters Rust it returns only when Rust returns — holding a goroutine,
+> an OS thread, and whatever request is waiting on it.
 
-Gusset's caller parks on a Go channel instead, so a deadline releases it. The
-work keeps running — cancellation is cooperative — but the *request tier* is
+`BenchmarkCancelUnderLoad` (see the generated **Cancellation under load** table
+above, recorded via `make bench-cancel`) measures this directly with a
+`context.WithTimeout` deadline during a 10M-iteration Rust spin: `RawCgoBounded`
+blocks every in-flight caller until the Rust spin finishes, while Gusset parks
+the caller on a Go channel and returns `context.DeadlineExceeded` on deadline.
+The work keeps running — cancellation is cooperative — but the *request tier* is
 free, and the pool permit stays with the work, so nothing over-admits behind it.
 That is the whole difference, and it only shows up on your worst day.
 [`docs/why.md`](why.md) has the runtime mechanism in full.

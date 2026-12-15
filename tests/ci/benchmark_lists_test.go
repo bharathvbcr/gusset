@@ -67,6 +67,7 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkBatch16":             "seed study of the cgo boundary in its own module (bench/seed/go/go.mod); recorded by `make bench-crossover`, not part of the product's regression set.",
 	"bench/seed/go:BenchmarkBatch256":            "seed study; see BenchmarkBatch16.",
 	"bench/seed/go:BenchmarkBatch4096":           "seed study; see BenchmarkBatch16.",
+	"bench/seed/go:BenchmarkCancelUnderLoad":     "measures caller return latency under context.WithTimeout during a ~7 ms Rust spin (RawCgoBounded vs Gusset); recorded by `make bench-cancel`.",
 	"bench/seed/go:BenchmarkCgoCNoop":            "seed study; see BenchmarkBatch16.",
 	"bench/seed/go:BenchmarkCgoNoopParallel":     "seed study; see BenchmarkBatch16.",
 	"bench/seed/go:BenchmarkCgoRustNoop":         "seed study; see BenchmarkBatch16.",

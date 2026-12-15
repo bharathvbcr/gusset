@@ -1463,6 +1463,75 @@ signal_during_cleanup_case() {
 	echo "ok signals during a cleanup do not end it"
 }
 
+# --- RECORD_ISOLATE_SAMPLES=1 runs each (arm, sample) in its own -count=1 process ---
+isolate_samples_case() {
+	new_case iso order
+	# Custom go stub that logs -bench and -count and emits one row per arm.
+	cat >"$D/bin/go" <<'EOF'
+#!/bin/sh
+prev=
+bench=
+count=
+for a in "$@"; do
+	if [ "$prev" = "-bench" ]; then
+		bench=$a
+	fi
+	case $a in
+	-count=*) count=${a#-count=} ;;
+	esac
+	prev=$a
+done
+echo "$bench count=$count" >> "$ORDER_LOG"
+echo "Benchmark${bench}-4	1	100 ns/op"
+exit 0
+EOF
+	chmod +x "$D/bin/go"
+
+	out="$D/run/bench/results/iso.txt"
+	rec "$D" RECORD_ISOLATE_SAMPLES=1 -- "$out" 3x 3 'ArmA' 'ArmB'
+	[ "$REC_RC" = 0 ] || {
+		cat "$D/stderr" >&2
+		fail "RECORD_ISOLATE_SAMPLES=1 exited $REC_RC, want 0"
+	}
+	grep -qx '# gusset-bench-isolation: per-cell' "$out" || {
+		cat "$out" >&2
+		fail "RECORD_ISOLATE_SAMPLES=1 missing '# gusset-bench-isolation: per-cell' header"
+	}
+	# 1 warm-up + 2 arms x 3 samples = 7 go invocations, every measured one with -count=1.
+	nlines=$(wc -l <"$D/order.log" | tr -d ' ')
+	[ "$nlines" = 7 ] || {
+		cat "$D/order.log" >&2
+		fail "RECORD_ISOLATE_SAMPLES=1 ran $nlines go processes, want 7 (1 warm-up + 6 cells)"
+	}
+	# Every invocation must have count=1.
+	bad=$(grep -cv 'count=1$' "$D/order.log" || true)
+	[ "$bad" = 0 ] || {
+		cat "$D/order.log" >&2
+		fail "RECORD_ISOLATE_SAMPLES=1 invoked go with -count != 1"
+	}
+	# Rows in output must be grouped by arm (3 ArmA rows then 3 ArmB rows).
+	arms_seq=$(grep '^Benchmark' "$out" | awk '{print $1}' | tr '\n' ' ')
+	want_seq="BenchmarkArmA-4 BenchmarkArmA-4 BenchmarkArmA-4 BenchmarkArmB-4 BenchmarkArmB-4 BenchmarkArmB-4 "
+	[ "$arms_seq" = "$want_seq" ] || fail "RECORD_ISOLATE_SAMPLES=1 row order '$arms_seq', want '$want_seq'"
+
+	# Argument refusals: invalid value, combined with RECORD_VARIANTS, combined with cargo:.
+	sentinel "$out"
+	rec "$D" RECORD_ISOLATE_SAMPLES=2 -- "$out" 3x 2 'ArmA'
+	[ "$REC_RC" = 2 ] || fail "RECORD_ISOLATE_SAMPLES=2 exited $REC_RC, want 2"
+	assert_sentinel "$out" "RECORD_ISOLATE_SAMPLES=2"
+
+	mkdir -p "$D/v1" "$D/v2"
+	rec "$D" RECORD_ISOLATE_SAMPLES=1 "RECORD_VARIANTS=a=$D/v1 b=$D/v2" -- "$out" 3x 2 'ArmA'
+	[ "$REC_RC" = 2 ] || fail "RECORD_ISOLATE_SAMPLES=1 with RECORD_VARIANTS exited $REC_RC, want 2"
+	assert_sentinel "$out" "RECORD_ISOLATE_SAMPLES=1 + RECORD_VARIANTS"
+
+	rec "$D" RECORD_ISOLATE_SAMPLES=1 -- "$out" 3x 2 'cargo:gusset/dispatch'
+	[ "$REC_RC" = 2 ] || fail "RECORD_ISOLATE_SAMPLES=1 with cargo: arm exited $REC_RC, want 2"
+	assert_sentinel "$out" "RECORD_ISOLATE_SAMPLES=1 + cargo:"
+
+	echo "ok RECORD_ISOLATE_SAMPLES=1 per-cell isolation"
+}
+
 # RECORD_TEST_ONLY="count_case order_case" runs just those cases (a case name is
 # the function name; the arguments of a case that takes some are not part of it).
 run_case() {
@@ -1507,6 +1576,7 @@ run_case straggler_case
 run_case reused_pid_case
 run_case malformed_entry_case
 run_case signal_during_cleanup_case
+run_case isolate_samples_case
 
 kill -0 "$CANARY" 2>/dev/null || fail "parent process group did not survive"
 echo "ok record.sh"

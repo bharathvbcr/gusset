@@ -91,9 +91,10 @@ const (
 	colText  = "#1f2328"
 	colMuted = "#57606a"
 	colGrid  = "#d8dee4"
-	// Transport colours, used consistently wherever a chart compares the two.
-	colRaw = "#cf222e" // blocking cgo
-	colGus = "#0969da" // Gusset
+	// Transport colours, used consistently wherever a chart compares them.
+	colRaw     = "#cf222e" // blocking cgo (unbounded)
+	colBounded = "#bf8700" // semaphore-bounded cgo
+	colGus     = "#0969da" // Gusset
 	// Load-shape colours, for the crossover chart. Deliberately *not* the
 	// transport colours: both of its lines are Gusset-over-cgo ratios, so
 	// reusing red and blue there would have the same two colours meaning
@@ -555,22 +556,30 @@ func sameSides(a, b float64, bars []float64) bool {
 
 // threadChart plots peak OS threads against in-flight call count.
 //
-// This is the failure the library exists to prevent, and it is a *shape*: one
-// line tracks concurrency, the other tracks the pool. A single concurrency
-// level cannot tell those apart, which is why the sweep exists.
-func threadChart(raw, gus map[string][]benchfile.Sample, concs []int) string {
+// This is the failure the library exists to prevent, and it is a *shape*:
+// unbounded blocking cgo tracks concurrency, while semaphore-bounded cgo and
+// Gusset track the pool. A single concurrency level cannot tell those apart,
+// which is why the sweep exists. bounded may be nil when the committed
+// recording predates the RawCgoBounded arm.
+func threadChart(raw, bounded, gus map[string][]benchfile.Sample, concs []int) string {
 	c := newChart(760, 420,
 		"OS threads under concurrent in-flight calls",
 		"Each call does ~7 ms of Rust work. One transport per process — Go never destroys a thread.")
 
+	type transportSpec struct {
+		m   map[string][]benchfile.Sample
+		pre string
+	}
+	specs := []transportSpec{{raw, "RawCgo"}, {gus, "Gusset"}}
+	if bounded != nil {
+		specs = append(specs, transportSpec{bounded, "RawCgoBounded"})
+	}
 	maxY := 0.0
 	for _, n := range concs {
-		for _, m := range []map[string][]benchfile.Sample{raw, gus} {
-			for _, pre := range []string{"BenchmarkThreadScaling/RawCgo/conc", "BenchmarkThreadScaling/Gusset/conc"} {
-				if s, ok := m[fmt.Sprintf("%s%d", pre, n)]; ok {
-					if v, ok := median(s, "peakThreads"); ok && v > maxY {
-						maxY = v
-					}
+		for _, sp := range specs {
+			if s, ok := sp.m[fmt.Sprintf("BenchmarkThreadScaling/%s/conc%d", sp.pre, n)]; ok {
+				if v, ok := median(s, "peakThreads"); ok && v > maxY {
+					maxY = v
 				}
 			}
 		}
@@ -582,7 +591,7 @@ func threadChart(raw, gus map[string][]benchfile.Sample, concs []int) string {
 	}
 	c.axes("concurrent in-flight calls", "peak OS threads")
 
-	var rawPts, gusPts [][2]float64
+	var rawPts, boundedPts, gusPts [][2]float64
 	for i, n := range concs {
 		fx := float64(i) / float64(len(concs)-1)
 		c.xTick(fx, strconv.Itoa(n))
@@ -591,11 +600,24 @@ func threadChart(raw, gus map[string][]benchfile.Sample, concs []int) string {
 		rawPts = append(rawPts, [2]float64{fx, rv / maxY})
 		gusPts = append(gusPts, [2]float64{fx, gv / maxY})
 		c.pointLabel(fx, rv/maxY, fmt.Sprintf("%.0f", rv), colRaw, -10)
+		if bounded != nil {
+			bv := mustMedian(bounded, fmt.Sprintf("BenchmarkThreadScaling/RawCgoBounded/conc%d", n), "peakThreads")
+			boundedPts = append(boundedPts, [2]float64{fx, bv / maxY})
+			c.pointLabel(fx, bv/maxY, fmt.Sprintf("%.0f", bv), colBounded, -10)
+		}
 		c.pointLabel(fx, gv/maxY, fmt.Sprintf("%.0f", gv), colGus, 18)
 	}
 	c.series(rawPts, colRaw)
+	if bounded != nil {
+		c.series(boundedPts, colBounded)
+	}
 	c.series(gusPts, colGus)
-	c.legend([][2]string{{colRaw, "blocking cgo"}, {colGus, "Gusset"}})
+	legend := [][2]string{{colRaw, "blocking cgo"}}
+	if bounded != nil {
+		legend = append(legend, [2]string{colBounded, "bounded cgo"})
+	}
+	legend = append(legend, [2]string{colGus, "Gusset"})
+	c.legend(legend)
 	return c.done()
 }
 
@@ -606,16 +628,21 @@ func threadChart(raw, gus map[string][]benchfile.Sample, concs []int) string {
 // the resident gap at 2048 in-flight calls is tens of megabytes, not gigabytes.
 // The cost is the thread count itself — scheduler pressure, creation latency,
 // and Go's 10,000-thread ceiling — so showing the modest memory curve next to
-// the steep thread curve is what keeps the claim honest.
-func memChart(raw, gus map[string][]benchfile.Sample, concs []int, title, sub string) string {
+// the steep thread curve is what keeps the claim honest. bounded may be nil.
+func memChart(raw, bounded, gus map[string][]benchfile.Sample, concs []int, title, sub string) string {
 	c := newChart(760, 400, title, sub)
 
+	type transportSpec struct {
+		m   map[string][]benchfile.Sample
+		pre string
+	}
+	specs := []transportSpec{{raw, "RawCgo"}, {gus, "Gusset"}}
+	if bounded != nil {
+		specs = append(specs, transportSpec{bounded, "RawCgoBounded"})
+	}
 	maxY := 0.0
 	for _, n := range concs {
-		for _, p := range []struct {
-			m   map[string][]benchfile.Sample
-			pre string
-		}{{raw, "RawCgo"}, {gus, "Gusset"}} {
+		for _, p := range specs {
 			if s, ok := p.m[fmt.Sprintf("BenchmarkThreadScaling/%s/conc%d", p.pre, n)]; ok {
 				if v, ok := median(s, "peakRSSmib"); ok && v > maxY {
 					maxY = v
@@ -630,7 +657,7 @@ func memChart(raw, gus map[string][]benchfile.Sample, concs []int, title, sub st
 	}
 	c.axes("concurrent in-flight calls", "peak RSS")
 
-	var rawPts, gusPts [][2]float64
+	var rawPts, boundedPts, gusPts [][2]float64
 	for i, n := range concs {
 		fx := float64(i) / float64(len(concs)-1)
 		c.xTick(fx, strconv.Itoa(n))
@@ -638,10 +665,75 @@ func memChart(raw, gus map[string][]benchfile.Sample, concs []int, title, sub st
 		gv := mustMedian(gus, fmt.Sprintf("BenchmarkThreadScaling/Gusset/conc%d", n), "peakRSSmib")
 		rawPts = append(rawPts, [2]float64{fx, rv / maxY})
 		gusPts = append(gusPts, [2]float64{fx, gv / maxY})
+		if bounded != nil {
+			bv := mustMedian(bounded, fmt.Sprintf("BenchmarkThreadScaling/RawCgoBounded/conc%d", n), "peakRSSmib")
+			boundedPts = append(boundedPts, [2]float64{fx, bv / maxY})
+		}
 	}
 	c.series(rawPts, colRaw)
+	if bounded != nil {
+		c.series(boundedPts, colBounded)
+	}
 	c.series(gusPts, colGus)
-	c.legend([][2]string{{colRaw, "blocking cgo"}, {colGus, "Gusset"}})
+	legend := [][2]string{{colRaw, "blocking cgo"}}
+	if bounded != nil {
+		legend = append(legend, [2]string{colBounded, "bounded cgo"})
+	}
+	legend = append(legend, [2]string{colGus, "Gusset"})
+	c.legend(legend)
+	return c.done()
+}
+
+// cancelChart plots caller return latency under context.WithTimeout for
+// semaphore-bounded raw cgo versus Gusset during a 10M-iteration Rust spin.
+func cancelChart(cm map[string][]benchfile.Sample) string {
+	rawNs := mustMedian(cm, "BenchmarkCancelUnderLoad/RawCgoBounded", "caller-ns/op")
+	gusNs := mustMedian(cm, "BenchmarkCancelUnderLoad/Gusset", "caller-ns/op")
+	timeoutNs := mustMedian(cm, "BenchmarkCancelUnderLoad/Gusset", "timeout-ns")
+
+	rawMs := rawNs / 1e6
+	gusMs := gusNs / 1e6
+	timeoutMs := timeoutNs / 1e6
+
+	maxV := math.Max(rawMs, math.Max(gusMs, timeoutMs))
+	step := niceStep(maxV * 1.2 / 4)
+	hi := step * math.Ceil(maxV*1.2/step)
+
+	c := newChart(760, 400,
+		"Caller return latency under context.WithTimeout",
+		fmt.Sprintf("10M-iteration Rust spin with %s deadline. Bounded cgo blocks until Rust exits; Gusset returns on deadline.", fmtDur(timeoutNs)))
+
+	for v := 0.0; v <= hi*1.0001; v += step {
+		c.gridY(v/hi, fmt.Sprintf("%.0f ms", v), false)
+	}
+	c.gridY(timeoutMs/hi, "", true)
+	xRight, yDeadline := c.xy(1, timeoutMs/hi)
+	fmt.Fprintf(&c.b, `<text x="%.1f" y="%.1f" font-size="11" text-anchor="end" fill="%s">%s</text>`,
+		xRight-4, yDeadline-5, colMark, esc(fmt.Sprintf("%s deadline", fmtDur(timeoutNs))))
+	c.axes("", "caller return latency (ms)")
+
+	bars := []struct {
+		label string
+		col   string
+		ms    float64
+		ns    float64
+	}{
+		{"bounded cgo", colBounded, rawMs, rawNs},
+		{"Gusset", colGus, gusMs, gusNs},
+	}
+	slot := float64(c.plotW()) / float64(len(bars))
+	bw := 96.0
+	_, yAxis := c.xy(0, 0)
+	for i, bar := range bars {
+		cx := float64(c.padL) + (float64(i)+0.5)*slot
+		_, y := c.xy(0, bar.ms/hi)
+		fmt.Fprintf(&c.b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="%s" rx="2"/>`,
+			cx-bw/2, y, bw, yAxis-y, bar.col)
+		fmt.Fprintf(&c.b, `<text x="%.1f" y="%.1f" font-size="11.5" font-weight="600" text-anchor="middle" fill="%s">%s</text>`,
+			cx, y-6, colText, esc(fmtDur(bar.ns)))
+		fmt.Fprintf(&c.b, `<text x="%.1f" y="%.1f" font-size="11.5" text-anchor="middle" fill="%s">%s</text>`,
+			cx, yAxis+20, colMuted, esc(bar.label))
+	}
 	return c.done()
 }
 
@@ -659,6 +751,15 @@ func main() {
 	tm := transportFile.ByName
 	rm := mustLoad(scalingRaw)
 	gm := mustLoad(scalingGus)
+
+	var bm map[string][]benchfile.Sample
+	if f := loadOptionalFile(resultsDir, "scaling-rawcgobounded-*.txt"); f != nil {
+		bm = f.ByName
+	}
+	var cm map[string][]benchfile.Sample
+	if f := loadOptionalFile(resultsDir, "cancel-*.txt"); f != nil {
+		cm = f.ByName
+	}
 
 	// The work-size fragments are read back out of the committed benchmark
 	// names rather than hardcoded: the duration in each name is calibrated on
@@ -687,10 +788,13 @@ func main() {
 
 	files := map[string]string{
 		"crossover.svg": crossoverChart(tm, works),
-		"threads.svg":   threadChart(rm, gm, concs),
-		"memory.svg": memChart(rm, gm, concs,
+		"threads.svg":   threadChart(rm, bm, gm, concs),
+		"memory.svg": memChart(rm, bm, gm, concs,
 			"Peak resident memory under the same load",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
+	}
+	if cm != nil {
+		files["cancel.svg"] = cancelChart(cm)
 	}
 	// The rest of the certified results: the main suite, the linux VM rounds,
 	// ThreadPressure. See gallery.go.
@@ -704,7 +808,7 @@ func main() {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+	stale := writeDocTables(tm, rm, bm, gm, cm, works, concs, parallel, *check)
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
@@ -840,10 +944,37 @@ func resolveOne(dir, glob string) (string, error) {
 		len(hits), glob, dir, strings.Join(names, ", "))
 }
 
+// loadOptionalFile resolves at most one matching file. Absence returns nil;
+// presence is strictly validated; multiple matches fail loudly.
+func loadOptionalFile(dir, glob string) *benchfile.File {
+	hits, err := filepath.Glob(filepath.Join(dir, glob))
+	if err != nil {
+		fatal(err)
+	}
+	switch len(hits) {
+	case 0:
+		return nil
+	case 1:
+		return mustLoadFile(hits[0])
+	}
+	if _, err := resolveOne(dir, glob); err != nil {
+		fatal(err)
+	}
+	return nil
+}
+
+// loadOptionalPath loads a single optional results file by exact path.
+func loadOptionalPath(path string) map[string][]benchfile.Sample {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil
+	}
+	return mustLoad(path)
+}
+
 // writeDocTables regenerates the measured tables in docs/choosing.md, or in
 // -check mode reports whether they are stale. It returns true when stale.
-func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool) bool {
-	body := renderDocTables(tm, rm, gm, works, concs, parallel)
+func writeDocTables(tm, rm, bm, gm, cm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool) bool {
+	body := renderDocTables(tm, rm, bm, gm, cm, works, concs, parallel)
 
 	doc, err := os.ReadFile(docPath)
 	if err != nil {
@@ -868,7 +999,7 @@ func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint,
 	return false
 }
 
-func renderDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string) string {
+func renderDocTables(tm, rm, bm, gm, cm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string) string {
 	var b strings.Builder
 	b.WriteString("<!-- Generated by `make docs` (tools/benchplot). Do not edit by hand. -->\n")
 
@@ -880,16 +1011,33 @@ func renderDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint
 	b.WriteString(renderCrossover(crossoverArms(tm, works), repLo, repHi, parallel))
 
 	b.WriteString("\n**Cost of concurrency.** Medians over the committed sweep, each transport in its own process.\n\n")
-	b.WriteString("| in-flight calls | peak threads, cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, Gusset | wall clock, cgo | wall clock, Gusset |\n")
-	b.WriteString("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	name := func(transport string, c int) string {
 		return fmt.Sprintf("BenchmarkThreadScaling/%s/conc%d", transport, c)
 	}
-	for _, c := range concs {
-		b.WriteString(fmt.Sprintf("| %d | %.0f | %.0f | %.1f MiB | %.1f MiB | %s | %s |\n", c,
-			mustMedian(rm, name("RawCgo", c), "peakThreads"), mustMedian(gm, name("Gusset", c), "peakThreads"),
-			mustMedian(rm, name("RawCgo", c), "peakRSSmib"), mustMedian(gm, name("Gusset", c), "peakRSSmib"),
-			fmtDur(mustMedian(rm, name("RawCgo", c), "ns/op")), fmtDur(mustMedian(gm, name("Gusset", c), "ns/op"))))
+	if bm != nil {
+		b.WriteString("| in-flight calls | peak threads, cgo | peak threads, bounded cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, bounded cgo | peak RSS, Gusset | wall clock, cgo | wall clock, bounded cgo | wall clock, Gusset |\n")
+		b.WriteString("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, c := range concs {
+			b.WriteString(fmt.Sprintf("| %d | %.0f | %.0f | %.0f | %.1f MiB | %.1f MiB | %.1f MiB | %s | %s | %s |\n", c,
+				mustMedian(rm, name("RawCgo", c), "peakThreads"),
+				mustMedian(bm, name("RawCgoBounded", c), "peakThreads"),
+				mustMedian(gm, name("Gusset", c), "peakThreads"),
+				mustMedian(rm, name("RawCgo", c), "peakRSSmib"),
+				mustMedian(bm, name("RawCgoBounded", c), "peakRSSmib"),
+				mustMedian(gm, name("Gusset", c), "peakRSSmib"),
+				fmtDur(mustMedian(rm, name("RawCgo", c), "ns/op")),
+				fmtDur(mustMedian(bm, name("RawCgoBounded", c), "ns/op")),
+				fmtDur(mustMedian(gm, name("Gusset", c), "ns/op"))))
+		}
+	} else {
+		b.WriteString("| in-flight calls | peak threads, cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, Gusset | wall clock, cgo | wall clock, Gusset |\n")
+		b.WriteString("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, c := range concs {
+			b.WriteString(fmt.Sprintf("| %d | %.0f | %.0f | %.1f MiB | %.1f MiB | %s | %s |\n", c,
+				mustMedian(rm, name("RawCgo", c), "peakThreads"), mustMedian(gm, name("Gusset", c), "peakThreads"),
+				mustMedian(rm, name("RawCgo", c), "peakRSSmib"), mustMedian(gm, name("Gusset", c), "peakRSSmib"),
+				fmtDur(mustMedian(rm, name("RawCgo", c), "ns/op")), fmtDur(mustMedian(gm, name("Gusset", c), "ns/op"))))
+		}
 	}
 
 	// The address-space figures, derived rather than quoted, because this is the
@@ -898,18 +1046,43 @@ func renderDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint
 	// per thread, and it is not 8 MiB. Generating the division means the doc
 	// cannot claim a per-thread cost the data disagrees with.
 	lo, hi := concs[0], concs[len(concs)-1]
-	b.WriteString(fmt.Sprintf(
-		"\nAcross that sweep (%d → %d in-flight calls) reserved *virtual* address space grew by "+
-			"**%s** for blocking cgo and **%s** for Gusset, over %.0f and %.0f extra OS threads — "+
-			"**%.0f MiB and %.0f MiB per thread** respectively.\n",
-		lo, hi,
-		fmtMiB(mustMedian(rm, name("RawCgo", hi), "peakVSZmib")-mustMedian(rm, name("RawCgo", lo), "peakVSZmib")),
-		fmtMiB(mustMedian(gm, name("Gusset", hi), "peakVSZmib")-mustMedian(gm, name("Gusset", lo), "peakVSZmib")),
-		mustMedian(rm, name("RawCgo", hi), "peakThreads")-mustMedian(rm, name("RawCgo", lo), "peakThreads"),
-		mustMedian(gm, name("Gusset", hi), "peakThreads")-mustMedian(gm, name("Gusset", lo), "peakThreads"),
-		perThread(rm, name("RawCgo", lo), name("RawCgo", hi)),
-		perThread(gm, name("Gusset", lo), name("Gusset", hi)),
-	))
+	if bm != nil {
+		b.WriteString(fmt.Sprintf(
+			"\nAcross that sweep (%d → %d in-flight calls) reserved *virtual* address space grew by "+
+				"**%s** for blocking cgo, **%s** for bounded cgo, and **%s** for Gusset, over %.0f, %.0f, and %.0f extra OS threads.\n",
+			lo, hi,
+			fmtMiB(mustMedian(rm, name("RawCgo", hi), "peakVSZmib")-mustMedian(rm, name("RawCgo", lo), "peakVSZmib")),
+			fmtMiB(mustMedian(bm, name("RawCgoBounded", hi), "peakVSZmib")-mustMedian(bm, name("RawCgoBounded", lo), "peakVSZmib")),
+			fmtMiB(mustMedian(gm, name("Gusset", hi), "peakVSZmib")-mustMedian(gm, name("Gusset", lo), "peakVSZmib")),
+			mustMedian(rm, name("RawCgo", hi), "peakThreads")-mustMedian(rm, name("RawCgo", lo), "peakThreads"),
+			mustMedian(bm, name("RawCgoBounded", hi), "peakThreads")-mustMedian(bm, name("RawCgoBounded", lo), "peakThreads"),
+			mustMedian(gm, name("Gusset", hi), "peakThreads")-mustMedian(gm, name("Gusset", lo), "peakThreads"),
+		))
+	} else {
+		b.WriteString(fmt.Sprintf(
+			"\nAcross that sweep (%d → %d in-flight calls) reserved *virtual* address space grew by "+
+				"**%s** for blocking cgo and **%s** for Gusset, over %.0f and %.0f extra OS threads — "+
+				"**%.0f MiB and %.0f MiB per thread** respectively.\n",
+			lo, hi,
+			fmtMiB(mustMedian(rm, name("RawCgo", hi), "peakVSZmib")-mustMedian(rm, name("RawCgo", lo), "peakVSZmib")),
+			fmtMiB(mustMedian(gm, name("Gusset", hi), "peakVSZmib")-mustMedian(gm, name("Gusset", lo), "peakVSZmib")),
+			mustMedian(rm, name("RawCgo", hi), "peakThreads")-mustMedian(rm, name("RawCgo", lo), "peakThreads"),
+			mustMedian(gm, name("Gusset", hi), "peakThreads")-mustMedian(gm, name("Gusset", lo), "peakThreads"),
+			perThread(rm, name("RawCgo", lo), name("RawCgo", hi)),
+			perThread(gm, name("Gusset", lo), name("Gusset", hi)),
+		))
+	}
+
+	if cm != nil {
+		rawCaller := mustMedian(cm, "BenchmarkCancelUnderLoad/RawCgoBounded", "caller-ns/op")
+		gusCaller := mustMedian(cm, "BenchmarkCancelUnderLoad/Gusset", "caller-ns/op")
+		timeoutNs := mustMedian(cm, "BenchmarkCancelUnderLoad/Gusset", "timeout-ns")
+		b.WriteString("\n**Cancellation under load.** Medians over `BenchmarkCancelUnderLoad` (10M-iteration Rust spin with a `context.WithTimeout` deadline).\n\n")
+		b.WriteString("| deadline | caller return, bounded cgo | caller return, Gusset | bounded cgo ÷ Gusset |\n")
+		b.WriteString("| ---: | ---: | ---: | ---: |\n")
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s |\n",
+			fmtDur(timeoutNs), fmtDur(rawCaller), fmtDur(gusCaller), tableRatio(rawCaller/gusCaller)))
+	}
 	return b.String()
 }
 

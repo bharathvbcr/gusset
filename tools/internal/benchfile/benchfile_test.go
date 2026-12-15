@@ -385,3 +385,44 @@ func TestParseRejectsAnOddTrailingToken(t *testing.T) {
 		t.Errorf("a whole row was rejected: %v", err)
 	}
 }
+
+func TestRequireProvenancePerCellIsolation(t *testing.T) {
+	header := goodHeader + "# gusset-bench-isolation: per-cell\n"
+	body := `BenchmarkThreadScaling/RawCgoBounded/conc32-18 	       3	  15000000 ns/op	        32.00 concurrency	         2.000 peakDthreads	        10.00 peakRSSmib	        12.00 peakThreads	    480000 peakVSZmib
+BenchmarkThreadScaling/RawCgoBounded/conc32-18 	       3	  15100000 ns/op	        32.00 concurrency	         2.000 peakDthreads	        10.10 peakRSSmib	        12.00 peakThreads	    480000 peakVSZmib
+BenchmarkThreadScaling/RawCgoBounded/conc128-18	       3	  58000000 ns/op	       128.0 concurrency	         2.000 peakDthreads	        11.00 peakRSSmib	        12.00 peakThreads	    480100 peakVSZmib
+BenchmarkThreadScaling/RawCgoBounded/conc128-18	       3	  58200000 ns/op	       128.0 concurrency	         2.000 peakDthreads	        11.20 peakRSSmib	        12.00 peakThreads	    480100 peakVSZmib
+`
+	f, err := Parse(writeTemp(t, header+body))
+	if err != nil {
+		t.Fatalf("valid per-cell recording rejected by Parse: %v", err)
+	}
+	if err := f.RequireProvenance(); err != nil {
+		t.Fatalf("valid per-cell recording rejected by RequireProvenance: %v", err)
+	}
+	if f.Env.Isolation != "per-cell" {
+		t.Errorf("Env.Isolation = %q, want %q", f.Env.Isolation, "per-cell")
+	}
+
+	for _, bad := range []string{"", "per-process", "shared"} {
+		badHeader := goodHeader + "# gusset-bench-isolation: " + bad + "\n"
+		f, err := Parse(writeTemp(t, badHeader+body))
+		if err != nil {
+			t.Fatalf("Parse failed unexpectedly for isolation=%q: %v", bad, err)
+		}
+		err = f.RequireProvenance()
+		if err == nil || !strings.Contains(err.Error(), "gusset-bench-isolation") {
+			t.Errorf("isolation=%q: want gusset-bench-isolation error, got %v", bad, err)
+		}
+	}
+}
+
+func TestPerCellRejectsMixedInterleavedArms(t *testing.T) {
+	header := goodHeader + "# gusset-bench-isolation: per-cell\n"
+	mixed := `BenchmarkThreadScaling/RawCgo/conc32-18        	       3	  15000000 ns/op	        26.00 peakThreads
+BenchmarkThreadScaling/RawCgoBounded/conc32-18 	       3	  15100000 ns/op	        12.00 peakThreads
+BenchmarkThreadScaling/RawCgo/conc32-18        	       3	  15200000 ns/op	        26.00 peakThreads
+BenchmarkThreadScaling/RawCgoBounded/conc32-18 	       3	  15300000 ns/op	        12.00 peakThreads
+`
+	mustReject(t, header+mixed, "BenchmarkThreadScaling/RawCgo", "BenchmarkThreadScaling/RawCgoBounded", "two benchmark")
+}
