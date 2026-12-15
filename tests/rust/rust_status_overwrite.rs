@@ -42,9 +42,11 @@ fn live() -> usize {
 #[test]
 fn overwriting_an_error_status_releases_its_message() {
     // Control: the pre-fix pattern leaks, and the counter can see it.
+    // `black_box` keeps fat-LTO from eliding `guard_style_error()`'s dead
+    // allocation when `ptr::write` immediately overwrites `st` without reading it.
     let before = live();
     for _ in 0..ROUNDS {
-        let mut st = guard_style_error();
+        let mut st = std::hint::black_box(guard_style_error());
         unsafe {
             std::ptr::write(&mut st, FfiStatus::poisoned("handle is poisoned"));
         }

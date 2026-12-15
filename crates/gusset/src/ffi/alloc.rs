@@ -60,38 +60,78 @@ impl<T> std::ops::Deref for Padded<T> {
     }
 }
 
+/// Number of cache-line-padded counter stripes. Power of two so thread stripe
+/// assignment masks with `STRIPE_COUNT - 1`.
+const STRIPE_COUNT: usize = 64;
+
+/// Maps the calling OS thread to a stable stripe index in `0..STRIPE_COUNT`.
+///
+/// Uses `libc::pthread_self()` rather than `thread_local!` so R7's crate-wide
+/// `disallowed-macros` lint stays enforced without exceptions, and because
+/// `pthread_self` has no `Drop` destructor and never allocates (required when
+/// `Counting` is installed as `#[global_allocator]`). The index is strictly a
+/// contention-avoidance shard hint: an allocation on one OS thread may be freed
+/// on another, and [`Counters::snapshot`] sums every stripe before subtracting.
+#[inline]
+fn stripe_index() -> usize {
+    // SAFETY: `pthread_self` is always safe to call on Linux and macOS, never
+    // allocates, and has no thread-teardown destructor.
+    #[allow(clippy::unnecessary_cast)]
+    let mut x = (unsafe { libc::pthread_self() } as usize) as u64;
+    // SplitMix64 finalizer mixes high and low bits so page-aligned or
+    // stack-stride-aligned `pthread_t` values spread evenly across stripes.
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) & (STRIPE_COUNT - 1)
+}
+
 /// The counters every allocation and free passes through, process-wide.
 ///
 /// # Layout
 ///
-/// `live` and `count` share one line on purpose: an allocation updates both, so
-/// one line moves between cores per allocation instead of two. `peak` is read on
-/// every allocation and written only when a new high is reached, so it has a line
-/// of its own: a core that reads it keeps it in cache until then.
+/// Allocation bytes, freed bytes, and allocation count are sharded across
+/// [`STRIPE_COUNT`] independently padded [`Stripe`]s so threads updating their
+/// own stripe do not bounce cache lines across cores. Each stripe is 128-byte
+/// aligned, and `peak` sits on its own 128-byte line so the common-case read
+/// check in `raise_peak` stays shared in L1 until a new high-water mark is
+/// reached.
 ///
 /// # Saturation
 ///
-/// None of the three wraps, and none reads small after reaching the top. A
+/// None of the counters wraps, and none reads small after reaching the top. A
 /// wrapped live total would make `AdviseMemoryLimit` see a saturated Rust heap as
 /// nearly empty and raise the Go limit. See [`add_saturating`] for how adds
 /// avoid a compare-and-swap loop without giving that up.
 ///
 /// # Reading
 ///
-/// [`Counters::snapshot`] is three independent relaxed loads, live, then peak,
-/// then count. It is not an atomic snapshot of the three, and never was.
-/// `peak >= live` can fail in one window: an allocation has added to `live` but
-/// not yet raised `peak` (the peak is raised after the add, exactly as before).
-/// Once the allocating threads are quiescent, `peak` is at least every live total
-/// any of them published.
+/// [`Counters::snapshot`] sums `alloc_bytes`, `free_bytes`, and `alloc_count`
+/// across all stripes in `u128` using relaxed loads. It is not an atomic
+/// snapshot across threads, and never was: cross-thread frees can leave one
+/// stripe's `free_bytes` above its `alloc_bytes`, so subtraction happens only
+/// after summing every stripe, flooring at zero. Once allocating threads are
+/// quiescent, `snapshot` reports exact totals (until saturation) and `peak` is
+/// at least every live total observed.
 struct Counters {
-    hot: Padded<Hot>,
+    stripes: [Padded<Stripe>; STRIPE_COUNT],
     peak: Padded<AtomicUsize>,
 }
 
-struct Hot {
-    live: AtomicUsize,
-    count: AtomicUsize,
+struct Stripe {
+    alloc_bytes: AtomicUsize,
+    free_bytes: AtomicUsize,
+    alloc_count: AtomicUsize,
+}
+
+impl Stripe {
+    const fn new() -> Self {
+        Self {
+            alloc_bytes: AtomicUsize::new(0),
+            free_bytes: AtomicUsize::new(0),
+            alloc_count: AtomicUsize::new(0),
+        }
+    }
 }
 
 static COUNTERS: Counters = Counters::new();
@@ -177,54 +217,75 @@ fn add_saturating(cell: &AtomicUsize, n: usize) -> usize {
 impl Counters {
     const fn new() -> Self {
         Self {
-            hot: Padded::new(Hot {
-                live: AtomicUsize::new(0),
-                count: AtomicUsize::new(0),
-            }),
+            stripes: [const { Padded::new(Stripe::new()) }; STRIPE_COUNT],
             peak: Padded::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Adds `size` to the live total and raises the peak to match. Returns the
-    /// live value stored after the add.
+    #[inline]
+    fn stripe(&self) -> &Stripe {
+        &self.stripes[stripe_index()]
+    }
+
+    /// Adds `size` to the current thread's stripe, raises `peak` if the
+    /// stripe's local net bytes exceed it, and advances the stripe's allocation
+    /// count in a single stripe lookup.
+    #[inline]
+    fn record_alloc(&self, size: usize) {
+        let stripe = self.stripe();
+        if size != 0 {
+            let alloc = add_saturating(&stripe.alloc_bytes, size);
+            let local_live = if alloc >= SATURATED {
+                alloc
+            } else {
+                alloc.saturating_sub(stripe.free_bytes.load(Ordering::Relaxed))
+            };
+            self.raise_peak(local_live);
+        }
+        add_saturating(&stripe.alloc_count, 1);
+    }
+
+    /// Adds `size` to the current thread's stripe and raises `peak` if the
+    /// stripe's local net bytes exceed it. Returns the stripe's local net bytes
+    /// (or the saturated `alloc_bytes` value once saturated).
     #[inline]
     fn add_live(&self, size: usize) -> usize {
+        let stripe = self.stripe();
         if size == 0 {
-            return self.hot.live.load(Ordering::Relaxed);
+            let alloc = stripe.alloc_bytes.load(Ordering::Relaxed);
+            if alloc >= SATURATED {
+                return alloc;
+            }
+            return alloc.saturating_sub(stripe.free_bytes.load(Ordering::Relaxed));
         }
-        let next = add_saturating(&self.hot.live, size);
-        self.raise_peak(next);
-        next
+        let alloc = add_saturating(&stripe.alloc_bytes, size);
+        let local_live = if alloc >= SATURATED {
+            alloc
+        } else {
+            alloc.saturating_sub(stripe.free_bytes.load(Ordering::Relaxed))
+        };
+        self.raise_peak(local_live);
+        local_live
     }
 
-    /// Advances the allocation count, saturating.
+    /// Advances the allocation count on the current thread's stripe, saturating.
     #[inline]
     fn add_count(&self) {
-        add_saturating(&self.hot.count, 1);
+        add_saturating(&self.stripe().alloc_count, 1);
     }
 
-    /// Takes `size` off the live total, flooring at zero.
+    /// Records `size` released bytes on the current thread's stripe, saturating.
     ///
-    /// A compare-and-swap loop, not a `fetch_sub`: no headroom argument covers a
-    /// subtraction, because nothing bounds how many frees run at once or how large
-    /// one is (the `Allocator` contract lets a caller free with a size up to the
-    /// block's length, and `count_buffer_dealloc` takes any size). A `fetch_sub`
-    /// past zero would wrap to nearly `usize::MAX`, and `AdviseMemoryLimit` would
-    /// pin the Go limit at its floor.
+    /// Frees add to `free_bytes` via [`add_saturating`] instead of subtracting
+    /// from a shared live counter with a compare-and-swap loop: the net live
+    /// total is computed in [`Counters::snapshot`] by summing all stripes and
+    /// flooring at zero, so frees never contend across cores and never wrap.
     #[inline]
     fn dec_live(&self, size: usize) {
         if size == 0 {
             return;
         }
-        let mut current = self.hot.live.load(Ordering::Relaxed);
-        while let Err(actual) = self.hot.live.compare_exchange_weak(
-            current,
-            current.saturating_sub(size),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            current = actual;
-        }
+        add_saturating(&self.stripe().free_bytes, size);
     }
 
     /// Raises the peak to `live` if it is higher. Read-only in the common case,
@@ -236,14 +297,34 @@ impl Counters {
         }
     }
 
-    /// Three independent loads (see the type's docs on what that does and does
-    /// not promise), each reported as [`reported`] does.
-    #[inline]
+    /// Aggregates all stripes in `u128` (see the type's docs on what that does
+    /// and does not promise), saturating at `usize::MAX` once `SATURATED` is
+    /// reached and flooring net live bytes at zero.
     fn snapshot(&self) -> AllocStats {
+        let mut total_alloc: u128 = 0;
+        let mut total_free: u128 = 0;
+        let mut total_count: u128 = 0;
+        for stripe in &self.stripes {
+            total_alloc += stripe.alloc_bytes.load(Ordering::Relaxed) as u128;
+            total_free += stripe.free_bytes.load(Ordering::Relaxed) as u128;
+            total_count += stripe.alloc_count.load(Ordering::Relaxed) as u128;
+        }
+        let live_stored = if total_alloc >= SATURATED as u128 {
+            SATURATED
+        } else {
+            total_alloc.saturating_sub(total_free) as usize
+        };
+        self.raise_peak(live_stored);
+        let peak_stored = self.peak.load(Ordering::Relaxed).max(live_stored);
+        let count_stored = if total_count >= SATURATED as u128 {
+            SATURATED
+        } else {
+            total_count as usize
+        };
         AllocStats {
-            live_bytes: reported(self.hot.live.load(Ordering::Relaxed)),
-            peak_bytes: reported(self.peak.load(Ordering::Relaxed)),
-            alloc_count: reported(self.hot.count.load(Ordering::Relaxed)),
+            live_bytes: reported(live_stored),
+            peak_bytes: reported(peak_stored),
+            alloc_count: reported(count_stored),
         }
     }
 }
@@ -292,6 +373,12 @@ fn add_alloc_count() {
     COUNTERS.add_count();
 }
 
+/// Records `size` allocated bytes and one allocation on the current thread's stripe.
+#[inline]
+fn record_alloc(size: usize) {
+    COUNTERS.record_alloc(size);
+}
+
 /// Takes `size` off the live counter, flooring at zero.
 #[inline]
 fn dec_live_bytes(size: usize) {
@@ -306,8 +393,7 @@ fn dec_live_bytes(size: usize) {
 #[inline]
 fn count_alloc_always(size: usize) {
     if size != 0 {
-        add_live_bytes(size);
-        add_alloc_count();
+        record_alloc(size);
     }
 }
 
@@ -340,8 +426,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         let size = layout.size();
         let ptr = unsafe { self.inner.alloc(layout) };
         if !ptr.is_null() {
-            add_live_bytes(size);
-            add_alloc_count();
+            record_alloc(size);
         }
         ptr
     }
@@ -358,8 +443,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         let size = layout.size();
         let ptr = unsafe { self.inner.alloc_zeroed(layout) };
         if !ptr.is_null() {
-            add_live_bytes(size);
-            add_alloc_count();
+            record_alloc(size);
         }
         ptr
     }
@@ -622,8 +706,7 @@ pub fn get_alloc_stats() -> AllocStats {
 #[inline]
 pub fn count_buffer_alloc(size: usize) {
     if size != 0 {
-        add_live_bytes(size);
-        add_alloc_count();
+        record_alloc(size);
     }
 }
 
@@ -685,11 +768,17 @@ mod tests {
         // A free larger than the live total must saturate at zero rather than wrap.
         // `live_bytes` is a usize read by AdviseMemoryLimit as a signed budget; an
         // underflow there would subtract roughly 16 EiB from the Go heap limit.
+        // Restore this stripe's `free_bytes` afterwards: a synthetic over-release
+        // leaves `total_free > total_alloc` on the process-wide counters, which
+        // would hide later deltas in this binary.
+        let stripe = COUNTERS.stripe();
+        let saved_free = stripe.free_bytes.load(Ordering::Relaxed);
         let live_now = get_alloc_stats().live_bytes;
         count_buffer_dealloc(live_now.saturating_add(1 << 20));
+        let over_released = get_alloc_stats().live_bytes;
+        stripe.free_bytes.store(saved_free, Ordering::Relaxed);
         assert_eq!(
-            get_alloc_stats().live_bytes,
-            0,
+            over_released, 0,
             "over-release must saturate at zero, never wrap around"
         );
 
@@ -698,16 +787,14 @@ mod tests {
         // as nearly empty and raises the Go limit. Saturation must stick at
         // the top, and this probe must restore the globals before it returns:
         // they are process-wide and a later test reads the delta.
-        let saved_live = COUNTERS.hot.live.swap(usize::MAX - 8, Ordering::Relaxed);
+        let saved_alloc = stripe.alloc_bytes.swap(usize::MAX - 8, Ordering::Relaxed);
         let saved_peak = COUNTERS.peak.swap(0, Ordering::Relaxed);
-        let saved_count = COUNTERS.hot.count.load(Ordering::Relaxed);
+        let saved_count = stripe.alloc_count.load(Ordering::Relaxed);
         count_buffer_alloc(64);
         let saturated = get_alloc_stats().live_bytes;
-        COUNTERS.hot.live.store(saved_live, Ordering::Relaxed);
-        COUNTERS
-            .peak
-            .store(saved_peak.max(saved_live), Ordering::Relaxed);
-        COUNTERS.hot.count.store(saved_count, Ordering::Relaxed);
+        stripe.alloc_bytes.store(saved_alloc, Ordering::Relaxed);
+        COUNTERS.peak.store(saved_peak, Ordering::Relaxed);
+        stripe.alloc_count.store(saved_count, Ordering::Relaxed);
         assert_eq!(
             saturated,
             usize::MAX,
@@ -763,12 +850,14 @@ mod tests {
     #[test]
     fn counters_do_not_share_a_cache_line() {
         assert_eq!(align_of::<Counters>(), 128);
+        assert_eq!(align_of::<Padded<Stripe>>(), 128);
+        assert_eq!(size_of::<Padded<Stripe>>(), 128);
         assert_eq!(align_of::<Padded<AtomicBool>>(), 128);
-        assert!(size_of::<Hot>() <= 128);
+        assert!(size_of::<Stripe>() <= 128);
         assert!(
-            std::mem::offset_of!(Counters, peak) - std::mem::offset_of!(Counters, hot) >= 128,
-            "peak is read on every allocation and must not sit on the line the \
-             live total and the count are written on"
+            std::mem::offset_of!(Counters, peak) - std::mem::offset_of!(Counters, stripes)
+                >= STRIPE_COUNT * 128,
+            "peak is read on every allocation and must not share a line with any stripe"
         );
         // The C ABI struct is untouched by any of this.
         assert_eq!(size_of::<AllocStats>(), 3 * size_of::<usize>());
@@ -777,22 +866,30 @@ mod tests {
     #[test]
     fn live_never_wraps_when_adds_start_above_the_saturation_bound() {
         // A saturated heap: every add takes the compare-and-swap path and must leave
-        // the total where it is. A plain `fetch_add` wraps it to a small number,
+        // the stripe total where it is. A plain `fetch_add` wraps it to a small number,
         // which AdviseMemoryLimit reads as an empty heap.
         let start = usize::MAX - 10_000;
         let c = Counters::new();
-        c.hot.live.store(start, Ordering::Relaxed);
+        for stripe in &c.stripes {
+            stripe.alloc_bytes.store(start, Ordering::Relaxed);
+        }
         let seen = race(
             |_| {
                 for _ in 0..ITERS {
                     c.add_live(64);
                 }
             },
-            || c.hot.live.load(Ordering::Relaxed),
+            || {
+                c.stripes
+                    .iter()
+                    .map(|s| s.alloc_bytes.load(Ordering::Relaxed))
+                    .min()
+                    .unwrap_or(0)
+            },
         );
         assert!(
             seen.iter().all(|&v| v >= start),
-            "a reader saw the live total below where it started: it wrapped"
+            "a reader saw a stripe alloc_bytes below where it started: it wrapped"
         );
         assert_eq!(c.snapshot().live_bytes, usize::MAX);
         assert_eq!(c.snapshot().peak_bytes, usize::MAX);
@@ -804,7 +901,9 @@ mod tests {
         // path, with room for the adds already in flight when it is crossed.
         let start = SATURATED - 1_000;
         let c = Counters::new();
-        c.hot.live.store(start, Ordering::Relaxed);
+        for stripe in &c.stripes {
+            stripe.alloc_bytes.store(start, Ordering::Relaxed);
+        }
         // Each thread has at most one 64-byte add in flight past the bound
         // (add_saturating's argument, with this test's add size for FAST_ADD_MAX).
         let ceiling = SATURATED + THREADS * 64;
@@ -814,18 +913,31 @@ mod tests {
                     c.add_live(64);
                 }
             },
-            || c.hot.live.load(Ordering::Relaxed),
+            || {
+                let mut lo = usize::MAX;
+                let mut hi = 0usize;
+                for s in &c.stripes {
+                    let v = s.alloc_bytes.load(Ordering::Relaxed);
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo, hi)
+            },
         );
         assert!(
-            seen.iter().all(|&v| v >= start),
-            "a reader saw the live total fall below its start: it wrapped"
+            seen.iter().all(|&(lo, _)| lo >= start),
+            "a reader saw a stripe fall below its start: it wrapped"
         );
         assert!(
-            seen.iter().all(|&v| v <= ceiling),
-            "the live total passed the headroom add_saturating's argument allows"
+            seen.iter().all(|&(_, hi)| hi <= ceiling),
+            "a stripe passed the headroom add_saturating's argument allows"
         );
-        let stored = c.hot.live.load(Ordering::Relaxed);
-        assert!(stored >= SATURATED, "adds past the bound must reach it");
+        assert!(
+            c.stripes
+                .iter()
+                .any(|s| s.alloc_bytes.load(Ordering::Relaxed) >= SATURATED),
+            "adds past the bound must reach it"
+        );
         assert_eq!(c.snapshot().live_bytes, usize::MAX);
     }
 
@@ -835,9 +947,9 @@ mod tests {
         // never writes above the bound, whatever the size it is given.
         for size in [usize::MAX, usize::MAX / 2, FAST_ADD_MAX + 1] {
             let c = Counters::new();
-            c.hot.live.store(100, Ordering::Relaxed);
+            c.stripe().alloc_bytes.store(100, Ordering::Relaxed);
             let after = c.add_live(size);
-            let stored = c.hot.live.load(Ordering::Relaxed);
+            let stored = c.stripe().alloc_bytes.load(Ordering::Relaxed);
             assert!(stored <= SATURATED, "size {size}: stored {stored}");
             assert_eq!(after, stored);
             if size >= SATURATED {
@@ -863,20 +975,20 @@ mod tests {
         // floor.
         let start = 1_000;
         let c = Counters::new();
-        c.hot.live.store(start, Ordering::Relaxed);
+        c.stripes[0].alloc_bytes.store(start, Ordering::Relaxed);
         let seen = race(
             |_| {
                 for _ in 0..ITERS {
                     c.dec_live(64);
                 }
             },
-            || c.hot.live.load(Ordering::Relaxed),
+            || c.snapshot().live_bytes,
         );
         assert!(
             seen.iter().all(|&v| v <= start),
             "a reader saw the live total above where it started: a free wrapped it"
         );
-        assert_eq!(c.hot.live.load(Ordering::Relaxed), 0);
+        assert_eq!(c.snapshot().live_bytes, 0);
     }
 
     #[test]
@@ -898,10 +1010,70 @@ mod tests {
     }
 
     #[test]
+    fn cross_stripe_alloc_and_free_balance_exactly() {
+        // One thread allocates into its stripe and a different thread frees into
+        // another stripe whose `free_bytes` exceeds its own `alloc_bytes` (0).
+        // `snapshot` must aggregate across all stripes before subtracting.
+        let c = Counters::new();
+        const ALLOCS: usize = if cfg!(miri) { 40 } else { 4_000 };
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                for _ in 0..ALLOCS {
+                    c.add_live(128);
+                    c.add_count();
+                }
+            });
+            assert!(producer.join().is_ok(), "producer thread panicked");
+        });
+        assert_eq!(c.snapshot().live_bytes, ALLOCS * 128);
+
+        std::thread::scope(|scope| {
+            let consumer = scope.spawn(|| {
+                for _ in 0..ALLOCS {
+                    c.dec_live(128);
+                }
+            });
+            assert!(consumer.join().is_ok(), "consumer thread panicked");
+        });
+        let stats = c.snapshot();
+        assert_eq!(stats.live_bytes, 0);
+        assert_eq!(stats.alloc_count, ALLOCS);
+        assert!(stats.peak_bytes >= ALLOCS * 128);
+    }
+
+    #[test]
+    fn multi_stripe_sum_saturates_and_updates_peak() {
+        // Neither stripe individually reaches `SATURATED`, but their sum does.
+        let c = Counters::new();
+        let half = (SATURATED / 2) + 100;
+        c.stripes[0].alloc_bytes.store(half, Ordering::Relaxed);
+        c.stripes[1].alloc_bytes.store(half, Ordering::Relaxed);
+        c.stripes[0].alloc_count.store(half, Ordering::Relaxed);
+        c.stripes[1].alloc_count.store(half, Ordering::Relaxed);
+        let stats = c.snapshot();
+        assert_eq!(stats.live_bytes, usize::MAX);
+        assert_eq!(stats.peak_bytes, usize::MAX);
+        assert_eq!(stats.alloc_count, usize::MAX);
+
+        // Multi-stripe aggregate below saturation raises `peak` on `snapshot`
+        // and retains that peak after cross-stripe release.
+        let c2 = Counters::new();
+        c2.stripes[0].alloc_bytes.store(1_000, Ordering::Relaxed);
+        c2.stripes[1].alloc_bytes.store(2_000, Ordering::Relaxed);
+        let mid = c2.snapshot();
+        assert_eq!(mid.live_bytes, 3_000);
+        assert_eq!(mid.peak_bytes, 3_000);
+        c2.stripes[2].free_bytes.store(3_000, Ordering::Relaxed);
+        let end = c2.snapshot();
+        assert_eq!(end.live_bytes, 0);
+        assert_eq!(end.peak_bytes, 3_000);
+    }
+
+    #[test]
     fn peak_is_at_least_every_live_total_a_thread_published() {
-        // `add_live` returns the total its own add produced. Once the threads are
-        // done, the peak must cover the highest of those: it is raised after the
-        // add, so only a quiescent read can promise it.
+        // `add_live` returns the local net total its own add produced. Once the
+        // threads are done, the peak must cover the highest of those: it is raised
+        // after the add, so only a quiescent read can promise it.
         let c = Counters::new();
         let highest: Vec<AtomicUsize> = (0..THREADS).map(|_| AtomicUsize::new(0)).collect();
         race(
@@ -926,18 +1098,26 @@ mod tests {
     fn count_never_wraps_when_it_starts_above_the_saturation_bound() {
         let start = usize::MAX - 3;
         let c = Counters::new();
-        c.hot.count.store(start, Ordering::Relaxed);
+        for stripe in &c.stripes {
+            stripe.alloc_count.store(start, Ordering::Relaxed);
+        }
         let seen = race(
             |_| {
                 for _ in 0..ITERS {
                     c.add_count();
                 }
             },
-            || c.hot.count.load(Ordering::Relaxed),
+            || {
+                c.stripes
+                    .iter()
+                    .map(|s| s.alloc_count.load(Ordering::Relaxed))
+                    .min()
+                    .unwrap_or(0)
+            },
         );
         assert!(
             seen.iter().all(|&v| v >= start),
-            "a reader saw the allocation count below where it started: it wrapped"
+            "a reader saw a stripe allocation count below where it started: it wrapped"
         );
         assert_eq!(c.snapshot().alloc_count, usize::MAX);
     }
@@ -946,20 +1126,36 @@ mod tests {
     fn count_saturates_across_the_bound_while_increments_race() {
         let start = SATURATED - 5;
         let c = Counters::new();
-        c.hot.count.store(start, Ordering::Relaxed);
+        for stripe in &c.stripes {
+            stripe.alloc_count.store(start, Ordering::Relaxed);
+        }
         let seen = race(
             |_| {
                 for _ in 0..ITERS {
                     c.add_count();
                 }
             },
-            || c.hot.count.load(Ordering::Relaxed),
+            || {
+                let mut lo = usize::MAX;
+                let mut hi = 0usize;
+                for s in &c.stripes {
+                    let v = s.alloc_count.load(Ordering::Relaxed);
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo, hi)
+            },
         );
-        assert!(seen.iter().all(|&v| v >= start));
-        let stored = c.hot.count.load(Ordering::Relaxed);
+        assert!(seen.iter().all(|&(lo, _)| lo >= start));
         assert!(
-            (SATURATED..=SATURATED + THREADS).contains(&stored),
-            "stored {stored}: must stop within the adds already in flight of the bound"
+            seen.iter().all(|&(_, hi)| hi <= SATURATED + THREADS),
+            "stripe count exceeded the headroom for in-flight adds"
+        );
+        assert!(
+            c.stripes
+                .iter()
+                .any(|s| s.alloc_count.load(Ordering::Relaxed) >= SATURATED),
+            "counts past the bound must reach it"
         );
         assert_eq!(c.snapshot().alloc_count, usize::MAX);
     }
