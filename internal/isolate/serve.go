@@ -95,9 +95,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 			}
 			cancels[req.ID] = cancel
 			mu.Unlock()
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				out, err := run(ctx, h, req.In)
 				mu.Lock()
 				delete(cancels, req.ID)
@@ -108,7 +106,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 					sendErr = errors.Join(sendErr, err)
 					mu.Unlock()
 				}
-			}()
+			})
 		case opCancel:
 			mu.Lock()
 			if cancel, ok := cancels[req.ID]; ok {

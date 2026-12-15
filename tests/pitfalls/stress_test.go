@@ -416,9 +416,7 @@ func TestStress_AggressiveTimeoutDraining(t *testing.T) {
 	var timeoutCount atomic.Int32
 
 	for i := 0; i < numCallers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
 			defer cancel()
 
@@ -427,7 +425,7 @@ func TestStress_AggressiveTimeoutDraining(t *testing.T) {
 			if err != nil && errors.Is(err, context.DeadlineExceeded) {
 				timeoutCount.Add(1)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
