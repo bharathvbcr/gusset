@@ -32,6 +32,7 @@ import (
 // the names in the job's ROOT_BENCH and ISOLATE_BENCH patterns, which
 // TestGatedBenchmarksAreWhatTheJobRuns checks against this list.
 var gatedBenchmarks = []string{
+	"bench:BenchmarkAsyncConcurrency",
 	"bench:BenchmarkBufferAllocParallel",
 	"bench:BenchmarkChannelHop",
 	"bench:BenchmarkDeadlineExpiry",
@@ -47,6 +48,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkGussetWaitBuffer",
 	"bench:BenchmarkGussetWaitBufferResultSize",
 	"bench:BenchmarkStats",
+	"bench:BenchmarkStreamChunksVsUnary",
 	"bench:BenchmarkSumSquares",
 	".:BenchmarkCallNoopBare",
 	".:BenchmarkCallNoopTraced",
