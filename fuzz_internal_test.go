@@ -1131,7 +1131,7 @@ func FuzzHandleOpSequence(f *testing.F) {
 			deadline := time.Now().Add(opBound)
 			for {
 				s.mu.Lock()
-				held, semHeld := len(s.semTickets), len(s.sem)
+				held, semHeld := len(s.semTickets), s.inFlightPermits()
 				s.mu.Unlock()
 				if held == 0 && semHeld == 0 {
 					break
@@ -1148,7 +1148,7 @@ func FuzzHandleOpSequence(f *testing.F) {
 		}
 
 		s.mu.Lock()
-		leftovers := len(s.sem) + len(s.semTickets) + len(s.completed) + len(s.takeIDs) + len(s.abandoned)
+		leftovers := s.inFlightPermits() + len(s.semTickets) + len(s.completed) + len(s.takeIDs) + len(s.abandoned)
 		for _, ch := range s.pending {
 			if ch != nil {
 				leftovers++
@@ -1157,7 +1157,7 @@ func FuzzHandleOpSequence(f *testing.F) {
 		s.mu.Unlock()
 		if leftovers != 0 {
 			t.Fatalf("after Close: sem %d semTickets %d completed %d takeIDs %d abandoned %d pending %v",
-				len(s.sem), len(s.semTickets), len(s.completed), len(s.takeIDs), len(s.abandoned), s.pending)
+				s.inFlightPermits(), len(s.semTickets), len(s.completed), len(s.takeIDs), len(s.abandoned), s.pending)
 		}
 		// I1: every Rust buffer this sequence created has been freed.
 		if live := Stats().LiveBytes; live > baseline {

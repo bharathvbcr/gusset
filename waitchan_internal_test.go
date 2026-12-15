@@ -50,7 +50,7 @@ func TestCallAllocatesOnlyItsResult(t *testing.T) {
 // The free list hands back empty channels, refuses one that still holds a
 // value, and never grows past the number of waiters that can exist.
 func TestWaitChanFreeListRules(t *testing.T) {
-	s := &handleState{sem: make(chan struct{}, 2)}
+	s := &handleState{slotPool: make(chan int, 2)}
 	a := s.waitChanLocked()
 	b := s.waitChanLocked()
 	c := s.waitChanLocked()
@@ -156,8 +156,8 @@ func TestReusedWaitChansNeverCrossDeliver(t *testing.T) {
 	h.state.mu.Lock()
 	n := len(h.state.waitChans)
 	h.state.mu.Unlock()
-	if n > cap(h.state.sem) {
-		t.Fatalf("free list grew to %d, past cap(sem)=%d", n, cap(h.state.sem))
+	if n > cap(h.state.slotPool) {
+		t.Fatalf("free list grew to %d, past cap(slotPool)=%d", n, cap(h.state.slotPool))
 	}
 }
 
@@ -180,14 +180,14 @@ func (c *crossDelivery) Error() string {
 // Rust handle behind it (ptr nil: enterCgo refuses, so no cgo call is made).
 func fakeWaitState(ticket uint64) *handleState {
 	s := &handleState{
-		sem:        make(chan struct{}, 1),
+		slotPool:   make(chan int, 1),
 		pending:    make(map[uint64]chan callResult),
 		completed:  make(map[uint64]callResult),
-		semTickets: map[uint64]struct{}{ticket: {}},
+		semTickets: map[uint64]int{ticket: 0},
 		abandoned:  make(map[uint64]struct{}),
 		takeIDs:    make(map[uint64]uint64),
 	}
-	s.sem <- struct{}{} // the ticket's permit
+	// slotPool starts empty: slot 0 is held by ticket.
 	return s
 }
 
@@ -254,10 +254,10 @@ func TestWaitDeadlineBranchesRecycleTheirChannel(t *testing.T) {
 			if !reused || len(ch) != 0 {
 				t.Fatalf("raced=%v: channel not recycled empty (free %d, len %d)", raced, free, len(ch))
 			}
-			if raced && len(s.sem) != 0 {
+			if raced && s.inFlightPermits() != 0 {
 				t.Fatal("the raced branch must return the permit")
 			}
-			if !raced && len(s.sem) != 1 {
+			if !raced && s.inFlightPermits() != 1 {
 				t.Fatal("the abandon branch must leave the permit with the running job")
 			}
 		}
@@ -285,8 +285,8 @@ func checkWaitChans(s *handleState) error {
 		time.Sleep(100 * time.Microsecond)
 	}
 	defer s.mu.Unlock()
-	if len(s.waitChans) > cap(s.sem) {
-		return fmt.Errorf("free list holds %d channels, past cap(sem)=%d", len(s.waitChans), cap(s.sem))
+	if len(s.waitChans) > cap(s.slotPool) {
+		return fmt.Errorf("free list holds %d channels, past cap(slotPool)=%d", len(s.waitChans), cap(s.slotPool))
 	}
 	seen := make(map[chan callResult]bool, len(s.waitChans))
 	for _, ch := range s.waitChans {
@@ -522,9 +522,9 @@ func registerWaiter(t *testing.T, s *handleState, ticket uint64) chan callResult
 func fakeTicket(t *testing.T, s *handleState) uint64 {
 	t.Helper()
 	const ticket = 1 << 62 // far above anything NEXT_TICKET issues in a test run
-	s.sem <- struct{}{}
+	slotIdx := <-s.slotPool
 	s.mu.Lock()
-	s.semTickets[ticket] = struct{}{}
+	s.semTickets[ticket] = slotIdx
 	s.mu.Unlock()
 	return ticket
 }
@@ -566,12 +566,12 @@ func TestWaiterHandoff_SecondWaitDuringCollectionIsRefusedNotParked(t *testing.T
 	// Let the first waiter finish: its permit comes back exactly once.
 	s.mu.Lock()
 	delete(s.pending, ticket)
-	if _, ok := s.semTickets[ticket]; ok {
+	if slotIdx, ok := s.semTickets[ticket]; ok {
 		delete(s.semTickets, ticket)
-		<-s.sem
+		s.slotPool <- slotIdx
 	}
 	s.mu.Unlock()
-	if n := len(s.sem); n != 0 {
+	if n := s.inFlightPermits(); n != 0 {
 		t.Fatalf("%d permits held after the only ticket was collected", n)
 	}
 }
@@ -654,9 +654,9 @@ func TestWaiterHandoff_DeliveredResultKeepsItsTakeBufferAcrossTeardown(t *testin
 			s.mu.Lock()
 			got := s.popTakeIDLocked(ticket)
 			delete(s.pending, ticket)
-			if _, ok := s.semTickets[ticket]; ok {
+			if slotIdx, ok := s.semTickets[ticket]; ok {
 				delete(s.semTickets, ticket)
-				<-s.sem
+				s.slotPool <- slotIdx
 			}
 			s.mu.Unlock()
 			if got != id {
@@ -666,10 +666,11 @@ func TestWaiterHandoff_DeliveredResultKeepsItsTakeBufferAcrossTeardown(t *testin
 			// Without Close the buffer must still be live and intact.
 			if tc.name == "drain-exit" {
 				out, err := func() ([]byte, error) {
-					if !s.enterCgo() {
+					stripe, ok := s.enterCgo(int(ticket))
+					if !ok {
 						return nil, errors.New("closed")
 					}
-					defer s.cgoMu.RUnlock()
+					defer s.exitCgo(stripe)
 					return append([]byte(nil), res.data...), nil
 				}()
 				if err != nil || !bytes.Equal(out, want) {
@@ -885,10 +886,10 @@ func TestSerialCall_LeavesAPForOtherGoroutines(t *testing.T) {
 // poll would hold a core per caller.
 func TestPollResult_Gates(t *testing.T) {
 	newState := func(procs int, inFlight int) *handleState {
-		s := &handleState{sem: make(chan struct{}, 4)}
+		s := &handleState{slotPool: make(chan int, 4)}
 		s.quietProcs.Store(quietAt(procs))
-		for i := 0; i < inFlight; i++ {
-			s.sem <- struct{}{}
+		for i := inFlight; i < 4; i++ {
+			s.slotPool <- i
 		}
 		return s
 	}

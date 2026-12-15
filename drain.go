@@ -22,12 +22,12 @@ func drainPipe(s *handleState) {
 	// Only a lone in-flight job earns the longer poll: under parallel load a
 	// completion is always pending, and polling between them took a core the
 	// workers needed (1 ms parallel jobs +18% on 4 vCPUs).
-	tr.inFlight = func() bool { return len(s.sem) == 1 }
+	tr.inFlight = func() bool { return s.inFlightPermits() == 1 }
 	// At most one call in flight with a P to spare is the case the poll is
 	// quiet for (see ticketReader.pollPause and quietAt): a serial caller's
 	// next call comes while the reader still polls after the last. Otherwise
 	// the reader yields on every poll.
-	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
+	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || s.inFlightPermits() > 1 }
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
 	handOff := func(ticket uint64, res callResult, takeID uint64) {
@@ -53,6 +53,12 @@ func drainPipe(s *handleState) {
 				s.drainErr.Store(exit)
 				waiterErr = &drainExitError{prefix: errDrainClosed.Error(), cause: err}
 			}
+			// Publish drainExited BEFORE waking any waiters (both async pending
+			// waiters and synchronous callSlots) so a waiter that returns
+			// without taking mu never observes an open handle after receiving
+			// ErrClosed.
+			s.drainExited.Store(true)
+
 			s.mu.Lock()
 			for t, ch := range s.pending {
 				if ch != nil { // nil: already delivered, its waiter is collecting
@@ -64,13 +70,20 @@ func drainPipe(s *handleState) {
 			if !s.closed.Load() {
 				toFree = s.takeUnclaimedLocked()
 			}
-			s.drainExited.Store(true)
 			// Permits held by abandoned tickets are returned by close, which
 			// drains every entry in semTickets. Clearing the set here only stops
 			// a late completion from being treated as abandoned after the drain
 			// reader has already given up on the pipe.
 			s.abandoned = make(map[uint64]struct{})
 			s.mu.Unlock()
+
+			// Wake any synchronous Call/CallBuffer waiters parked on their slots.
+			for i := range s.slots {
+				if s.slots[i].state.CompareAndSwap(slotWaiting, slotDelivered) {
+					s.slots[i].takeID.Store(0)
+					s.slots[i].ch <- callResult{err: waiterErr}
+				}
+			}
 
 			if exit != nil {
 				slog.Warn("gusset: completion reader stopped while the handle was open; "+
@@ -102,7 +115,8 @@ func drainPipe(s *handleState) {
 		// under memory pressure) workers then sat in the 10 s write backoff and
 		// Close took that long. During a close every result is discarded
 		// anyway, so keep reading and hand each waiter "closed".
-		if !s.enterCgo() {
+		stripe, ok := s.enterCgo(0)
+		if !ok {
 			handOff(ticket, callResult{err: errDrainClosed}, 0)
 			continue
 		}
@@ -136,7 +150,7 @@ func drainPipe(s *handleState) {
 			}
 			res = callResult{data: out}
 		}
-		s.cgoMu.RUnlock()
+		s.exitCgo(stripe)
 
 		handOff(ticket, res, takeID)
 	}
@@ -184,28 +198,52 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // readied reports that the delivery may have made a goroutine runnable: a
 // waiter parked on its channel while at most one call was in flight (see
 // waitInternal), or a submitter parked on the permit returned here.
+// deliverToSlot delivers a completion directly to a synchronous callSlot
+// without acquiring mu. Returns (handled, readied).
+func (s *handleState) deliverToSlot(slotIdx int, ticket uint64, res callResult, takeID uint64) (handled bool, readied bool) {
+	slot := &s.slots[slotIdx]
+	if slot.state.CompareAndSwap(slotWaiting, slotDelivered) {
+		slot.takeID.Store(takeID)
+		slot.ch <- res
+		return true, s.parkedWaiters.Load() > 0
+	}
+	if slot.state.CompareAndSwap(slotAbandoned, slotIdle) {
+		// Caller abandoned this slot on ctx.Done(). Reclaim the permit and
+		// discard any take buffer now that the worker has finished.
+		s.unregisterSlotHint(ticket, slotIdx)
+		slot.ticket.Store(0)
+		s.discardTake(takeID)
+		s.slotPool <- slotIdx
+		return true, true
+	}
+	return false, false
+}
+
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
+	// Lock-free fast path for synchronous Call / CallBuffer.
+	if slotIdx := s.findSlot(ticket); slotIdx >= 0 {
+		if handled, r := s.deliverToSlot(slotIdx, ticket, res, takeID); handled {
+			return r
+		}
+	}
+
 	s.mu.Lock()
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
-		heldPermit := false
-		if _, held := s.semTickets[ticket]; held {
+		heldSlot := -1
+		if slotIdx, held := s.semTickets[ticket]; held {
 			delete(s.semTickets, ticket)
-			heldPermit = true
+			heldSlot = slotIdx
 		}
 		s.mu.Unlock()
 
-		// Poison is not latched here. drainPipe latches it off the take error
-		// before it calls deliver, so it is already set for an abandoned panic
-		// as much as for a collected one (I2). A second store here read as a
-		// safety net but was unkillable by any mutation, which is how a line
-		// that guards nothing comes to look like a line that guards something.
 		s.discardTake(takeID)
-		if heldPermit {
+		if heldSlot >= 0 {
 			// Never blocks: the permit for this ticket is held by definition.
-			<-s.sem
+			s.slotPool <- heldSlot
+			return true
 		}
-		return heldPermit
+		return false
 	}
 
 	if takeID != 0 {
@@ -223,6 +261,27 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		// the result already buffered and never parks (waitInternal).
 		return s.parkedWaiters.Load() > 0
 	}
+
+	// Dekker-ordered re-check for a synchronous Call that returned from
+	// ffi.Submit concurrently with this completion. Increment uncollectedCount
+	// before re-checking findSlot: callSync publishes its slot before reading
+	// uncollectedCount, so either we see the slot here or callSync sees
+	// uncollectedCount > 0 and collects from s.completed under s.mu.
+	s.uncollectedCount.Add(1)
+	if slotIdx := s.findSlot(ticket); slotIdx >= 0 {
+		s.uncollectedCount.Add(-1)
+		if takeID != 0 {
+			delete(s.takeIDs, ticket)
+		}
+		s.mu.Unlock()
+		if handled, r := s.deliverToSlot(slotIdx, ticket, res, takeID); handled {
+			return r
+		}
+		// Slot raced into another state (e.g. already collected); discard.
+		s.discardTake(takeID)
+		return false
+	}
+
 	s.completed[ticket] = res
 	// The worker is done and no waiter is registered. The result stays until
 	// Wait or Close. The permit does not: leaving it in semTickets wedged the
@@ -231,14 +290,15 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 	// Submit may still be inserting semTickets (the job can finish before that
 	// assignment). If the ticket is not here yet, Submit releases when it sees
 	// the completed entry.
-	heldPermit := false
-	if _, held := s.semTickets[ticket]; held {
+	heldSlot := -1
+	if slotIdx, held := s.semTickets[ticket]; held {
 		delete(s.semTickets, ticket)
-		heldPermit = true
+		heldSlot = slotIdx
 	}
 	s.mu.Unlock()
-	if heldPermit {
-		<-s.sem
+	if heldSlot >= 0 {
+		s.slotPool <- heldSlot
+		return true
 	}
-	return heldPermit
+	return false
 }

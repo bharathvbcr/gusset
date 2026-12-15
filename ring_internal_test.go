@@ -421,7 +421,7 @@ func TestDrainExit_ParkedSubmitterIsRefusedNotParkedOrAdmitted(t *testing.T) {
 			if err := h.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if n := len(s.sem); n != 0 {
+			if n := s.inFlightPermits(); n != 0 {
 				t.Fatalf("%d permits held after Close (I4)", n)
 			}
 		})

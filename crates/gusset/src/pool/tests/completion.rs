@@ -382,7 +382,7 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
                 Ok(t) => t,
                 Err(e) => panic!("submit failed: {}", e),
             };
-            settle(&|| lock_recover(&handle.cancel_flags).is_empty());
+            settle(&|| handle.in_flight() == 0);
             t
         })
         .collect();
@@ -421,7 +421,7 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
         Ok(t) => t,
         Err(e) => panic!("submit failed: {}", e),
     };
-    settle(&|| lock_recover(&handle.cancel_flags).is_empty());
+    settle(&|| handle.in_flight() == 0);
     let words = match ring.pop_for_test(&mut head) {
         Some(w) => w,
         None => panic!("ring empty"),
@@ -677,7 +677,7 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
     };
     let settle = |h: &Handle| {
         let start = std::time::Instant::now();
-        while !lock_recover(&h.cancel_flags).is_empty() {
+        while h.in_flight() != 0 {
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(10),
                 "timed out"
@@ -714,7 +714,7 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(
-        lock_recover(&handle.cancel_flags).len(),
+        handle.in_flight(),
         1,
         "the worker should still be retrying the spill"
     );

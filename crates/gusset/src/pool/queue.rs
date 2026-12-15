@@ -14,8 +14,8 @@
 //! then sleeps exactly as before, so it costs no CPU at rest.
 
 use super::lock_recover;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use super::mpmc::{MpmcRing, PopResult, RingPushError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,35 +32,23 @@ pub const WORKER_SPIN: Duration = Duration::from_micros(50);
 /// its core to threads that have work.
 pub const WORKER_SPIN_HOT: Duration = Duration::from_micros(5);
 
-struct State<T> {
-    items: VecDeque<T>,
-    closed: bool,
-    sleepers: usize,
-}
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 /// The shared queue. Workers hold an `Arc` and call [`JobQueue::pop`].
 pub struct JobQueue<T> {
-    state: Mutex<State<T>>,
-    ready: Condvar,
-    cap: usize,
+    ring: MpmcRing<T>,
     /// Workers currently in their polling phase.
-    spinning: AtomicUsize,
-    /// `items.len()`, readable without the lock.
-    ///
-    /// Pollers read this and take the lock only when it is nonzero
-    /// (test-and-test-and-set). Polling with `try_lock` was a CAS each time,
-    /// which pulls the mutex's cache line exclusive on every poll: the
-    /// submitter's `lock` then fought a spinning worker for that line, and a
-    /// Rust-only submit cost ~750 ns for ~600 instructions. A load keeps the
-    /// line shared until a push actually writes it.
-    queued: AtomicUsize,
-    /// `closed`, readable without the lock, so an empty closed queue ends
-    /// the poll at once instead of spinning out the window.
-    closed: AtomicBool,
-    /// Test-only: how long a polling taker pauses after releasing the lock
-    /// with a unit in hand, and how many times it did. Widens the window
-    /// between the take and the return so the wake decision in `push` can be
-    /// checked deterministically.
+    spinning: CachePadded<AtomicUsize>,
+    /// Workers currently parked (or entering park) on `ready`.
+    sleepers: CachePadded<AtomicUsize>,
+    /// Fallback mutex + condvar used only when workers park after `WORKER_SPIN`
+    /// or when `push` / `pop` observes `sleepers > 0`.
+    park_mu: Mutex<()>,
+    ready: Condvar,
+    /// Test-only: how long a polling taker pauses after popping a unit,
+    /// and how many times it did. Widens the window between the take and the
+    /// return so the wake decision in `push` can be checked deterministically.
     #[cfg(test)]
     pause_after_fast_take: Mutex<Option<Duration>>,
     #[cfg(test)]
@@ -80,16 +68,11 @@ impl<T> JobQueue<T> {
     /// A queue holding at most `cap` units, and its sending half.
     pub fn new(cap: usize) -> (QueueSender<T>, Arc<JobQueue<T>>) {
         let q = Arc::new(JobQueue {
-            state: Mutex::new(State {
-                items: VecDeque::with_capacity(cap),
-                closed: false,
-                sleepers: 0,
-            }),
+            ring: MpmcRing::new(cap),
+            spinning: CachePadded(AtomicUsize::new(0)),
+            sleepers: CachePadded(AtomicUsize::new(0)),
+            park_mu: Mutex::new(()),
             ready: Condvar::new(),
-            cap: cap.max(1),
-            spinning: AtomicUsize::new(0),
-            queued: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
             #[cfg(test)]
             pause_after_fast_take: Mutex::new(None),
             #[cfg(test)]
@@ -99,34 +82,28 @@ impl<T> JobQueue<T> {
     }
 
     fn push(&self, item: T) -> Result<(), PushError<T>> {
-        let wake = {
-            let mut st = lock_recover(&self.state);
-            if st.closed {
-                return Err(PushError::Closed(item));
+        if let Err(err) = self.ring.try_push(item) {
+            return Err(match err {
+                RingPushError::Full(v) => PushError::Full(v),
+                RingPushError::Closed(v) => PushError::Closed(v),
+            });
+        }
+        // `try_push` published the slot with `SeqCst`. Pair with `sleepers`:
+        // on the active parallel path `sleepers == 0` so no mutex or syscall
+        // is touched.
+        if self.sleepers.0.load(Ordering::SeqCst) > 0 {
+            let queued = self.ring.len();
+            if queued > self.spinning.0.load(Ordering::SeqCst) {
+                let _guard = lock_recover(&self.park_mu);
+                self.ready.notify_one();
             }
-            if st.items.len() >= self.cap {
-                return Err(PushError::Full(item));
-            }
-            st.items.push_back(item);
-            self.queued.store(st.items.len(), Ordering::Release);
-            // Wake a sleeper only for units the polling workers cannot take
-            // right away: waking one for a unit a poller is about to grab
-            // costs a syscall and a wake that finds nothing, while skipping
-            // it for a second unit would serialize it behind the first. SeqCst
-            // pairs with the decrement in `pop`: a worker that stopped polling
-            // before this read re-checks the queue under the lock before it
-            // sleeps, so no unit is stranded.
-            st.sleepers > 0 && st.items.len() > self.spinning.load(Ordering::SeqCst)
-        };
-        if wake {
-            self.ready.notify_one();
         }
         Ok(())
     }
 
     fn close(&self) {
-        lock_recover(&self.state).closed = true;
-        self.closed.store(true, Ordering::Release);
+        self.ring.close();
+        let _guard = lock_recover(&self.park_mu);
         self.ready.notify_all();
     }
 
@@ -135,36 +112,32 @@ impl<T> JobQueue<T> {
     /// Units queued before close are still handed out, as a disconnected
     /// channel drains its buffer before reporting the disconnect.
     pub fn pop(&self) -> Option<T> {
-        self.spinning.fetch_add(1, Ordering::SeqCst);
+        self.spinning.0.fetch_add(1, Ordering::SeqCst);
         let start = Instant::now();
         let mut hot = true;
         let mut polls = 0u32;
         loop {
-            // Test, then test-and-set: the lock is touched only when a load
-            // says there is something to take (see `queued`). try_lock, since
-            // another worker taking a unit right now is fine: poll again
-            // rather than queue behind it.
-            if self.queued.load(Ordering::Acquire) > 0 {
-                if let Ok(mut st) = self.state.try_lock() {
-                    if let Some(item) = st.items.pop_front() {
-                        self.queued.store(st.items.len(), Ordering::Release);
-                        // Stop counting as a poller before unlocking. `push`
-                        // reads `spinning` under this lock to decide whether a
-                        // sleeper must be woken; decremented after the unlock,
-                        // a push in between counted this worker as free to take
-                        // the new unit, skipped the wake, and the unit waited
-                        // out this worker's whole job beside an idle sleeper.
-                        self.spinning.fetch_sub(1, Ordering::SeqCst);
-                        drop(st);
-                        #[cfg(test)]
-                        self.pause_after_fast_take();
-                        return Some(item);
+            match self.ring.try_pop() {
+                PopResult::Item(item) => {
+                    // Stop counting as a poller before returning. If another
+                    // unit was pushed right before this decrement saw us as
+                    // free and skipped waking a sleeper, wake one now.
+                    self.spinning.0.fetch_sub(1, Ordering::SeqCst);
+                    if self.sleepers.0.load(Ordering::SeqCst) > 0
+                        && self.ring.len() > self.spinning.0.load(Ordering::SeqCst)
+                    {
+                        let _guard = lock_recover(&self.park_mu);
+                        self.ready.notify_one();
                     }
+                    #[cfg(test)]
+                    self.pause_after_fast_take();
+                    return Some(item);
                 }
-            } else if self.closed.load(Ordering::Acquire) {
-                // Closed and (as far as the load shows) empty: confirm under
-                // the lock below, which also hands out a unit raced in.
-                break;
+                PopResult::ClosedEmpty => {
+                    self.spinning.0.fetch_sub(1, Ordering::SeqCst);
+                    return None;
+                }
+                PopResult::Empty => {}
             }
             polls = polls.wrapping_add(1);
             if polls.is_multiple_of(32) {
@@ -176,29 +149,35 @@ impl<T> JobQueue<T> {
             }
             // Past the hot window, yield rather than burn: under load, the
             // core this poll would occupy belongs to a worker with a unit to
-            // run. Pure spinning cost ~6% on 1 ms parallel jobs on 4 vCPUs;
-            // sched_yield returns at once when nothing else is runnable, so
-            // an idle poll stays as fast as a spin.
+            // run.
             if !hot && polls.is_multiple_of(4) {
                 std::thread::yield_now();
             } else {
                 std::hint::spin_loop();
             }
         }
-        self.spinning.fetch_sub(1, Ordering::SeqCst);
+        self.spinning.0.fetch_sub(1, Ordering::SeqCst);
 
-        let mut st = lock_recover(&self.state);
+        let mut guard = lock_recover(&self.park_mu);
         loop {
-            if let Some(item) = st.items.pop_front() {
-                self.queued.store(st.items.len(), Ordering::Release);
-                return Some(item);
+            // Publish ourselves as a sleeper with SeqCst BEFORE re-checking
+            // the ring so `push` either sees `sleepers > 0` or we see its item.
+            self.sleepers.0.fetch_add(1, Ordering::SeqCst);
+            match self.ring.try_pop() {
+                PopResult::Item(item) => {
+                    self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                    return Some(item);
+                }
+                PopResult::ClosedEmpty => {
+                    self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                    return None;
+                }
+                PopResult::Empty => {}
             }
-            if st.closed {
-                return None;
-            }
-            st.sleepers += 1;
-            st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner());
-            st.sleepers -= 1;
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+            self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -286,7 +265,7 @@ mod tests {
                 })
             };
             let start = Instant::now();
-            while lock_recover(&q.state).sleepers != 1 {
+            while q.sleepers.0.load(Ordering::SeqCst) != 1 {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
                     "sleeper never parked"
@@ -302,10 +281,10 @@ mod tests {
             // Seen polling, or already parked (its 50 us window can pass
             // before this thread looks): then retry the arrangement.
             let polling = loop {
-                if q.spinning.load(Ordering::SeqCst) == 1 {
+                if q.spinning.0.load(Ordering::SeqCst) == 1 {
                     break true;
                 }
-                if lock_recover(&q.state).sleepers == 2 {
+                if q.sleepers.0.load(Ordering::SeqCst) == 2 {
                     break false;
                 }
                 std::thread::yield_now();
@@ -327,7 +306,7 @@ mod tests {
                 if q.fast_take_pauses.load(Ordering::SeqCst) == 1 {
                     break true;
                 }
-                if q.queued.load(Ordering::SeqCst) == 0
+                if q.ring.len() == 0
                     && q.fast_take_pauses.load(Ordering::SeqCst) == 0
                     && start.elapsed() > Duration::from_millis(50)
                 {

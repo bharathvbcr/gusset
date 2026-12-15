@@ -154,7 +154,7 @@ impl Handle {
                 (inline_record(&mut record, ticket, data), Some(result))
             }
             other => {
-                lock_recover(&self.results).insert(ticket, other);
+                self.results.insert(ticket, other);
                 record[..8].copy_from_slice(&ticket.to_ne_bytes());
                 (8, None)
             }
@@ -174,7 +174,7 @@ impl Handle {
         // An inline record the pipe was not sized for becomes a stored result.
         let landed = if len > 8 && !self.inline_ok {
             if let Some(res) = stored {
-                lock_recover(&self.results).insert(ticket, res);
+                self.results.insert(ticket, res);
             }
             self.publish_completion(ticket, &ticket.to_ne_bytes())
         } else {

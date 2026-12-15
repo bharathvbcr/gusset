@@ -126,17 +126,18 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		}
 		charge = int64(n)
 	}
-	if !s.enterCgo() {
+	stripe, ok := s.enterCgo(-1)
+	if !ok {
 		s.releaseBudget(charge)
 		return nil, ErrClosed
 	}
 	if s.poisoned.Load() {
-		s.cgoMu.RUnlock()
+		s.exitCgo(stripe)
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
 	id, slice, err := ffi.BufAlloc(s.ptr, n)
-	s.cgoMu.RUnlock()
+	s.exitCgo(stripe)
 
 	if err != nil {
 		s.releaseBudget(charge)
@@ -227,10 +228,11 @@ func (s *handleState) bufFreeCleanup(id uint64) error {
 	// close in progress holds cgoMu exclusively across an unbounded worker
 	// join; parking here stalled every cleanup queued behind this one. Close
 	// frees every buffer of the handle anyway, so there is nothing to do.
-	if !s.enterCgo() {
+	stripe, ok := s.enterCgo(int(id))
+	if !ok {
 		return nil
 	}
-	defer s.cgoMu.RUnlock()
+	defer s.exitCgo(stripe)
 	slog.Warn("gusset: Buffer was garbage collected without explicit Free()")
 	return ffi.BufFree(s.ptr, id)
 }
@@ -239,10 +241,11 @@ func (s *handleState) bufFree(id uint64) error {
 	if id == 0 {
 		return nil
 	}
-	if !s.enterCgo() {
+	stripe, ok := s.enterCgo(int(id))
+	if !ok {
 		return nil // close frees every buffer of the handle
 	}
-	defer s.cgoMu.RUnlock()
+	defer s.exitCgo(stripe)
 	return ffi.BufFree(s.ptr, id)
 }
 
@@ -277,10 +280,11 @@ func (b *Buffer) Bytes() []byte {
 		}
 		return b.data
 	}
-	if !b.state.enterCgo() {
+	stripe, ok := b.state.enterCgo(int(b.id))
+	if !ok {
 		return nil
 	}
-	defer b.state.cgoMu.RUnlock()
+	defer b.state.exitCgo(stripe)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.freed.Load() || b.state.closed.Load() {

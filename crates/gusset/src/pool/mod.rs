@@ -9,15 +9,19 @@
 // re-exported below, so every `gusset::pool::` path is the one it always was.
 
 mod buffers;
+mod cancel;
 mod completion;
 mod diagnostic;
 mod engine;
 mod lifecycle;
+mod mpmc;
 pub mod queue;
+mod results;
 pub mod ring;
 pub mod sys;
 mod worker;
 
+pub(crate) use cancel::{CancelEntry, CancelTable};
 pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
 pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
 pub use engine::{
@@ -33,6 +37,7 @@ use buffers::BufferSlot;
 use completion::size_completion_pipe;
 use lifecycle::LIVE_HANDLES;
 use queue::{JobQueue, PushError, QueueSender};
+use results::ResultTable;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -129,6 +134,7 @@ enum TaskPayload {
 struct WorkUnit {
     ticket: u64,
     ctx: JobContext,
+    cancel_entry: CancelEntry,
     payload: TaskPayload,
     /// Buffer id this unit's input came from, or 0 for an inline payload.
     ///
@@ -228,8 +234,8 @@ pub struct Handle {
     /// submit behind the cancel-flag and queue locks it held, and under
     /// parallel load that was most of the time Rust threads waited on a mutex.
     sender: QueueSender<WorkUnit>,
-    results: Mutex<IdMap<u64, JobResult>>,
-    cancel_flags: Mutex<IdMap<u64, Arc<AtomicBool>>>,
+    results: ResultTable,
+    cancel_table: Arc<CancelTable>,
     buffers: Mutex<IdMap<u64, BufferSlot>>,
     next_worker_id: AtomicU64,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
@@ -415,8 +421,8 @@ impl Handle {
             poisoned: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             sender,
-            results: Mutex::new(IdMap::default()),
-            cancel_flags: Mutex::new(IdMap::default()),
+            results: ResultTable::new(pool_size),
+            cancel_table: Arc::new(CancelTable::new(pool_size)),
             buffers: Mutex::new(IdMap::default()),
             next_worker_id: AtomicU64::new(0),
             workers: Mutex::new(Vec::with_capacity(pool_size)),
@@ -466,10 +472,10 @@ impl Handle {
 
     /// Work units queued or running on this handle.
     ///
-    /// A cancel flag is registered at submit and removed by the worker once the
-    /// result is stored, so the flag count is exactly the in-flight count.
+    /// A cancel entry is registered at submit and removed by the worker once the
+    /// result is stored, so the entry count is exactly the in-flight count.
     pub fn in_flight(&self) -> usize {
-        lock_recover(&self.cancel_flags).len()
+        self.cancel_table.in_flight()
     }
 
     /// Submits a task to the pool (R16 zero-copy for buffers).
@@ -539,36 +545,32 @@ impl Handle {
         };
 
         let ticket = reserve_id(&NEXT_TICKET)?;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        // Register in the lock-free cancel table before sending, and remove if
+        // the send is refused, so a failed submit leaves no entry for
+        // `in_flight` to count. `insert` uses `SeqCst`, pairing with
+        // `begin_shutdown`'s `SeqCst` store on `SHUTTING_DOWN` and `cancel_all`
+        // scan so a submit racing shutdown is always cancelled.
+        let cancel_entry = self.cancel_table.insert(ticket);
+        if is_shutting_down() {
+            self.cancel_table.cancel_entry(&cancel_entry);
+        }
 
-        let ctx = JobContext::new(header, Arc::clone(&cancel_flag));
+        let ctx = match &cancel_entry {
+            CancelEntry::Slot { index, .. } => {
+                JobContext::new_with_slot(header, Arc::clone(&self.cancel_table), *index, ticket)
+            }
+            CancelEntry::Overflow { flag, .. } => JobContext::new(header, Arc::clone(flag)),
+        };
         let unit = WorkUnit {
             ticket,
             ctx,
+            cancel_entry: cancel_entry.clone(),
             payload,
             input_buffer_id: buffer_id,
         };
 
-        // The flag goes in before the send, and comes out again if the send is
-        // refused, so a failed submit leaves no flag for `in_flight` to count.
-        // A queued unit's flag is therefore always registered, and `close`,
-        // which closes the queue before `cancel_all`, cancels every unit that
-        // made it in. A full queue is a contract break (the Go semaphore is the
-        // bound): `try_send` refuses it rather than blocking the cgo thread.
-        {
-            let mut flags = lock_recover(&self.cancel_flags);
-            flags.insert(ticket, Arc::clone(&cancel_flag));
-            // begin_shutdown sets SHUTTING_DOWN and then cancels every
-            // flag under this lock. A submit that passed the check above
-            // before the store, but inserts after that cancel_all, would
-            // run uncancelled and eat the whole drain budget. Under the
-            // lock, the store is visible here if cancel_all already ran.
-            if is_shutting_down() {
-                cancel_flag.store(true, Ordering::Release);
-            }
-        }
         if let Err(err) = self.sender.try_send(unit) {
-            lock_recover(&self.cancel_flags).remove(&ticket);
+            self.cancel_table.remove(&cancel_entry);
             return Err(match err {
                 PushError::Full(_) => "submission queue is full".to_string(),
                 PushError::Closed(_) => "handle is closed".to_string(),
@@ -581,9 +583,8 @@ impl Handle {
 
     /// Moves out the result of a completed job (moves out exactly once).
     pub fn take(&self, ticket: u64) -> Result<JobResult, String> {
-        let mut results = lock_recover(&self.results);
-        results
-            .remove(&ticket)
+        self.results
+            .take(ticket)
             .ok_or_else(|| format!("ticket {} not found or already taken", ticket))
     }
 
@@ -593,14 +594,7 @@ impl Handle {
     /// unknown or already-completed ticket learns so instead of being told
     /// nothing; the C export `gusset_cancel` does not pass the answer on.
     pub fn cancel(&self, ticket: u64) -> bool {
-        let flags = lock_recover(&self.cancel_flags);
-        match flags.get(&ticket) {
-            Some(flag) => {
-                flag.store(true, Ordering::Release);
-                true
-            }
-            None => false,
-        }
+        self.cancel_table.cancel(ticket)
     }
 
     /// Cancels all currently pending jobs (I3).
@@ -609,11 +603,7 @@ impl Handle {
     /// a silently skipped cancel leaves cooperative jobs running while `close`
     /// waits for them in `join`.
     pub fn cancel_all(&self) -> usize {
-        let flags = lock_recover(&self.cancel_flags);
-        for flag in flags.values() {
-            flag.store(true, Ordering::Release);
-        }
-        flags.len()
+        self.cancel_table.cancel_all()
     }
 
     /// Latches the poison flag: a panic was caught on this handle's behalf (I2).
