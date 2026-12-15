@@ -108,14 +108,207 @@ jobs:
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
 
+  go-rc:
+    name: Go RC Compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Set up Go RC
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '~1.28.0-rc.1'
+          check-latest: true
+          cache: false
+
+      - name: Print toolchain versions
+        run: |
+          go version
+          rustc --version
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Run Tests on Go RC
+        run: go test -v -timeout 30m ./...
+
+      - name: Run cgocheck2 on Go RC
+        env:
+          GOEXPERIMENT: cgocheck2
+        run: go test -timeout 15m ./...
+
+      - name: Soak on Go RC
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: |
+          go test -v -timeout 20m \
+            -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+            ./tests/pitfalls/
+
+  rust-beta:
+    name: Rust Beta (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Beta
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: beta
+          components: clippy, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          go version
+
+      - name: Clippy on Rust Beta
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Run Rust tests
+        run: cargo test --locked --workspace
+
+      - name: Run Rust tests (release)
+        run: cargo test --locked --workspace --release
+
+      - name: Run Go test suite
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: go test -v -timeout 15m ./...
+
+  rust-nightly-floating:
+    name: Rust Nightly (floating, glibc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly (floating)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: nightly
+          components: clippy, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          go version
+
+      - name: Clippy on floating Rust Nightly
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Check with -Znext-solver=globally
+        env:
+          RUSTFLAGS: -Znext-solver=globally
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Run Rust tests
+        run: cargo test --locked --workspace
+
+      - name: Run Rust tests (release)
+        run: cargo test --locked --workspace --release
+
+      - name: Run Go test suite
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: go test -v -timeout 15m ./...
+
+  rust-nightly-musl:
+    name: Rust Nightly (floating, musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          . tools/ci/versions.env
+          apk add --no-cache build-base musl-dev
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain nightly --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          go version
+
+      - name: Build Rust release
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Deep recursion and worker stack sizing
+        run: |
+          go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
+            ./tests/pitfalls/
+
+      - name: Worker stack is explicitly sized
+        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+
   # The matrix said failure here opens an issue tagged `toolchain`. It did not:
   # the job just went red on a schedule nobody watches, which is the same as
   # not running. A scheduled job whose failure nobody sees is not a gate.
   #
-  # A job that hits its 90 minute timeout concludes `cancelled`, and `failure()`
-  # is false for that, so a hung gotip opened no issue. The condition is the
-  # one nightly's report job uses (tests/ci/report_job_cancelled_test.go
-  # requires every failure report to match cancelled too).
+  # A job that hits its timeout concludes `cancelled`, and `failure()` is false
+  # for that, so a hung job opened no issue. The condition is the one nightly's
+  # report job uses (tests/ci/report_job_cancelled_test.go requires every
+  # failure report to match cancelled too).
   #
   # Only on main, as nightly's report job is: a manual dispatch on a branch,
   # whether it fails or is cancelled, is someone already watching it, and must
@@ -124,7 +317,7 @@ jobs:
   # main that somebody cancels by hand still reports, as nightly's does.
   report:
     name: Open a toolchain issue on failure
-    needs: [gotip]
+    needs: [gotip, go-rc, rust-beta, rust-nightly-floating, rust-nightly-musl]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
@@ -140,8 +333,22 @@ jobs:
             // One fixed title: the lookup below matches it exactly, so the run id
             // lives in the body and not here.
             const title = 'Go tip breaks Gusset';
+            const byResult = {};
+            for (const [name, job] of Object.entries(${{ toJSON(needs) }})) {
+              if (job.result !== 'success') {
+                (byResult[job.result] ??= []).push(name);
+              }
+            }
+            if (Object.keys(byResult).length === 0) {
+              return;
+            }
+            const label = { failure: 'Failed', cancelled: 'Cancelled or timed out', skipped: 'Skipped' };
+            const lines = Object.entries(byResult)
+              .map(([result, names]) => `${label[result] ?? `Result ${result}`} jobs: ${names.join(', ')}`);
             const body = [
-              'The weekly Go tip job failed or timed out.',
+              'One or more weekly leading-edge toolchain jobs failed or timed out.',
+              '',
+              ...lines,
               '',
               `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               `Commit: ${context.sha}`,
@@ -149,7 +356,7 @@ jobs:
               'This is an upstream-compatibility signal, not necessarily a defect in',
               'this revision: Gusset pins cgo behaviour (`#cgo noescape`/`nocallback`),',
               'the `/sched/threads/total:threads` metric and the `goroutineleak` profile, and',
-              'any of those can move at tip.',
+              'any of those can move on pre-release Go or Rust channels.',
             ].join('\n');
 
             // Reuse the open tracking issue rather than filing one per week. The
