@@ -1,7 +1,7 @@
 package ffibench
 
 /*
-#cgo LDFLAGS: -L${SRCDIR}/../rs/target/release -lffibench -lm -ldl -lpthread
+#cgo LDFLAGS: ${SRCDIR}/../rs/target/release/libffibench.a -lm -ldl -lpthread
 #cgo noescape rs_noop
 #cgo nocallback rs_noop
 #cgo noescape rs_batch

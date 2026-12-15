@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-alternatives bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -263,6 +263,50 @@ bench-scaling: linked-target-dir
 		'ThreadScaling/RawCgo'
 	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
+
+# Alternative boundary baselines (PureGo, RawCgo, Purego, Gusset, Wasm, GRPC,
+# IsolateJSON) on the identical rs_spin workload, in an isolated Go module so
+# third-party benchmark dependencies never enter the root go.mod.
+ALT_BENCH_TIME ?= 250ms
+ALT_BENCH_COUNT ?= 6
+ALT_SCALING_TIME ?= 2x
+bench-alternatives: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	rustup target add wasm32-unknown-unknown
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml --target wasm32-unknown-unknown
+	go generate ./internal/ffi
+	cd bench/alternatives && go build -o bin/grpcworker ./cmd/grpcworker
+	cd bench/alternatives && go build -o bin/isolateworker ./cmd/isolateworker
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/transport-$(CROSS_SUFFIX) $(ALT_BENCH_TIME) $(ALT_BENCH_COUNT) \
+		'^BenchmarkCrossoverSerial/PureGo/' \
+		'^BenchmarkCrossoverSerial/RawCgo/' \
+		'^BenchmarkCrossoverSerial/Purego/' \
+		'^BenchmarkCrossoverSerial/Gusset/' \
+		'^BenchmarkCrossoverSerial/Wasm/' \
+		'^BenchmarkCrossoverSerial/GRPC/' \
+		'^BenchmarkCrossoverSerial/IsolateJSON/' \
+		'^BenchmarkCrossoverParallel/PureGo/' \
+		'^BenchmarkCrossoverParallel/RawCgo/' \
+		'^BenchmarkCrossoverParallel/Purego/' \
+		'^BenchmarkCrossoverParallel/Gusset/' \
+		'^BenchmarkCrossoverParallel/Wasm/' \
+		'^BenchmarkCrossoverParallel/GRPC/' \
+		'^BenchmarkCrossoverParallel/IsolateJSON/'
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/scaling-pure-go-$(CROSS_SUFFIX) $(ALT_SCALING_TIME) $(SCALING_COUNT) \
+		'^BenchmarkThreadScaling/PureGo/'
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/scaling-rawcgo-$(CROSS_SUFFIX) $(ALT_SCALING_TIME) $(SCALING_COUNT) \
+		'^BenchmarkThreadScaling/RawCgo/'
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/scaling-purego-$(CROSS_SUFFIX) $(ALT_SCALING_TIME) $(SCALING_COUNT) \
+		'^BenchmarkThreadScaling/Purego/'
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/scaling-gusset-$(CROSS_SUFFIX) $(ALT_SCALING_TIME) $(SCALING_COUNT) \
+		'^BenchmarkThreadScaling/Gusset/'
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/scaling-wasm-$(CROSS_SUFFIX) $(ALT_SCALING_TIME) $(SCALING_COUNT) \
+		'^BenchmarkThreadScaling/Wasm/'
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/scaling-grpc-$(CROSS_SUFFIX) $(ALT_SCALING_TIME) $(SCALING_COUNT) \
+		'^BenchmarkThreadScaling/GRPC/'
+	RECORD_DIR=bench/alternatives bench/record.sh bench/results/alternatives/scaling-isolate-json-$(CROSS_SUFFIX) $(ALT_SCALING_TIME) $(SCALING_COUNT) \
+		'^BenchmarkThreadScaling/IsolateJSON/'
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo
