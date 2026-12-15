@@ -46,12 +46,12 @@ pub mod pool;
 
 // Convenient re-exports
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use alloc::{get_alloc_stats, AllocStats, BufferAlloc, Counting, ALLOCATOR_API, BUFFER_ALIGN};
+pub use alloc::{ALLOCATOR_API, AllocStats, BUFFER_ALIGN, BufferAlloc, Counting, get_alloc_stats};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+pub use ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
+pub use ffi::{AbiLayout, GUSSET_ABI_VERSION, gusset_abi_layout};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use header::{CallHeader, CancelReason, JobContext};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use pool::{clear_engine_handlers, register_engine, set_engine_handler, Handle, JobOutput};
+pub use pool::{Handle, JobOutput, clear_engine_handlers, register_engine, set_engine_handler};

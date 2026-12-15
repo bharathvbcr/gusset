@@ -9,17 +9,17 @@
 //! without draining anything, cancelling anything, or refusing anything, while the
 //! README advertised "graceful shutdown and worker drain".
 
+use gusset::FFI_ERR;
 use gusset::ffi::status::FfiStatus;
 use gusset::ffi::{gusset_shutdown, gusset_status_free, gusset_take};
-use gusset::header::{CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
+use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, JobContext};
 use gusset::pool::{self, Handle};
-use gusset::FFI_ERR;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 mod common;
-use common::{make_pipe, read_ticket, Must};
+use common::{Must, make_pipe, read_ticket};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 

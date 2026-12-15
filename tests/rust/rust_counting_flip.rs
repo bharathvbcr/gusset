@@ -10,7 +10,7 @@
 //! Separate binary: the flip is process-wide and permanent.
 
 use gusset::pool::sys::RawBuffer;
-use gusset::{get_alloc_stats, Counting};
+use gusset::{Counting, get_alloc_stats};
 use std::alloc::{GlobalAlloc, Layout, System};
 
 #[test]

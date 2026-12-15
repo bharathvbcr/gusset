@@ -27,7 +27,7 @@
 //! The layout is part of the C ABI and is spelled out in `gusset.h`
 //! (`GUSSET_RING_*`); `tests/rust/constants_match.rs` checks the offsets.
 
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use super::INLINE_RECORD_MAX;
 

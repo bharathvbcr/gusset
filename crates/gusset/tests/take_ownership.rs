@@ -23,7 +23,7 @@ use gusset::ffi::{
 };
 use gusset::header::CallHeader;
 use gusset::pool::TAKE_OWNED_FLAG;
-use gusset::{get_alloc_stats, set_engine_handler, Handle};
+use gusset::{Handle, get_alloc_stats, set_engine_handler};
 use std::ptr;
 
 #[path = "../../../tests/rust/common/mod.rs"]

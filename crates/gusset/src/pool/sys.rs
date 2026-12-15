@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use crate::alloc::BufferAlloc;
-use crate::alloc::{count_buffer_alloc, count_buffer_dealloc, BUFFER_ALIGN};
+use crate::alloc::{BUFFER_ALIGN, count_buffer_alloc, count_buffer_dealloc};
 use std::alloc::Layout;
 use std::alloc::{GlobalAlloc, System};
 use std::io::{Error, ErrorKind, Result};
@@ -270,11 +270,7 @@ pub fn current_thread_stack_size() -> Option<usize> {
         // Darwin has no pthread_getattr_np; this is the documented equivalent and
         // returns the usable stack size for the calling thread.
         let size = libc::pthread_get_stacksize_np(libc::pthread_self());
-        if size == 0 {
-            None
-        } else {
-            Some(size)
-        }
+        if size == 0 { None } else { Some(size) }
     }
 
     #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -492,7 +488,7 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
                 return Err(format!(
                     "completion pipe capacity {} is not representable",
                     bytes
-                ))
+                ));
             }
         };
         if libc::fcntl(fd, libc::F_SETPIPE_SZ, want) < 0 {
@@ -785,11 +781,12 @@ mod tests {
             Err(_) => panic!("an aligned, non-empty BufferAlloc vector must be adopted"),
         };
         assert_eq!(buf.as_mut_ptr() as *const u8, ptr, "adoption must not copy");
-        assert!(buf
-            .as_slice()
-            .iter()
-            .copied()
-            .eq((0..100u32).map(|i| i as u8)));
+        assert!(
+            buf.as_slice()
+                .iter()
+                .copied()
+                .eq((0..100u32).map(|i| i as u8))
+        );
         drop(buf);
 
         // Spare capacity is adopted too, and freed with the full layout.

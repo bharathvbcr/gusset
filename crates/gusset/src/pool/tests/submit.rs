@@ -1,8 +1,8 @@
-use super::{make_pipe, read_ticket, Must, INJECT_LOCK, REGISTRY_TEST_LOCK};
+use super::{INJECT_LOCK, Must, REGISTRY_TEST_LOCK, make_pipe, read_ticket};
 use crate::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use crate::pool::{
-    lock_recover, register_engine, reserve_id, Handle, JobOutput, JobResult, ID_CEILING,
-    MAX_INLINE_INPUT,
+    Handle, ID_CEILING, JobOutput, JobResult, MAX_INLINE_INPUT, lock_recover, register_engine,
+    reserve_id,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -258,7 +258,7 @@ fn large_ok_result_is_promoted_off_the_cgo_thread() {
 #[cfg_attr(miri, ignore)]
 fn gusset_buf_alloc_marks_the_buffer_caller_held() {
     use crate::ffi::gusset_buf_alloc;
-    use crate::ffi::status::{FfiStatus, FFI_OK};
+    use crate::ffi::status::{FFI_OK, FfiStatus};
 
     const OPCODE_RETURN_EXPORTED: u32 = 9201;
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
@@ -492,23 +492,25 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
             }
         });
         for _ in 0..4 {
-            scope.spawn(|| loop {
-                let was_closed = closed.load(Ordering::Acquire);
-                match handle.submit(header, &[0u8], 0) {
-                    Ok(_) if was_closed => {
-                        accepted_after.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(_) => {
-                        accepted.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) if e.contains("closed") => {
-                        if was_closed {
-                            break;
+            scope.spawn(|| {
+                loop {
+                    let was_closed = closed.load(Ordering::Acquire);
+                    match handle.submit(header, &[0u8], 0) {
+                        Ok(_) if was_closed => {
+                            accepted_after.fetch_add(1, Ordering::Relaxed);
                         }
+                        Ok(_) => {
+                            accepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) if e.contains("closed") => {
+                            if was_closed {
+                                break;
+                            }
+                        }
+                        // The bounded queue filled ahead of two workers: try again.
+                        Err(e) if e.contains("full") => std::thread::yield_now(),
+                        Err(e) => panic!("unexpected submit error: {e}"),
                     }
-                    // The bounded queue filled ahead of two workers: try again.
-                    Err(e) if e.contains("full") => std::thread::yield_now(),
-                    Err(e) => panic!("unexpected submit error: {e}"),
                 }
             });
         }

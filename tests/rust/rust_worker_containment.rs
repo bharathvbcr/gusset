@@ -9,7 +9,7 @@
 //!
 //! Separate test binary because it registers a process-global engine handler.
 
-use gusset::pool::{set_engine_handler, Handle, JobResult};
+use gusset::pool::{Handle, JobResult, set_engine_handler};
 use std::time::Duration;
 
 mod common;
