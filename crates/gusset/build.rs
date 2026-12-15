@@ -3,6 +3,14 @@ use std::env;
 include!("allocator_probe.rs");
 
 fn main() {
+    // Let unsupported targets (such as wasm32, which defaults to panic=abort)
+    // reach lib.rs so rustc emits the declared platform compile_error! instead
+    // of failing in build.rs with an R2 panic-strategy error.
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "linux" && target_os != "macos" {
+        return;
+    }
+
     // R2: Ensure panic strategy is "unwind". Abort silently disables the panic firewall.
     if let Ok(panic_strategy) = env::var("CARGO_CFG_PANIC") {
         if panic_strategy == "abort" {
