@@ -27,6 +27,59 @@ type callResult struct {
 	err  error
 }
 
+// cgoLockStripes is the number of cache-line-padded RWMutex stripes guarding
+// s.ptr against concurrent Close(). Striping prevents concurrent callers from
+// bouncing a single shared reader-count cache line across cores.
+const cgoLockStripes = 64
+
+type cgoStripe struct {
+	mu sync.RWMutex
+	_  [64 - unsafe.Sizeof(sync.RWMutex{})%64]byte
+}
+
+type stripedRWMutex struct {
+	stripes [cgoLockStripes]cgoStripe
+}
+
+func (m *stripedRWMutex) lockAll() {
+	for i := range m.stripes {
+		m.stripes[i].mu.Lock()
+	}
+}
+
+func (m *stripedRWMutex) unlockAll() {
+	for i := range m.stripes {
+		m.stripes[i].mu.Unlock()
+	}
+}
+
+const (
+	slotIdle      uint32 = 0 // permit is in slotPool (or borrowed by async Submit)
+	slotWaiting   uint32 = 1 // synchronous Call/CallBuffer submitted and waiting
+	slotDelivered uint32 = 2 // drainPipe delivered result to ch (or drain exited)
+	slotAbandoned uint32 = 3 // caller's ctx expired before delivery; drainPipe/Close reclaims
+)
+
+// callSlot is a pre-allocated per-permit slot for lock-free synchronous Call
+// and CallBuffer invocations. Cache-line padded so concurrent callers never
+// false-share adjacent slots.
+type callSlot struct {
+	ch         chan callResult
+	ticket     atomic.Uint64
+	takeID     atomic.Uint64
+	state      atomic.Uint32
+	inOverflow atomic.Bool
+	_          [32]byte
+}
+
+func nextPow2(n int) int {
+	p := 1
+	for p < n {
+		p <<= 1
+	}
+	return p
+}
+
 // handleState owns the active Gusset runtime session resources (I4).
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
@@ -34,7 +87,17 @@ type handleState struct {
 	ptr           unsafe.Pointer
 	callFlags     uint32
 	defaultOpcode uint32
-	sem           chan struct{}
+	// slotPool holds available pool permit indices [0, poolSize). Acquiring a
+	// permit receives an index; releasing sends it back. In-flight permit count
+	// is cap(slotPool) - len(slotPool).
+	slotPool chan int
+	// slots backs synchronous Call and CallBuffer without taking mu.
+	slots []callSlot
+	// slotHint maps (ticket & slotHintMask) -> slotIdx+1 (0 = empty) for O(1)
+	// lock-free lookup in deliver. Collisions fall back to slotOverflow scan.
+	slotHint     []atomic.Int32
+	slotHintMask uint64
+	slotOverflow atomic.Int32
 	// ring is the attached completion ring, if any (Owner nil when not).
 	// drainPipe releases it once it has stopped reading.
 	ring      ffi.Ring
@@ -52,34 +115,29 @@ type handleState struct {
 	// closes, so every caller reports the same outcome.
 	closeDone chan struct{}
 	closeErr  error
-	// drainExited is set, under mu, when drainPipe stops reading. After that
-	// no completion can ever be delivered, so a new submission or waiter is
-	// refused instead of parking forever.
+	// drainExited is set before waking waiters when drainPipe stops reading.
+	// After that no completion can ever be delivered, so a new submission or
+	// waiter is refused instead of parking forever.
 	drainExited atomic.Bool
 	// drainErr is why drainPipe stopped, when it stopped with the handle
 	// still open. Stored before drainExited; see closedErr.
 	drainErr atomic.Pointer[drainExitError]
 	mu       sync.Mutex
-	cgoMu    sync.RWMutex
+	cgoMu    stripedRWMutex
 	// pending maps a ticket to its waiter's channel. deliver, and drainPipe's
 	// exit when it sends "handle closed", set the entry to nil as they send;
 	// the waiter deletes it once it has collected (see collectLocked), so a
 	// ticket being collected still reads as busy.
 	pending map[uint64]chan callResult
-	// waitChans holds empty result channels for reuse (guarded by mu). A
-	// buffered channel of callResult is two allocations, the header and the
-	// buffer, and they were the only two a Call made. A channel is recycled
-	// only once it is empty and no longer referenced by pending: every send
-	// happens under mu and replaces the channel's pending entry with nil
-	// first, so nothing can send to one here. At most cap(sem) waiters exist
-	// at once (each holds a permit), so the list never outgrows that.
+	// waitChans holds empty result channels for reuse on the async Submit/Wait
+	// path (guarded by mu).
 	waitChans  []chan callResult
 	completed  map[uint64]callResult
-	semTickets map[uint64]struct{}
-	// abandoned holds tickets whose owner was released by its context before
-	// the engine finished. The permit stays in semTickets — the worker is still
-	// busy — and deliver reclaims both the result and the permit when the
-	// completion finally lands.
+	semTickets map[uint64]int
+	// abandoned holds async tickets whose owner was released by its context
+	// before the engine finished. The permit stays in semTickets — the worker
+	// is still busy — and deliver reclaims both the result and the permit when
+	// the completion finally lands.
 	abandoned map[uint64]struct{}
 	// parkedWaiters counts waiters blocked on their result channel. A delivery
 	// to one readies it onto the reader's P, so drainPipe yields after it; with
@@ -88,14 +146,71 @@ type handleState struct {
 	// quietProcs caches quietAt(runtime.GOMAXPROCS(0)), whose read takes the
 	// scheduler's global lock. drainPipe refreshes it every gomaxprocsRefresh.
 	quietProcs atomic.Bool
-	// takeIDs holds Rust buffer ids for large take() results until a waiter
-	// consumes them. Kept off callResult so the completion channel stays the
-	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
+	// takeIDs holds Rust buffer ids for large take() results on the async path
+	// until a waiter consumes them.
 	takeIDs map[uint64]uint64
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
+	// uncollectedCount mirrors len(completed) atomically so synchronous Calls
+	// and async Submits check DefaultMaxUncollected without taking mu.
+	uncollectedCount atomic.Int64
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// nextStripe spreads non-slot cgoMu readers across stripes.
+	nextStripe atomic.Uint32
+}
+
+// inFlightPermits reports the number of pool permits currently held by active
+// calls or running jobs.
+func (s *handleState) inFlightPermits() int {
+	return cap(s.slotPool) - len(s.slotPool)
+}
+
+func (s *handleState) registerSlotHint(ticket uint64, slotIdx int) {
+	idx := ticket & s.slotHintMask
+	if s.slotHint[idx].CompareAndSwap(0, int32(slotIdx+1)) {
+		return
+	}
+	s.slots[slotIdx].inOverflow.Store(true)
+	s.slotOverflow.Add(1)
+}
+
+func (s *handleState) unregisterSlotHint(ticket uint64, slotIdx int) {
+	if s.slots[slotIdx].inOverflow.Swap(false) {
+		s.slotOverflow.Add(-1)
+		return
+	}
+	idx := ticket & s.slotHintMask
+	s.slotHint[idx].CompareAndSwap(int32(slotIdx+1), 0)
+}
+
+func (s *handleState) finishSlot(ticket uint64, slotIdx int) {
+	s.unregisterSlotHint(ticket, slotIdx)
+	s.slots[slotIdx].ticket.Store(0)
+	s.slots[slotIdx].state.Store(slotIdle)
+	s.slotPool <- slotIdx
+}
+
+// findSlot looks up the synchronous callSlot currently holding ticket without
+// taking mu. Returns -1 if ticket is not in any synchronous callSlot.
+func (s *handleState) findSlot(ticket uint64) int {
+	if len(s.slots) == 0 {
+		return -1
+	}
+	if h := s.slotHint[ticket&s.slotHintMask].Load(); h > 0 {
+		idx := int(h - 1)
+		if s.slots[idx].ticket.Load() == ticket {
+			return idx
+		}
+	}
+	if s.slotOverflow.Load() > 0 {
+		for i := range s.slots {
+			if s.slots[i].ticket.Load() == ticket {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -207,12 +322,27 @@ func Open(opts ...Option) (*Handle, error) {
 		}
 	}
 
+	poolSize := int(cfg.poolSize)
+	slotPool := make(chan int, poolSize)
+	slots := make([]callSlot, poolSize)
+	for i := 0; i < poolSize; i++ {
+		slots[i].ch = make(chan callResult, 1)
+		slotPool <- i
+	}
+	hintCap := nextPow2(poolSize * 2)
+	if hintCap < 16 {
+		hintCap = 16
+	}
+
 	state := &handleState{
 		ptr:           hPtr,
 		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
 		defaultOpcode: cfg.defaultOpcode,
 		bufBudget:     cfg.bufferBudget,
-		sem:           make(chan struct{}, cfg.poolSize),
+		slotPool:      slotPool,
+		slots:         slots,
+		slotHint:      make([]atomic.Int32, hintCap),
+		slotHintMask:  uint64(hintCap - 1),
 		ring:          ring,
 		pipe:          r,
 		drainDone:     make(chan struct{}),
@@ -220,7 +350,7 @@ func Open(opts ...Option) (*Handle, error) {
 		pending:       make(map[uint64]chan callResult),
 		waitChans:     make([]chan callResult, 0, cfg.poolSize),
 		completed:     make(map[uint64]callResult),
-		semTickets:    make(map[uint64]struct{}),
+		semTickets:    make(map[uint64]int),
 		abandoned:     make(map[uint64]struct{}),
 		takeIDs:       make(map[uint64]uint64),
 		maxUncollected: func() int {
@@ -285,19 +415,19 @@ func (s *handleState) close() error {
 	}()
 
 	// 1. Cancel in-flight jobs in Rust memory (R9, I3)
-	s.cgoMu.RLock()
+	s.cgoMu.stripes[0].mu.RLock()
 	if s.ptr != nil {
 		_ = ffi.CancelAll(s.ptr)
 	}
-	s.cgoMu.RUnlock()
+	s.cgoMu.stripes[0].mu.RUnlock()
 
 	// 2. Wait for all active CGO operations to finish, free any unclaimed take
 	// buffers while s.ptr is still valid, and close the Rust handle.
-	// Once cgoMu.Lock() is acquired after s.closed is true, no enterCgo() can
+	// Once cgoMu.lockAll() is acquired after s.closed is true, no enterCgo() can
 	// succeed: every in-flight submitInput has already inserted into semTickets
 	// and released cgoMu, and drainPipe cannot call ffi.Take to create any new
 	// non-zero takeID.
-	s.cgoMu.Lock()
+	s.cgoMu.lockAll()
 	s.mu.Lock()
 	toFree := s.takeUnclaimedLocked()
 	s.mu.Unlock()
@@ -308,7 +438,7 @@ func (s *handleState) close() error {
 	}
 	err = ffi.HandleClose(s.ptr)
 	s.ptr = nil
-	s.cgoMu.Unlock()
+	s.cgoMu.unlockAll()
 
 	// 3. Stop the drain reader. It used to wait for EOF, which needs every
 	// copy of the write end closed: a child forked outside Go's ForkLock (from
@@ -321,18 +451,29 @@ func (s *handleState) close() error {
 	<-s.drainDone
 	_ = s.pipe.Close()
 
-	// 4. Drain any remaining permits from untaken submitted tickets and clear
-	// any inline completions delivered before drainPipe exited.
-	// semTickets covers abandoned tickets too: their permits were deliberately
-	// left with the work, and the work is over now that the pool has joined.
+	// 4. Drain any remaining permits from untaken submitted tickets, abandoned
+	// synchronous slots, and clear any inline completions delivered before
+	// drainPipe exited.
+	// semTickets covers abandoned async tickets too, and slots covers abandoned
+	// synchronous Call/CallBuffer slots: their permits were deliberately left
+	// with the work, and the work is over now that the pool has joined.
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
-	for ticket := range s.semTickets {
+	for ticket, slotIdx := range s.semTickets {
 		delete(s.semTickets, ticket)
-		<-s.sem
+		s.slotPool <- slotIdx
 	}
 	s.mu.Unlock()
+	for i := range s.slots {
+		if s.slots[i].state.CompareAndSwap(slotAbandoned, slotIdle) {
+			tk := s.slots[i].ticket.Swap(0)
+			if tk != 0 {
+				s.unregisterSlotHint(tk, i)
+			}
+			s.slotPool <- i
+		}
+	}
 
 	return err
 }
@@ -350,21 +491,37 @@ func shutdownCause(ctx context.Context, err error) error {
 	return err
 }
 
-// enterCgo takes cgoMu for reading without ever blocking, and only while the
-// handle is open. On true the caller holds the read lock and must RUnlock.
+// enterCgo takes one stripe of cgoMu for reading without ever blocking, and
+// only while the handle is open. On true the caller holds that stripe's read
+// lock and must call exitCgo(stripe). A negative hint picks the next stripe
+// round-robin; a non-negative hint (such as a slot index or ticket/buffer id)
+// maps directly to hint & (cgoLockStripes - 1).
 //
-// Only close takes cgoMu exclusively, and it sets closed first. A reader that
-// passed an earlier closed check and then called RLock parked behind close's
-// worker join (up to the 30s budget), ignoring its own context. TryRLock
-// fails exactly when that writer is holding or waiting, which is exactly
-// "closing".
-func (s *handleState) enterCgo() bool {
-	if s.closed.Load() || !s.cgoMu.TryRLock() {
-		return false
+// Only close takes cgoMu exclusively (via lockAll), and it sets closed first.
+// A reader that passed an earlier closed check and then called RLock parked
+// behind close's worker join (up to the 30s budget), ignoring its own context.
+// TryRLock fails exactly when that writer is holding or waiting, which is
+// exactly "closing".
+func (s *handleState) enterCgo(hint int) (int, bool) {
+	if s.closed.Load() {
+		return 0, false
+	}
+	var idx int
+	if hint < 0 {
+		idx = int(s.nextStripe.Add(1)) & (cgoLockStripes - 1)
+	} else {
+		idx = hint & (cgoLockStripes - 1)
+	}
+	if !s.cgoMu.stripes[idx].mu.TryRLock() {
+		return 0, false
 	}
 	if s.closed.Load() || s.ptr == nil {
-		s.cgoMu.RUnlock()
-		return false
+		s.cgoMu.stripes[idx].mu.RUnlock()
+		return 0, false
 	}
-	return true
+	return idx, true
+}
+
+func (s *handleState) exitCgo(stripe int) {
+	s.cgoMu.stripes[stripe].mu.RUnlock()
 }

@@ -16,7 +16,7 @@ func (s *handleState) waitChanLocked() chan callResult {
 // still holds a value, which that rule excludes, is dropped rather than
 // reused, so a stale result can never reach the next waiter.
 func (s *handleState) recycleWaitChanLocked(ch chan callResult) {
-	if len(ch) == 0 && len(s.waitChans) < cap(s.sem) {
+	if len(ch) == 0 && len(s.waitChans) < cap(s.slotPool) {
 		s.waitChans = append(s.waitChans, ch)
 	}
 }
@@ -43,7 +43,10 @@ func (s *handleState) takeUnclaimedLocked() []uint64 {
 			ids = append(ids, id)
 		}
 	}
-	s.completed = make(map[uint64]callResult)
+	if n := len(s.completed); n > 0 {
+		s.completed = make(map[uint64]callResult)
+		s.uncollectedCount.Add(-int64(n))
+	}
 	s.notifyUncollectedLocked()
 	return ids
 }
@@ -90,8 +93,8 @@ func (s *handleState) closedErr() error {
 }
 
 func (s *handleState) releaseSemLocked(ticket uint64) {
-	if _, ok := s.semTickets[ticket]; ok {
+	if slotIdx, ok := s.semTickets[ticket]; ok {
 		delete(s.semTickets, ticket)
-		<-s.sem // never blocks: this ticket's permit is held by definition
+		s.slotPool <- slotIdx // never blocks: this ticket's permit is held by definition
 	}
 }

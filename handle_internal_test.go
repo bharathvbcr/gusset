@@ -243,8 +243,8 @@ func TestDiscard_StoredResultLeavesNothingBehind(t *testing.T) {
 	if _, ok := s.semTickets[ticket]; ok {
 		t.Error("Discard left the ticket holding a permit")
 	}
-	if len(s.sem) != 0 {
-		t.Errorf("%d permits still held after the only ticket was discarded", len(s.sem))
+	if n := s.inFlightPermits(); n != 0 {
+		t.Errorf("%d permits still held after the only ticket was discarded", n)
 	}
 }
 
@@ -707,7 +707,7 @@ func TestPoison_GoLayerRefusesWithoutEnteringRust(t *testing.T) {
 			t.Fatalf("%s on a Go-latched handle: want the Go ErrPoisoned text, got %v", name, err)
 		}
 	}
-	if n := len(h.state.sem); n != 0 {
+	if n := h.state.inFlightPermits(); n != 0 {
 		t.Fatalf("a refused submit leaked %d pool permit(s)", n)
 	}
 
@@ -791,7 +791,7 @@ func TestTraceCarrier_GoexitDoesNotLeakAPermit(t *testing.T) {
 	}()
 	<-done
 
-	if n := len(h.state.sem); n != 0 {
+	if n := h.state.inFlightPermits(); n != 0 {
 		t.Errorf("%d pool permit(s) held after the submitting goroutine exited (I4)", n)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

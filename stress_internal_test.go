@@ -348,7 +348,7 @@ func ticketState(s *handleState, tk uint64) string {
 	_, done := s.completed[tk]
 	_, gone := s.abandoned[tk]
 	return fmt.Sprintf("ticket %d live=%v waiter=%v delivered=%v completed=%v abandoned=%v permits %d/%d drainExited=%v",
-		tk, live, waiting, waiting && ch == nil, done, gone, len(s.sem), cap(s.sem), s.drainExited.Load())
+		tk, live, waiting, waiting && ch == nil, done, gone, s.inFlightPermits(), cap(s.slotPool), s.drainExited.Load())
 }
 
 func firstDiff(a, b []byte) int {
@@ -775,7 +775,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 
 	for i, st := range all {
 		st.mu.Lock()
-		if n := len(st.sem); n != 0 {
+		if n := st.inFlightPermits(); n != 0 {
 			t.Errorf("handle %d: %d pool permits still held after Close (I4)", i, n)
 		}
 		if n := len(st.semTickets) + len(st.pending) + len(st.completed) + len(st.abandoned) + len(st.takeIDs); n != 0 {
@@ -992,9 +992,9 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 			s.mu.Lock()
 			n := len(s.semTickets) + len(s.pending) + len(s.completed) + len(s.abandoned) + len(s.takeIDs)
 			m := fmt.Sprintf("sem %d semTickets %d pending %d completed %d abandoned %d takeIDs %d",
-				len(s.sem), len(s.semTickets), len(s.pending), len(s.completed), len(s.abandoned), len(s.takeIDs))
+				s.inFlightPermits(), len(s.semTickets), len(s.pending), len(s.completed), len(s.abandoned), len(s.takeIDs))
 			s.mu.Unlock()
-			if n == 0 && len(s.sem) == 0 {
+			if n == 0 && s.inFlightPermits() == 0 {
 				return
 			}
 			if time.Now().After(deadline) {

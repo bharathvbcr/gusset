@@ -2,7 +2,7 @@
 
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
-use super::{lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
+use super::{lock_recover, sys, CancelEntry, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
 use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -153,6 +153,7 @@ fn caught_panic(
 fn deliver(
     weak: &Weak<Handle>,
     ticket: u64,
+    cancel_entry: &CancelEntry,
     result: JobResult,
     wants_inline: bool,
     #[cfg(test)] trace: [u8; 16],
@@ -189,7 +190,7 @@ fn deliver(
     if trace == super::tests::DELIVER_PANIC_TRACE {
         panic!("injected deliver panic (test)");
     }
-    lock_recover(&h.cancel_flags).remove(&ticket);
+    h.cancel_table.remove(cancel_entry);
 }
 
 impl Handle {
@@ -406,6 +407,7 @@ impl Handle {
                             None => break,
                         };
                         let ticket = unit.ticket;
+                        let cancel_entry = unit.cancel_entry.clone();
                         #[cfg(test)]
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
                         #[cfg(test)]
@@ -444,6 +446,7 @@ impl Handle {
                             deliver(
                                 &weak_clone,
                                 ticket,
+                                &cancel_entry,
                                 result,
                                 wants_inline,
                                 #[cfg(test)]
@@ -462,7 +465,7 @@ impl Handle {
                             }
                             // `deliver` may not have reached its own removal.
                             if let Some(h) = weak_clone.upgrade() {
-                                lock_recover(&h.cancel_flags).remove(&ticket);
+                                h.cancel_table.remove(&cancel_entry);
                             }
                         }
                         // Test-only worker death (see tests::KILL_TRACE):

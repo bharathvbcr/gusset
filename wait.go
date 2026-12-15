@@ -66,12 +66,17 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
 	}
+	return s.materializeWaitResult(res, takeID, int(ticket))
+}
+
+func (s *handleState) materializeWaitResult(res callResult, takeID uint64, stripeHint int) ([]byte, error) {
 	if takeID != 0 {
 		// Close takes cgoMu exclusively before HandleClose frees Rust memory.
 		// Copying without that lock raced Close: the view was still readable and
 		// the destination was filled from freed pages (GOGC=1
 		// TestStress_ConcurrentCallAndCloseRace).
-		if !s.enterCgo() {
+		stripe, ok := s.enterCgo(stripeHint)
+		if !ok {
 			return nil, ErrClosed
 		}
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
@@ -79,7 +84,7 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		}
 		out := make([]byte, len(res.data))
 		copy(out, res.data)
-		s.cgoMu.RUnlock()
+		s.exitCgo(stripe)
 		_ = s.bufFree(takeID)
 		return out, nil
 	}
@@ -111,11 +116,15 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
 	}
+	return s.materializeWaitBuffer(res, takeID, int(ticket))
+}
 
+func (s *handleState) materializeWaitBuffer(res callResult, takeID uint64, stripeHint int) (*Buffer, error) {
 	if takeID != 0 {
 		// Wrap under cgoMu so Close cannot HandleClose the take buffer between
 		// waitInternal returning the view and newBufferFromRaw installing it.
-		if !s.enterCgo() {
+		stripe, ok := s.enterCgo(stripeHint)
+		if !ok {
 			s.discardTake(takeID)
 			return nil, ErrClosed
 		}
@@ -123,7 +132,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 			(*hook)(s)
 		}
 		buf := newBufferFromRaw(s, takeID, res.data)
-		s.cgoMu.RUnlock()
+		s.exitCgo(stripe)
 		return buf, nil
 	}
 
@@ -148,28 +157,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		(*hook)(s)
 	}
 	// Adopt the result's own backing array when it is 64-byte aligned, rather
-	// than copy it a second time. That is safe only because nothing else holds
-	// res.data once waitBuffer has it (takeID == 0 here, so it is Go memory):
-	//
-	//   - Both producers of an id-0 result make it fresh for this one completion
-	//     and keep no reference: drainPipe's inline branch (make + copy of the
-	//     record's bytes, which alias the reader's buffer and are reused) and
-	//     its default branch (make + copy of take()'s Rust view, whose buffer
-	//     it frees). A result still in Rust memory always has takeID != 0: the
-	//     owned flag is only set on an id of at least 1 (buffer ids start at 1,
-	//     pool/mod.rs ID_CEILING), and a Rust view with no flag over 4 KiB takes
-	//     the same take path. So a Rust-owned slice, which is 64-byte aligned by
-	//     design, cannot reach this line to be mistaken for Go memory.
-	//   - The callResult is moved, not shared: deliver sends it down one
-	//     waiter's channel (a receive clears the slot, so a recycled channel
-	//     keeps no reference) or stores it in completed, from which claimLocked
-	//     deletes it as it returns it. takeUnclaimedLocked drops the map's
-	//     entries. A ticket has one claimant (pending refuses a second waiter,
-	//     the entry leaves completed or the ticket is abandoned), and Discard
-	//     claims through the same function, so a result goes to Wait, WaitBuffer
-	//     or Discard, never two of them.
-	//   - Wait already returns res.data to its caller with no copy, so this
-	//     hands WaitBuffer's caller the same ownership Wait's caller has.
+	// than copy it a second time.
 	return adoptHeapBuffer(s, res.data), nil
 }
 
@@ -183,6 +171,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64, done bool, err error) {
 	if res, done := s.completed[ticket]; done {
 		delete(s.completed, ticket)
+		s.uncollectedCount.Add(-1)
 		s.notifyUncollectedLocked()
 		return res, s.collectLocked(ticket), true, nil
 	}
@@ -294,7 +283,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		// its cache line between them. A waiter that parked under load and is
 		// delivered to once the load has drained is not counted, and runs
 		// when another P steals it, a few microseconds later.
-		counted := len(s.sem) <= 1
+		counted := s.inFlightPermits() <= 1
 		if counted {
 			s.parkedWaiters.Add(1)
 		}
@@ -326,9 +315,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	// Never blocks: a close in progress cancels every job itself, and
 	// parking behind its worker join would hold this caller past the
 	// deadline it is returning for.
-	if s.enterCgo() {
+	if stripe, ok := s.enterCgo(int(ticket)); ok {
 		_ = ffi.Cancel(s.ptr, ticket)
-		s.cgoMu.RUnlock()
+		s.exitCgo(stripe)
 	}
 
 	// Detach rather than wait for the completion.
@@ -392,7 +381,7 @@ const waiterSpin = ticketReaderSpin
 // ok is false when the window ran out or ctx ended; the caller then waits
 // as before, and its select sees ctx.
 func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res callResult, ok bool) {
-	if len(s.sem) != 1 || !s.quietProcs.Load() {
+	if s.inFlightPermits() != 1 || !s.quietProcs.Load() {
 		return callResult{}, false
 	}
 	done := ctx.Done()
