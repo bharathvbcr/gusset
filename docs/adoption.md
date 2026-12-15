@@ -68,11 +68,13 @@ my-engine  = { path = "../my-engine" }
 
 [profile.release]
 codegen-units = 1
-panic = "unwind"                   # R2: catch_unwind cannot catch an abort
+panic = "unwind"                   # R2: catch_unwind requires unwinding panics
 ```
 
-`panic = "unwind"` is required — `build.rs` fails the build under `abort`, because
-the panic firewall silently becomes a no-op. LTO is **your** choice: `lto = "thin"`
+`panic = "unwind"` is required — Gusset rejects any panic strategy other than
+`"unwind"` (including `abort` and `immediate-abort`) via both `build.rs` and a
+compile-time `#[cfg(not(panic = "unwind"))]` guard in `lib.rs`, because any
+non-unwinding strategy silently turns the panic firewall into a no-op. LTO is **your** choice: `lto = "thin"`
 and `lto = "fat"` are both fine, and no Gusset invariant depends on either. Note
 that a `fat`-LTO archive holds LLVM bitcode, which a system `nm` from an older LLVM
 cannot read; use the toolchain's `llvm-nm` if you inspect symbols.
