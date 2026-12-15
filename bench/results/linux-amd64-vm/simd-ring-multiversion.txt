@@ -1,90 +1,93 @@
 # gusset-bench: v1
-# gusset-bench-recorded: 2026-09-25T23:30:00Z
-# gusset-bench-host: vm
-# gusset-bench-uname: Linux 6.18.44-fc-v37 x86_64
+# gusset-bench-recorded: 2026-12-15T15:10:55Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
 # gusset-bench-package: . ./bench
-# gusset-bench-arms: SumSquares
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 14
+# gusset-bench-arms: ^BenchmarkSumSquares$
 # gusset-bench-benchtime: 1s
 # gusset-bench-count: 6
-# gusset-bench-cpu-idle-before: 99.10
-# gusset-bench-cpu-idle-after: 99.00
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.26
+# gusset-bench-cpu-idle-after: 99.75
 # gusset-bench-min-idle: 60
 # gusset-bench-exclusive: yes
 goos: linux
 goarch: amd64
 pkg: github.com/bharathvbcr/gusset/bench
-cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
-BenchmarkSumSquares/256B/GoScalar-4         	 9391614	       136.4 ns/op	1877.36 MB/s
-BenchmarkSumSquares/256B/GoScalar-4         	10058906	       132.9 ns/op	1926.47 MB/s
-BenchmarkSumSquares/256B/GoScalar-4         	 9307390	       129.3 ns/op	1979.37 MB/s
-BenchmarkSumSquares/256B/GoScalar-4         	 8997601	       127.6 ns/op	2005.86 MB/s
-BenchmarkSumSquares/256B/GoScalar-4         	 9681555	       127.3 ns/op	2010.97 MB/s
-BenchmarkSumSquares/256B/GoScalar-4         	11147424	       127.6 ns/op	2006.54 MB/s
-BenchmarkSumSquares/256B/GoSIMD-4           	47010632	        24.59 ns/op	10412.17 MB/s
-BenchmarkSumSquares/256B/GoSIMD-4           	49862758	        28.96 ns/op	8839.49 MB/s
-BenchmarkSumSquares/256B/GoSIMD-4           	48494084	        23.84 ns/op	10736.58 MB/s
-BenchmarkSumSquares/256B/GoSIMD-4           	49581606	        26.05 ns/op	9826.92 MB/s
-BenchmarkSumSquares/256B/GoSIMD-4           	48570516	        25.09 ns/op	10203.24 MB/s
-BenchmarkSumSquares/256B/GoSIMD-4           	49082919	        24.97 ns/op	10253.29 MB/s
-BenchmarkSumSquares/256B/Gusset-4           	  251601	      4155 ns/op	  61.62 MB/s
-BenchmarkSumSquares/256B/Gusset-4           	  251796	      4545 ns/op	  56.32 MB/s
-BenchmarkSumSquares/256B/Gusset-4           	  261675	      4304 ns/op	  59.49 MB/s
-BenchmarkSumSquares/256B/Gusset-4           	  268764	      4499 ns/op	  56.90 MB/s
-BenchmarkSumSquares/256B/Gusset-4           	  269529	      4514 ns/op	  56.71 MB/s
-BenchmarkSumSquares/256B/Gusset-4           	  248600	      4512 ns/op	  56.74 MB/s
-BenchmarkSumSquares/4000B/GoScalar-4        	  421665	      2748 ns/op	1455.44 MB/s
-BenchmarkSumSquares/4000B/GoScalar-4        	  416242	      3021 ns/op	1323.94 MB/s
-BenchmarkSumSquares/4000B/GoScalar-4        	  424657	      2732 ns/op	1464.10 MB/s
-BenchmarkSumSquares/4000B/GoScalar-4        	  454209	      2808 ns/op	1424.29 MB/s
-BenchmarkSumSquares/4000B/GoScalar-4        	  453757	      2858 ns/op	1399.82 MB/s
-BenchmarkSumSquares/4000B/GoScalar-4        	  433239	      2685 ns/op	1489.63 MB/s
-BenchmarkSumSquares/4000B/GoSIMD-4          	 4274230	       275.7 ns/op	14508.58 MB/s
-BenchmarkSumSquares/4000B/GoSIMD-4          	 3831633	       305.3 ns/op	13102.05 MB/s
-BenchmarkSumSquares/4000B/GoSIMD-4          	 4283990	       275.8 ns/op	14505.24 MB/s
-BenchmarkSumSquares/4000B/GoSIMD-4          	 4180156	       285.6 ns/op	14004.28 MB/s
-BenchmarkSumSquares/4000B/GoSIMD-4          	 4256984	       289.8 ns/op	13800.52 MB/s
-BenchmarkSumSquares/4000B/GoSIMD-4          	 4388569	       294.1 ns/op	13602.57 MB/s
-BenchmarkSumSquares/4000B/Gusset-4          	  155241	      6525 ns/op	 613.00 MB/s
-BenchmarkSumSquares/4000B/Gusset-4          	  155779	      6770 ns/op	 590.85 MB/s
-BenchmarkSumSquares/4000B/Gusset-4          	  208646	      6226 ns/op	 642.43 MB/s
-BenchmarkSumSquares/4000B/Gusset-4          	  168733	      6700 ns/op	 597.04 MB/s
-BenchmarkSumSquares/4000B/Gusset-4          	  164394	      6375 ns/op	 627.45 MB/s
-BenchmarkSumSquares/4000B/Gusset-4          	  146848	      7337 ns/op	 545.18 MB/s
-BenchmarkSumSquares/65536B/GoScalar-4       	   26389	     43584 ns/op	1503.66 MB/s
-BenchmarkSumSquares/65536B/GoScalar-4       	   27465	     40915 ns/op	1601.76 MB/s
-BenchmarkSumSquares/65536B/GoScalar-4       	   26694	     43408 ns/op	1509.77 MB/s
-BenchmarkSumSquares/65536B/GoScalar-4       	   28801	     43041 ns/op	1522.62 MB/s
-BenchmarkSumSquares/65536B/GoScalar-4       	   28936	     46022 ns/op	1424.02 MB/s
-BenchmarkSumSquares/65536B/GoScalar-4       	   28802	     40779 ns/op	1607.09 MB/s
-BenchmarkSumSquares/65536B/GoSIMD-4         	  271184	      4364 ns/op	15017.02 MB/s
-BenchmarkSumSquares/65536B/GoSIMD-4         	  245589	      4337 ns/op	15112.17 MB/s
-BenchmarkSumSquares/65536B/GoSIMD-4         	  270244	      4836 ns/op	13551.48 MB/s
-BenchmarkSumSquares/65536B/GoSIMD-4         	  280424	      4278 ns/op	15318.48 MB/s
-BenchmarkSumSquares/65536B/GoSIMD-4         	  285355	      4561 ns/op	14368.69 MB/s
-BenchmarkSumSquares/65536B/GoSIMD-4         	  280428	      4347 ns/op	15076.99 MB/s
-BenchmarkSumSquares/65536B/Gusset-4         	  147582	      7861 ns/op	8336.76 MB/s
-BenchmarkSumSquares/65536B/Gusset-4         	  130627	      7847 ns/op	8351.63 MB/s
-BenchmarkSumSquares/65536B/Gusset-4         	  139693	      7942 ns/op	8251.62 MB/s
-BenchmarkSumSquares/65536B/Gusset-4         	  169705	      8068 ns/op	8123.17 MB/s
-BenchmarkSumSquares/65536B/Gusset-4         	  186058	      7697 ns/op	8514.05 MB/s
-BenchmarkSumSquares/65536B/Gusset-4         	  141183	      7987 ns/op	8205.41 MB/s
-BenchmarkSumSquares/1048576B/GoScalar-4     	    1609	    791219 ns/op	1325.27 MB/s
-BenchmarkSumSquares/1048576B/GoScalar-4     	    1600	    779964 ns/op	1344.39 MB/s
-BenchmarkSumSquares/1048576B/GoScalar-4     	    1653	    751248 ns/op	1395.78 MB/s
-BenchmarkSumSquares/1048576B/GoScalar-4     	    1635	    736990 ns/op	1422.78 MB/s
-BenchmarkSumSquares/1048576B/GoScalar-4     	    1640	    738601 ns/op	1419.68 MB/s
-BenchmarkSumSquares/1048576B/GoScalar-4     	    1582	    760440 ns/op	1378.91 MB/s
-BenchmarkSumSquares/1048576B/GoSIMD-4       	   17408	     69593 ns/op	15067.20 MB/s
-BenchmarkSumSquares/1048576B/GoSIMD-4       	   16898	     71231 ns/op	14720.84 MB/s
-BenchmarkSumSquares/1048576B/GoSIMD-4       	   16899	     70968 ns/op	14775.24 MB/s
-BenchmarkSumSquares/1048576B/GoSIMD-4       	   16327	     68047 ns/op	15409.65 MB/s
-BenchmarkSumSquares/1048576B/GoSIMD-4       	   17515	     68375 ns/op	15335.64 MB/s
-BenchmarkSumSquares/1048576B/GoSIMD-4       	   17182	     69297 ns/op	15131.60 MB/s
-BenchmarkSumSquares/1048576B/Gusset-4       	   27034	     46836 ns/op	22388.05 MB/s
-BenchmarkSumSquares/1048576B/Gusset-4       	   24852	     47229 ns/op	22202.13 MB/s
-BenchmarkSumSquares/1048576B/Gusset-4       	   25233	     55559 ns/op	18873.31 MB/s
-BenchmarkSumSquares/1048576B/Gusset-4       	   27090	     44906 ns/op	23350.31 MB/s
-BenchmarkSumSquares/1048576B/Gusset-4       	   27176	     44827 ns/op	23391.62 MB/s
-BenchmarkSumSquares/1048576B/Gusset-4       	   27460	     45105 ns/op	23247.28 MB/s
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSumSquares/256B/GoScalar-4         	 7810998	       154.9 ns/op	1652.54 MB/s
+BenchmarkSumSquares/256B/GoScalar-4         	 7907766	       154.6 ns/op	1655.48 MB/s
+BenchmarkSumSquares/256B/GoScalar-4         	 7612446	       153.1 ns/op	1671.74 MB/s
+BenchmarkSumSquares/256B/GoScalar-4         	 7575427	       154.2 ns/op	1660.54 MB/s
+BenchmarkSumSquares/256B/GoScalar-4         	 7868760	       153.5 ns/op	1667.51 MB/s
+BenchmarkSumSquares/256B/GoScalar-4         	 7813827	       155.3 ns/op	1648.86 MB/s
+BenchmarkSumSquares/256B/GoSIMD-4           	12019417	        94.26 ns/op	2715.77 MB/s
+BenchmarkSumSquares/256B/GoSIMD-4           	12660627	        94.71 ns/op	2702.99 MB/s
+BenchmarkSumSquares/256B/GoSIMD-4           	12729970	        94.23 ns/op	2716.80 MB/s
+BenchmarkSumSquares/256B/GoSIMD-4           	12751738	        94.28 ns/op	2715.18 MB/s
+BenchmarkSumSquares/256B/GoSIMD-4           	12762204	        93.86 ns/op	2727.33 MB/s
+BenchmarkSumSquares/256B/GoSIMD-4           	12826287	        99.37 ns/op	2576.27 MB/s
+BenchmarkSumSquares/256B/Gusset-4           	  310998	      3774 ns/op	  67.84 MB/s
+BenchmarkSumSquares/256B/Gusset-4           	  319402	      3443 ns/op	  74.36 MB/s
+BenchmarkSumSquares/256B/Gusset-4           	  305300	      3480 ns/op	  73.56 MB/s
+BenchmarkSumSquares/256B/Gusset-4           	  281372	      3695 ns/op	  69.29 MB/s
+BenchmarkSumSquares/256B/Gusset-4           	  325232	      3556 ns/op	  71.99 MB/s
+BenchmarkSumSquares/256B/Gusset-4           	  296354	      3537 ns/op	  72.37 MB/s
+BenchmarkSumSquares/4000B/GoScalar-4        	  507194	      2269 ns/op	1762.88 MB/s
+BenchmarkSumSquares/4000B/GoScalar-4        	  533827	      2236 ns/op	1789.31 MB/s
+BenchmarkSumSquares/4000B/GoScalar-4        	  535000	      2245 ns/op	1781.66 MB/s
+BenchmarkSumSquares/4000B/GoScalar-4        	  531732	      2238 ns/op	1787.11 MB/s
+BenchmarkSumSquares/4000B/GoScalar-4        	  537858	      2260 ns/op	1769.56 MB/s
+BenchmarkSumSquares/4000B/GoScalar-4        	  533839	      2256 ns/op	1773.06 MB/s
+BenchmarkSumSquares/4000B/GoSIMD-4          	  946482	      1284 ns/op	3114.28 MB/s
+BenchmarkSumSquares/4000B/GoSIMD-4          	  915861	      1264 ns/op	3163.38 MB/s
+BenchmarkSumSquares/4000B/GoSIMD-4          	  942920	      1277 ns/op	3132.08 MB/s
+BenchmarkSumSquares/4000B/GoSIMD-4          	  942349	      1314 ns/op	3043.71 MB/s
+BenchmarkSumSquares/4000B/GoSIMD-4          	  925714	      1304 ns/op	3067.08 MB/s
+BenchmarkSumSquares/4000B/GoSIMD-4          	  933572	      1269 ns/op	3152.86 MB/s
+BenchmarkSumSquares/4000B/Gusset-4          	  257706	      4651 ns/op	 860.11 MB/s
+BenchmarkSumSquares/4000B/Gusset-4          	  261301	      4592 ns/op	 871.14 MB/s
+BenchmarkSumSquares/4000B/Gusset-4          	  224206	      4721 ns/op	 847.31 MB/s
+BenchmarkSumSquares/4000B/Gusset-4          	  264807	      4492 ns/op	 890.40 MB/s
+BenchmarkSumSquares/4000B/Gusset-4          	  275828	      4496 ns/op	 889.59 MB/s
+BenchmarkSumSquares/4000B/Gusset-4          	  262069	      4818 ns/op	 830.15 MB/s
+BenchmarkSumSquares/65536B/GoScalar-4       	   32718	     37300 ns/op	1757.00 MB/s
+BenchmarkSumSquares/65536B/GoScalar-4       	   32713	     36663 ns/op	1787.50 MB/s
+BenchmarkSumSquares/65536B/GoScalar-4       	   32694	     37009 ns/op	1770.83 MB/s
+BenchmarkSumSquares/65536B/GoScalar-4       	   32443	     36875 ns/op	1777.23 MB/s
+BenchmarkSumSquares/65536B/GoScalar-4       	   31963	     36771 ns/op	1782.27 MB/s
+BenchmarkSumSquares/65536B/GoScalar-4       	   32824	     37176 ns/op	1762.88 MB/s
+BenchmarkSumSquares/65536B/GoSIMD-4         	   57081	     20377 ns/op	3216.12 MB/s
+BenchmarkSumSquares/65536B/GoSIMD-4         	   59482	     20440 ns/op	3206.28 MB/s
+BenchmarkSumSquares/65536B/GoSIMD-4         	   58318	     20446 ns/op	3205.38 MB/s
+BenchmarkSumSquares/65536B/GoSIMD-4         	   59395	     20716 ns/op	3163.50 MB/s
+BenchmarkSumSquares/65536B/GoSIMD-4         	   59140	     20391 ns/op	3214.01 MB/s
+BenchmarkSumSquares/65536B/GoSIMD-4         	   57182	     20350 ns/op	3220.47 MB/s
+BenchmarkSumSquares/65536B/Gusset-4         	  147402	      8320 ns/op	7876.52 MB/s
+BenchmarkSumSquares/65536B/Gusset-4         	  143991	      8128 ns/op	8063.36 MB/s
+BenchmarkSumSquares/65536B/Gusset-4         	  153351	      7818 ns/op	8383.09 MB/s
+BenchmarkSumSquares/65536B/Gusset-4         	  157570	      8059 ns/op	8131.61 MB/s
+BenchmarkSumSquares/65536B/Gusset-4         	  157488	      7801 ns/op	8401.01 MB/s
+BenchmarkSumSquares/65536B/Gusset-4         	  149181	      8115 ns/op	8075.97 MB/s
+BenchmarkSumSquares/1048576B/GoScalar-4     	    1978	    594319 ns/op	1764.33 MB/s
+BenchmarkSumSquares/1048576B/GoScalar-4     	    1738	    594710 ns/op	1763.17 MB/s
+BenchmarkSumSquares/1048576B/GoScalar-4     	    2020	    606580 ns/op	1728.67 MB/s
+BenchmarkSumSquares/1048576B/GoScalar-4     	    2001	    593707 ns/op	1766.15 MB/s
+BenchmarkSumSquares/1048576B/GoScalar-4     	    2022	    592341 ns/op	1770.22 MB/s
+BenchmarkSumSquares/1048576B/GoScalar-4     	    2017	    598984 ns/op	1750.59 MB/s
+BenchmarkSumSquares/1048576B/GoSIMD-4       	    3640	    331819 ns/op	3160.09 MB/s
+BenchmarkSumSquares/1048576B/GoSIMD-4       	    3634	    335146 ns/op	3128.71 MB/s
+BenchmarkSumSquares/1048576B/GoSIMD-4       	    3626	    331552 ns/op	3162.63 MB/s
+BenchmarkSumSquares/1048576B/GoSIMD-4       	    3576	    329427 ns/op	3183.03 MB/s
+BenchmarkSumSquares/1048576B/GoSIMD-4       	    3507	    329636 ns/op	3181.02 MB/s
+BenchmarkSumSquares/1048576B/GoSIMD-4       	    3638	    329963 ns/op	3177.86 MB/s
+BenchmarkSumSquares/1048576B/Gusset-4       	   12495	     96904 ns/op	10820.83 MB/s
+BenchmarkSumSquares/1048576B/Gusset-4       	   12210	     96334 ns/op	10884.74 MB/s
+BenchmarkSumSquares/1048576B/Gusset-4       	   12385	     97728 ns/op	10729.51 MB/s
+BenchmarkSumSquares/1048576B/Gusset-4       	   12484	    101320 ns/op	10349.19 MB/s
+BenchmarkSumSquares/1048576B/Gusset-4       	   10000	    106249 ns/op	9869.09 MB/s
+BenchmarkSumSquares/1048576B/Gusset-4       	   12400	     97522 ns/op	10752.19 MB/s
 PASS
-ok  	github.com/bharathvbcr/gusset/bench	104.322s
+ok  	github.com/bharathvbcr/gusset/bench	98.466s

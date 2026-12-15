@@ -19,6 +19,7 @@ package bench_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"simd"
@@ -166,26 +167,46 @@ func BenchmarkSumSquares(b *testing.B) {
 	for _, n := range []int{256, 4000, 64 << 10, 1 << 20} {
 		in := make([]byte, n)
 		rand.New(rand.NewSource(2)).Read(in)
+		want := sumSquaresScalar(in)
+		if got := sumSquaresSIMD(in); got != want {
+			b.Fatalf("n=%d: pre-bench parity mismatch: simd %d != scalar %d", n, got, want)
+		}
+		if got := rustSumSquares(b, h, in); got != want {
+			b.Fatalf("n=%d: pre-bench parity mismatch: rust %d != scalar %d", n, got, want)
+		}
 
 		b.Run(fmt.Sprintf("%dB/GoScalar", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
 			for i := 0; i < b.N; i++ {
-				sink += sumSquaresScalar(in)
+				got := sumSquaresScalar(in)
+				if got != want {
+					b.Fatalf("scalar %d != want %d", got, want)
+				}
+				sink += got
 			}
 		})
 		b.Run(fmt.Sprintf("%dB/GoSIMD", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
 			for i := 0; i < b.N; i++ {
-				sink += sumSquaresSIMD(in)
+				got := sumSquaresSIMD(in)
+				if got != want {
+					b.Fatalf("simd %d != want %d", got, want)
+				}
+				sink += got
 			}
 		})
 		b.Run(fmt.Sprintf("%dB/Gusset", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
 			if n+1 <= 4096 {
 				payload := append([]byte{10}, in...)
+				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					if _, err := h.Call(ctx, payload); err != nil {
+					out, err := h.Call(ctx, payload)
+					if err != nil {
 						b.Fatal(err)
+					}
+					if len(out) != 8 || binary.LittleEndian.Uint64(out) != want {
+						b.Fatalf("rust inline output mismatch: len=%d, want %d", len(out), want)
 					}
 				}
 				return
@@ -206,8 +227,12 @@ func BenchmarkSumSquares(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if _, err := h.Wait(ctx, t); err != nil {
+				out, err := h.Wait(ctx, t)
+				if err != nil {
 					b.Fatal(err)
+				}
+				if len(out) != 8 || binary.LittleEndian.Uint64(out) != want {
+					b.Fatalf("rust buffer output mismatch: len=%d, want %d", len(out), want)
 				}
 			}
 		})

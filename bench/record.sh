@@ -114,6 +114,7 @@ RECORD_DIR=${RECORD_DIR:-bench/seed/go}
 RECORD_PKG=${RECORD_PKG:-.}
 RECORD_CPU=${RECORD_CPU:-}
 RECORD_VARIANTS=${RECORD_VARIANTS:-}
+RECORD_ISOLATE_REPS=${RECORD_ISOLATE_REPS:-}
 
 # Checked before the lock is taken, so a typo costs nothing and the previous
 # results file is never at risk. A COUNT of 0 or a non-number used to skip the
@@ -775,9 +776,23 @@ if [ -z "$RECORD_VARIANTS" ]; then
 		if [ "$n" -gt 1 ]; then
 			require_exclusive "between arms, before $arm"
 		fi
-		echo "record: arm $n/$# — $arm"
-		run_arm "$RECORD_DIR" "$arm" "$COUNT"
-		mv "$TMP/run" "$TMP/arm.$n"
+		if [ -n "$RECORD_ISOLATE_REPS" ]; then
+			: > "$TMP/arm.$n"
+			rep=0
+			while [ "$rep" -lt "$COUNT" ]; do
+				rep=$((rep + 1))
+				if [ "$rep" -gt 1 ]; then
+					require_exclusive "between isolated reps, before $arm ($rep/$COUNT)"
+				fi
+				echo "record: arm $n/$# rep $rep/$COUNT (isolated) — $arm"
+				run_arm "$RECORD_DIR" "$arm" 1
+				cat "$TMP/run" >> "$TMP/arm.$n"
+			done
+		else
+			echo "record: arm $n/$# — $arm"
+			run_arm "$RECORD_DIR" "$arm" "$COUNT"
+			mv "$TMP/run" "$TMP/arm.$n"
+		fi
 		echo "$TMP/arm.$n" >> "$TMP/parts"
 	done
 else
@@ -876,6 +891,9 @@ require_idle "after the last arm" "$IDLE_AFTER"
 	echo "# gusset-bench-arms: $*"
 	echo "# gusset-bench-benchtime: $BENCHTIME"
 	echo "# gusset-bench-count: $COUNT"
+	if [ -n "$RECORD_ISOLATE_REPS" ] && [ -z "$RECORD_VARIANTS" ]; then
+		echo "# gusset-bench-isolated-reps: yes"
+	fi
 	echo "# gusset-bench-cpu: ${RECORD_CPU:-default}"
 	if [ -n "$RECORD_VARIANTS" ]; then
 		echo "# gusset-bench-order: $COUNT rounds; each round ran every arm once (-count=1); variant order alternates (odd rounds listed, even rounds reversed)"

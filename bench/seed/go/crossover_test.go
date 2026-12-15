@@ -81,7 +81,7 @@ var workSizes = []uint32{0, 1_000, 1_450, 10_000, 14_500, 100_000, 1_000_000}
 //
 // A millisecond is ~1400 repetitions of the smallest work size, which puts the
 // timer and a stray preemption several orders of magnitude below the signal.
-const calibrateBatch = time.Millisecond
+const calibrateBatch = 5 * time.Millisecond
 
 // calibrateMaxReps bounds the doubling, so a pathologically fast machine cannot
 // turn calibration into an unbounded loop.
@@ -154,7 +154,7 @@ func calibrate(iters uint32) time.Duration {
 		return 0
 	}
 	burnIn()
-	best := time.Duration(1<<63 - 1)
+	samples := make([]time.Duration, 0, 5)
 	for i := 0; i < 5; i++ {
 		reps := 1
 		var elapsed time.Duration
@@ -180,11 +180,14 @@ func calibrate(iters uint32) time.Duration {
 			}
 			reps = next
 		}
-		if per := elapsed / time.Duration(reps); per < best {
-			best = per
+		samples = append(samples, elapsed/time.Duration(reps))
+	}
+	for i := 1; i < len(samples); i++ {
+		for j := i; j > 0 && samples[j] < samples[j-1]; j-- {
+			samples[j], samples[j-1] = samples[j-1], samples[j]
 		}
 	}
-	return best
+	return samples[len(samples)/2]
 }
 
 func label(iters uint32) string {
@@ -515,7 +518,7 @@ func BenchmarkThreadPressure(b *testing.B) {
 	// count. Measuring only the short case is how "cgo is fine" survives
 	// benchmarking.
 	for _, iters := range []uint32{100_000, 10_000_000} {
-		b.Run(label(iters), func(b *testing.B) { threadPressure(b, iters) })
+		b.Run(fmt.Sprintf("%dit", iters), func(b *testing.B) { threadPressure(b, iters) })
 	}
 }
 

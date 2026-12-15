@@ -1463,6 +1463,38 @@ signal_during_cleanup_case() {
 	echo "ok signals during a cleanup do not end it"
 }
 
+# --- RECORD_ISOLATE_REPS=1 runs COUNT isolated processes with -count=1 ---
+isolate_reps_case() {
+	new_case isolate fast
+	rec "$D" "RECORD_ISOLATE_REPS=1" -- "$D/out.txt" 1x 3 "Dispatch\$"
+	if [ "$REC_RC" != 0 ]; then
+		echo "--- isolate stderr ---" >&2
+		cat "$D/stderr" >&2
+		fail "isolated-reps recording exited $REC_RC"
+	fi
+	grep -q '^# gusset-bench-isolated-reps: yes$' "$D/out.txt" || {
+		cat "$D/out.txt" >&2
+		fail "isolated-reps header missing"
+	}
+	grep -q '^# gusset-bench-count: 3$' "$D/out.txt" || {
+		cat "$D/out.txt" >&2
+		fail "isolated-reps count header missing or wrong"
+	}
+	rows=$(grep -c '^BenchmarkDispatch' "$D/out.txt" || true)
+	if [ "$rows" != 3 ]; then
+		cat "$D/out.txt" >&2
+		fail "isolated-reps wrote $rows BenchmarkDispatch rows, want 3"
+	fi
+	# 1 warmup + 3 isolated reps = 4 go invocations.
+	invocations=$(wc -l <"$D/order.log" | tr -d ' ')
+	if [ "$invocations" != 4 ]; then
+		cat "$D/order.log" >&2
+		fail "isolated-reps ran go $invocations times, want 4 (1 warmup + 3 isolated reps)"
+	fi
+	assert_no_lock "$D" "isolated reps"
+	echo "ok isolated reps"
+}
+
 # RECORD_TEST_ONLY="count_case order_case" runs just those cases (a case name is
 # the function name; the arguments of a case that takes some are not part of it).
 run_case() {
@@ -1479,6 +1511,7 @@ run_case count_case
 run_case dup_variant_case
 run_case norows_case
 run_case order_case
+run_case isolate_reps_case
 run_case grace_case
 run_case grace_expiry_case
 run_case stale_case

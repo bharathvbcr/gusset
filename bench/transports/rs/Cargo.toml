@@ -1,0 +1,16 @@
+[package]
+name = "transportbench"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "transport-ipc-server"
+path = "src/bin/transport-ipc-server.rs"
+
+[profile.release]
+opt-level = 3
+
+[workspace]
