@@ -121,7 +121,7 @@ func TestSoak_GoroutineLeakProfileIsEmptyAfterDrain(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	for i := 0; i < callers; i++ {
+	for i := range callers {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -192,7 +192,7 @@ func TestMemLimit_LiveStatsTrackLargeRustAllocation(t *testing.T) {
 	before := gusset.Stats()
 
 	bufs := make([]*gusset.Buffer, 0, chunks)
-	for i := 0; i < chunks; i++ {
+	for i := range chunks {
 		b, err := h.NewBuffer(chunk)
 		if err != nil {
 			t.Fatalf("NewBuffer(%d) #%d failed: %v", chunk, i, err)

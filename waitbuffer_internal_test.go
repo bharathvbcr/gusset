@@ -239,11 +239,11 @@ func TestWaitBuffer_ResultsDoNotAliasEachOther(t *testing.T) {
 	results := make([]result, workers*perWorker)
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			for i := 0; i < perWorker; i++ {
+			for i := range perWorker {
 				idx := w*perWorker + i
 				n := sizes[idx%len(sizes)]
 				in := echoInput(n)
@@ -479,7 +479,7 @@ func TestWaitBuffer_CloseHooksAreRaceFreeAgainstWaitsOnAnotherHandle(t *testing.
 		}
 	}()
 
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		setResultFillHook(fillHook)
 		setTakeViewHook(viewedHook)
 		runtime.Gosched()
@@ -749,7 +749,7 @@ func TestWaitBuffer_InlineResultAfterCloseBeginsIsErrClosed(t *testing.T) {
 // GC (Go memory, unlike a Rust view, is never released under it).
 func TestWaitBuffer_InlineResultSurvivesConcurrentClose(t *testing.T) {
 	const trials = 100
-	for trial := 0; trial < trials; trial++ {
+	for trial := range trials {
 		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 		if err != nil {
 			t.Fatal(err)

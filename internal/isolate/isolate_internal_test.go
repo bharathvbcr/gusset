@@ -482,7 +482,7 @@ func TestParity_SecondWaiterIsBusy(t *testing.T) {
 		// at once, and the other owns the ticket and gets the result.
 		results := make(chan error, 2)
 		gate := make(chan struct{})
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			go func() {
 				<-gate
 				_, err := c.Wait(bg(t), ticket)
@@ -911,7 +911,7 @@ func TestProc_StrayStdoutCannotCorruptTheProtocol(t *testing.T) {
 	p := startWorkerMode(t, "stray")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		out, err := p.Call(ctx, []byte{0, byte(i)})
 		if err != nil || !bytes.Equal(out, []byte{0, byte(i)}) {
 			t.Fatalf("Call %d = %v, %v", i, out, err)

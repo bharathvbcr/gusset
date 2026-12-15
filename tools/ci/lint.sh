@@ -128,7 +128,19 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() { go vet ./...; }
+step_go_vet() {
+	vet_rc=0
+	go vet ./... || vet_rc=1
+	if fix_tool=$(go tool -n fix); then
+		go vet -vettool="$fix_tool" \
+			-rangeint -minmax -testingcontext -stringscut -errorsastype \
+			-forvar -slicesbackward -stringscutprefix -slicescontains -mapsloop \
+			./... || vet_rc=1
+	else
+		vet_rc=1
+	fi
+	return $vet_rc
+}
 
 # R5 enforcer.
 step_gussetvet() { go run ./tools/gussetvet; }

@@ -49,14 +49,14 @@ func TestBufferBudget_ConcurrentSaturationAndZeroDrift(t *testing.T) {
 	var allocsCompleted atomic.Int64
 	var wg sync.WaitGroup
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(gid)+10, 9999))
 			var held []*gusset.Buffer
 
-			for i := 0; i < iterations; i++ {
+			for range iterations {
 				sz := 1024 + r.IntN(63*1024) // 1 KiB to 64 KiB
 				buf, err := h.NewBuffer(sz)
 				if err != nil {
@@ -189,7 +189,7 @@ func TestBufferBudget_ExtremeBoundaryPayloadSweep(t *testing.T) {
 			}
 		} else {
 			// Sample first 4096 and last 4096
-			for i := 0; i < 4096; i++ {
+			for i := range 4096 {
 				if slice[i] != 0x00 {
 					t.Fatalf("size %d: head byte %d was not 0x00: got 0x%02X", sz, i, slice[i])
 				}
@@ -276,13 +276,13 @@ func TestBufferBudget_MultiMegabyteConcurrentSaturation(t *testing.T) {
 
 	start := make(chan struct{})
 
-	for c := 0; c < callers; c++ {
+	for c := range callers {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
 			<-start
 
-			for trial := 0; trial < 10; trial++ {
+			for trial := range 10 {
 				buf, err := h.NewBuffer(bufSize)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
@@ -378,7 +378,7 @@ func TestBufferBudget_ConcurrentDoubleFreeIdempotency(t *testing.T) {
 	const closersPerBuffer = 8
 
 	buffers := make([]*gusset.Buffer, numBuffers)
-	for i := 0; i < numBuffers; i++ {
+	for i := range numBuffers {
 		sz := 1024 * (1 + (i % 8)) // 1 KiB to 8 KiB
 		buf, err := h.NewBuffer(sz)
 		if err != nil {
@@ -389,7 +389,7 @@ func TestBufferBudget_ConcurrentDoubleFreeIdempotency(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for _, buf := range buffers {
-		for c := 0; c < closersPerBuffer; c++ {
+		for range closersPerBuffer {
 			wg.Add(1)
 			go func(b *gusset.Buffer) {
 				defer wg.Done()
@@ -448,12 +448,12 @@ func TestBufferBudget_ConcurrentCloseReclamation(t *testing.T) {
 	var survivingBuffers []*gusset.Buffer
 	start := make(chan struct{})
 
-	for c := 0; c < callers; c++ {
+	for c := range callers {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
 			<-start
-			for i := 0; i < 20; i++ {
+			for i := range 20 {
 				buf, err := h.NewBuffer(4096)
 				if err != nil {
 					return
@@ -606,7 +606,7 @@ func TestBufferBudget_ExtremeOversubscriptionAndDrift(t *testing.T) {
 
 	startCh := make(chan struct{})
 
-	for c := 0; c < callers; c++ {
+	for c := range callers {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
@@ -615,7 +615,7 @@ func TestBufferBudget_ExtremeOversubscriptionAndDrift(t *testing.T) {
 			r := rand.New(rand.NewPCG(uint64(cid)+2026, 99999))
 			var held []*gusset.Buffer
 
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				// 10% chance of attempting allocation exceeding full budget (instant refusal)
 				var sz int
 				if r.IntN(10) == 0 {
@@ -733,7 +733,7 @@ func TestBufferBudget_ConcurrentFreeBytesRace(t *testing.T) {
 	const readersPerBuffer = 16
 
 	buffers := make([]*gusset.Buffer, numBuffers)
-	for i := 0; i < numBuffers; i++ {
+	for i := range numBuffers {
 		sz := 1024 + (i*13)%2048
 		buf, err := h.NewBuffer(sz)
 		if err != nil {
@@ -752,7 +752,7 @@ func TestBufferBudget_ConcurrentFreeBytesRace(t *testing.T) {
 
 	for _, buf := range buffers {
 		// Launch Free() racers
-		for c := 0; c < closersPerBuffer; c++ {
+		for range closersPerBuffer {
 			wg.Add(1)
 			go func(b *gusset.Buffer) {
 				defer wg.Done()
@@ -764,7 +764,7 @@ func TestBufferBudget_ConcurrentFreeBytesRace(t *testing.T) {
 		}
 
 		// Launch Bytes() and ID() concurrent readers
-		for r := 0; r < readersPerBuffer; r++ {
+		for range readersPerBuffer {
 			wg.Add(1)
 			go func(b *gusset.Buffer) {
 				defer wg.Done()
@@ -919,7 +919,7 @@ func TestBufferBudget_ConcurrentChaos_TightBulkhead_Mode18(t *testing.T) {
 		cancelled     atomic.Int64
 	)
 
-	for c := 0; c < callers; c++ {
+	for c := range callers {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
@@ -1065,13 +1065,13 @@ func TestBufferBudget_ViolentClose_ActiveBufferReclamation(t *testing.T) {
 
 	startCh := make(chan struct{})
 
-	for c := 0; c < callers; c++ {
+	for c := range callers {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
 			<-startCh
 
-			for i := 0; i < 30; i++ {
+			for i := range 30 {
 				buf, err := h.NewBuffer(2048)
 				if err != nil {
 					return
@@ -1139,11 +1139,11 @@ func TestBufferBudget_CallBuffer_WithBudgetAndConcurrentFree(t *testing.T) {
 	const callers = 32
 	var wg sync.WaitGroup
 
-	for c := 0; c < callers; c++ {
+	for c := range callers {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
-			for i := 0; i < 20; i++ {
+			for range 20 {
 				inBuf, err := h.NewBuffer(4096)
 				if err != nil {
 					return
@@ -1208,7 +1208,7 @@ func TestBufferBudget_MultiPoolIsolation(t *testing.T) {
 	handles := make([]*gusset.Handle, numHandles)
 	budgets := make([]int64, numHandles)
 
-	for i := 0; i < numHandles; i++ {
+	for i := range numHandles {
 		budgets[i] = int64((i + 1) * 64 * 1024) // 64 KiB to 512 KiB
 		h, err := gusset.Open(
 			gusset.WithBufferBudget(budgets[i]),
@@ -1223,7 +1223,7 @@ func TestBufferBudget_MultiPoolIsolation(t *testing.T) {
 
 	var wg sync.WaitGroup
 	// Concurrently saturate each handle with allocations
-	for i := 0; i < numHandles; i++ {
+	for i := range numHandles {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()

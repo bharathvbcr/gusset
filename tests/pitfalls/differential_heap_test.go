@@ -29,7 +29,7 @@ func (d discardHandler) WithAttrs([]slog.Attr) slog.Handler      { return d }
 func (d discardHandler) WithGroup(string) slog.Handler           { return d }
 
 func settleGC() {
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -94,7 +94,7 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 		done  chan struct{}
 	}
 	workerCmds := make([]chan workCmd, workers)
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		workerCmds[w] = make(chan workCmd)
 		go func(wid int, cmdCh chan workCmd) {
 			scratch := make([]byte, 1024)
@@ -166,7 +166,7 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 		}(w, workerCmds[w])
 	}
 	defer func() {
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			close(workerCmds[w])
 		}
 	}()
@@ -174,10 +174,10 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 	runBatch := func(count int, seed uint64) {
 		perWorker := count / workers
 		doneCh := make(chan struct{}, workers)
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			workerCmds[w] <- workCmd{count: perWorker, seed: seed, done: doneCh}
 		}
-		for w := 0; w < workers; w++ {
+		for range workers {
 			<-doneCh
 		}
 		// Allow drainPipe to deliver any in-flight completions
@@ -186,11 +186,11 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 
 	// 1. Warmup phase: calibrate CGo Ms, hash map buckets, and channel pools
 	var warmWg sync.WaitGroup
-	for w := 0; w < 32; w++ {
+	for w := range 32 {
 		warmWg.Add(1)
 		go func(wid int) {
 			defer warmWg.Done()
-			for i := 0; i < 50; i++ {
+			for range 50 {
 				_, _ = h.Call(ctx, []byte{0, byte(wid)})
 			}
 		}(w)
@@ -393,11 +393,11 @@ func TestDifferentialHeap_PprofZeroObjectAccumulation(t *testing.T) {
 	const workers = 8
 	perWorker := totalOps / workers
 
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
-			for i := 0; i < perWorker; i++ {
+			for i := range perWorker {
 				switch i % 4 {
 				case 0:
 					in := []byte{0, byte(wid), byte(i)}
@@ -495,8 +495,8 @@ func TestDifferentialHeap_PprofZeroObjectAccumulation(t *testing.T) {
 		}
 
 		// Header lines of record e.g. "0: 0 [1000: 64000] @ 0x..."
-		if idx := strings.Index(trimmed, ":"); idx != -1 {
-			beforeColon := trimmed[:idx]
+		if before, _, ok := strings.Cut(trimmed, ":"); ok {
+			beforeColon := before
 			if inuse, err := strconv.ParseInt(beforeColon, 10, 64); err == nil {
 				checkRecord()
 				currentInuseObjects = inuse

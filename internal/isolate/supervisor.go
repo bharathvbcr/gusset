@@ -693,10 +693,7 @@ func (s *Supervisor) retire(g *generation, cause string) {
 	now := s.now()
 	projected := s.inWindowLocked(now) + 1
 	s.noteRestartLocked(now)
-	left := s.policy.MaxRestarts - projected
-	if left < 0 {
-		left = 0
-	}
+	left := max(s.policy.MaxRestarts-projected, 0)
 	pid := 0
 	if g.proc.cmd != nil && g.proc.cmd.Process != nil {
 		pid = g.proc.cmd.Process.Pid
