@@ -1,0 +1,252 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T21:27:41Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: each variant's directory, .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 2
+# gusset-bench-arms: CrossoverConcurrency/Gusset/conc(1|2|4|8)/^(noop|10000it|100000it)
+# gusset-bench-benchtime: 200ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-order: 6 rounds; each round ran every arm once (-count=1); variant order alternates (odd rounds listed, even rounds reversed)
+# gusset-bench-round-1: before after
+# gusset-bench-round-2: after before
+# gusset-bench-round-3: before after
+# gusset-bench-round-4: after before
+# gusset-bench-round-5: before after
+# gusset-bench-round-6: after before
+# gusset-bench-variant-before: 4bf426a, 2 tracked path(s) modified, /tmp/gusset-before/bench/seed/go
+# gusset-bench-variant-after: 4bf426a, 10 tracked path(s) modified, /app/gusset/bench/seed/go
+# gusset-bench-cpu-idle-before: 99.75
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+variant: before
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   64614	      3679 ns/op	     10606 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   12688	     18813 ns/op	     53178 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-123us-4         	    1322	    167571 ns/op	    368482 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   77416	      3027 ns/op	      6889 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   21507	      9504 ns/op	     27339 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-123us-4         	    2281	    116092 ns/op	    287975 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   78486	      2827 ns/op	      6683 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   38095	      7194 ns/op	     23529 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-123us-4         	    4016	     59759 ns/op	    225433 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   87507	      2780 ns/op	      7256 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   43603	      4853 ns/op	     19177 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-123us-4         	    3838	     53479 ns/op	    196369 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	4.026s
+variant: before
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   61328	      4289 ns/op	     11565 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   11678	     21605 ns/op	     57217 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-126us-4         	    1638	    165865 ns/op	    367252 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   83850	      3072 ns/op	      6898 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   22832	     10531 ns/op	     29256 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-126us-4         	    1890	    113165 ns/op	    278683 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   81388	      2804 ns/op	      6601 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   40648	      5658 ns/op	     20985 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-126us-4         	    3880	     60043 ns/op	    223191 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   85269	      2759 ns/op	      7235 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   41221	      4975 ns/op	     19404 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-126us-4         	    4420	     48774 ns/op	    183638 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	3.716s
+variant: before
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   75560	      4217 ns/op	     11382 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   12670	     18350 ns/op	     52000 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-123us-4         	    1496	    160983 ns/op	    363304 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   82009	      3211 ns/op	      7121 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   23689	      9845 ns/op	     27223 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-123us-4         	    2314	    113927 ns/op	    275408 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   80706	      2976 ns/op	      7293 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   33177	      6889 ns/op	     23573 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-123us-4         	    3889	     60285 ns/op	    221389 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   78681	      3082 ns/op	      7960 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   46310	      4892 ns/op	     19188 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-123us-4         	    5008	     49120 ns/op	    184923 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	3.971s
+variant: before
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   55125	      4013 ns/op	     10905 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   10689	     22410 ns/op	     59605 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-124us-4         	    1600	    163454 ns/op	    361305 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   71367	      3118 ns/op	      7164 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   21728	      9858 ns/op	     28129 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-124us-4         	    1993	    117002 ns/op	    291399 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   93571	      2997 ns/op	      7241 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   38710	      6393 ns/op	     23123 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-124us-4         	    3627	     61163 ns/op	    229318 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   86281	      2949 ns/op	      7898 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   41446	      5563 ns/op	     20766 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-124us-4         	    4724	     50844 ns/op	    189345 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	3.857s
+variant: before
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   60741	      3957 ns/op	     10777 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   10000	     24129 ns/op	     61451 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-127us-4         	    1484	    186505 ns/op	    389658 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   79833	      3222 ns/op	      7175 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   24319	     10701 ns/op	     29662 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-127us-4         	    1995	    119469 ns/op	    289306 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   79930	      2807 ns/op	      6756 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   34092	      6482 ns/op	     23805 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-127us-4         	    4021	     61040 ns/op	    223960 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   95359	      2766 ns/op	      7208 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   40874	      5254 ns/op	     19792 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-127us-4         	    4891	     52469 ns/op	    194377 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	4.222s
+variant: before
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   68383	      4041 ns/op	     11115 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   12536	     26816 ns/op	     69938 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-124us-4         	    1424	    162686 ns/op	    364400 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   73750	      3140 ns/op	      6811 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   22021	      9839 ns/op	     27662 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-124us-4         	    1754	    122363 ns/op	    287743 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   93331	      2645 ns/op	      6446 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   38180	      5928 ns/op	     22246 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-124us-4         	    3576	     59989 ns/op	    225053 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   81450	      3123 ns/op	      8147 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   45022	      5146 ns/op	     19742 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-124us-4         	    5269	     47965 ns/op	    181756 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	3.961s
+variant: after
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   55101	      5264 ns/op	     13785 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	    9253	     24564 ns/op	     63148 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-141us-4         	    1678	    139091 ns/op	    302144 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   77274	      3936 ns/op	      8542 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   22994	     10046 ns/op	     28117 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-141us-4         	    2986	     81478 ns/op	    232530 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   82407	      2789 ns/op	      6968 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   36130	      5913 ns/op	     22427 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-141us-4         	    4018	     62094 ns/op	    233065 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   85696	      3037 ns/op	      7779 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   42415	      5096 ns/op	     19799 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-141us-4         	    4804	     55244 ns/op	    198509 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	4.164s
+variant: after
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   53398	      4446 ns/op	     12051 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	    9754	     26116 ns/op	     67632 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-127us-4         	    1538	    161937 ns/op	    333122 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   79788	      3495 ns/op	      7798 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   24226	     10626 ns/op	     29487 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-127us-4         	    3118	     78005 ns/op	    223819 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   89145	      3040 ns/op	      7187 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   42307	      6312 ns/op	     22323 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-127us-4         	    3771	     57310 ns/op	    212146 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   89102	      2820 ns/op	      7138 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   40530	      5195 ns/op	     20002 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-127us-4         	    4628	     49862 ns/op	    188485 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	4.545s
+variant: after
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   58258	      4445 ns/op	     11828 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   10000	     26349 ns/op	     64351 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-122us-4         	    1539	    151504 ns/op	    318134 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   69679	      3460 ns/op	      7494 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   24622	     10537 ns/op	     29597 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-122us-4         	    2929	     75275 ns/op	    216925 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   75702	      2734 ns/op	      6386 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   38340	      6082 ns/op	     22376 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-122us-4         	    3928	     61566 ns/op	    216474 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   80176	      2775 ns/op	      7149 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   45750	      5421 ns/op	     20366 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-122us-4         	    4756	     50352 ns/op	    188520 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	4.228s
+variant: after
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   63334	      4248 ns/op	     11645 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   10778	     21651 ns/op	     59237 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-126us-4         	    1640	    142904 ns/op	    307951 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   62072	      3743 ns/op	      8457 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   19550	     11616 ns/op	     31674 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-126us-4         	    3387	     78158 ns/op	    226280 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   87693	      2864 ns/op	      6856 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   34701	      6901 ns/op	     24151 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-126us-4         	    3630	     62038 ns/op	    224996 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   85106	      2882 ns/op	      7399 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   43629	      4900 ns/op	     19192 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-126us-4         	    4772	     50554 ns/op	    187763 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	4.084s
+variant: after
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   50701	      5653 ns/op	     14587 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-13us-4 	    8692	     26338 ns/op	     67202 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-128us-4         	    1550	    157111 ns/op	    346186 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   60654	      3778 ns/op	      8412 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-13us-4           	   22142	     11044 ns/op	     30330 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-128us-4         	    2427	     84202 ns/op	    240930 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   84590	      2861 ns/op	      6790 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-13us-4           	   43020	      6220 ns/op	     22010 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-128us-4         	    3956	     62616 ns/op	    226889 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   85128	      2726 ns/op	      7054 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-13us-4           	   40215	      5223 ns/op	     19952 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-128us-4         	    4321	     48637 ns/op	    184340 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	3.942s
+variant: after
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   41614	      5204 ns/op	     13512 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	    8654	     23897 ns/op	     61957 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-124us-4         	    1694	    148431 ns/op	    324566 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   70686	      3702 ns/op	      8246 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   24592	     10012 ns/op	     27896 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-124us-4         	    2851	     73454 ns/op	    216582 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   85810	      2747 ns/op	      6505 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   36699	      6346 ns/op	     22643 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-124us-4         	    3640	     60849 ns/op	    221443 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   75525	      2660 ns/op	      6993 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   46137	      5582 ns/op	     21027 cpu-ns/op	      24 B/op	       2 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-124us-4         	    4641	     48790 ns/op	    182460 cpu-ns/op	      24 B/op	       2 allocs/op
+PASS
+ok  	ffibench	3.399s

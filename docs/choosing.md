@@ -142,6 +142,27 @@ counts three recordings out of date.
 
 The arms recorded are noop, 718 ns, 7 µs, 72 µs and 720 µs, 10 repetitions each. A crossover is bracketed by those arms, not interpolated between them.
 
+**Concurrency sweep and CPU-time cost (`cpu-ns/op`).** Wall-clock latency (`ns/op`) and process CPU time (`cpu-ns/op`, via `getrusage(RUSAGE_SELF)`) across low-to-saturated caller counts. Recorded on `Linux 6.18.65 x86_64`.
+
+| callers | work per call | cgo wall | Gusset wall | cgo CPU | Gusset CPU | CPU ratio |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | noop | 64.38 ns | 5.15 µs | 65.03 ns | 13.33 µs | 205× |
+| 1 | 1 µs | 1.36 µs | 6.45 µs | 1.47 µs | 17.02 µs | 11.5× |
+| 1 | 12 µs | 13.11 µs | 24.13 µs | 14.94 µs | 62.50 µs | 4.18× |
+| 1 | 124 µs | 131.93 µs | 150.27 µs | 164.38 µs | 325.71 µs | 1.98× |
+| 2 | noop | 49.43 ns | 3.45 µs | 101.35 ns | 7.56 µs | 74.6× |
+| 2 | 1 µs | 723.30 ns | 3.56 µs | 1.48 µs | 9.32 µs | 6.29× |
+| 2 | 12 µs | 6.65 µs | 10.69 µs | 14.21 µs | 29.29 µs | 2.06× |
+| 2 | 124 µs | 65.69 µs | 78.44 µs | 145.43 µs | 223.66 µs | 1.54× |
+| 4 | noop | 30.95 ns | 2.80 µs | 110.75 ns | 6.66 µs | 60.1× |
+| 4 | 1 µs | 484.25 ns | 2.77 µs | 1.58 µs | 8.01 µs | 5.06× |
+| 4 | 12 µs | 4.45 µs | 6.11 µs | 14.54 µs | 22.26 µs | 1.53× |
+| 4 | 124 µs | 44.26 µs | 62.40 µs | 146.16 µs | 223.89 µs | 1.53× |
+| 8 | noop | 32.05 ns | 2.78 µs | 110.75 ns | 7.32 µs | 66.1× |
+| 8 | 1 µs | 431.85 ns | 2.90 µs | 1.50 µs | 8.77 µs | 5.84× |
+| 8 | 12 µs | 3.93 µs | 5.16 µs | 14.34 µs | 19.80 µs | 1.38× |
+| 8 | 124 µs | 37.62 µs | 51.41 µs | 140.36 µs | 191.11 µs | 1.36× |
+
 **Cost of concurrency.** Medians over the committed sweep, each transport in its own process.
 
 | in-flight calls | peak threads, cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, Gusset | wall clock, cgo | wall clock, Gusset |
@@ -178,6 +199,19 @@ rather than the digits there too.
 ### And the one that is less impressive than you'd expect
 
 ![Peak resident memory against concurrent in-flight calls](img/memory.svg)
+
+### CPU time and low-concurrency scaling (`cpu-ns/op`)
+
+![CPU time per call across concurrency](img/concurrency-cpu.svg)
+
+Wall-clock latency alone hides how many cores spin-wait handoffs consume. On a
+serial call with spare Ps, Gusset's waiter and completion reader poll briefly
+before parking to avoid OS wake latency, and the Rust worker polls its queue
+briefly (`WORKER_SPIN_HOT` / `WORKER_SPIN`). The concurrency table above reports
+process `cpu-ns/op` (via `getrusage(RUSAGE_SELF)`) across 1, 2, 4, and 8 callers
+so container CPU-quota budgets can see both wall-clock latency and total CPU
+burn. Under saturated concurrency, the polling loops step back and CPU time per
+call converges toward blocking cgo.
 
 Thread explosion is usually sold as a memory problem. Measured, it mostly is
 not. Read the resident column of the table above: across the whole sweep the two
@@ -231,8 +265,11 @@ Not compute, and not memory. Be blunt about this, because most write-ups of
 bounded-thread-pool designs are not.
 
 At 2048 in-flight calls the two transports finish the same work within a few
-percent of each other, and which one is ahead depends on the recording. Same
-cores, no reliable throughput difference, so **the same number of instances**.
+percent of each other, and which one is ahead depends on the recording. Under
+saturated load they spend comparable CPU time per call (at low concurrency,
+Gusset's spin-wait handoff trades extra `cpu-ns/op` for lower wake latency, as
+the concurrency table above measures), and no reliable throughput difference,
+so **the same number of instances** under saturation.
 Peak RSS differs by a little over ten megabytes. There is no line in a cloud
 bill that moves because you adopted Gusset. If someone shows you a business case
 built on RAM savings, check which quantity they measured: a per-thread stack

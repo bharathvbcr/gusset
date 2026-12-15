@@ -288,13 +288,11 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	res, received := s.pollResult(ctx, ticketCh)
 	if !received {
 		// Counted before the receive, read by deliver after its send: see
-		// deliver's readied. Only with at most one call in flight, the one
-		// case the reader reads it in (drainPipe's yieldEachPoll): under
-		// parallel load every caller bumping one shared counter would bounce
-		// its cache line between them. A waiter that parked under load and is
-		// delivered to once the load has drained is not counted, and runs
-		// when another P steals it, a few microseconds later.
-		counted := len(s.sem) <= 1
+		// deliver's readied. Only while the reader may poll quietly
+		// (len(s.sem) <= maxQuietCallers): under higher parallel load the
+		// reader already yields every poll, and every caller bumping one
+		// shared counter would bounce its cache line between them.
+		counted := len(s.sem) <= maxQuietCallers(int(s.cachedProcs.Load()))
 		if counted {
 			s.parkedWaiters.Add(1)
 		}
@@ -372,7 +370,11 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 }
 
 // waiterSpin is how long a lone waiter polls for its result before parking.
-const waiterSpin = ticketReaderSpin
+// Capped to 25 us (half of ticketReaderSpin's 50 us) so fast noop and
+// sub-15 us serial calls stay off the park path even under VM scheduling
+// jitter, while longer 30-72+ us Rust jobs stop burning a full core waiting
+// on the result channel.
+const waiterSpin = 25 * time.Microsecond
 
 // pollResult polls a lone in-flight call's result channel for up to
 // waiterSpin, so a result that lands meanwhile is taken without the waiter
@@ -392,7 +394,7 @@ const waiterSpin = ticketReaderSpin
 // ok is false when the window ran out or ctx ended; the caller then waits
 // as before, and its select sees ctx.
 func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res callResult, ok bool) {
-	if len(s.sem) != 1 || !s.quietProcs.Load() {
+	if len(s.sem) != 1 || !quietAt(int(s.cachedProcs.Load())) {
 		return callResult{}, false
 	}
 	done := ctx.Done()

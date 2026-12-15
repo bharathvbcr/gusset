@@ -85,9 +85,10 @@ type handleState struct {
 	// to one readies it onto the reader's P, so drainPipe yields after it; with
 	// none parked the reader keeps polling (see ticketReader.pollPause).
 	parkedWaiters atomic.Int32
-	// quietProcs caches quietAt(runtime.GOMAXPROCS(0)), whose read takes the
-	// scheduler's global lock. drainPipe refreshes it every gomaxprocsRefresh.
-	quietProcs atomic.Bool
+	// cachedProcs caches runtime.GOMAXPROCS(0), whose read takes the
+	// scheduler's global lock. drainPipe refreshes it every gomaxprocsRefresh
+	// so polling decisions know how many spare Ps exist relative to len(s.sem).
+	cachedProcs atomic.Int32
 	// takeIDs holds Rust buffer ids for large take() results until a waiter
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
@@ -232,7 +233,7 @@ func Open(opts ...Option) (*Handle, error) {
 		uncollectedCh: make(chan struct{}, 1),
 	}
 
-	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+	state.cachedProcs.Store(int32(runtime.GOMAXPROCS(0)))
 
 	h := &Handle{state: state}
 

@@ -58,27 +58,29 @@ var gatedBenchmarks = []string{
 // manualOnlyBenchmarks are not in the bench job. The value is why, and it must
 // not be empty.
 var manualOnlyBenchmarks = map[string]string{
+	"bench:BenchmarkCoLocatedWakeup":              "measures 200 us sleeper wakeup lateness beside active Gusset streams across GOMAXPROCS values; wakeup distributions are host-scheduler dependent and swing past the 10% regression gate on shared runners. Record with `RECORD_DIR=. RECORD_PKG=./bench/... RECORD_CPU=2,3,4,8 bench/record.sh OUT 200ms 10 BenchmarkCoLocatedWakeup`.",
 	"bench:BenchmarkHandleChurn":                  "one Open plus Close is worker-thread start and join, dominated by the kernel and the runner's load, the same reason BenchmarkSupervisorRestart is manual-only; it swings past the gate's 10% between identical runs. Package bench runs whole, so every whole-package run excludes it with -skip (TestWholePackageBenchRunsSkipManualOnlyBenchmarks). Run it by hand with `go test -run '^$' -bench HandleChurn ./bench/`.",
 	"internal/isolate:BenchmarkSupervisorRestart": "one restart is a kill plus a process start and handshake, dominated by the kernel and the runner's load; it swings well past the gate's 10% between identical runs, so gating it would fail on noise. Record it with RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh OUT 1s COUNT BenchmarkSupervisorRestart.",
 
 	"crates/gusset/benches/dispatch.rs":       "cargo bench compares its own arms (diagnostic vs registered engine, opcode 0 vs nonzero) interleaved inside one process and has no base-versus-head mode. `make bench-dispatch` records it.",
 	"crates/gusset/benches/alloc_counters.rs": "cargo bench of the allocator counters under 1 to 8 threads, with no base-versus-head mode. `make bench-alloc-counters` records it; its Go side, BenchmarkBufferAllocParallel, is gated.",
 
-	"bench/seed/go:BenchmarkBatch16":             "seed study of the cgo boundary in its own module (bench/seed/go/go.mod); recorded by `make bench-crossover`, not part of the product's regression set.",
-	"bench/seed/go:BenchmarkBatch256":            "seed study; see BenchmarkBatch16.",
-	"bench/seed/go:BenchmarkBatch4096":           "seed study; see BenchmarkBatch16.",
-	"bench/seed/go:BenchmarkCgoCNoop":            "seed study; see BenchmarkBatch16.",
-	"bench/seed/go:BenchmarkCgoNoopParallel":     "seed study; see BenchmarkBatch16.",
-	"bench/seed/go:BenchmarkCgoRustNoop":         "seed study; see BenchmarkBatch16.",
-	"bench/seed/go:BenchmarkChannelHop":          "seed study; see BenchmarkBatch16. The gated control of the same name is bench:BenchmarkChannelHop.",
-	"bench/seed/go:BenchmarkCrossoverParallel":   "seed study, minutes per iteration (512 concurrent calls each); recorded by `make bench-crossover`.",
-	"bench/seed/go:BenchmarkCrossoverSerial":     "seed study; recorded by `make bench-crossover`.",
-	"bench/seed/go:BenchmarkPureGoLoopItem":      "seed study; see BenchmarkBatch16.",
-	"bench/seed/go:BenchmarkThreadPressure":      "measures threads, not time, one transport per process; recorded by `make bench-crossover`.",
-	"bench/seed/go:BenchmarkThreadScaling":       "measures threads, not time; recorded by `make bench-scaling`.",
-	"bench/seed/go:BenchmarkUnbufferedRoundTrip": "seed study; see BenchmarkBatch16.",
-	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
-	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
+	"bench/seed/go:BenchmarkBatch16":              "seed study of the cgo boundary in its own module (bench/seed/go/go.mod); recorded by `make bench-crossover`, not part of the product's regression set.",
+	"bench/seed/go:BenchmarkBatch256":             "seed study; see BenchmarkBatch16.",
+	"bench/seed/go:BenchmarkBatch4096":            "seed study; see BenchmarkBatch16.",
+	"bench/seed/go:BenchmarkCgoCNoop":             "seed study; see BenchmarkBatch16.",
+	"bench/seed/go:BenchmarkCgoNoopParallel":      "seed study; see BenchmarkBatch16.",
+	"bench/seed/go:BenchmarkCgoRustNoop":          "seed study; see BenchmarkBatch16.",
+	"bench/seed/go:BenchmarkChannelHop":           "seed study; see BenchmarkBatch16. The gated control of the same name is bench:BenchmarkChannelHop.",
+	"bench/seed/go:BenchmarkCrossoverConcurrency": "seed study sweeping 1/2/4/8/GOMAXPROCS callers with cpu-ns/op telemetry; recorded via bench/record.sh, not part of the product's CI regression set.",
+	"bench/seed/go:BenchmarkCrossoverParallel":    "seed study, minutes per iteration (512 concurrent calls each); recorded by `make bench-crossover`.",
+	"bench/seed/go:BenchmarkCrossoverSerial":      "seed study; recorded by `make bench-crossover`.",
+	"bench/seed/go:BenchmarkPureGoLoopItem":       "seed study; see BenchmarkBatch16.",
+	"bench/seed/go:BenchmarkThreadPressure":       "measures threads, not time, one transport per process; recorded by `make bench-crossover`.",
+	"bench/seed/go:BenchmarkThreadScaling":        "measures threads, not time; recorded by `make bench-scaling`.",
+	"bench/seed/go:BenchmarkUnbufferedRoundTrip":  "seed study; see BenchmarkBatch16.",
+	"bench/seed/esc:BenchmarkNoEscape":            "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
+	"bench/seed/esc:BenchmarkPlain":               "escape-analysis demonstration; see BenchmarkNoEscape.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a
@@ -344,7 +346,7 @@ func TestGatedBenchmarksAreWhatTheJobRuns(t *testing.T) {
 		`go test -c -o "$RUNNER_TEMP/old-isolate.test" ./internal/isolate`,
 		`bench_side old "$RUNNER_TEMP/base" old.txt`,
 		`bench_side new "$PWD" new.txt`,
-		`-test.bench . -test.skip '^(BenchmarkHandleChurn)$')`,
+		`-test.bench . -test.skip '^(BenchmarkHandleChurn|BenchmarkCoLocatedWakeup)$')`,
 		`-test.bench "$ROOT_BENCH"`,
 		`-test.bench "$ISOLATE_BENCH"`,
 		`benchgate regress -threshold 10 -min-samples 10 delta.csv`,

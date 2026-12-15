@@ -19,6 +19,7 @@ func BenchmarkGussetCallNoop(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	cpuStart := cpuTimeNs()
 
 	for i := 0; i < b.N; i++ {
 		res, err := h.Call(ctx, payload)
@@ -27,6 +28,8 @@ func BenchmarkGussetCallNoop(b *testing.B) {
 		}
 		_ = res
 	}
+	b.StopTimer()
+	reportCPUTime(b, cpuStart)
 }
 
 func BenchmarkGussetCallParallel(b *testing.B) {
@@ -41,6 +44,7 @@ func BenchmarkGussetCallParallel(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	cpuStart := cpuTimeNs()
 
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
@@ -52,6 +56,8 @@ func BenchmarkGussetCallParallel(b *testing.B) {
 			_ = res
 		}
 	})
+	b.StopTimer()
+	reportCPUTime(b, cpuStart)
 }
 
 func BenchmarkGussetSubmitWait(b *testing.B) {
@@ -66,6 +72,7 @@ func BenchmarkGussetSubmitWait(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	cpuStart := cpuTimeNs()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, payload)
@@ -78,6 +85,8 @@ func BenchmarkGussetSubmitWait(b *testing.B) {
 		}
 		_ = res
 	}
+	b.StopTimer()
+	reportCPUTime(b, cpuStart)
 }
 
 func BenchmarkGussetBufferLarge(b *testing.B) {
@@ -108,6 +117,7 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	cpuStart := cpuTimeNs()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, buf)
@@ -120,6 +130,8 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 		}
 		_ = res
 	}
+	b.StopTimer()
+	reportCPUTime(b, cpuStart)
 }
 
 func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
@@ -150,6 +162,7 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	cpuStart := cpuTimeNs()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, buf)
@@ -163,6 +176,8 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 		_ = outBuf.Bytes()
 		_ = outBuf.Free()
 	}
+	b.StopTimer()
+	reportCPUTime(b, cpuStart)
 }
 
 func BenchmarkChannelHop(b *testing.B) {
@@ -176,10 +191,13 @@ func BenchmarkChannelHop(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	cpuStart := cpuTimeNs()
 
 	for i := 0; i < b.N; i++ {
 		ch <- uint64(i)
 	}
 	close(ch)
 	<-done
+	b.StopTimer()
+	reportCPUTime(b, cpuStart)
 }
