@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-simd bench-transports bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -156,6 +156,11 @@ BENCH_COUNT ?= 10
 # time budget — but never below 6, for the reason above.
 SCALING_COUNT ?= 6
 
+# Isolated-process repetition count for thread-pressure benchmarks. Never below
+# 6, so benchstat can quote confidence intervals and every bar is a median of
+# independent processes (Go never destroys an OS thread).
+PRESSURE_COUNT ?= 6
+
 # Every recording goes through bench/record.sh. It holds a lock so a second run
 # refuses instead of interleaving, checks that no other Go benchmark is running,
 # measures CPU idle before and after, runs each arm in its own process into its
@@ -211,18 +216,15 @@ bench-crossover: linked-target-dir
 	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
 		CrossoverParallel/RawCgo CrossoverParallel/Gusset
-	@# One transport per file, and count=1.
+	@# One transport per file, with at least 6 isolated processes per transport.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
-	@# thread a run creates is still there for the next one. Both transports in
-	@# one file would make the Gusset figure inherit the ~200 threads blocking
-	@# cgo just created, and count>1 would make every repetition after the first
-	@# read a delta of zero against threads its own predecessor made. Either way
-	@# the measurement reports that nothing happened. Isolation is the
-	@# measurement.
-	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
+	@# thread a run creates is still there for the next one. RECORD_ISOLATE_REPS=1
+	@# runs each repetition in its own fresh process (-count=1) and assembles all
+	@# PRESSURE_COUNT independent runs into one certified results file.
+	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/RawCgo'
-	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
+	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/Gusset'
 
 # The concurrency sweep the thread-cost chart is drawn from.
@@ -263,6 +265,34 @@ bench-scaling: linked-target-dir
 		'ThreadScaling/RawCgo'
 	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
+
+# Go 1.27 portable SIMD (GOEXPERIMENT=simd) versus Gusset on sum-of-squares.
+# Runs the parity test first so timing samples are never recorded unless Go
+# scalar, Go SIMD, and Rust agree byte-for-byte on all test vectors.
+SIMD_RESULTS ?= bench/results/linux-amd64-vm/simd-ring-multiversion.txt
+bench-simd: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	GOEXPERIMENT=simd go test -run '^TestSIMDSumSquaresMatchesScalarAndRust$$' -count=1 ./bench
+	GOEXPERIMENT=simd RECORD_DIR=. RECORD_PKG=./bench bench/record.sh $(SIMD_RESULTS) 1s $(BENCH_COUNT) \
+		'^BenchmarkSumSquares$$'
+
+# Multi-transport comparison: Gusset, raw cgo, purego, wazero (WebAssembly),
+# and persistent Unix-domain socket IPC on the same deterministic Rust workload.
+# Isolated in bench/transports/ with its own go.mod so the root module adds zero
+# third-party dependencies. Parity is verified before any timing sample runs.
+TRANSPORTS_BENCHTIME ?= 500ms
+bench-transports: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	cargo build --locked --release --manifest-path bench/transports/rs/Cargo.toml
+	cargo build --locked --release --target wasm32-unknown-unknown --lib --manifest-path bench/transports/rs/Cargo.toml
+	go test -C bench/transports -run '^TestTransportParity$$' -count=1 -v .
+	RECORD_DIR=bench/transports RECORD_PKG=. bench/record.sh bench/results/transports/transports-$(CROSS_SUFFIX) $(TRANSPORTS_BENCHTIME) $(BENCH_COUNT) \
+		TransportSerial/RawCgo TransportSerial/Purego TransportSerial/Gusset TransportSerial/Wazero TransportSerial/UnixIPC \
+		TransportParallel/RawCgo TransportParallel/Purego TransportParallel/Gusset TransportParallel/Wazero TransportParallel/UnixIPC
+	RECORD_DIR=bench/transports RECORD_PKG=. RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/transports/threads-$(CROSS_SUFFIX) 3x $(PRESSURE_COUNT) \
+		TransportThreads/RawCgo TransportThreads/Purego TransportThreads/Gusset TransportThreads/Wazero TransportThreads/UnixIPC
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo

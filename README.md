@@ -397,11 +397,10 @@ measurement. Before is the original `main`; after is spin-then-park.
 
 ![OS threads on the Linux VM](docs/img/vm-threads.svg)
 
-The shared-memory ring (`ring-*.txt`) and the crossover against blocking cgo on
-that host (`transport-*.txt`) are not charted: the first was run by hand, without
-the provenance header, and the second is refused by `benchplot`'s calibration
-check. [Benchmarks, plotted](docs/benchmarks.md) says why and lists every
-benchmark in the tree.
+The historical hand-run ring files (`ring-*.txt`) are not charted because they
+carry no provenance header. The certified Linux VM crossover, Go SIMD, and
+multi-transport comparisons are charted in [Benchmarks, plotted](docs/benchmarks.md)
+and [Should you adopt Gusset?](docs/choosing.md).
 
 The measurement the design rests on. A blocking cgo call parks an M inside Rust
 for its whole duration, so the thread count tracks **concurrency**; Gusset's

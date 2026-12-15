@@ -1,0 +1,375 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T15:27:40Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/transports .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 18
+# gusset-bench-arms: TransportSerial/RawCgo TransportSerial/Purego TransportSerial/Gusset TransportSerial/Wazero TransportSerial/UnixIPC TransportParallel/RawCgo TransportParallel/Purego TransportParallel/Gusset TransportParallel/Wazero TransportParallel/UnixIPC
+# gusset-bench-benchtime: 500ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.26
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportSerial/RawCgo/noop-4         	10410008	        58.18 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/noop-4         	10470104	        57.88 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/noop-4         	10415779	        57.91 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/noop-4         	10410410	        58.79 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/noop-4         	10386842	        57.87 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/noop-4         	10354892	        57.79 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000it-1us-4   	  459591	      1334 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000it-1us-4   	  432595	      1314 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000it-1us-4   	  464599	      1318 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000it-1us-4   	  457258	      1307 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000it-1us-4   	  462242	      1315 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000it-1us-4   	  457621	      1324 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/10000it-12us-4 	   47070	     12832 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/10000it-12us-4 	   46830	     12744 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/10000it-12us-4 	   47293	     12725 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/10000it-12us-4 	   47412	     12997 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/10000it-12us-4 	   45762	     12703 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/10000it-12us-4 	   47376	     12729 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/100000it-123us-4         	    4706	    134918 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/100000it-123us-4         	    4759	    135793 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/100000it-123us-4         	    4741	    136381 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/100000it-123us-4         	    4796	    137770 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/100000it-123us-4         	    4416	    136140 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/100000it-123us-4         	    4740	    135149 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000000it-1245us-4       	     472	   1278099 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000000it-1245us-4       	     462	   1299435 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000000it-1245us-4       	     445	   1316345 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000000it-1245us-4       	     471	   1317517 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000000it-1245us-4       	     459	   1409330 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTransportSerial/RawCgo/1000000it-1245us-4       	     460	   1313192 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	transportbench	20.634s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportSerial/Purego/noop-4         	 1233343	       496.4 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/noop-4         	 1205628	       502.7 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/noop-4         	 1000000	       506.1 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/noop-4         	 1219989	       494.2 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/noop-4         	 1202943	       509.2 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/noop-4         	 1204994	       506.6 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000it-1us-4   	  325966	      1780 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000it-1us-4   	  336066	      1758 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000it-1us-4   	  329739	      1775 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000it-1us-4   	  294061	      1780 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000it-1us-4   	  340058	      1792 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000it-1us-4   	  301035	      1797 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/10000it-12us-4 	   45063	     13292 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/10000it-12us-4 	   44535	     13620 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/10000it-12us-4 	   44427	     13479 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/10000it-12us-4 	   44151	     13659 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/10000it-12us-4 	   44937	     13286 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/10000it-12us-4 	   45049	     13243 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/100000it-125us-4         	    4298	    129341 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/100000it-125us-4         	    4646	    129965 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/100000it-125us-4         	    4566	    131776 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/100000it-125us-4         	    4762	    129237 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/100000it-125us-4         	    4746	    129295 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/100000it-125us-4         	    4664	    133208 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000000it-1229us-4       	     457	   1324467 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000000it-1229us-4       	     456	   1292772 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000000it-1229us-4       	     469	   1302754 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000000it-1229us-4       	     469	   1283151 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000000it-1229us-4       	     464	   1309512 ns/op	      40 B/op	       3 allocs/op
+BenchmarkTransportSerial/Purego/1000000it-1229us-4       	     468	   1279551 ns/op	      40 B/op	       3 allocs/op
+PASS
+ok  	transportbench	22.447s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportSerial/Gusset/noop-4         	  183837	      3439 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/noop-4         	  152416	      3750 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/noop-4         	  179043	      3366 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/noop-4         	  161380	      3586 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/noop-4         	  154248	      3324 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/noop-4         	  176565	      3592 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000it-1us-4   	  131464	      4849 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000it-1us-4   	  102336	      5298 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000it-1us-4   	  121470	      4729 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000it-1us-4   	  138138	      4771 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000it-1us-4   	  133449	      4744 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000it-1us-4   	  134624	      4527 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/10000it-12us-4 	   36158	     17953 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/10000it-12us-4 	   34028	     17081 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/10000it-12us-4 	   33972	     17580 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/10000it-12us-4 	   33392	     17088 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/10000it-12us-4 	   35408	     16985 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/10000it-12us-4 	   34740	     17740 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/100000it-125us-4         	    3693	    152172 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/100000it-125us-4         	    3902	    155826 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/100000it-125us-4         	    3528	    156259 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/100000it-125us-4         	    3744	    155815 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/100000it-125us-4         	    3733	    153477 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/100000it-125us-4         	    3867	    155989 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000000it-1313us-4       	     393	   1481551 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000000it-1313us-4       	     405	   1470479 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000000it-1313us-4       	     406	   1495192 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000000it-1313us-4       	     405	   1480003 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000000it-1313us-4       	     405	   1473343 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Gusset/1000000it-1313us-4       	     399	   1492281 ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	transportbench	22.096s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportSerial/Wazero/noop-4         	 4278552	       143.4 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/noop-4         	 4337271	       139.4 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/noop-4         	 4260550	       140.3 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/noop-4         	 4227292	       136.6 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/noop-4         	 4332260	       137.0 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/noop-4         	 4284013	       137.1 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000it-1us-4   	  393301	      1455 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000it-1us-4   	  416760	      1494 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000it-1us-4   	  415064	      1494 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000it-1us-4   	  364602	      1486 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000it-1us-4   	  392668	      1467 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000it-1us-4   	  401271	      1455 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/10000it-12us-4 	   45510	     13197 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/10000it-12us-4 	   44367	     13401 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/10000it-12us-4 	   45762	     13140 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/10000it-12us-4 	   44068	     13269 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/10000it-12us-4 	   45675	     13157 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/10000it-12us-4 	   44644	     13144 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/100000it-124us-4         	    4600	    131158 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/100000it-124us-4         	    4563	    131589 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/100000it-124us-4         	    4540	    130196 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/100000it-124us-4         	    4533	    129829 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/100000it-124us-4         	    4609	    129842 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/100000it-124us-4         	    4231	    130134 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000000it-1246us-4       	     464	   1353050 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000000it-1246us-4       	     457	   1303965 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000000it-1246us-4       	     452	   1307170 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000000it-1246us-4       	     462	   1308185 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000000it-1246us-4       	     458	   1294007 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/Wazero/1000000it-1246us-4       	     460	   1326969 ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	transportbench	20.844s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportSerial/UnixIPC/noop-4         	   13083	     45873 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/noop-4         	   12678	     47103 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/noop-4         	   12908	     44982 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/noop-4         	   10000	     51533 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/noop-4         	   15270	     38026 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/noop-4         	   13466	     47957 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000it-1us-4   	   10000	     56735 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000it-1us-4   	    8448	     61270 ns/op	       9 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000it-1us-4   	    8905	     61303 ns/op	       9 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000it-1us-4   	    9744	     60051 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000it-1us-4   	   10048	     59978 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000it-1us-4   	    8851	     58263 ns/op	       9 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/10000it-12us-4 	    8793	     67991 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/10000it-12us-4 	    7940	     66054 ns/op	       9 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/10000it-12us-4 	    7844	     66226 ns/op	       9 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/10000it-12us-4 	    8080	     64643 ns/op	       9 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/10000it-12us-4 	    8096	     65566 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/10000it-12us-4 	    8200	     66504 ns/op	       9 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/100000it-123us-4         	    3100	    189108 ns/op	      11 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/100000it-123us-4         	    3105	    197940 ns/op	      11 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/100000it-123us-4         	    3013	    189314 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/100000it-123us-4         	    3072	    189922 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/100000it-123us-4         	    3114	    189461 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/100000it-123us-4         	    3045	    193945 ns/op	       8 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000000it-1249us-4       	     416	   1418646 ns/op	      30 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000000it-1249us-4       	     423	   1439026 ns/op	      30 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000000it-1249us-4       	     422	   1406825 ns/op	      30 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000000it-1249us-4       	     424	   1410776 ns/op	      30 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000000it-1249us-4       	     417	   1422806 ns/op	      30 B/op	       1 allocs/op
+BenchmarkTransportSerial/UnixIPC/1000000it-1249us-4       	     422	   1454356 ns/op	      10 B/op	       1 allocs/op
+PASS
+ok  	transportbench	22.434s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportParallel/RawCgo/noop-4         	37182576	        16.64 ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/noop-4         	38681724	        16.47 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/noop-4         	39140610	        17.01 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/noop-4         	40006738	        16.31 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/noop-4         	39025064	        17.81 ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/noop-4         	38486882	        16.70 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000it-1us-4   	 1402711	       412.3 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000it-1us-4   	 1463706	       418.9 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000it-1us-4   	 1507202	       418.2 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000it-1us-4   	 1431624	       412.3 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000it-1us-4   	 1485290	       420.8 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000it-1us-4   	 1408480	       419.1 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/10000it-12us-4 	  160938	      3950 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/10000it-12us-4 	  165910	      4019 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/10000it-12us-4 	  158714	      4013 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/10000it-12us-4 	  149034	      4019 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/10000it-12us-4 	  159702	      4024 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/10000it-12us-4 	  155283	      3908 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/100000it-124us-4         	   16466	     36747 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/100000it-124us-4         	   16693	     35952 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/100000it-124us-4         	   16260	     36945 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/100000it-124us-4         	   15644	     35972 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/100000it-124us-4         	   16304	     37089 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/100000it-124us-4         	   15860	     36030 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000000it-1243us-4       	    1760	    327494 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000000it-1243us-4       	    1773	    326682 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000000it-1243us-4       	    1732	    333293 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000000it-1243us-4       	    1729	    324954 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000000it-1243us-4       	    1828	    327996 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkTransportParallel/RawCgo/1000000it-1243us-4       	    1842	    324680 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	transportbench	23.951s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportParallel/Purego/noop-4         	 4127023	       139.1 ns/op	         1.000 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/noop-4         	 4286782	       146.1 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/noop-4         	 3970076	       143.3 ns/op	         1.000 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/noop-4         	 4360947	       140.8 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/noop-4         	 4266939	       147.2 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/noop-4         	 4162460	       139.6 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000it-1us-4   	 1000000	       533.5 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000it-1us-4   	 1000000	       544.2 ns/op	         1.000 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000it-1us-4   	 1000000	       547.9 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000it-1us-4   	 1000000	       556.8 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000it-1us-4   	 1000000	       545.7 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000it-1us-4   	 1000000	       557.2 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/10000it-12us-4 	  132730	      4544 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/10000it-12us-4 	  156722	      4222 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/10000it-12us-4 	  139734	      4354 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/10000it-12us-4 	  128120	      4575 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/10000it-12us-4 	  136513	      4299 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/10000it-12us-4 	  131088	      4232 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/100000it-126us-4         	   15040	     40578 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/100000it-126us-4         	   14618	     39187 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/100000it-126us-4         	   15087	     38958 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/100000it-126us-4         	   15242	     39584 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/100000it-126us-4         	   15772	     40313 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/100000it-126us-4         	   15590	     39327 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000000it-1244us-4       	    1725	    352342 ns/op	         0 Δthreads	      41 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000000it-1244us-4       	    1615	    341414 ns/op	         0 Δthreads	      40 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000000it-1244us-4       	    1681	    344995 ns/op	         0 Δthreads	      41 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000000it-1244us-4       	    1762	    345694 ns/op	         0 Δthreads	      41 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000000it-1244us-4       	    1700	    351296 ns/op	         0 Δthreads	      42 B/op	       3 allocs/op
+BenchmarkTransportParallel/Purego/1000000it-1244us-4       	    1755	    348644 ns/op	         0 Δthreads	      41 B/op	       3 allocs/op
+PASS
+ok  	transportbench	22.231s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportParallel/Gusset/noop-4         	  222440	      2765 ns/op	         1.000 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/noop-4         	  214831	      2691 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/noop-4         	  203901	      2718 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/noop-4         	  203119	      2812 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/noop-4         	  250146	      2698 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/noop-4         	  211086	      2751 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000it-1us-4   	  232242	      2676 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000it-1us-4   	  228793	      2605 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000it-1us-4   	  220011	      2627 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000it-1us-4   	  228589	      2722 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000it-1us-4   	  242690	      2611 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000it-1us-4   	  240103	      2643 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/10000it-12us-4 	   94334	      5401 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/10000it-12us-4 	  103978	      5522 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/10000it-12us-4 	   97534	      5389 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/10000it-12us-4 	  115826	      5445 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/10000it-12us-4 	  106840	      5281 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/10000it-12us-4 	   98821	      5463 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/100000it-123us-4         	    9975	     55751 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/100000it-123us-4         	   10000	     55737 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/100000it-123us-4         	   10000	     57279 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/100000it-123us-4         	   10000	     56091 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/100000it-123us-4         	    9991	     55977 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/100000it-123us-4         	   10000	     55123 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000000it-1250us-4       	    1597	    362092 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000000it-1250us-4       	    1612	    363328 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000000it-1250us-4       	    1623	    366689 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000000it-1250us-4       	    1604	    362978 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000000it-1250us-4       	    1629	    359312 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Gusset/1000000it-1250us-4       	    1548	    364705 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+PASS
+ok  	transportbench	19.305s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportParallel/Wazero/noop-4         	 2601270	       239.3 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/noop-4         	 2426476	       256.6 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/noop-4         	 2695920	       244.2 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/noop-4         	 2547757	       236.6 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/noop-4         	 2497768	       238.5 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/noop-4         	 2479244	       238.5 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000it-1us-4   	 1000000	       506.4 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000it-1us-4   	 1000000	       540.6 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000it-1us-4   	  923054	       613.3 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000it-1us-4   	 1212487	       517.5 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000it-1us-4   	 1219300	       505.3 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000it-1us-4   	 1197103	       629.8 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/10000it-12us-4 	  155175	      3332 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/10000it-12us-4 	  179731	      3414 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/10000it-12us-4 	  161074	      3336 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/10000it-12us-4 	  179445	      3385 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/10000it-12us-4 	  163359	      3363 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/10000it-12us-4 	  176853	      3335 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/100000it-123us-4         	   18352	     32776 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/100000it-123us-4         	   18348	     32877 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/100000it-123us-4         	   18404	     32612 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/100000it-123us-4         	   18379	     33126 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/100000it-123us-4         	   18232	     32872 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/100000it-123us-4         	   18360	     32478 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000000it-1247us-4       	    1807	    323275 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000000it-1247us-4       	    1836	    330443 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000000it-1247us-4       	    1694	    333547 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000000it-1247us-4       	    1843	    337663 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000000it-1247us-4       	    1834	    330671 ns/op	         0 Δthreads	      10 B/op	       1 allocs/op
+BenchmarkTransportParallel/Wazero/1000000it-1247us-4       	    1842	    325300 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+PASS
+ok  	transportbench	24.298s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportParallel/UnixIPC/noop-4         	   81290	      7404 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/noop-4         	   79725	      7542 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/noop-4         	   80811	      8008 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/noop-4         	   66903	      8187 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/noop-4         	   72859	      9991 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/noop-4         	   77930	      7663 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000it-1us-4   	   61578	      9498 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000it-1us-4   	   45868	     11447 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000it-1us-4   	   57433	     10706 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000it-1us-4   	   59970	      9063 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000it-1us-4   	   53196	     11759 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000it-1us-4   	   48420	     10776 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/10000it-12us-4 	   36204	     15723 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/10000it-12us-4 	   30129	     17680 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/10000it-12us-4 	   33734	     14910 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/10000it-12us-4 	   34452	     15151 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/10000it-12us-4 	   33697	     16450 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/10000it-12us-4 	   29368	     19073 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/100000it-135us-4         	    8256	     67436 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/100000it-135us-4         	    7938	     70234 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/100000it-135us-4         	    8031	     65760 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/100000it-135us-4         	    7902	     70043 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/100000it-135us-4         	    8899	     67326 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/100000it-135us-4         	    7725	     65674 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000000it-1247us-4       	    1285	    426352 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000000it-1247us-4       	    1287	    429197 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000000it-1247us-4       	    1411	    433377 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000000it-1247us-4       	    1431	    432474 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000000it-1247us-4       	    1413	    430880 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkTransportParallel/UnixIPC/1000000it-1247us-4       	    1375	    424756 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+PASS
+ok  	transportbench	23.823s

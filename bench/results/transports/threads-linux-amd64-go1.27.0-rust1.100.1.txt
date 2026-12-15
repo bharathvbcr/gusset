@@ -1,0 +1,226 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T15:28:20Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/transports .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 18
+# gusset-bench-arms: TransportThreads/RawCgo TransportThreads/Purego TransportThreads/Gusset TransportThreads/Wazero TransportThreads/UnixIPC
+# gusset-bench-benchtime: 3x
+# gusset-bench-count: 6
+# gusset-bench-isolated-reps: yes
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/RawCgo/conc128-4         	       3	  44726714 ns/op	         0 peakDthreads	        17.00 peakThreads
+PASS
+ok  	transportbench	0.195s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/RawCgo/conc128-4         	       3	  47831215 ns/op	         3.000 peakDthreads	        22.00 peakThreads
+PASS
+ok  	transportbench	0.208s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/RawCgo/conc128-4         	       3	  45629543 ns/op	         5.000 peakDthreads	        18.00 peakThreads
+PASS
+ok  	transportbench	0.203s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/RawCgo/conc128-4         	       3	  48232210 ns/op	         5.000 peakDthreads	        25.00 peakThreads
+PASS
+ok  	transportbench	0.209s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/RawCgo/conc128-4         	       3	  45810703 ns/op	         1.000 peakDthreads	        18.00 peakThreads
+PASS
+ok  	transportbench	0.196s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/RawCgo/conc128-4         	       3	  46999727 ns/op	         1.000 peakDthreads	        18.00 peakThreads
+PASS
+ok  	transportbench	0.206s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Purego/conc128-4         	       3	  49236932 ns/op	         3.000 peakDthreads	        19.00 peakThreads
+PASS
+ok  	transportbench	0.221s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Purego/conc128-4         	       3	  45321234 ns/op	         3.000 peakDthreads	        21.00 peakThreads
+PASS
+ok  	transportbench	0.197s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Purego/conc128-4         	       3	  46795735 ns/op	         3.000 peakDthreads	        20.00 peakThreads
+PASS
+ok  	transportbench	0.203s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Purego/conc128-4         	       3	  44551355 ns/op	         3.000 peakDthreads	        21.00 peakThreads
+PASS
+ok  	transportbench	0.195s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Purego/conc128-4         	       3	  47960785 ns/op	         5.000 peakDthreads	        19.00 peakThreads
+PASS
+ok  	transportbench	0.211s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Purego/conc128-4         	       3	  48373632 ns/op	         0 peakDthreads	        20.00 peakThreads
+PASS
+ok  	transportbench	0.211s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Gusset/conc128-4         	       3	  49460398 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.219s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Gusset/conc128-4         	       3	  50916607 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.232s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Gusset/conc128-4         	       3	  50814990 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.229s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Gusset/conc128-4         	       3	  52365940 ns/op	         0 peakDthreads	         8.000 peakThreads
+PASS
+ok  	transportbench	0.236s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Gusset/conc128-4         	       3	  50780910 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.226s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Gusset/conc128-4         	       3	  50546141 ns/op	         1.000 peakDthreads	         8.000 peakThreads
+PASS
+ok  	transportbench	0.230s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Wazero/conc128-4         	       3	  44009451 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.199s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Wazero/conc128-4         	       3	  43833238 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.198s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Wazero/conc128-4         	       3	  43594450 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.197s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Wazero/conc128-4         	       3	  44634525 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.208s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Wazero/conc128-4         	       3	  44481146 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.199s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/Wazero/conc128-4         	       3	  45384408 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.210s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/UnixIPC/conc128-4         	       3	  61197561 ns/op	         0 peakDthreads	         8.000 peakThreads
+PASS
+ok  	transportbench	0.271s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/UnixIPC/conc128-4         	       3	  62617299 ns/op	         1.000 peakDthreads	         8.000 peakThreads
+PASS
+ok  	transportbench	0.280s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/UnixIPC/conc128-4         	       3	  60157161 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.275s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/UnixIPC/conc128-4         	       3	  55677690 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.263s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/UnixIPC/conc128-4         	       3	  60530767 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.275s
+goos: linux
+goarch: amd64
+pkg: transportbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkTransportThreads/UnixIPC/conc128-4         	       3	  56382572 ns/op	         0 peakDthreads	         7.000 peakThreads
+PASS
+ok  	transportbench	0.255s

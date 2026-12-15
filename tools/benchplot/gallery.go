@@ -266,7 +266,7 @@ func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]b
 	}
 	return barChart(
 		"Peak OS threads with 512 calls in flight",
-		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. A single run per bar, so a gap of a few threads is not resolved.",
+		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. Linux VM bars are medians of 6 isolated processes; darwin is 1 run.",
 		"peak OS threads",
 		[]string{"darwin arm64, 18 cores", "linux amd64 VM, 4 vCPU"},
 		[]barSeries{
@@ -277,12 +277,14 @@ func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]b
 		false, func(v float64) string { return fmt.Sprintf("%.0f", v) })
 }
 
-// pressureName finds the ThreadPressure benchmark for a transport. The name
-// carries a calibrated duration ("10000000it-7180us") that differs per host,
-// so it is discovered rather than spelled out.
+// pressureName finds the ThreadPressure benchmark for a transport. Older
+// recordings carry a calibrated duration ("10000000it-7180us"), while isolated
+// multi-process recordings use the stable "10000000it" prefix.
 func pressureName(m map[string][]benchfile.Sample, transport string) (string, bool) {
 	for name := range m {
-		if strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it-") && strings.Contains(name, "/"+transport+"/") {
+		if (strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it-") ||
+			strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it/")) &&
+			strings.Contains(name, "/"+transport+"/") {
 			return name, true
 		}
 	}

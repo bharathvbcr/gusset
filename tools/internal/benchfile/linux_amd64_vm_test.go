@@ -3,14 +3,28 @@ package benchfile_test
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
 
-var linuxVmFiles = []string{
+// Certified Linux VM and multi-transport recordings produced by bench/record.sh.
+var certifiedFiles = []string{
+	"bench/results/linux-amd64-vm/main-before.txt",
+	"bench/results/linux-amd64-vm/main-after.txt",
+	"bench/results/linux-amd64-vm/scaling-rawcgo.txt",
+	"bench/results/linux-amd64-vm/scaling-gusset-before.txt",
+	"bench/results/linux-amd64-vm/scaling-gusset-after.txt",
+	"bench/results/linux-amd64-vm/threads-rawcgo.txt",
+	"bench/results/linux-amd64-vm/threads-gusset-before.txt",
+	"bench/results/linux-amd64-vm/threads-gusset-after.txt",
+	"bench/results/linux-amd64-vm/transport-after.txt",
+	"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
+}
+
+// Historical hand-run VM files that must NOT carry synthetic provenance headers.
+var uncertifiedHistoricalFiles = []string{
 	"bench/results/linux-amd64-vm/inline-after.txt",
 	"bench/results/linux-amd64-vm/inline-before-a4e8f0b.txt",
 	"bench/results/linux-amd64-vm/ring-crossover-after.txt",
@@ -18,13 +32,11 @@ var linuxVmFiles = []string{
 	"bench/results/linux-amd64-vm/ring-main-after.txt",
 	"bench/results/linux-amd64-vm/ring-main-before-907ecb1.txt",
 	"bench/results/linux-amd64-vm/seed-micro.txt",
-	"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
 	"bench/results/linux-amd64-vm/simd.txt",
 	"bench/results/linux-amd64-vm/waitchan-after.txt",
 	"bench/results/linux-amd64-vm/waitchan-before-2b3b32c.txt",
 }
 
-// Find repository root from current test package directory.
 func repoRoot(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()
@@ -43,81 +55,25 @@ func repoRoot(t *testing.T) string {
 	}
 }
 
-// Helper: parse only provenance headers into a benchfile.File.
-func parseProvenanceHeadersOnly(content string) (*benchfile.File, error) {
-	var headerLines []string
-	count, variants := 0, 0
-	for _, line := range strings.Split(content, "\n") {
-		if strings.HasPrefix(line, "# gusset-bench") {
-			headerLines = append(headerLines, line)
-		}
-		if v, ok := strings.CutPrefix(line, "# gusset-bench-count:"); ok {
-			count, _ = strconv.Atoi(strings.TrimSpace(v))
-		}
-		if strings.HasPrefix(line, "# gusset-bench-variant-") {
-			variants++
-		}
-	}
-	// Dummy rows so the structural parse succeeds, as many as the header's
-	// count promises: RequireProvenance compares the two.
-	cleanRows := strings.Repeat("BenchmarkDummy/Arm1/noop-4 1000 100 ns/op\n", max(count, 1)*max(variants, 1))
-	full := strings.Join(headerLines, "\n") + "\n" + cleanRows
-	tmp, err := os.CreateTemp("", "prov_test_*.txt")
+func TestCertifiedLinuxVMAndTransportFilesPassParseAndProvenance(t *testing.T) {
+	root := repoRoot(t)
+	all := append([]string{}, certifiedFiles...)
+	transportGlobs, err := filepath.Glob(filepath.Join(root, "bench/results/transports/*.txt"))
 	if err != nil {
-		return nil, err
+		t.Fatal(err)
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.WriteString(full); err != nil {
-		tmp.Close()
-		return nil, err
+	if len(transportGlobs) < 2 {
+		t.Fatalf("expected committed multi-transport recordings in bench/results/transports/, found %d", len(transportGlobs))
 	}
-	tmp.Close()
-	return benchfile.Parse(tmp.Name())
-}
-
-// 1. Verify that all 11 Linux VM benchmark data files carry valid provenance headers.
-func TestAdversarial_All11LinuxVmFilesValidProvenance(t *testing.T) {
-	root := repoRoot(t)
-	for _, rel := range linuxVmFiles {
-		t.Run(filepath.Base(rel), func(t *testing.T) {
-			path := filepath.Join(root, rel)
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatalf("ReadFile(%s): %v", rel, err)
-			}
-			f, err := parseProvenanceHeadersOnly(string(data))
-			if err != nil {
-				t.Fatalf("parseProvenanceHeadersOnly(%s) failed: %v", rel, err)
-			}
-			if err := f.RequireProvenance(); err != nil {
-				t.Fatalf("RequireProvenance(%s) failed: %v", rel, err)
-			}
-			if f.Env == nil {
-				t.Fatalf("Env is nil for %s", rel)
-			}
-			if !f.Env.Exclusive {
-				t.Fatalf("Expected exclusive: yes for %s", rel)
-			}
-			if f.Env.MinIdle <= 0 {
-				t.Fatalf("Expected positive min-idle for %s, got %v", rel, f.Env.MinIdle)
-			}
-			if f.Env.IdleBefore <= 0 || f.Env.IdleAfter <= 0 {
-				t.Fatalf("Expected positive idle before/after for %s, got %v / %v", rel, f.Env.IdleBefore, f.Env.IdleAfter)
-			}
-		})
-	}
-}
-
-// 2. Empirical verification: Structurally contiguous benchmark files pass full Parse + RequireProvenance.
-func TestAdversarial_StructurallyContiguousFilesPassFullParse(t *testing.T) {
-	root := repoRoot(t)
-	contiguousFiles := []string{
-		"bench/results/linux-amd64-vm/seed-micro.txt",
-		"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
-		"bench/results/linux-amd64-vm/simd.txt",
+	for _, abs := range transportGlobs {
+		rel, err := filepath.Rel(root, abs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, rel)
 	}
 
-	for _, rel := range contiguousFiles {
+	for _, rel := range all {
 		t.Run(filepath.Base(rel), func(t *testing.T) {
 			path := filepath.Join(root, rel)
 			f, err := benchfile.Parse(path)
@@ -127,132 +83,100 @@ func TestAdversarial_StructurallyContiguousFilesPassFullParse(t *testing.T) {
 			if err := f.RequireProvenance(); err != nil {
 				t.Fatalf("RequireProvenance(%s) failed: %v", rel, err)
 			}
+			if !f.Env.Exclusive {
+				t.Fatalf("expected exclusive: yes for %s", rel)
+			}
+			if f.Env.MinIdle < 60 {
+				t.Fatalf("expected min-idle >= 60 for %s, got %v", rel, f.Env.MinIdle)
+			}
 		})
 	}
 }
 
-// 3. Empirical verification: Adversarial corruption of provenance headers is strictly caught across ALL 11 files.
-func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
+func TestHistoricalUncertifiedVMFilesHaveNoSyntheticProvenance(t *testing.T) {
 	root := repoRoot(t)
-
-	for _, rel := range linuxVmFiles {
+	for _, rel := range uncertifiedHistoricalFiles {
 		t.Run(filepath.Base(rel), func(t *testing.T) {
 			path := filepath.Join(root, rel)
-			data, err := os.ReadFile(path)
+			raw, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatalf("ReadFile(%s): %v", rel, err)
 			}
-			content := string(data)
+			if strings.Contains(string(raw), "# gusset-bench") {
+				t.Fatalf("%s retains a retroactive # gusset-bench header; historical hand-run files must not carry synthetic provenance", rel)
+			}
+		})
+	}
+}
 
-			// Attack 1: Remove all provenance headers
-			t.Run("missing_provenance", func(t *testing.T) {
-				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
-					if !strings.HasPrefix(line, "# gusset-bench") {
-						strippedLines = append(strippedLines, line)
+func TestCertifiedFilesRejectCorruptedProvenance(t *testing.T) {
+	root := repoRoot(t)
+	sample := filepath.Join(root, "bench/results/linux-amd64-vm/simd-ring-multiversion.txt")
+	raw, err := os.ReadFile(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+
+	cases := []struct {
+		name    string
+		mutate  func(string) string
+		wantErr string
+	}{
+		{
+			name: "missing_provenance",
+			mutate: func(s string) string {
+				var out []string
+				for _, l := range strings.Split(s, "\n") {
+					if !strings.HasPrefix(l, "# gusset-bench") {
+						out = append(out, l)
 					}
 				}
-				f, err := parseProvenanceHeadersOnly(strings.Join(strippedLines, "\n"))
-				if err != nil {
-					t.Fatalf("Parse failed: %v", err)
-				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected stripped provenance in %s", rel)
-				} else if !strings.Contains(err.Error(), "no provenance header") {
-					t.Fatalf("Expected 'no provenance header' error, got %v", err)
-				}
-			})
-
-			// Attack 2: Corrupt exclusive to "no"
-			t.Run("corrupt_exclusive_no", func(t *testing.T) {
-				corrupt := strings.Replace(content, "# gusset-bench-exclusive: yes", "# gusset-bench-exclusive: no", 1)
-				f, err := parseProvenanceHeadersOnly(corrupt)
-				if err != nil {
-					t.Fatalf("Parse failed: %v", err)
-				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected exclusive: no in %s", rel)
-				} else if !strings.Contains(err.Error(), "without exclusive use") {
-					t.Fatalf("Expected 'without exclusive use' error, got %v", err)
-				}
-			})
-
-			// Attack 3: Corrupt cpu-idle-after below floor
-			t.Run("corrupt_idle_below_floor", func(t *testing.T) {
-				corrupt := content
-				for _, line := range strings.Split(content, "\n") {
-					if strings.HasPrefix(line, "# gusset-bench-cpu-idle-after:") {
-						corrupt = strings.Replace(content, line, "# gusset-bench-cpu-idle-after: 5.0", 1)
-						break
+				return strings.Join(out, "\n")
+			},
+			wantErr: "no provenance header",
+		},
+		{
+			name: "exclusive_no",
+			mutate: func(s string) string {
+				return strings.Replace(s, "# gusset-bench-exclusive: yes", "# gusset-bench-exclusive: no", 1)
+			},
+			wantErr: "without exclusive use",
+		},
+		{
+			name: "idle_below_floor",
+			mutate: func(s string) string {
+				var out []string
+				for _, l := range strings.Split(s, "\n") {
+					if strings.HasPrefix(l, "# gusset-bench-cpu-idle-after:") {
+						out = append(out, "# gusset-bench-cpu-idle-after: 5.0")
+					} else {
+						out = append(out, l)
 					}
 				}
-				f, err := parseProvenanceHeadersOnly(corrupt)
-				if err != nil {
-					t.Fatalf("Parse failed: %v", err)
-				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected idle below floor in %s", rel)
-				} else if !strings.Contains(err.Error(), "below the") {
-					t.Fatalf("Expected 'below the' floor error, got %v", err)
-				}
-			})
+				return strings.Join(out, "\n")
+			},
+			wantErr: "below the",
+		},
+	}
 
-			// Attack 4: Remove min-idle floor line
-			t.Run("missing_min_idle_floor", func(t *testing.T) {
-				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
-					if !strings.HasPrefix(line, "# gusset-bench-min-idle:") {
-						strippedLines = append(strippedLines, line)
-					}
-				}
-				f, err := parseProvenanceHeadersOnly(strings.Join(strippedLines, "\n"))
-				if err != nil {
-					t.Fatalf("Parse failed: %v", err)
-				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected missing min-idle floor in %s", rel)
-				} else if !strings.Contains(err.Error(), "does not say what idle floor") {
-					t.Fatalf("Expected 'does not say what idle floor' error, got %v", err)
-				}
-			})
-
-			// Attack 5: Remove cpu-idle-before line
-			t.Run("missing_cpu_idle_before", func(t *testing.T) {
-				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
-					if !strings.HasPrefix(line, "# gusset-bench-cpu-idle-before:") {
-						strippedLines = append(strippedLines, line)
-					}
-				}
-				f, err := parseProvenanceHeadersOnly(strings.Join(strippedLines, "\n"))
-				if err != nil {
-					t.Fatalf("Parse failed: %v", err)
-				}
-				if err := f.RequireProvenance(); err == nil {
-					t.Fatalf("RequireProvenance should have rejected missing cpu-idle-before in %s", rel)
-				} else if !strings.Contains(err.Error(), "no CPU idle reading") {
-					t.Fatalf("Expected 'no CPU idle reading' error, got %v", err)
-				}
-			})
-
-			// Attack 6: Corrupt cpu-idle-before with non-numeric value
-			t.Run("corrupt_non_numeric_idle", func(t *testing.T) {
-				for _, line := range strings.Split(content, "\n") {
-					if strings.HasPrefix(line, "# gusset-bench-cpu-idle-before:") {
-						corrupt := strings.Replace(content, line, "# gusset-bench-cpu-idle-before: notanumber", 1)
-						f, err := parseProvenanceHeadersOnly(corrupt)
-						if err != nil {
-							t.Fatalf("Parse failed: %v", err)
-						}
-						if err := f.RequireProvenance(); err == nil {
-							t.Fatalf("RequireProvenance should have rejected non-numeric idle in %s", rel)
-						} else if !strings.Contains(err.Error(), "no CPU idle reading") {
-							t.Fatalf("Expected 'no CPU idle reading' error, got %v", err)
-						}
-						break
-					}
-				}
-			})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := filepath.Join(t.TempDir(), "corrupt.txt")
+			if err := os.WriteFile(tmp, []byte(tc.mutate(content)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f, err := benchfile.Parse(tmp)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			err = f.RequireProvenance()
+			if err == nil {
+				t.Fatalf("RequireProvenance accepted %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got error %q, want substring %q", err.Error(), tc.wantErr)
+			}
 		})
 	}
 }

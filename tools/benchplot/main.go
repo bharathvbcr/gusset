@@ -705,6 +705,16 @@ func main() {
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
 	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+
+	// Extended certified suites: Linux VM crossover, Go SIMD crossover,
+	// docs/integrations.md SIMD citation, and multi-transport comparison.
+	extCharts, extStale := loadExtendedChartsAndDocs(*check)
+	for name, body := range extCharts {
+		files[name] = body
+	}
+	if extStale {
+		stale = true
+	}
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
