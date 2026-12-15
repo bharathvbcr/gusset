@@ -211,6 +211,14 @@ bench-crossover: linked-target-dir
 	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
 		CrossoverParallel/RawCgo CrossoverParallel/Gusset
+	@# Low-concurrency sweep (1, 2, 4, 8, GOMAXPROCS callers), one transport per
+	@# process, reporting both wall-clock ns/op and process cpu-ns/op.
+	bench/record.sh bench/results/crossover/concurrency-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
+		CrossoverConcurrency/RawCgo CrossoverConcurrency/Gusset
+	@# Co-located 200 us sleeper wakeup lateness beside 1- and 2-caller Gusset
+	@# streams across GOMAXPROCS 2, 3, 4, and 8.
+	RECORD_CPU=2,3,4,8 bench/record.sh bench/results/crossover/wakeup-$(CROSS_SUFFIX) 500x $(BENCH_COUNT) \
+		CoLocatedWakeup/callers1 CoLocatedWakeup/callers2
 	@# One transport per file, and count=1.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every

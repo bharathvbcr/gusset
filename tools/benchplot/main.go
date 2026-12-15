@@ -155,6 +155,14 @@ func (c *chart) axes(xLabel, yLabel string) {
 }
 
 func (c *chart) series(pts [][2]float64, col string) {
+	c.seriesStyled(pts, col, "")
+}
+
+func (c *chart) seriesDashed(pts [][2]float64, col string) {
+	c.seriesStyled(pts, col, `stroke-dasharray="6 4"`)
+}
+
+func (c *chart) seriesStyled(pts [][2]float64, col, dash string) {
 	var d strings.Builder
 	for i, p := range pts {
 		x, y := c.xy(p[0], p[1])
@@ -164,7 +172,10 @@ func (c *chart) series(pts [][2]float64, col string) {
 			fmt.Fprintf(&d, " L%.1f %.1f", x, y)
 		}
 	}
-	fmt.Fprintf(&c.b, `<path d="%s" fill="none" stroke="%s" stroke-width="2.4" stroke-linejoin="round"/>`, d.String(), col)
+	if dash != "" {
+		dash = " " + dash
+	}
+	fmt.Fprintf(&c.b, `<path d="%s" fill="none" stroke="%s" stroke-width="2.4" stroke-linejoin="round"%s/>`, d.String(), col, dash)
 	for _, p := range pts {
 		x, y := c.xy(p[0], p[1])
 		fmt.Fprintf(&c.b, `<circle cx="%.1f" cy="%.1f" r="3.6" fill="%s"/>`, x, y, col)
@@ -645,6 +656,80 @@ func memChart(raw, gus map[string][]benchfile.Sample, concs []int, title, sub st
 	return c.done()
 }
 
+// concurrencyChart plots wall-clock ns/op (dashed) and process cpu-ns/op
+// (solid) across low caller counts for noop calls, exposing multi-core
+// spin-wait CPU burn at 1 caller and the 1-to-2-caller polling transition.
+func concurrencyChart(cm map[string][]benchfile.Sample, callers []int) string {
+	c := newChart(780, 430,
+		"Wall-clock latency vs process CPU time across low concurrency (noop)",
+		"Solid = process cpu-ns/op (getrusage); dashed = wall-clock ns/op. Lower is better.")
+
+	minV, maxV := math.Inf(1), 0.0
+	type pt struct {
+		rw, rc, gw, gc float64
+	}
+	pts := make([]pt, len(callers))
+	for i, n := range callers {
+		rPre := fmt.Sprintf("BenchmarkCrossoverConcurrency/RawCgo/conc%d/", n)
+		gPre := fmt.Sprintf("BenchmarkCrossoverConcurrency/Gusset/conc%d/", n)
+		p := pt{
+			rw: medianByIters(cm, rPre, 0, "ns/op"),
+			rc: medianByIters(cm, rPre, 0, "cpu-ns/op"),
+			gw: medianByIters(cm, gPre, 0, "ns/op"),
+			gc: medianByIters(cm, gPre, 0, "cpu-ns/op"),
+		}
+		pts[i] = p
+		for _, v := range []float64{p.rw, p.rc, p.gw, p.gc} {
+			if v > 0 && v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+	}
+
+	lo := math.Pow(10, math.Floor(math.Log10(minV)))
+	hi := math.Pow(10, math.Ceil(math.Log10(maxV)+0.25))
+	logY := func(v float64) float64 {
+		a, b := math.Log10(lo), math.Log10(hi)
+		return (math.Log10(v) - a) / (b - a)
+	}
+
+	for g := lo; g <= hi*1.0001; g *= 10 {
+		c.gridY(logY(g), fmtDur(g), false)
+	}
+	c.axes("concurrent callers", "time per op (log scale)")
+
+	var rwPts, rcPts, gwPts, gcPts [][2]float64
+	for i, n := range callers {
+		fx := 0.5
+		if len(callers) > 1 {
+			fx = float64(i) / float64(len(callers)-1)
+		}
+		c.xTick(fx, fmt.Sprintf("%d", n))
+		p := pts[i]
+		rwPts = append(rwPts, [2]float64{fx, logY(p.rw)})
+		rcPts = append(rcPts, [2]float64{fx, logY(p.rc)})
+		gwPts = append(gwPts, [2]float64{fx, logY(p.gw)})
+		gcPts = append(gcPts, [2]float64{fx, logY(p.gc)})
+		if i == 0 || i == 1 || i == len(callers)-1 {
+			c.pointLabel(fx, logY(p.gc), fmtDur(p.gc), colGus, -10)
+			c.pointLabel(fx, logY(p.gw), fmtDur(p.gw), colGus, 16)
+		}
+	}
+
+	c.seriesDashed(rwPts, colRaw)
+	c.series(rcPts, colRaw)
+	c.seriesDashed(gwPts, colGus)
+	c.series(gcPts, colGus)
+	c.legend([][2]string{
+		{colGus, "Gusset (solid CPU / dashed wall)"},
+		{colRaw, "blocking cgo (solid CPU / dashed wall)"},
+	})
+	return c.done()
+}
+
 // ---------------------------------------------------------------------------
 
 func main() {
@@ -654,17 +739,24 @@ func main() {
 	transport := mustOne(resultsDir, "transport-*.txt")
 	scalingRaw := mustOne(resultsDir, "scaling-rawcgo-*.txt")
 	scalingGus := mustOne(resultsDir, "scaling-gusset-*.txt")
+	concPath := mustOne(resultsDir, "concurrency-*.txt")
+	wakeupPath := mustOne(resultsDir, "wakeup-*.txt")
 
 	transportFile := mustLoadFile(transport)
 	tm := transportFile.ByName
 	rm := mustLoad(scalingRaw)
 	gm := mustLoad(scalingGus)
+	concFile := mustLoadFile(concPath)
+	cm := concFile.ByName
+	wakeupFile := mustLoadFile(wakeupPath)
 
 	// The work-size fragments are read back out of the committed benchmark
 	// names rather than hardcoded: the duration in each name is calibrated on
 	// the machine that ran it, so hardcoding would break on the next host.
 	works := discoverWorks(tm)
 	concs := discoverConcurrencies(rm)
+	concWorks := discoverConcurrencyWorks(cm)
+	concCallers := discoverConcurrencyCallers(cm)
 
 	// Before anything is drawn: a chart is a claim, and these ask whether the
 	// data behind it came off one quiet machine. benchfile.Parse catches a file
@@ -673,6 +765,9 @@ func main() {
 	// one process measured beside somebody else's load. All of it parses
 	// cleanly and none of it shows up as spread.
 	if err := checkCalibrationAgreement(tm); err != nil {
+		fatal(err)
+	}
+	if err := checkCalibrationAgreement(cm); err != nil {
 		fatal(err)
 	}
 	if err := checkTransportOrdering(tm, works); err != nil {
@@ -686,8 +781,9 @@ func main() {
 	}
 
 	files := map[string]string{
-		"crossover.svg": crossoverChart(tm, works),
-		"threads.svg":   threadChart(rm, gm, concs),
+		"crossover.svg":   crossoverChart(tm, works),
+		"concurrency.svg": concurrencyChart(cm, concCallers),
+		"threads.svg":     threadChart(rm, gm, concs),
 		"memory.svg": memChart(rm, gm, concs,
 			"Peak resident memory under the same load",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
@@ -704,7 +800,7 @@ func main() {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+	stale := writeDocTables(tm, rm, gm, cm, wakeupFile, works, concs, concWorks, concCallers, parallel, *check)
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
@@ -804,6 +900,64 @@ func discoverConcurrencies(m map[string][]benchfile.Sample) []int {
 	return out
 }
 
+func discoverConcurrencyWorks(m map[string][]benchfile.Sample) []workPoint {
+	const pre = "BenchmarkCrossoverConcurrency/RawCgo/conc1/"
+	var out []workPoint
+	for name := range m {
+		if !strings.HasPrefix(name, pre) {
+			continue
+		}
+		frag := strings.TrimPrefix(name, pre)
+		if frag == "noop" {
+			out = append(out, workPoint{iters: 0, label: "noop"})
+			continue
+		}
+		parts := strings.SplitN(frag, "it-", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		n, err := strconv.Atoi(parts[0])
+		if err != nil {
+			continue
+		}
+		out = append(out, workPoint{iters: n, label: humanDuration(parts[1])})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].iters < out[j].iters })
+	if len(out) < 2 {
+		fatal(fmt.Errorf("found %d work sizes in the committed concurrency sweep; need at least 2; "+
+			"run `make bench-crossover`", len(out)))
+	}
+	return out
+}
+
+func discoverConcurrencyCallers(m map[string][]benchfile.Sample) []int {
+	const pre = "BenchmarkCrossoverConcurrency/RawCgo/conc"
+	seen := map[int]bool{}
+	for name := range m {
+		if !strings.HasPrefix(name, pre) {
+			continue
+		}
+		rest := strings.TrimPrefix(name, pre)
+		numStr, _, ok := strings.Cut(rest, "/")
+		if !ok {
+			continue
+		}
+		if n, err := strconv.Atoi(numStr); err == nil {
+			seen[n] = true
+		}
+	}
+	out := make([]int, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	if len(out) < 2 {
+		fatal(fmt.Errorf("found %d caller counts in the committed concurrency sweep; need at least 2; "+
+			"run `make bench-crossover`", len(out)))
+	}
+	return out
+}
+
 // mustOne resolves exactly one results file, refusing to guess between several.
 // tools/benchdoc takes the same line, for the same reason: picking one silently
 // means the docs describe a platform nobody chose.
@@ -842,8 +996,8 @@ func resolveOne(dir, glob string) (string, error) {
 
 // writeDocTables regenerates the measured tables in docs/choosing.md, or in
 // -check mode reports whether they are stale. It returns true when stale.
-func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool) bool {
-	body := renderDocTables(tm, rm, gm, works, concs, parallel)
+func writeDocTables(tm, rm, gm, cm map[string][]benchfile.Sample, wf *benchfile.File, works []workPoint, concs []int, concWorks []workPoint, concCallers []int, parallel string, check bool) bool {
+	body := renderDocTables(tm, rm, gm, cm, wf, works, concs, concWorks, concCallers, parallel)
 
 	doc, err := os.ReadFile(docPath)
 	if err != nil {
@@ -868,7 +1022,7 @@ func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint,
 	return false
 }
 
-func renderDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string) string {
+func renderDocTables(tm, rm, gm, cm map[string][]benchfile.Sample, wf *benchfile.File, works []workPoint, concs []int, concWorks []workPoint, concCallers []int, parallel string) string {
 	var b strings.Builder
 	b.WriteString("<!-- Generated by `make docs` (tools/benchplot). Do not edit by hand. -->\n")
 
@@ -878,6 +1032,23 @@ func renderDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint
 
 	repLo, repHi := repetitions(tm, works)
 	b.WriteString(renderCrossover(crossoverArms(tm, works), repLo, repHi, parallel))
+
+	b.WriteString("\n**Process CPU time vs wall-clock latency (1 caller).** " +
+		"Wall-clock `ns/op` hides spin-wait CPU burn across the Go caller, completion reader, and Rust worker pool. " +
+		"Process CPU time (`cpu-ns/op` via `getrusage`) shows the cores actively spent per call.\n\n")
+	b.WriteString(renderCPUCostTable(cm, concWorks))
+
+	b.WriteString("\n![Wall-clock latency vs process CPU time across low concurrency](img/concurrency.svg)\n")
+
+	b.WriteString("\n**Low-concurrency latency and CPU-time sweep.** " +
+		"Isolated per-transport runs across low caller counts, showing both wall-clock `ns/op` and process `cpu-ns/op` " +
+		"through the 1-to-2-caller quiet-polling transition.\n\n")
+	b.WriteString(renderConcurrencyTable(cm, concWorks, concCallers))
+
+	b.WriteString("\n**Co-located goroutine wakeup lateness.** " +
+		"Median (p50) and p95 wakeup lateness of a co-located 200 µs sleeper running beside 1-caller and 2-caller Gusset streams " +
+		"across `GOMAXPROCS` values.\n\n")
+	b.WriteString(renderWakeupTable(wf))
 
 	b.WriteString("\n**Cost of concurrency.** Medians over the committed sweep, each transport in its own process.\n\n")
 	b.WriteString("| in-flight calls | peak threads, cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, Gusset | wall clock, cgo | wall clock, Gusset |\n")

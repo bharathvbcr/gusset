@@ -196,3 +196,93 @@ func joinAnd(items []string) string {
 	}
 	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 }
+
+// renderCPUCostTable compares serial (1-caller) wall-clock ns/op and process
+// cpu-ns/op side by side for raw cgo and Gusset, exposing multi-core spin-wait
+// CPU cost that wall-clock latency alone hides.
+func renderCPUCostTable(cm map[string][]benchfile.Sample, works []workPoint) string {
+	var b strings.Builder
+	b.WriteString("| work per call | cgo wall | cgo CPU | Gusset wall | Gusset CPU | Gusset CPU ÷ wall | CPU ratio |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, w := range works {
+		rw := medianByIters(cm, "BenchmarkCrossoverConcurrency/RawCgo/conc1/", w.iters, "ns/op")
+		rc := medianByIters(cm, "BenchmarkCrossoverConcurrency/RawCgo/conc1/", w.iters, "cpu-ns/op")
+		gw := medianByIters(cm, "BenchmarkCrossoverConcurrency/Gusset/conc1/", w.iters, "ns/op")
+		gc := medianByIters(cm, "BenchmarkCrossoverConcurrency/Gusset/conc1/", w.iters, "cpu-ns/op")
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %.2f cores | %s |\n",
+			w.label, fmtDur(rw), fmtDur(rc), fmtDur(gw), fmtDur(gc), gc/gw, tableRatio(gc/rc)))
+	}
+	return b.String()
+}
+
+// renderConcurrencyTable renders the low-concurrency sweep (1, 2, 4, 8, and
+// GOMAXPROCS callers) with both wall-clock ns/op and process cpu-ns/op.
+func renderConcurrencyTable(cm map[string][]benchfile.Sample, works []workPoint, callers []int) string {
+	var b strings.Builder
+	b.WriteString("| work per call | callers | cgo ns/op | cgo cpu-ns/op | Gusset ns/op | Gusset cpu-ns/op | wall ratio | CPU ratio |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, w := range works {
+		for _, c := range callers {
+			rPre := fmt.Sprintf("BenchmarkCrossoverConcurrency/RawCgo/conc%d/", c)
+			gPre := fmt.Sprintf("BenchmarkCrossoverConcurrency/Gusset/conc%d/", c)
+			rw := medianByIters(cm, rPre, w.iters, "ns/op")
+			rc := medianByIters(cm, rPre, w.iters, "cpu-ns/op")
+			gw := medianByIters(cm, gPre, w.iters, "ns/op")
+			gc := medianByIters(cm, gPre, w.iters, "cpu-ns/op")
+			b.WriteString(fmt.Sprintf("| %s | %d | %s | %s | %s | %s | %s | %s |\n",
+				w.label, c, fmtDur(rw), fmtDur(rc), fmtDur(gw), fmtDur(gc),
+				tableRatio(gw/rw), tableRatio(gc/rc)))
+		}
+	}
+	return b.String()
+}
+
+// renderWakeupTable renders median (p50) and p95 wakeup lateness of a
+// co-located 200 us sleeper beside 1-caller and 2-caller Gusset streams
+// across the recorded GOMAXPROCS values.
+func renderWakeupTable(wf *benchfile.File) string {
+	type key struct {
+		name  string
+		procs int
+	}
+	byKey := map[key][]benchfile.Sample{}
+	procsSet := map[int]bool{}
+	for _, row := range wf.Rows {
+		if !strings.HasPrefix(row.Name, "BenchmarkCoLocatedWakeup/") || row.Procs <= 0 {
+			continue
+		}
+		byKey[key{row.Name, row.Procs}] = append(byKey[key{row.Name, row.Procs}], row.Sample)
+		procsSet[row.Procs] = true
+	}
+	procs := make([]int, 0, len(procsSet))
+	for p := range procsSet {
+		procs = append(procs, p)
+	}
+	// Simple insertion sort to keep crossover.go imports minimal.
+	for i := 1; i < len(procs); i++ {
+		for j := i; j > 0 && procs[j] < procs[j-1]; j-- {
+			procs[j], procs[j-1] = procs[j-1], procs[j]
+		}
+	}
+
+	med := func(name string, p int, unit string) float64 {
+		v, ok := median(byKey[key{name, p}], unit)
+		if !ok {
+			fatal(fmt.Errorf("wakeup benchmark %q at GOMAXPROCS=%d missing %q", name, p, unit))
+		}
+		return v
+	}
+
+	var b strings.Builder
+	b.WriteString("| GOMAXPROCS | 1 caller p50 late | 1 caller p95 late | 2 callers p50 late | 2 callers p95 late |\n")
+	b.WriteString("| ---: | ---: | ---: | ---: | ---: |\n")
+	for _, p := range procs {
+		c1p50 := med("BenchmarkCoLocatedWakeup/callers1", p, "p50-late-ns/op")
+		c1p95 := med("BenchmarkCoLocatedWakeup/callers1", p, "p95-late-ns/op")
+		c2p50 := med("BenchmarkCoLocatedWakeup/callers2", p, "p50-late-ns/op")
+		c2p95 := med("BenchmarkCoLocatedWakeup/callers2", p, "p95-late-ns/op")
+		b.WriteString(fmt.Sprintf("| %d | %s | %s | %s | %s |\n",
+			p, fmtDur(c1p50), fmtDur(c1p95), fmtDur(c2p50), fmtDur(c2p95)))
+	}
+	return b.String()
+}

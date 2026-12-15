@@ -107,3 +107,82 @@ func TestCrossoverArmsAndBlockFromARecording(t *testing.T) {
 		}
 	}
 }
+
+func nsCPU(name string, wall, cpu float64) (string, []benchfile.Sample) {
+	return name, []benchfile.Sample{
+		{"ns/op": wall, "cpu-ns/op": cpu},
+		{"ns/op": wall, "cpu-ns/op": cpu},
+	}
+}
+
+func TestCPUCostAndConcurrencyTablesAndChart(t *testing.T) {
+	cm := dataset(
+		func() (string, []benchfile.Sample) {
+			return nsCPU("BenchmarkCrossoverConcurrency/RawCgo/conc1/noop", 60, 62)
+		},
+		func() (string, []benchfile.Sample) {
+			return nsCPU("BenchmarkCrossoverConcurrency/Gusset/conc1/noop", 3000, 9000)
+		},
+		func() (string, []benchfile.Sample) {
+			return nsCPU("BenchmarkCrossoverConcurrency/RawCgo/conc2/noop", 30, 62)
+		},
+		func() (string, []benchfile.Sample) {
+			return nsCPU("BenchmarkCrossoverConcurrency/Gusset/conc2/noop", 2900, 6400)
+		},
+		func() (string, []benchfile.Sample) {
+			return nsCPU("BenchmarkCrossoverConcurrency/RawCgo/conc1/1000it-1us", 1300, 1400)
+		},
+		func() (string, []benchfile.Sample) {
+			return nsCPU("BenchmarkCrossoverConcurrency/Gusset/conc1/1000it-1us", 4200, 12600)
+		},
+		func() (string, []benchfile.Sample) {
+			return nsCPU("BenchmarkCrossoverConcurrency/RawCgo/conc2/1000it-1us", 700, 1400)
+		},
+		func() (string, []benchfile.Sample) {
+			return nsCPU("BenchmarkCrossoverConcurrency/Gusset/conc2/1000it-1us", 3200, 8400)
+		},
+	)
+
+	works := discoverConcurrencyWorks(cm)
+	callers := discoverConcurrencyCallers(cm)
+	if len(works) != 2 || len(callers) != 2 || callers[0] != 1 || callers[1] != 2 {
+		t.Fatalf("discovered works=%+v callers=%+v", works, callers)
+	}
+
+	cpuTable := renderCPUCostTable(cm, works)
+	for _, want := range []string{"3.00 cores", "9.00 µs", "145×"} {
+		if !strings.Contains(cpuTable, want) {
+			t.Errorf("CPU cost table missing %q:\n%s", want, cpuTable)
+		}
+	}
+
+	concTable := renderConcurrencyTable(cm, works, callers)
+	for _, want := range []string{"| noop | 1 |", "| noop | 2 |", "| 1 µs | 1 |", "| 1 µs | 2 |"} {
+		if !strings.Contains(concTable, want) {
+			t.Errorf("concurrency table missing %q:\n%s", want, concTable)
+		}
+	}
+
+	svg := concurrencyChart(cm, callers)
+	wellFormed(t, svg)
+	if !strings.Contains(svg, "cpu-ns/op") {
+		t.Errorf("concurrencyChart missing cpu-ns/op subtitle")
+	}
+}
+
+func TestWakeupTableGroupsByProcs(t *testing.T) {
+	wf := &benchfile.File{
+		Rows: []benchfile.Row{
+			{Name: "BenchmarkCoLocatedWakeup/callers1", Procs: 2, Sample: benchfile.Sample{"p50-late-ns/op": 4000, "p95-late-ns/op": 180000}},
+			{Name: "BenchmarkCoLocatedWakeup/callers1", Procs: 3, Sample: benchfile.Sample{"p50-late-ns/op": 320000, "p95-late-ns/op": 1200000}},
+			{Name: "BenchmarkCoLocatedWakeup/callers2", Procs: 2, Sample: benchfile.Sample{"p50-late-ns/op": 1700, "p95-late-ns/op": 240000}},
+			{Name: "BenchmarkCoLocatedWakeup/callers2", Procs: 3, Sample: benchfile.Sample{"p50-late-ns/op": 19000, "p95-late-ns/op": 840000}},
+		},
+	}
+	out := renderWakeupTable(wf)
+	for _, want := range []string{"| 2 | 4.00 µs | 180.00 µs | 1.70 µs | 240.00 µs |", "| 3 | 320.00 µs | 1.2 ms | 19.00 µs | 840.00 µs |"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("wakeup table missing %q:\n%s", want, out)
+		}
+	}
+}
