@@ -233,13 +233,76 @@ jobs:
           cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
             --test rust_status_overwrite --test rust_worker_containment
 
+  # ThreadSanitizer over the Rust pool, ring, queue, and FFI integration tests.
+  # Miri ignores the 58 OS/thread lib tests (pipe(2), worker threads, concurrent
+  # ring producers), and Go -race cannot observe Rust-owned memory (AGENTS.md).
+  # Building std with -Zbuild-std instruments std::sync primitives so TSan sees
+  # real synchronization instead of reporting false positives.
+  tsan:
+    name: ThreadSanitizer (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: rust-src
+
+      # Runs the Miri-ignored concurrent unit tests (pool, ring, queue, FFI).
+      # Skips pool::tests::respawn_and_failed_open_release_threads_and_mappings
+      # because TSan shadow mappings grow /proc/self/maps.
+      - name: Run Rust lib unit tests under TSan
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          set -o pipefail
+          cargo test -p gusset -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- \
+            --skip pool::tests::respawn_and_failed_open_release_threads_and_mappings 2>&1 | tee tsan_lib.txt
+          passed=$(grep -oE '[0-9]+ passed' tsan_lib.txt | head -1 | grep -oE '[0-9]+')
+          echo "tsan lib executed: ${passed:-0} test(s)"
+          if [ "${passed:-0}" -lt 50 ]; then
+            echo "::error::TSan lib executed fewer than 50 tests (${passed:-0})"
+            exit 1
+          fi
+
+      # Every eligible Rust integration test binary under TSan. Text-only
+      # contract tests, resource_hygiene (/proc/self/maps + mallopt), and
+      # ffi_exports_bound (1 GiB allocs under TSan shadow) are excluded and
+      # documented in tests/ci/ci_check_wiring_test.go (tsanExcluded).
+      - name: Run Rust integration test binaries under TSan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          cargo test -p gusset -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --test rust_runtime --test rust_shutdown \
+            --test ffi_null_status --test engine_error_bounded \
+            --test drain_logs_boundaries --test counting_global_buffers \
+            --test rust_allocator_api --test rust_allocator_counting \
+            --test rust_sigpipe --test rust_unwind_reclaim \
+            --test rust_deadline --test rust_counting_flip \
+            --test engine_registry_recovery --test boundary_props \
+            --test log_ring_props --test log_ring_contention \
+            --test take_ownership --test hygiene_baseline \
+            --test handle_fd_reuse --test rust_status_overwrite \
+            --test rust_worker_containment
+
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found
   # (183b007) showed up a few times per minute, never in 2 s.
   hammer:
-    name: Chaos hammer (long)
-    runs-on: ubuntu-latest
+    name: Chaos hammer (long, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     env:
       # Empty on a schedule (a fresh seed); a dispatch can replay a recorded one.
       GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}
@@ -496,7 +559,7 @@ jobs:
   # cancelled, this job skipped).
   report:
     name: Open an issue on failure
-    needs: [miri, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
+    needs: [miri, sanitizer, tsan, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))
