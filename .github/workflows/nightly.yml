@@ -239,13 +239,75 @@ jobs:
           cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
             --test rust_status_overwrite --test rust_worker_containment
 
+  tsan:
+    name: ThreadSanitizer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: rust-src, llvm-tools
+
+      # pool::tests::respawn_and_failed_open_release_threads_and_mappings counts
+      # /proc/self/maps entries and fails under TSan because TSan's own shadow
+      # mappings grow the map table. Every other --lib unit test runs under TSan.
+      - name: Run the Rust lib unit tests under TSan
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std \
+            --target ${{ matrix.target }} --lib -- \
+            --skip pool::tests::respawn_and_failed_open_release_threads_and_mappings
+
+      # Every eligible integration binary of crates/gusset under LLVM TSan on
+      # both x86-64 and ARM64. tests/ci TestNightlyTSanRunsEveryRustTestBinaryOrNamesWhyNot
+      # enforces that every binary is listed here or excluded with a reason.
+      - name: Run the Rust integration suite under TSan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std \
+            --target ${{ matrix.target }} \
+            --test rust_runtime --test rust_shutdown \
+            --test ffi_null_status --test engine_error_bounded \
+            --test drain_logs_boundaries --test counting_global_buffers \
+            --test rust_allocator_api --test rust_allocator_counting \
+            --test rust_sigpipe --test rust_unwind_reclaim \
+            --test rust_deadline --test rust_counting_flip \
+            --test engine_registry_recovery --test boundary_props \
+            --test log_ring_props --test log_ring_contention \
+            --test take_ownership --test hygiene_baseline \
+            --test handle_fd_reuse --test rust_status_overwrite \
+            --test rust_worker_containment
+
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found
   # (183b007) showed up a few times per minute, never in 2 s.
   hammer:
-    name: Chaos hammer (long)
-    runs-on: ubuntu-latest
+    name: Chaos hammer (long, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     env:
       # Empty on a schedule (a fresh seed); a dispatch can replay a recorded one.
       GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}
@@ -284,9 +346,17 @@ jobs:
   # where it was done, and the plain hammer cannot say who wrote it. These two
   # legs run the same hammer where a stray write faults at the write.
   hammer-heap:
-    name: Chaos hammer (heap checks)
-    runs-on: ubuntu-latest
+    name: Chaos hammer (heap checks, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     env:
       GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}
     steps:
@@ -342,9 +412,9 @@ jobs:
         run: |
           set -euo pipefail
           RUSTFLAGS=-Zsanitizer=address cargo +${{ env.RUST_NIGHTLY }} build --locked --release -p gusset \
-            --target x86_64-unknown-linux-gnu
+            --target ${{ matrix.target }}
           mkdir -p target/release
-          cp target/x86_64-unknown-linux-gnu/release/libgusset.a target/release/libgusset.a
+          cp target/${{ matrix.target }}/release/libgusset.a target/release/libgusset.a
           go generate ./internal/ffi
           go test -asan -c -o hammer-asan.test .
           # The libasan that -asan links proves nothing about the Rust side.
@@ -356,6 +426,61 @@ jobs:
           fi
           GUSSET_STRESS=5m GOGC=1 \
             go run ./tools/ci/cigate test-filtered -- ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
+
+  # Rust built with -Zsanitizer=thread (-Zbuild-std) linked into a Go -race
+  # test binary. Go's runtime/race syso uses TSAN_GO (incompatible __tsan_init
+  # and __tsan_func_exit signatures, and no C/Rust __tsan_{read,write,atomic}*
+  # exports), so tools/ci/tsan_shim/tsan_go_shim.c supplies the C11 atomic/memory hooks
+  # and objcopy redefines the two colliding symbols without touching Go
+  # runtime internals (R13). Full Rust-side TSan race detection runs in `tsan`.
+  hammer-tsan:
+    name: Chaos hammer (TSan + Go race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: rust-src, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Hammer under TSan-instrumented Rust and Go -race
+        run: |
+          set -euo pipefail
+          RUSTFLAGS=-Zsanitizer=thread cargo +${{ env.RUST_NIGHTLY }} build --locked -Zbuild-std --release -p gusset \
+            --target x86_64-unknown-linux-gnu
+          mkdir -p target/release
+          cp target/x86_64-unknown-linux-gnu/release/libgusset.a target/release/libgusset.a
+          go generate ./internal/ffi
+          # Resolve the two TSAN_GO symbol signature collisions (__tsan_init and
+          # __tsan_func_exit) and supply the LLVM TSan C11 atomic/memory hooks.
+          objcopy \
+            --redefine-sym __tsan_init=__rust_tsan_init \
+            --redefine-sym __tsan_func_exit=__rust_tsan_func_exit \
+            target/gusset/libgusset.a
+          cc -O2 -Wall -Wextra -Werror -c tools/ci/tsan_shim/tsan_go_shim.c -o "$RUNNER_TEMP/tsan_go_shim.o"
+          ar rcs "$RUNNER_TEMP/libtsan_go_shim.a" "$RUNNER_TEMP/tsan_go_shim.o"
+          CGO_LDFLAGS="-L$RUNNER_TEMP -ltsan_go_shim" go test -race -c -o hammer-tsan.test .
+          # Mirror hammer-heap's __asan guard: fail if gusset_take was linked
+          # without TSan instrumentation.
+          if ! objdump -d --disassemble=gusset_take hammer-tsan.test | grep -q '__tsan'; then
+            echo "::error::gusset_take in the hammer binary is not TSan-instrumented"
+            exit 1
+          fi
+          GUSSET_STRESS=5m GOGC=1 \
+            go run ./tools/ci/cigate test-filtered -- ./hammer-tsan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
   # Stable does not have std::alloc::Allocator, so the adopter walkthrough
   # warns and does not compile the step-5 snippet. This nightly does: the same
@@ -533,7 +658,7 @@ jobs:
   # cancelled, this job skipped).
   report:
     name: Open an issue on failure
-    needs: [miri, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
+    needs: [miri, sanitizer, tsan, hammer, hammer-heap, hammer-tsan, step5-snippet, cargo-fuzz, go-fuzz]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))

@@ -20,9 +20,13 @@ env:
 
 jobs:
   gotip:
-    name: Go Tip Compatibility
-    runs-on: ubuntu-latest
+    name: Go Tip Compatibility (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

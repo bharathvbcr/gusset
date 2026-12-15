@@ -487,10 +487,21 @@ jobs:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: go run ./tools/ci/cigate test-filtered -- go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
 
+  # The x86-64 leg keeps the exact name "Race & Aggressive GC": it is a
+  # required status check on main, and a renamed check never reports, so a PR
+  # waits on it forever. The arm64 leg is a new, non-required check.
   race:
-    name: Race & Aggressive GC
-    runs-on: ubuntu-latest
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Race & Aggressive GC
+          - os: ubuntu-24.04-arm
+            label: Race & Aggressive GC (ubuntu-24.04-arm)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
