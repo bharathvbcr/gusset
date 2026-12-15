@@ -137,8 +137,10 @@ typedef struct GussetHandle GussetHandle;
  *       and head += 1
  *   otherwise the ring is empty.
  * Before blocking on the pipe the reader must set `waiting` (u32 at
- * shared + GUSSET_RING_OFF_WAITING) to 1 with a sequentially consistent
- * store, re-check the ring, and only then block. The first worker to publish
+ * shared + GUSSET_RING_OFF_WAITING) to 1 with an atomic swap having full
+ * barrier semantics (e.g. SWPALW on ARM64, not a plain store-release which
+ * ARM64 may reorder past the subsequent acquire load), re-check the ring,
+ * and only then block. The first worker to publish
  * after that swaps it back to 0 and writes one wake token: 8 zero bytes
  * ("ticket 0", never a real ticket), which the reader discards. If the reader
  * clears `waiting` itself with an atomic swap that returns 0, a token for it
