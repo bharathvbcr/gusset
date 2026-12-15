@@ -155,6 +155,7 @@ fn deliver(
     ticket: u64,
     result: JobResult,
     wants_inline: bool,
+    take_copy_out: bool,
     #[cfg(test)] trace: [u8; 16],
 ) {
     let Some(h) = weak.upgrade() else {
@@ -174,7 +175,7 @@ fn deliver(
         }),
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        h.complete(ticket, result, wants_inline)
+        h.complete(ticket, result, wants_inline, take_copy_out)
     })) {
         if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
             crate::ffi::log_event(&format!(
@@ -410,9 +411,10 @@ impl Handle {
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
                         #[cfg(test)]
                         let trace = unit.ctx.header().trace_id;
-                        let wants_inline = unit.ctx.header().flags
-                            & crate::header::GUSSET_FLAG_INLINE_COMPLETION
-                            != 0;
+                        let flags = unit.ctx.header().flags;
+                        let wants_inline =
+                            flags & crate::header::GUSSET_FLAG_INLINE_COMPLETION != 0;
+                        let take_copy_out = flags & crate::header::GUSSET_FLAG_TAKE_COPY_OUT != 0;
 
                         // The engine call has its own firewall inside execute_unit;
                         // this one covers everything around it, including dropping
@@ -446,6 +448,7 @@ impl Handle {
                                 ticket,
                                 result,
                                 wants_inline,
+                                take_copy_out,
                                 #[cfg(test)]
                                 trace,
                             )

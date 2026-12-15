@@ -50,11 +50,25 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
+/// The caller passes a writable scratch buffer via `*out_ptr` and `*out_len` on
+/// entry to `gusset_take`, opting into direct copy-out for `JobResult::Ok`.
+///
+/// When this bit is set on submission and `gusset_take` retrieves a non-empty
+/// `JobResult::Ok(data)` with `*out_ptr != NULL` and `*out_len >= data.len()`,
+/// `gusset_take` copies `data` directly into `*out_ptr`, writes `*out_buf_id = 0`
+/// and `*out_len = data.len()`, leaves `*out_ptr` unchanged, and skips
+/// allocating a temporary `RawBuffer`. If `*out_ptr` is NULL or `*out_len` is
+/// smaller than `data.len()`, `gusset_take` falls back to allocating a
+/// registry buffer as usual. C hosts that omit this bit may pass uninitialized
+/// `*out_ptr` and `*out_len`, and `gusset_take` never reads them.
+pub const GUSSET_FLAG_TAKE_COPY_OUT: u32 = 1 << 2;
+
 /// Mask of every `flags` bit this ABI version understands.
 ///
 /// A submission carrying an unknown bit is rejected rather than silently ignored,
 /// so a newer caller cannot believe a flag took effect against an older library.
-pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION;
+pub const GUSSET_FLAGS_KNOWN: u32 =
+    GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_TAKE_COPY_OUT;
 
 /// Cancellation or timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,9 +285,12 @@ mod tests {
     fn known_flags_are_exactly_the_documented_bits() {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
+        assert_eq!(GUSSET_FLAG_TAKE_COPY_OUT, 4);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
-            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION
+            GUSSET_FLAG_DIAGNOSTIC_ENGINE
+                | GUSSET_FLAG_INLINE_COMPLETION
+                | GUSSET_FLAG_TAKE_COPY_OUT
         );
         // Anything outside the known mask must be detectable as unknown.
         assert_ne!((1u32 << 31) & !GUSSET_FLAGS_KNOWN, 0);

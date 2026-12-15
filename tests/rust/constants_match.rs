@@ -60,7 +60,9 @@ fn go_const(src: &str, name: &str) -> u64 {
 #[test]
 fn constants_agree_across_rust_c_and_go() {
     use gusset::ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
-    use gusset::header::{GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
+    use gusset::header::{
+        GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TAKE_COPY_OUT,
+    };
     use gusset::pool::{
         ring, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, MAX_BUFFER_BYTES,
         MAX_INLINE_INPUT, MAX_POOL_SIZE, TAKE_OWNED_FLAG,
@@ -84,6 +86,10 @@ fn constants_agree_across_rust_c_and_go() {
         (
             "GUSSET_FLAG_INLINE_COMPLETION",
             GUSSET_FLAG_INLINE_COMPLETION as u64,
+        ),
+        (
+            "GUSSET_FLAG_TAKE_COPY_OUT",
+            GUSSET_FLAG_TAKE_COPY_OUT as u64,
         ),
         ("GUSSET_INLINE_RECORD_FLAG", INLINE_RECORD_FLAG),
         ("GUSSET_INLINE_RESULT_MAX", INLINE_RESULT_MAX as u64),

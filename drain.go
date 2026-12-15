@@ -36,6 +36,7 @@ func drainPipe(s *handleState) {
 		}
 	}
 	var procsAt time.Time
+	var takeBuf [inlineResultBytes]byte
 
 	for {
 		ticket, inlineData, inline, err := tr.next()
@@ -108,7 +109,7 @@ func drainPipe(s *handleState) {
 		}
 
 		// Retrieve result from Rust
-		bufID, outBytes, takeErr := ffi.Take(s.ptr, ticket)
+		bufID, outBytes, takeErr := ffi.TakeCopy(s.ptr, ticket, takeBuf[:])
 		var res callResult
 		var takeID uint64
 		switch {

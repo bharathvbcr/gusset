@@ -60,9 +60,17 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: the caller initializes *out_ptr and *out_len on entry to gusset_take
+ * with a writable scratch buffer. For a non-empty JobResult::Ok that fits
+ * (*out_ptr != NULL && *out_len >= len), gusset_take copies the bytes directly
+ * into *out_ptr, writes *out_buf_id = 0 and *out_len = len, leaves *out_ptr
+ * unchanged, and allocates no registry buffer. Otherwise it falls back to
+ * allocating a registry buffer as usual. Hosts that leave this bit clear may
+ * pass uninitialized *out_ptr and *out_len, which gusset_take never reads. */
+#define GUSSET_FLAG_TAKE_COPY_OUT 4u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
-#define GUSSET_INLINE_RESULT_MAX 48u
-#define GUSSET_INLINE_RECORD_MAX 64u
+#define GUSSET_INLINE_RESULT_MAX 104u
+#define GUSSET_INLINE_RECORD_MAX 120u
 
 /* Limits and encodings a C host must honour. tests/rust/constants_match.rs checks
  * each against the Rust constant and the Go constant that mirror it. */
@@ -170,7 +178,9 @@ int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint
  * of a Rust-owned result buffer.
  * Every nonzero out_buf_id, flagged or not, is released with gusset_buf_free(id & ~GUSSET_TAKE_OWNED_FLAG).
  * A result of 4096 bytes or less comes back without the flag, in a registry buffer
- * that stays until that free or gusset_handle_close.
+ * that stays until that free or gusset_handle_close (or copied directly into
+ * *out_ptr with *out_buf_id == 0 when the ticket set GUSSET_FLAG_TAKE_COPY_OUT
+ * and the caller-supplied buffer fit).
  * An out_buf_id of 0 with a NULL out_ptr means an empty result.
  * The out_ptr stays valid until that free. */
 int32_t gusset_take(GussetHandle* handle, uint64_t ticket, uint64_t* out_buf_id, uint8_t** out_ptr, size_t* out_len, FfiStatus* status);
