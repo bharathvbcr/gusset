@@ -6,8 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/rand"
-	randv2 "math/rand/v2"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"runtime"
@@ -494,7 +493,7 @@ func TestConcurrentChaos_Invariants_I1_to_I6(t *testing.T) {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			r := randv2.New(randv2.NewPCG(uint64(workerID)+100, 54321))
+			r := rand.New(rand.NewPCG(uint64(workerID)+100, 54321))
 
 			for {
 				select {
@@ -829,7 +828,7 @@ func TestConcurrentChaos_CooperativeCancellationStorm(t *testing.T) {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
-			r := randv2.New(randv2.NewPCG(uint64(cid)+500, 11111))
+			r := rand.New(rand.NewPCG(uint64(cid)+500, 11111))
 			for i := 0; i < iterations; i++ {
 				// Random microsecond timeout between 10µs and 500µs
 				timeout := time.Duration(10+r.IntN(490)) * time.Microsecond
@@ -935,7 +934,7 @@ func TestStress_ContainmentUnderLoad(t *testing.T) {
 	go func() {
 		defer close(done)
 		for round := 0; round < rounds; round++ {
-			rng := rand.New(rand.NewSource(int64(round)))
+			rng := rand.New(rand.NewPCG(uint64(round), 1))
 			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 			if err != nil {
 				fail("round %d: Open: %v", round, err)
@@ -949,11 +948,11 @@ func TestStress_ContainmentUnderLoad(t *testing.T) {
 			var guard sync.RWMutex
 			var wg sync.WaitGroup
 			for c := 0; c < callers; c++ {
-				seed := rng.Int63()
+				seed := rng.Uint64()
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					r := rand.New(rand.NewSource(seed))
+					r := rand.New(rand.NewPCG(seed, 1))
 					for i := 0; i < callsPerCaller; i++ {
 						runOne(h, &guard, r, fail, &successes, &panics, &poisoned, &closed)
 					}
@@ -962,7 +961,7 @@ func TestStress_ContainmentUnderLoad(t *testing.T) {
 
 			// Half the rounds close while calls are still in flight.
 			if round%2 == 0 {
-				time.Sleep(time.Duration(rng.Intn(40)) * time.Millisecond)
+				time.Sleep(time.Duration(rng.IntN(40)) * time.Millisecond)
 				guard.Lock()
 				err := h.Close()
 				guard.Unlock()
@@ -1034,13 +1033,13 @@ func runOne(h *gusset.Handle, guard *sync.RWMutex, r *rand.Rand, fail func(strin
 		mayErr bool // outcome may legitimately be a panic
 	)
 
-	switch k := r.Intn(20); {
+	switch k := r.IntN(20); {
 	case k < 6: // small echo
-		in := []byte{0, byte(r.Intn(256)), byte(r.Intn(256))}
+		in := []byte{0, byte(r.IntN(256)), byte(r.IntN(256))}
 		want = in
 		out, err = h.Call(ctx, in)
 	case k < 11: // slow small echo: may finish after a sibling poisons the handle
-		in := []byte{9, byte(1 + r.Intn(5)), 0, byte(r.Intn(256)), 7}
+		in := []byte{9, byte(1 + r.IntN(5)), 0, byte(r.IntN(256)), 7}
 		want = in[2:]
 		out, err = h.Call(ctx, in)
 	case k == 11: // plain panic
@@ -1048,13 +1047,13 @@ func runOne(h *gusset.Handle, guard *sync.RWMutex, r *rand.Rand, fail func(strin
 		_, err = h.Call(ctx, []byte{1})
 	case k == 12: // payload destructor panics, re-thrown up to 8 times
 		mayErr = true
-		_, err = h.Call(ctx, []byte{15, byte(r.Intn(10))})
+		_, err = h.Call(ctx, []byte{15, byte(r.IntN(10))})
 	case k == 13: // delayed destructor bomb
 		mayErr = true
-		_, err = h.Call(ctx, []byte{9, byte(1 + r.Intn(5)), 15, byte(r.Intn(3))})
+		_, err = h.Call(ctx, []byte{9, byte(1 + r.IntN(5)), 15, byte(r.IntN(3))})
 	case k == 14: // delayed plain panic
 		mayErr = true
-		_, err = h.Call(ctx, []byte{9, byte(1 + r.Intn(5)), 1})
+		_, err = h.Call(ctx, []byte{9, byte(1 + r.IntN(5)), 1})
 	default: // large zero-copy round trip
 		in, berr := h.NewBuffer(5000)
 		if berr != nil {
@@ -1071,7 +1070,7 @@ func runOne(h *gusset.Handle, guard *sync.RWMutex, r *rand.Rand, fail func(strin
 		}
 		b[0] = 0
 		for j := 1; j < len(b); j++ {
-			b[j] = byte(j ^ int(r.Int31()))
+			b[j] = byte(j ^ int(r.Int32()))
 		}
 		want = append([]byte(nil), b...)
 		guard.RUnlock()
