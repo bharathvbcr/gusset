@@ -37,20 +37,16 @@ type Buffer struct {
 	// released underneath a live slice. No cycle: the Handle's cleanup argument
 	// is its state, not the Handle.
 	owner *Handle
-	// budgeted is the bytes this buffer holds against WithBufferBudget,
-	// returned exactly once by Free or the cleanup backstop.
-	budgeted int64
 }
 
-// ErrBufferBudget is returned by NewBuffer when the handle's live
-// caller-allocated buffers would exceed WithBufferBudget.
-var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
+// ErrBufferBudget is returned when a NewBuffer call, a worker BufferAlloc
+// allocation, or a promoted > 4 KiB job result would exceed the handle's
+// WithBufferBudget ceiling.
+var ErrBufferBudget = ffi.ErrBufferBudget
 
 type bufferCleanupInfo struct {
 	state *handleState
 	id    uint64
-	// budgeted is the bytes this buffer holds against WithBufferBudget.
-	budgeted int64
 }
 
 // NewBuffer allocates a 64-byte aligned buffer in Rust-owned memory (R16).
@@ -74,32 +70,8 @@ func (s *handleState) newBuffer(n int) (*Buffer, error) {
 	return s.allocBuffer(n)
 }
 
-// reserveBudget claims n bytes of the handle's buffer budget, if one is set.
-func (s *handleState) reserveBudget(n int64) bool {
-	if s.bufBudget <= 0 {
-		return true
-	}
-	for {
-		cur := s.bufBytes.Load()
-		if cur+n > s.bufBudget {
-			return false
-		}
-		if s.bufBytes.CompareAndSwap(cur, cur+n) {
-			return true
-		}
-	}
-}
-
-func (s *handleState) releaseBudget(n int64) {
-	if n > 0 {
-		s.bufBytes.Add(-n)
-	}
-}
-
 // allocBuffer allocates a caller-owned Rust buffer, counted against
-// WithBufferBudget. A result buffer (WaitBuffer) never comes through here: it
-// is a take buffer wrapped in place or Go memory, and refusing one over budget
-// would lose work that already completed.
+// WithBufferBudget in Rust (alongside worker BufferAlloc and promoted results).
 //
 // Nothing writes into the buffer while this holds cgoMu. Close frees every Rust
 // buffer of the handle under cgoMu held exclusively, so a write made after
@@ -119,53 +91,38 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, errHandlePoisoned
 	}
 
-	var charge int64
-	if s.bufBudget > 0 {
-		if !s.reserveBudget(int64(n)) {
-			return nil, ErrBufferBudget
-		}
-		charge = int64(n)
-	}
 	if !s.enterCgo() {
-		s.releaseBudget(charge)
 		return nil, ErrClosed
 	}
 	if s.poisoned.Load() {
 		s.cgoMu.RUnlock()
-		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
 	id, slice, err := ffi.BufAlloc(s.ptr, n)
 	s.cgoMu.RUnlock()
 
 	if err != nil {
-		s.releaseBudget(charge)
 		if errors.Is(err, ErrPoisoned) {
 			s.poisoned.Store(true)
 		}
 		return nil, err
 	}
 
-	return newBufferCharged(s, id, slice, charge), nil
+	return newBufferFromRaw(s, id, slice), nil
 }
 
 func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
-	return newBufferCharged(s, id, slice, 0)
-}
-
-func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
 	buf := &Buffer{
-		id:       id,
-		state:    s,
-		data:     slice,
-		budgeted: charge,
+		id:    id,
+		state: s,
+		data:  slice,
 	}
 
 	if id > 0 {
 		// AddCleanup backstop if caller forgets to explicitly Free.
 		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
 			releaseForgottenBuffer(info)
-		}, bufferCleanupInfo{state: s, id: id, budgeted: charge})
+		}, bufferCleanupInfo{state: s, id: id})
 	}
 
 	return buf
@@ -216,7 +173,6 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 // without an explicit Free.
 func releaseForgottenBuffer(info bufferCleanupInfo) {
 	_ = info.state.bufFreeCleanup(info.id)
-	info.state.releaseBudget(info.budgeted)
 }
 
 func (s *handleState) bufFreeCleanup(id uint64) error {
@@ -315,7 +271,6 @@ func (b *Buffer) Free() error {
 	}
 	id := b.id
 	state := b.state
-	charge := b.budgeted
 	// Drop our own view before releasing the lock, so a Bytes that acquires it
 	// next sees freed and never copies this header out.
 	// An id-0 buffer's data is Go memory and is never written after
@@ -331,7 +286,6 @@ func (b *Buffer) Free() error {
 	var err error
 	if state != nil {
 		err = state.bufFree(id)
-		state.releaseBudget(charge)
 	}
 	return err
 }

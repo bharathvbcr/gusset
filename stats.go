@@ -3,6 +3,7 @@ package gusset
 import (
 	"math"
 	"runtime/debug"
+	"runtime/metrics"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -31,10 +32,15 @@ func Stats() AllocStats {
 // Calls debug.SetMemoryLimit(max(total - rustLive, floor)).
 // If total < 0, queries the current limit non-destructively.
 //
+// The floor is live-heap-aware: it is at least 16 MiB, and at least the current
+// live Go heap (/memory/classes/heap/objects:bytes) plus headroom (50% of live
+// heap, minimum 8 MiB). That prevents Go's memory limit from dropping below live
+// Go objects and triggering GC thrashing when Rust buffers consume most of total.
+//
 // It returns the limit that was in force before the call, as
 // debug.SetMemoryLimit does. A total of 0, or any total at or below rustLive,
-// makes the target negative or zero, which is raised to the 16 MiB floor: 0
-// sets a 16 MiB limit, it does not remove the limit.
+// makes the target negative or zero, which is raised to the floor: 0 does not
+// remove the limit.
 //
 // rustLive is what Gusset's counting allocator and its buffers report. Memory
 // allocated outside that — a Metal heap, an mmap the engine made itself — is
@@ -45,7 +51,38 @@ func AdviseMemoryLimit(total int64) int64 {
 		return debug.SetMemoryLimit(-1)
 	}
 
-	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
+	const (
+		minFloor    = int64(16 * 1024 * 1024) // 16 MiB minimum floor
+		minHeadroom = int64(8 * 1024 * 1024)  // 8 MiB minimum headroom above live Go heap
+	)
+
+	floor := minFloor
+	var sample [1]metrics.Sample
+	sample[0].Name = "/memory/classes/heap/objects:bytes"
+	metrics.Read(sample[:])
+	if sample[0].Value.Kind() == metrics.KindUint64 {
+		v := sample[0].Value.Uint64()
+		var goLive int64
+		if v > uint64(math.MaxInt64) {
+			goLive = math.MaxInt64
+		} else {
+			goLive = int64(v)
+		}
+		headroom := goLive / 2
+		if headroom < minHeadroom {
+			headroom = minHeadroom
+		}
+		var heapFloor int64
+		if goLive > math.MaxInt64-headroom {
+			heapFloor = math.MaxInt64
+		} else {
+			heapFloor = goLive + headroom
+		}
+		if heapFloor > floor {
+			floor = heapFloor
+		}
+	}
+
 	st := Stats()
 	var rustLive int64
 	if st.LiveBytes > uint64(math.MaxInt64) {

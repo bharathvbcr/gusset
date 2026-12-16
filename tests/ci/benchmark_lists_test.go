@@ -58,8 +58,10 @@ var gatedBenchmarks = []string{
 // manualOnlyBenchmarks are not in the bench job. The value is why, and it must
 // not be empty.
 var manualOnlyBenchmarks = map[string]string{
-	"bench:BenchmarkHandleChurn":                  "one Open plus Close is worker-thread start and join, dominated by the kernel and the runner's load, the same reason BenchmarkSupervisorRestart is manual-only; it swings past the gate's 10% between identical runs. Package bench runs whole, so every whole-package run excludes it with -skip (TestWholePackageBenchRunsSkipManualOnlyBenchmarks). Run it by hand with `go test -run '^$' -bench HandleChurn ./bench/`.",
-	"internal/isolate:BenchmarkSupervisorRestart": "one restart is a kill plus a process start and handshake, dominated by the kernel and the runner's load; it swings well past the gate's 10% between identical runs, so gating it would fail on noise. Record it with RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh OUT 1s COUNT BenchmarkSupervisorRestart.",
+	"bench:BenchmarkHandleChurn":                          "one Open plus Close is worker-thread start and join, dominated by the kernel and the runner's load, the same reason BenchmarkSupervisorRestart is manual-only; it swings past the gate's 10% between identical runs. Package bench runs whole, so every whole-package run excludes it with -skip (TestWholePackageBenchRunsSkipManualOnlyBenchmarks). Run it by hand with `go test -run '^$' -bench HandleChurn ./bench/`.",
+	"bench:BenchmarkMemoryPressure_Unfreed1MiB":           "comparative multi-runtime study (Gusset vs raw cgo vs pure Go under 16x1 MiB unfreed buffer pressure) backing docs/choosing.md; allocates 16 MiB/op in the raw-cgo and pure-Go baselines and is run by hand with `go test -run '^$' -bench BenchmarkMemoryPressure_Unfreed1MiB -benchtime=200ms -count=6 ./bench`.",
+	"bench:BenchmarkMemoryPressure_Mixed20MiBGo24MiBRust": "comparative multi-runtime study (Gusset live-heap-aware AdviseMemoryLimit vs fixed 16 MiB floor vs pure Go under 20 MiB Go + 24 MiB Rust pressure) backing docs/choosing.md; mutates process-wide GOMEMLIMIT and retains 44 MiB ballast, so run by hand with `go test -run '^$' -bench BenchmarkMemoryPressure_Mixed20MiBGo24MiBRust -benchtime=200ms -count=6 ./bench`.",
+	"internal/isolate:BenchmarkSupervisorRestart":         "one restart is a kill plus a process start and handshake, dominated by the kernel and the runner's load; it swings well past the gate's 10% between identical runs, so gating it would fail on noise. Record it with RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh OUT 1s COUNT BenchmarkSupervisorRestart.",
 
 	"crates/gusset/benches/dispatch.rs":       "cargo bench compares its own arms (diagnostic vs registered engine, opcode 0 vs nonzero) interleaved inside one process and has no base-versus-head mode. `make bench-dispatch` records it.",
 	"crates/gusset/benches/alloc_counters.rs": "cargo bench of the allocator counters under 1 to 8 threads, with no base-versus-head mode. `make bench-alloc-counters` records it; its Go side, BenchmarkBufferAllocParallel, is gated.",
@@ -344,7 +346,7 @@ func TestGatedBenchmarksAreWhatTheJobRuns(t *testing.T) {
 		`go test -c -o "$RUNNER_TEMP/old-isolate.test" ./internal/isolate`,
 		`bench_side old "$RUNNER_TEMP/base" old.txt`,
 		`bench_side new "$PWD" new.txt`,
-		`-test.bench . -test.skip '^(BenchmarkHandleChurn)$')`,
+		`-test.bench . -test.skip '^(BenchmarkHandleChurn|BenchmarkMemoryPressure_Unfreed1MiB|BenchmarkMemoryPressure_Mixed20MiBGo24MiBRust)$')`,
 		`-test.bench "$ROOT_BENCH"`,
 		`-test.bench "$ISOLATE_BENCH"`,
 		`benchgate regress -threshold 10 -min-samples 10 delta.csv`,

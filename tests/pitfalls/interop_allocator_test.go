@@ -613,15 +613,23 @@ func TestInterop_BufferBudget(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Results are never charged: a large WaitBuffer succeeds at full budget.
+	// Worker BufferAlloc results share the same hard budget ceiling: at full
+	// budget, a Mode 16 allocation fails with ErrBufferBudget instead of
+	// bypassing the cap; freeing restores capacity immediately.
 	full, err := h.NewBuffer(64 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer full.Free()
-	out, err := h.Call(context.Background(), allocatedInput(200_000, 1))
-	if err != nil || len(out) != 200_000 {
-		t.Fatalf("a result must not be refused by the buffer budget: %d, %v", len(out), err)
+	if _, err := h.Call(context.Background(), allocatedInput(200_000, 1)); !errors.Is(err, gusset.ErrBufferBudget) {
+		_ = full.Free()
+		t.Fatalf("BufferAlloc result exceeding budget must return ErrBufferBudget, got %v", err)
+	}
+	if err := full.Free(); err != nil {
+		t.Fatalf("full.Free: %v", err)
+	}
+	out, err := h.Call(context.Background(), allocatedInput(32<<10, 1))
+	if err != nil || len(out) != 32<<10 {
+		t.Fatalf("after Free, a 32 KiB BufferAlloc result must succeed within 64 KiB budget: %d, %v", len(out), err)
 	}
 }
 

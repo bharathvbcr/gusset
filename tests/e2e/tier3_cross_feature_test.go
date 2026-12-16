@@ -96,6 +96,8 @@ func TestTier3_ConcurrentBuffers_AsyncSubmit_Cancellation_Budget(t *testing.T) {
 				if err != nil {
 					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 						cancelledOps.Add(1)
+					} else if errors.Is(err, gusset.ErrBufferBudget) {
+						budgetExhaustedOps.Add(1)
 					} else {
 						t.Errorf("worker %d: WaitBuffer failed: %v", workerID, err)
 					}

@@ -3,6 +3,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use std::alloc::{AllocError, Allocator, Global, System};
 use std::ptr::NonNull;
@@ -489,6 +490,270 @@ impl<A: 'static> Counting<A> {
     }
 }
 
+/// Canonical error message returned when a handle's buffer budget is exceeded.
+///
+/// Shared by `gusset_buf_alloc`, `BufferAlloc` job failures, and promoted `Vec<u8>`
+/// result buffers so Go's `errors.Is(err, gusset.ErrBufferBudget)` matches every path.
+pub const BUDGET_EXHAUSTED_MSG: &str =
+    "handle buffer budget exhausted; Free buffers before allocating more";
+
+/// Per-handle hard ceiling on live Rust buffer bytes (`WithBufferBudget`).
+///
+/// When `limit == 0`, the handle is unlimited and no budget accounting runs.
+/// When `limit > 0`, every buffer allocation for the handle — `NewBuffer`
+/// (`gusset_buf_alloc`), `BufferAlloc` allocations and growth on worker threads,
+/// and promoted `Vec<u8>` outputs over 4 KiB — reserves bytes here before
+/// calling `System` and releases them on shrink, deallocation, or drop.
+#[derive(Debug)]
+pub struct BufferBudget {
+    limit: usize,
+    live: AtomicUsize,
+}
+
+impl BufferBudget {
+    /// Creates a new per-handle budget. `0` means unlimited.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            live: AtomicUsize::new(0),
+        }
+    }
+
+    /// Configured byte ceiling (`0` means unlimited).
+    #[inline]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Currently reserved live buffer bytes for this handle.
+    #[inline]
+    pub fn live_bytes(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
+
+    /// Reports whether a hard cap is active (`limit > 0`).
+    #[inline]
+    pub fn is_limited(&self) -> bool {
+        self.limit > 0
+    }
+
+    /// Atomically reserves `bytes` against the handle ceiling.
+    ///
+    /// Returns `true` if `limit == 0`, `bytes == 0`, or the reservation fits
+    /// within `limit`. Returns `false` without modifying `live` if it would
+    /// exceed `limit` or overflow `usize`.
+    #[inline]
+    pub fn try_reserve(&self, bytes: usize) -> bool {
+        if self.limit == 0 || bytes == 0 {
+            return true;
+        }
+        let mut cur = self.live.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self
+                .live
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Releases `bytes` back to the handle budget, saturating at zero.
+    #[inline]
+    pub fn release(&self, bytes: usize) {
+        if self.limit == 0 || bytes == 0 {
+            return;
+        }
+        let mut cur = self.live.load(Ordering::Relaxed);
+        while let Err(actual) = self.live.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(bytes),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
+    }
+}
+
+/// Number of worker threads currently executing a job under a non-zero
+/// `WithBufferBudget`. When 0 (the default unlimited path), `BufferAlloc`
+/// skips TLS lookup and budget CAS loops completely.
+static ACTIVE_LIMITED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide POSIX thread-specific key holding `*const ActiveBudgetState`
+/// strictly for Gusset's own Rust worker threads during `execute_unit`.
+/// Never read or written across the C ABI (R7).
+static BUDGET_TLS_KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
+
+fn budget_tls_key() -> Option<libc::pthread_key_t> {
+    if let Some(&key) = BUDGET_TLS_KEY.get() {
+        return Some(key);
+    }
+    let mut key: libc::pthread_key_t = 0;
+    // SAFETY: `key` is a valid out-pointer; destructor is null because
+    // `BudgetGuard::drop` always restores the previous value before dropping.
+    let rc = unsafe { libc::pthread_key_create(&mut key, None) };
+    if rc != 0 {
+        return None;
+    }
+    match BUDGET_TLS_KEY.set(key) {
+        Ok(()) => Some(key),
+        Err(_) => {
+            // Another thread raced us to initialize the OnceLock; delete the
+            // unused duplicate key and return the winning one.
+            // SAFETY: `key` was just created and never stored.
+            unsafe { libc::pthread_key_delete(key) };
+            BUDGET_TLS_KEY.get().copied()
+        }
+    }
+}
+
+struct ActiveBudgetState {
+    /// Non-null handle budget kept alive by the owning `BudgetGuard`.
+    budget: *const BufferBudget,
+    /// Set to `true` whenever `BufferAlloc` refuses an allocation due to `budget`.
+    exhausted: AtomicBool,
+}
+
+/// RAII guard binding a handle's [`BufferBudget`] to the current worker thread
+/// so zero-sized [`BufferAlloc`] enforces the handle's hard cap during job
+/// execution.
+pub struct BudgetGuard {
+    key: Option<libc::pthread_key_t>,
+    prev_state: *mut libc::c_void,
+    // Boxed so the pointer stored in TLS remains stable even if `BudgetGuard`
+    // is moved. Dropped after `Drop::drop` restores TLS.
+    state: Option<Box<ActiveBudgetState>>,
+    // Dropped after `Drop::drop` restores TLS, so `state.budget` never
+    // outlives the `Arc`.
+    _keep_alive: Option<Arc<BufferBudget>>,
+}
+
+impl BudgetGuard {
+    /// Binds `budget` (if `Some` and limited) to the current thread until this
+    /// guard is dropped.
+    #[inline]
+    pub fn enter(budget: Option<Arc<BufferBudget>>) -> Self {
+        let Some(keep_alive) = budget.filter(|b| b.is_limited()) else {
+            return Self {
+                key: None,
+                prev_state: std::ptr::null_mut(),
+                state: None,
+                _keep_alive: None,
+            };
+        };
+        let Some(key) = budget_tls_key() else {
+            return Self {
+                key: None,
+                prev_state: std::ptr::null_mut(),
+                state: None,
+                _keep_alive: Some(keep_alive),
+            };
+        };
+        let state = Box::new(ActiveBudgetState {
+            budget: Arc::as_ptr(&keep_alive),
+            exhausted: AtomicBool::new(false),
+        });
+        let state_ptr = std::ptr::from_ref(&*state) as *mut libc::c_void;
+        // SAFETY: `key` is a live pthread key created by `budget_tls_key`.
+        let prev_state = unsafe { libc::pthread_getspecific(key) };
+        // SAFETY: `state_ptr` stays valid until `BudgetGuard::drop` restores
+        // `prev_state` before dropping `state`.
+        unsafe { libc::pthread_setspecific(key, state_ptr) };
+        ACTIVE_LIMITED_WORKERS.fetch_add(1, Ordering::Relaxed);
+        Self {
+            key: Some(key),
+            prev_state,
+            state: Some(state),
+            _keep_alive: Some(keep_alive),
+        }
+    }
+
+    /// Reports whether any [`BufferAlloc`] call on this thread was refused by
+    /// the active handle budget while this guard was in scope.
+    #[inline]
+    pub fn exhausted(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.exhausted.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for BudgetGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(key) = self.key {
+            // SAFETY: restores the prior TLS pointer before `self.state` and
+            // `self._keep_alive` are dropped.
+            unsafe { libc::pthread_setspecific(key, self.prev_state) };
+            ACTIVE_LIMITED_WORKERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn current_budget_state() -> *const ActiveBudgetState {
+    if ACTIVE_LIMITED_WORKERS.load(Ordering::Relaxed) == 0 {
+        return std::ptr::null();
+    }
+    let Some(&key) = BUDGET_TLS_KEY.get() else {
+        return std::ptr::null();
+    };
+    // SAFETY: `key` is a live pthread key whose value is either null or a
+    // live `*const ActiveBudgetState` installed by `BudgetGuard::enter`.
+    unsafe { libc::pthread_getspecific(key) as *const ActiveBudgetState }
+}
+
+/// Reserves `bytes` from the current worker thread's active handle budget, if any.
+///
+/// Fast path: when no limited budget is active (`WithBufferBudget == 0`), this
+/// is a single relaxed atomic load with zero TLS lookup and zero CAS loops.
+#[inline]
+fn active_budget_try_reserve(bytes: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let state_ptr = current_budget_state();
+    if state_ptr.is_null() {
+        return true;
+    }
+    // SAFETY: `state_ptr` and `state.budget` are kept alive by `BudgetGuard`
+    // on this thread for the duration of the call.
+    let state = unsafe { &*state_ptr };
+    let budget = unsafe { &*state.budget };
+    if budget.try_reserve(bytes) {
+        true
+    } else {
+        state.exhausted.store(true, Ordering::Relaxed);
+        false
+    }
+}
+
+/// Releases `bytes` back to the current worker thread's active handle budget, if any.
+#[inline]
+fn active_budget_release(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let state_ptr = current_budget_state();
+    if state_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `state_ptr` and `state.budget` are kept alive by `BudgetGuard`
+    // on this thread for the duration of the call.
+    let state = unsafe { &*state_ptr };
+    let budget = unsafe { &*state.budget };
+    budget.release(bytes);
+}
+
 /// The allocator behind every Rust-owned buffer Go can see (R16).
 ///
 /// With the stable `Allocator` trait (Rust 1.100+, see [`ALLOCATOR_API`]) an engine
@@ -512,12 +777,16 @@ impl<A: 'static> Counting<A> {
 /// [`get_alloc_stats`] exactly once, by Gusset, whether or not a `Counting`
 /// global allocator is installed.
 ///
-/// Growth that fails reports `AllocError`. Use `try_reserve` for sizes derived
-/// from input: an infallible `Vec::push` that cannot allocate aborts the whole
-/// process, Go included, and no panic firewall can intercept that. The 1 GiB
-/// buffer ceiling is enforced when the output is adopted, not here, for the same
-/// reason — refusing inside the allocator would turn an oversized result into an
-/// abort instead of an error.
+/// When the handle has a non-zero `WithBufferBudget`, Gusset binds that budget
+/// to the worker thread during job execution and `BufferAlloc` refuses any
+/// allocation or growth that would exceed the cap by returning `AllocError`
+/// before calling `System`. When `WithBufferBudget` is 0 (unlimited), no budget
+/// atomics run.
+///
+/// **Fallible allocation is required:** engines using `BufferAlloc` under a
+/// budget must use `try_reserve` / `try_reserve_exact`. An infallible
+/// `Vec::push` that hits `AllocError` invokes the Rust alloc error handler and
+/// aborts the entire Go process, bypassing the panic firewall.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct BufferAlloc;
 
@@ -533,14 +802,32 @@ impl BufferAlloc {
 unsafe impl Allocator for BufferAlloc {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let real = Self::buffer_layout(layout).ok_or(AllocError)?;
-        let block = System.allocate(real)?;
+        if !active_budget_try_reserve(real.size()) {
+            return Err(AllocError);
+        }
+        let block = match System.allocate(real) {
+            Ok(b) => b,
+            Err(e) => {
+                active_budget_release(real.size());
+                return Err(e);
+            }
+        };
         count_buffer_alloc(real.size());
         Ok(block)
     }
 
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let real = Self::buffer_layout(layout).ok_or(AllocError)?;
-        let block = System.allocate_zeroed(real)?;
+        if !active_budget_try_reserve(real.size()) {
+            return Err(AllocError);
+        }
+        let block = match System.allocate_zeroed(real) {
+            Ok(b) => b,
+            Err(e) => {
+                active_budget_release(real.size());
+                return Err(e);
+            }
+        };
         count_buffer_alloc(real.size());
         Ok(block)
     }
@@ -551,6 +838,7 @@ unsafe impl Allocator for BufferAlloc {
         if let Some(real) = Self::buffer_layout(layout) {
             unsafe { System.deallocate(ptr, real) };
             count_buffer_dealloc(real.size());
+            active_budget_release(real.size());
         }
     }
 
@@ -561,7 +849,19 @@ unsafe impl Allocator for BufferAlloc {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         let (o, n) = Self::pair(old, new)?;
-        let block = unsafe { System.grow(ptr, o, n) }?;
+        let delta = n.size().saturating_sub(o.size());
+        if delta > 0 && !active_budget_try_reserve(delta) {
+            return Err(AllocError);
+        }
+        let block = match unsafe { System.grow(ptr, o, n) } {
+            Ok(b) => b,
+            Err(e) => {
+                if delta > 0 {
+                    active_budget_release(delta);
+                }
+                return Err(e);
+            }
+        };
         count_resize(o.size(), n.size());
         Ok(block)
     }
@@ -573,7 +873,19 @@ unsafe impl Allocator for BufferAlloc {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         let (o, n) = Self::pair(old, new)?;
-        let block = unsafe { System.grow_zeroed(ptr, o, n) }?;
+        let delta = n.size().saturating_sub(o.size());
+        if delta > 0 && !active_budget_try_reserve(delta) {
+            return Err(AllocError);
+        }
+        let block = match unsafe { System.grow_zeroed(ptr, o, n) } {
+            Ok(b) => b,
+            Err(e) => {
+                if delta > 0 {
+                    active_budget_release(delta);
+                }
+                return Err(e);
+            }
+        };
         count_resize(o.size(), n.size());
         Ok(block)
     }
@@ -586,6 +898,9 @@ unsafe impl Allocator for BufferAlloc {
     ) -> Result<NonNull<[u8]>, AllocError> {
         let (o, n) = Self::pair(old, new)?;
         let block = unsafe { System.shrink(ptr, o, n) }?;
+        if o.size() > n.size() {
+            active_budget_release(o.size() - n.size());
+        }
         count_resize(o.size(), n.size());
         Ok(block)
     }
@@ -962,5 +1277,83 @@ mod tests {
             "stored {stored}: must stop within the adds already in flight of the bound"
         );
         assert_eq!(c.snapshot().alloc_count, usize::MAX);
+    }
+
+    #[test]
+    fn buffer_alloc_is_zero_sized_and_copy() {
+        assert_eq!(std::mem::size_of::<BufferAlloc>(), 0);
+        let a = BufferAlloc;
+        let b = a;
+        let _ = (a, b);
+    }
+
+    #[test]
+    fn buffer_budget_enforces_hard_cap_across_alloc_grow_shrink_dealloc() {
+        let budget = Arc::new(BufferBudget::new(1024));
+        let guard = BudgetGuard::enter(Some(Arc::clone(&budget)));
+        assert!(!guard.exhausted());
+
+        let l512 = Layout::from_size_align(512, 64).ok();
+        let l600 = Layout::from_size_align(600, 64).ok();
+        let l1024 = Layout::from_size_align(1024, 64).ok();
+        let l1200 = Layout::from_size_align(1200, 64).ok();
+        let (Some(l512), Some(l600), Some(l1024), Some(l1200)) = (l512, l600, l1024, l1200) else {
+            panic!("valid layouts");
+        };
+
+        // 512 bytes fits.
+        let p1 = match BufferAlloc.allocate(l512) {
+            Ok(p) => p,
+            Err(_) => panic!("512-byte allocation should fit in 1024-byte budget"),
+        };
+        assert_eq!(budget.live_bytes(), 512);
+
+        // Another 600 bytes exceeds 1024 -> AllocError and sets exhausted flag.
+        assert!(BufferAlloc.allocate(l600).is_err());
+        assert!(guard.exhausted());
+        assert_eq!(budget.live_bytes(), 512);
+
+        // Growing p1 from 512 -> 1024 fits (delta = 512).
+        let p1 = match unsafe { BufferAlloc.grow(p1.cast(), l512, l1024) } {
+            Ok(p) => p,
+            Err(_) => panic!("grow to 1024 should fit"),
+        };
+        assert_eq!(budget.live_bytes(), 1024);
+
+        // Growing p1 from 1024 -> 1200 fails and leaves live at 1024.
+        assert!(unsafe { BufferAlloc.grow(p1.cast(), l1024, l1200) }.is_err());
+        assert_eq!(budget.live_bytes(), 1024);
+
+        // Shrinking p1 from 1024 -> 512 releases 512 bytes.
+        let p1 = match unsafe { BufferAlloc.shrink(p1.cast(), l1024, l512) } {
+            Ok(p) => p,
+            Err(_) => panic!("shrink to 512 should succeed"),
+        };
+        assert_eq!(budget.live_bytes(), 512);
+
+        // Deallocating releases the remaining 512 bytes.
+        unsafe { BufferAlloc.deallocate(p1.cast(), l512) };
+        assert_eq!(budget.live_bytes(), 0);
+
+        drop(guard);
+    }
+
+    #[test]
+    fn buffer_budget_unlimited_is_a_noop() {
+        let budget = Arc::new(BufferBudget::new(0));
+        assert!(!budget.is_limited());
+        let guard = BudgetGuard::enter(Some(Arc::clone(&budget)));
+        let l = match Layout::from_size_align(4096, 64) {
+            Ok(l) => l,
+            Err(_) => panic!("valid layout"),
+        };
+        let p = match BufferAlloc.allocate(l) {
+            Ok(p) => p,
+            Err(_) => panic!("unlimited allocation should succeed"),
+        };
+        assert_eq!(budget.live_bytes(), 0);
+        assert!(!guard.exhausted());
+        unsafe { BufferAlloc.deallocate(p.cast(), l) };
+        drop(guard);
     }
 }
