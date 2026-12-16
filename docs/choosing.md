@@ -390,8 +390,33 @@ Five things stop being defaults and become capacity decisions:
   the `Shutdown` budget for your own deadline; the 30 seconds in `Close` is a
   backstop, not a tuning knob.
 
-Wire `gusset.AdviseMemoryLimit` to your container limit so Go's heap budget
-accounts for Rust's live bytes, and `gusset.Stats()` into your metrics.
+- **Enforce a hard Rust buffer cap with `WithBufferBudget`, and use fallible allocation in Rust.**
+  `WithBufferBudget(bytes)` enforces a single atomic per-handle ceiling in Rust across
+  `NewBuffer`, worker `BufferAlloc` allocations, and promoted `Vec<u8>` results larger
+  than 4 KiB; crossing the cap fails cleanly with `gusset.ErrBufferBudget` instead of
+  growing native RSS unboundedly, and `Buffer.Free` restores capacity immediately.
+  Rust engines using `BufferAlloc` **must** grow buffers fallibly (`try_reserve` /
+  `try_reserve_exact`) and return the error; an infallible `push`/`reserve` on an
+  exhausted budget invokes Rust's `handle_alloc_error` and aborts the process.
+- **Wire `gusset.AdviseMemoryLimit` to your container limit and `gusset.Stats()` into your metrics.**
+  `AdviseMemoryLimit(total)` sets Go's `GOMEMLIMIT` to `max(total - rustLive, floor)`,
+  where `floor` is live-heap-aware (`max(16 MiB, liveGoHeap + max(liveGoHeap/2, 8 MiB))`
+  via `/memory/classes/heap/objects:bytes`). That prevents Go's memory limit from
+  dropping below live Go objects and thrashing the GC when Rust buffers consume most
+  of the container budget.
+
+Measured on `linux/amd64` (Intel Xeon @ 2.30 GHz, 4 vCPU, 6 repetitions via
+`go test -bench=BenchmarkMemoryPressure -benchtime=200ms -count=6 ./bench`;
+median and min–max spread):
+
+| Scenario | Implementation | Peak Buffer / Go Limit | Latency (median, min–max) | GC cycles/op (median, min–max) |
+| --- | --- | --- | --- | --- |
+| 16 × 1 MiB unfreed buffer pressure | **Gusset (`WithBufferBudget(4 MiB)`)** | **4.00 MiB** (4 accepted, 12 refused) | **2.95 ms** (2.83–3.10 ms) | — |
+| 16 × 1 MiB unfreed buffer pressure | Raw cgo (uncapped `calloc`) | 16.00 MiB (0 refused) | 16.07 ms (5.55–17.83 ms) | — |
+| 16 × 1 MiB unfreed buffer pressure | Pure Go (uncapped heap) | 16.00 MiB (0 refused) | 6.79 ms (6.43–9.54 ms) | — |
+| 20 MiB Go heap + 24 MiB Rust, 32 MiB budget | **Gusset (`AdviseMemoryLimit(32 MiB)`)** | **30.35 MiB** Go limit | **1.48 ms** (1.40–1.56 ms) | **0.70** (0.70–0.71) |
+| 20 MiB Go heap + 24 MiB native, 32 MiB budget | Raw cgo (fixed 16 MiB floor) | 16.00 MiB Go limit | 2.20 ms (2.08–2.38 ms) | 1.57 (1.46–1.88) |
+| 44 MiB combined Go heap, 32 MiB budget | Pure Go (`GOMEMLIMIT=32 MiB`) | 32.00 MiB Go limit | 2.10 ms (1.86–2.22 ms) | 1.32 (1.00–1.51) |
 
 ### Enterprise — platform, regulated, or many teams
 

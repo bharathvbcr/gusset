@@ -1,11 +1,12 @@
 //! Low-level system interfaces: sigaltstack, pipe writing, and buffer allocation (R8, R16).
 #![allow(unsafe_code)]
 
-use crate::alloc::BufferAlloc;
-use crate::alloc::{count_buffer_alloc, count_buffer_dealloc, BUFFER_ALIGN};
+use crate::alloc::{count_buffer_alloc, count_buffer_dealloc, BufferAlloc, BUFFER_ALIGN};
+use crate::ffi::alloc::{BufferBudget, BUDGET_EXHAUSTED_MSG};
 use std::alloc::Layout;
 use std::alloc::{GlobalAlloc, System};
 use std::io::{Error, ErrorKind, Result};
+use std::sync::Arc;
 
 /// Hard ceiling on a single Rust-owned buffer.
 ///
@@ -39,6 +40,10 @@ pub struct RawBuffer {
     ptr: *mut u8,
     len: usize,
     layout: Layout,
+    /// Per-handle budget that was charged `layout.size()` bytes for this buffer,
+    /// released on [`Drop`]. `None` for unbudgeted handles (`WithBufferBudget == 0`)
+    /// and transient small-result staging buffers.
+    budget: Option<Arc<BufferBudget>>,
 }
 
 unsafe impl Send for RawBuffer {}
@@ -53,13 +58,31 @@ impl RawBuffer {
     /// (a previous request's payload, a key) to a caller that never wrote it.
     /// Go's own `make` zeroes, so callers reasonably assumed this did too.
     pub fn allocate(len: usize) -> std::result::Result<Self, String> {
-        Self::allocate_with(len, true)
+        Self::allocate_with(len, true, None)
     }
 
-    fn allocate_with(len: usize, zeroed: bool) -> std::result::Result<Self, String> {
+    /// Allocates 64-byte aligned zero-filled memory charged against `budget`.
+    pub(crate) fn allocate_budgeted(
+        len: usize,
+        budget: Option<Arc<BufferBudget>>,
+    ) -> std::result::Result<Self, String> {
+        Self::allocate_with(len, true, budget)
+    }
+
+    fn allocate_with(
+        len: usize,
+        zeroed: bool,
+        budget: Option<Arc<BufferBudget>>,
+    ) -> std::result::Result<Self, String> {
         check_buffer_len(len)?;
         let layout = Layout::from_size_align(len, BUFFER_ALIGN)
             .map_err(|e| format!("invalid layout: {}", e))?;
+        let budget = budget.filter(|b| b.is_limited());
+        if let Some(ref b) = budget {
+            if !b.try_reserve(layout.size()) {
+                return Err(BUDGET_EXHAUSTED_MSG.to_string());
+            }
+        }
         // System, not the global allocator: buffer memory is counted by Gusset
         // alone (see count_buffer_alloc), so it must not also pass through an
         // installed Counting.
@@ -71,10 +94,18 @@ impl RawBuffer {
             }
         };
         if ptr.is_null() {
+            if let Some(ref b) = budget {
+                b.release(layout.size());
+            }
             return Err("allocation failed".to_string());
         }
         count_buffer_alloc(len);
-        Ok(Self { ptr, len, layout })
+        Ok(Self {
+            ptr,
+            len,
+            layout,
+            budget,
+        })
     }
 
     /// Copies `src` into a newly allocated buffer.
@@ -83,8 +114,16 @@ impl RawBuffer {
     /// thread so `gusset_take` is a pointer return rather than a memcpy on the
     /// cgo thread (R16 egress).
     pub fn from_bytes(src: &[u8]) -> std::result::Result<Self, String> {
+        Self::from_bytes_budgeted(src, None)
+    }
+
+    /// Copies `src` into a newly allocated buffer charged against `budget`.
+    pub(crate) fn from_bytes_budgeted(
+        src: &[u8],
+        budget: Option<Arc<BufferBudget>>,
+    ) -> std::result::Result<Self, String> {
         // Every byte is overwritten below, so zeroing first would be waste.
-        let buf = Self::allocate_with(src.len(), false)?;
+        let buf = Self::allocate_with(src.len(), false, budget)?;
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len());
         }
@@ -104,6 +143,16 @@ impl RawBuffer {
     /// `Vec::from_raw_parts_in` over foreign memory; refusing it keeps Go's
     /// alignment guarantee and keeps a mismatched layout away from `dealloc`.
     pub fn adopt(v: Vec<u8, BufferAlloc>) -> std::result::Result<Self, Vec<u8, BufferAlloc>> {
+        Self::adopt_budgeted(v, None)
+    }
+
+    /// Takes ownership of a `Vec<u8, BufferAlloc>` whose `v.capacity()` bytes
+    /// were already reserved in `budget` by `BufferAlloc`, transferring release
+    /// responsibility to `RawBuffer::drop`.
+    pub(crate) fn adopt_budgeted(
+        v: Vec<u8, BufferAlloc>,
+        budget: Option<Arc<BufferBudget>>,
+    ) -> std::result::Result<Self, Vec<u8, BufferAlloc>> {
         // Capacity is capped as well as length: a 1-byte result in a 4 GiB
         // allocation would otherwise pin 4 GiB for as long as Go holds it.
         // Refused here, the caller copies the bytes out and frees the rest.
@@ -124,6 +173,7 @@ impl RawBuffer {
             ptr: v.as_mut_ptr(),
             len: v.len(),
             layout,
+            budget: budget.filter(|b| b.is_limited()),
         })
     }
 
@@ -155,6 +205,9 @@ impl Drop for RawBuffer {
                 System.dealloc(self.ptr, self.layout);
             }
             count_buffer_dealloc(self.layout.size());
+            if let Some(ref b) = self.budget {
+                b.release(self.layout.size());
+            }
         }
     }
 }

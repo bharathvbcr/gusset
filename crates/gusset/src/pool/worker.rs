@@ -3,6 +3,7 @@
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
 use super::{lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
+use crate::ffi::alloc::{BudgetGuard, BUDGET_EXHAUSTED_MSG};
 use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,6 +48,13 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
         TaskPayload::Inline(vec) => vec.as_slice(),
         TaskPayload::Shared(buf) => buf.as_slice(),
     };
+
+    // Bind this handle's per-handle buffer budget (if configured) to the worker
+    // thread for the duration of the engine call and output adoption. When
+    // `WithBufferBudget == 0`, `active_budget()` is `None` and `BufferAlloc`
+    // skips budget atomics completely.
+    let active_budget = weak.upgrade().and_then(|h| h.active_budget());
+    let budget_guard = BudgetGuard::enter(active_budget);
 
     // Discard any location a previous, already-handled panic left for this
     // thread. Entries are keyed by thread id only, and a panic propagated with
@@ -102,6 +110,7 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
         // caller's deadline had passed either way, and Go's ctx says the same.
         Ok(Err(err)) => match unit.ctx.check() {
             Err(reason) => JobResult::Cancelled(reason),
+            Ok(()) if budget_guard.exhausted() => JobResult::Err(BUDGET_EXHAUSTED_MSG.to_string()),
             Ok(()) => JobResult::Err(err),
         },
         Err(payload) => caught_panic(weak, payload, |msg| msg),

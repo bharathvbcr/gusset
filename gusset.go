@@ -11,8 +11,9 @@
 // (tokenizers, parsers, search engines, vector indexes, crypto verifiers, or
 // ML kernels) in-process without risking process aborts from double panics,
 // thread exhaustion under concurrent request spikes, 128 KiB stack overflows
-// in Docker/Alpine (musl) containers, or silent container OOM kills due to
-// Go GC blindness to the foreign heap.
+// in Docker/Alpine (musl) containers, or silent container OOM kills from
+// unbounded native buffers (enforced via WithBufferBudget and fallible
+// BufferAlloc allocations, plus live-heap-aware AdviseMemoryLimit).
 //
 // Gusset is not a foreign function interface binding generator (like cbindgen
 // or uniffi-bindgen-go), not a cgo-free assembly trampoline (like purego, or a

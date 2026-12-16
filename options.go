@@ -77,17 +77,22 @@ func WithDiagnosticEngine() Option {
 	}
 }
 
-// WithBufferBudget caps the bytes of live buffers allocated with NewBuffer on
-// this handle; NewBuffer beyond it returns ErrBufferBudget. 0 (the default)
-// means unlimited. A negative budget is refused by Open, with an error matching
-// [ErrBadArg], rather than read as unlimited: a caller who asked for a cap and
-// got the sign wrong would otherwise get no cap at all, silently.
+// WithBufferBudget sets a hard per-handle ceiling (in bytes) on live Rust
+// buffer memory across NewBuffer, worker BufferAlloc allocations, and promoted
+// Vec<u8> results larger than 4 KiB. Any allocation or promoted result that
+// would exceed this cap fails with an error matching [ErrBufferBudget], and
+// freeing a buffer immediately restores capacity. 0 (the default) means
+// unlimited (with zero atomic budget overhead on the allocation hot path). A
+// negative budget is refused by Open, with an error matching [ErrBadArg],
+// rather than read as unlimited: a caller who asked for a cap and got the sign
+// wrong would otherwise get no cap at all, silently.
 //
 // Rust memory is invisible to Go's GC pacer and each *Buffer is a tiny Go
-// object, so a caller that loops on NewBuffer without Free can reach an OOM
-// long before any GC runs the AddCleanup backstop. The budget turns that into
-// an error at the allocation that crossed it. Result buffers (WaitBuffer,
-// CallBuffer) are not charged: refusing them would lose finished work.
+// object, so a caller that loops without Free can reach an OOM long before any
+// GC runs the AddCleanup backstop. Rust engines allocating with BufferAlloc
+// must use fallible growth (try_reserve / try_reserve_exact) and return the
+// error; an infallible push or reserve on an exhausted budget invokes Rust's
+// allocation error handler and aborts the process.
 func WithBufferBudget(bytes int64) Option {
 	return func(c *handleConfig) {
 		c.bufferBudget = bytes
