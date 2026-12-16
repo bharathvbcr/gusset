@@ -613,16 +613,34 @@ func TestInterop_BufferBudget(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Results are never charged: a large WaitBuffer succeeds at full budget.
+	// At full budget, new submissions block on admission backpressure until
+	// space is freed or ctx expires with ErrBufferBudget + ctx.Err().
 	full, err := h.NewBuffer(64 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer full.Free()
-	out, err := h.Call(context.Background(), allocatedInput(200_000, 1))
-	if err != nil || len(out) != 200_000 {
-		t.Fatalf("a result must not be refused by the buffer budget: %d, %v", len(out), err)
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := h.Call(shortCtx, allocatedInput(200_000, 1)); !errors.Is(err, gusset.ErrBufferBudget) || !errors.Is(err, context.DeadlineExceeded) {
+		_ = full.Free()
+		t.Fatalf("Call at full buffer budget must fail with ErrBufferBudget + DeadlineExceeded, got %v", err)
 	}
+	_ = full.Free()
+
+	// Once below budget, a large completed result is never discarded even when
+	// charging its Rust bytes temporarily exceeds the budget (soft overshoot).
+	ticket, err := h.Submit(context.Background(), allocatedInput(200_000, 1))
+	if err != nil {
+		t.Fatalf("Submit below budget failed: %v", err)
+	}
+	resBuf, err := h.WaitBuffer(context.Background(), ticket)
+	if err != nil || len(resBuf.Bytes()) != 200_000 {
+		t.Fatalf("a completed result must not be discarded by the buffer budget: buf=%v, err=%v", resBuf, err)
+	}
+	if _, err := h.NewBuffer(1); !errors.Is(err, gusset.ErrBufferBudget) {
+		t.Fatalf("NewBuffer while oversized result is live must fail with ErrBufferBudget, got %v", err)
+	}
+	_ = resBuf.Free()
 }
 
 // Any integer kind, named types included, is a valid opcode context value.

@@ -42,10 +42,15 @@ type handleState struct {
 	closed    atomic.Bool
 	pipe      *os.File
 	drainDone chan struct{}
-	// bufBudget caps live NewBuffer bytes (0 = unlimited); bufBytes is the
-	// current charge. See WithBufferBudget.
-	bufBudget int64
-	bufBytes  atomic.Int64
+	// bufBudget caps live Rust-backed buffers on this handle (0 = unlimited),
+	// accounting for both NewBuffer allocations and Rust-backed WaitBuffer /
+	// CallBuffer results; bufBytes is the current charge. budgetCh wakes
+	// submitters parked on budget admission backpressure, and lastGCAssistNS
+	// rate-limits GC assists triggered at the budget boundary.
+	bufBudget      int64
+	bufBytes       atomic.Int64
+	budgetCh       chan struct{}
+	lastGCAssistNS atomic.Int64
 	// closeDone is closed once close has fully released the handle, so a
 	// second concurrent Close waits for the first rather than returning while
 	// workers are still being joined. closeErr is written before closeDone
@@ -212,6 +217,7 @@ func Open(opts ...Option) (*Handle, error) {
 		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
 		defaultOpcode: cfg.defaultOpcode,
 		bufBudget:     cfg.bufferBudget,
+		budgetCh:      make(chan struct{}, 1),
 		sem:           make(chan struct{}, cfg.poolSize),
 		ring:          ring,
 		pipe:          r,
