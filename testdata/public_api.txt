@@ -24,6 +24,7 @@ func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
 func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
 func AdviseMemoryLimit(total int64) int64
+func AdviseMemoryLimitStatus(total int64) MemoryLimitStatus
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
 func Open(opts ...Option) (*Handle, error)
@@ -46,6 +47,14 @@ type Buffer struct {
 type Error = ffi.Error
 type Handle struct {
 	// contains filtered or unexported fields
+}
+type MemoryLimitStatus struct {
+	PreviousLimit int64
+	AppliedLimit int64
+	RustLive int64
+	LiveGoHeap int64
+	Floor int64
+	Oversubscribed bool
 }
 type Option func(*handleConfig)
 type TraceCarrier interface {

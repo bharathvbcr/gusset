@@ -77,17 +77,31 @@ func WithDiagnosticEngine() Option {
 	}
 }
 
-// WithBufferBudget caps the bytes of live buffers allocated with NewBuffer on
-// this handle; NewBuffer beyond it returns ErrBufferBudget. 0 (the default)
-// means unlimited. A negative budget is refused by Open, with an error matching
-// [ErrBadArg], rather than read as unlimited: a caller who asked for a cap and
-// got the sign wrong would otherwise get no cap at all, silently.
+// WithBufferBudget caps the bytes of live Rust-backed buffers on this handle,
+// accounting for both caller-allocated buffers from [Handle.NewBuffer] and
+// Rust-backed result buffers returned by [Handle.WaitBuffer] and
+// [Handle.CallBuffer]. 0 (the default) means unlimited. A negative budget is
+// refused by Open, with an error matching [ErrBadArg], rather than read as
+// unlimited: a caller who asked for a cap and got the sign wrong would
+// otherwise get no cap at all, silently.
 //
 // Rust memory is invisible to Go's GC pacer and each *Buffer is a tiny Go
-// object, so a caller that loops on NewBuffer without Free can reach an OOM
-// long before any GC runs the AddCleanup backstop. The budget turns that into
-// an error at the allocation that crossed it. Result buffers (WaitBuffer,
-// CallBuffer) are not charged: refusing them would lose finished work.
+// object, so a caller that loops on NewBuffer or CallBuffer without Free can
+// reach an OOM long before any GC runs the AddCleanup backstop. With a budget:
+//
+//   - [Handle.NewBuffer] returns [ErrBufferBudget] when the allocation would
+//     exceed the budget, triggering a rate-limited GC assist if already at or
+//     over budget.
+//   - [Handle.WaitBuffer] and [Handle.CallBuffer] always return completed
+//     results rather than discarding finished work, charging their Rust bytes
+//     against the handle budget even if doing so temporarily pushes live bytes
+//     above the budget (soft overshoot bounded by at most poolSize in-flight
+//     completions).
+//   - [Handle.Submit] and [Handle.CallBuffer] apply admission backpressure
+//     before acquiring a pool permit while live Rust buffer bytes are at or
+//     above the budget, triggering a rate-limited GC assist and waiting until
+//     [Buffer.Free] or GC cleanup frees space, or returning an error matching
+//     both [ErrBufferBudget] and ctx.Err() when ctx ends.
 func WithBufferBudget(bytes int64) Option {
 	return func(c *handleConfig) {
 		c.bufferBudget = bytes
