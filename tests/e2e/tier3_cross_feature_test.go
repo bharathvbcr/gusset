@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,11 +41,11 @@ func TestTier3_ConcurrentBuffers_AsyncSubmit_Cancellation_Budget(t *testing.T) {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(workerID * 1000)))
+			rng := rand.New(rand.NewPCG(uint64(workerID)*1000, 1))
 
 			for i := 0; i < opsPerWorker; i++ {
 				// Allocate buffer between 32 KiB and 256 KiB
-				bufSize := (32 + rng.Intn(225)) * 1024
+				bufSize := (32 + rng.IntN(225)) * 1024
 				buf, err := h.NewBuffer(bufSize)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {

@@ -20,7 +20,7 @@ package bench_test
 import (
 	"context"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"simd"
 	"testing"
 	"unsafe"
@@ -95,7 +95,7 @@ func TestSIMDSumSquaresMatchesScalarAndRust(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.Close()
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.NewChaCha8([32]byte{1})
 	for _, n := range []int{0, 1, 3, 4, 63, 64, 65, 1000, 4095, 70_000, 1 << 20} {
 		in := make([]byte, n)
 		rng.Read(in)
@@ -165,7 +165,7 @@ func BenchmarkSumSquares(b *testing.B) {
 
 	for _, n := range []int{256, 4000, 64 << 10, 1 << 20} {
 		in := make([]byte, n)
-		rand.New(rand.NewSource(2)).Read(in)
+		rand.NewChaCha8([32]byte{2}).Read(in)
 
 		b.Run(fmt.Sprintf("%dB/GoScalar", n), func(b *testing.B) {
 			b.SetBytes(int64(n))

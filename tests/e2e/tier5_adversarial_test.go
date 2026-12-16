@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -41,7 +41,7 @@ func TestTier5_Adversarial_AsyncCancellation_RingSaturationStorm(t *testing.T) {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(gid*7919 + 1)))
+			rng := rand.New(rand.NewPCG(uint64(gid)*7919+1, 1))
 
 			for i := 0; i < iterationsPerGoroutine; i++ {
 				var ctx context.Context
@@ -49,7 +49,7 @@ func TestTier5_Adversarial_AsyncCancellation_RingSaturationStorm(t *testing.T) {
 
 				// 50% of jobs have an extremely tight timeout to race with completion delivery
 				if rng.Float32() < 0.50 {
-					timeout := time.Duration(rng.Intn(1500)+10) * time.Microsecond
+					timeout := time.Duration(rng.IntN(1500)+10) * time.Microsecond
 					ctx, cancel = context.WithTimeout(context.Background(), timeout)
 				} else {
 					ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
