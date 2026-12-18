@@ -142,11 +142,15 @@ func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err err
 			tr.completed()
 			return t, d, in, nil
 		}
+		if tr.tokensOwed > 0 {
+			tr.reconcileFailedWakes()
+		}
 		// Bytes are in the pipe, or about to be: take what is there without
 		// blocking. Tokens must not pile up unread, or the pipe would fill.
 		if tr.overflowPending() || tr.tokensOwed > 0 {
 			before := tr.end
 			if err := tr.fillMode(readNow); err != nil {
+				tr.tokensOwed = 0
 				return 0, nil, false, err
 			}
 			if tr.end != before {
@@ -221,19 +225,48 @@ func (tr *ticketReader) waitRing() error {
 		}
 	}
 	waiting := (*uint32)(unsafe.Add(tr.ring.Shared, ffi.RingOffWaiting))
-	// atomic.SwapUint32 emits SWPALW on ARM64 (AcqRel), enforcing sequential
-	// consistency before reading the ring slot sequence in ringReady.
-	atomic.SwapUint32(waiting, 1)
+	// atomic.OrUint32 sets bit 0 (waiting flag) with sequential consistency
+	// before reading the ring slot sequence in ringReady, without clobbering
+	// any failed-wake count recorded by Rust in bits 1..31.
+	atomic.OrUint32(waiting, 1)
 	var err error
 	if !tr.ringReady() && !tr.overflowPending() {
 		err = tr.fillMode(readPark)
 	}
-	// A 0 here means a worker took the flag and owes a token (possibly
-	// already read into the buffer, which then pays it off).
-	if atomic.SwapUint32(waiting, 0) == 0 {
+	// Bit 0 == 0 means a worker took the flag and owes a token (possibly
+	// already read into the buffer, which then pays it off). Bits 1..31 hold
+	// the count of wake-token pipe writes that failed and will never arrive.
+	prev := atomic.SwapUint32(waiting, 0)
+	if prev&1 == 0 {
 		tr.tokensOwed++
 	}
+	if failed := int(prev >> 1); failed > 0 {
+		tr.tokensOwed -= failed
+		if tr.tokensOwed < 0 {
+			tr.tokensOwed = 0
+		}
+	}
+	if err != nil {
+		tr.tokensOwed = 0
+	}
 	return err
+}
+
+// reconcileFailedWakes drains any failed wake-token writes recorded in bits
+// 1..31 of RingShared.waiting after waitRing returned, preventing permanent
+// tokensOwed drift and continuous fillMode(readNow) polling.
+func (tr *ticketReader) reconcileFailedWakes() {
+	waiting := (*uint32)(unsafe.Add(tr.ring.Shared, ffi.RingOffWaiting))
+	if atomic.LoadUint32(waiting)>>1 == 0 {
+		return
+	}
+	prev := atomic.SwapUint32(waiting, 0)
+	if failed := int(prev >> 1); failed > 0 {
+		tr.tokensOwed -= failed
+		if tr.tokensOwed < 0 {
+			tr.tokensOwed = 0
+		}
+	}
 }
 
 // parseBuffered parses one whole record from bytes already read, without

@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -353,6 +353,38 @@ alloc-gate:
 # Every specs/NNN-* directory must validate; fails when the devcouncil binary is missing.
 check-specs:
 	devcouncil spec validate --all --strict
+
+# Deterministic formal verification: TLC over all specs/formal/*.tla models and
+# cargo kani over all #[cfg(kani)] harnesses in crates/gusset. Tool versions are
+# pinned in tools/ci/versions.env; override TLA2TOOLS_JAR if already cached.
+TLA2TOOLS_JAR ?= $(TARGET_DIR)/formal/tla2tools.jar
+check-formal:
+	@set -eu; \
+	. tools/ci/versions.env; \
+	command -v java >/dev/null 2>&1 || { echo "check-formal: java not found" >&2; exit 1; }; \
+	command -v cargo-kani >/dev/null 2>&1 || { \
+		echo "check-formal: cargo-kani not found; install with:" >&2; \
+		echo "  cargo install --locked kani-verifier --version $$KANI_VERIFIER_VERSION && cargo kani setup" >&2; \
+		exit 1; }; \
+	if [ ! -f $(call shq,$(TLA2TOOLS_JAR)) ]; then \
+		echo "check-formal: $(TLA2TOOLS_JAR) not found; download $$TLA2TOOLS_VERSION from:" >&2; \
+		echo "  https://github.com/tlaplus/tlaplus/releases/download/$$TLA2TOOLS_VERSION/tla2tools.jar" >&2; \
+		exit 1; \
+	fi; \
+	jar_sha=$$( { sha256sum $(call shq,$(TLA2TOOLS_JAR)) 2>/dev/null || shasum -a 256 $(call shq,$(TLA2TOOLS_JAR)); } | cut -d' ' -f1 ); \
+	if [ "$$jar_sha" != "$$TLA2TOOLS_SHA256" ]; then \
+		echo "check-formal: $(TLA2TOOLS_JAR) sha256 mismatch (got $$jar_sha, want $$TLA2TOOLS_SHA256)" >&2; \
+		exit 1; \
+	fi; \
+	for spec in specs/formal/*.tla; do \
+		cfg="$${spec%.tla}.cfg"; \
+		echo "== TLC $$spec"; \
+		java -XX:+UseParallelGC -cp $(call shq,$(TLA2TOOLS_JAR)) tlc2.TLC \
+			-deadlock -workers auto -cleanup -config "$$cfg" "$$spec" || exit 1; \
+	done; \
+	echo "== Kani (crates/gusset)"; \
+	cargo metadata --locked --format-version 1 >/dev/null; \
+	cargo kani -p gusset
 
 ci-local: build test test-uniffi-link lint docs-check check-specs
 	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench/... > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }

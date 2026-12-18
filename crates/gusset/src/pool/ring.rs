@@ -85,7 +85,7 @@ impl Ring {
         let slots: Box<[Slot]> = (0..capacity)
             .map(|i| Slot {
                 seq: AtomicU64::new(i as u64),
-                words: std::array::from_fn(|_| AtomicU64::new(0)),
+                words: [const { AtomicU64::new(0) }; RECORD_WORDS],
             })
             .collect();
         Ring {
@@ -151,14 +151,23 @@ impl Ring {
     /// After a publish: true if the reader announced it is parking, in which
     /// case the caller must write exactly one wake token to the pipe.
     ///
-    /// The reader stores `waiting = 1` and then re-checks the ring; this side
-    /// stores a slot's sequence and then loads `waiting`. The full fence makes
-    /// that a Dekker pair: at least one side sees the other's store, so a
+    /// Bit 0 of `waiting` is the parked flag; bits 1..31 carry the count of
+    /// failed wake-token writes recorded by [`Ring::note_failed_wake`].
+    ///
+    /// The reader sets bit 0 (`waiting |= 1`) and then re-checks the ring; this
+    /// side stores a slot's sequence and then loads `waiting`. The full fence
+    /// makes that a Dekker pair: at least one side sees the other's store, so a
     /// completion is never left in the ring behind a parked reader.
     pub fn take_waiter(&self) -> bool {
         fence(Ordering::SeqCst);
-        self.shared.waiting.load(Ordering::Relaxed) != 0
-            && self.shared.waiting.swap(0, Ordering::AcqRel) != 0
+        (self.shared.waiting.load(Ordering::Relaxed) & 1) != 0
+            && (self.shared.waiting.fetch_and(!1, Ordering::AcqRel) & 1) != 0
+    }
+
+    /// Records that a wake-token pipe write failed after [`Ring::take_waiter`]
+    /// cleared bit 0, so the reader reconciles `tokensOwed` without drifting.
+    pub fn note_failed_wake(&self) {
+        self.shared.waiting.fetch_add(2, Ordering::Release);
     }
 
     /// Records that one completion went through the pipe instead.
@@ -231,6 +240,27 @@ mod tests {
         r.shared().waiting.store(1, Ordering::SeqCst);
         assert!(r.take_waiter());
         assert!(!r.take_waiter(), "one park, one token");
+    }
+
+    #[test]
+    fn failed_wake_records_in_upper_bits_without_disturbing_waiter_bit() {
+        let r = Ring::new(2);
+        r.shared().waiting.store(1, Ordering::SeqCst);
+        assert!(r.take_waiter());
+        assert_eq!(r.shared().waiting.load(Ordering::SeqCst), 0);
+
+        // Simulate failed pipe write after take_waiter().
+        r.note_failed_wake();
+        let val = r.shared().waiting.load(Ordering::SeqCst);
+        assert_eq!(val & 1, 0, "waiter bit must remain clear");
+        assert_eq!(val >> 1, 1, "failed wake count must be 1");
+
+        // Reader sets bit 0 again while failed wake is still unread.
+        r.shared().waiting.fetch_or(1, Ordering::SeqCst);
+        assert!(r.take_waiter(), "take_waiter must still take bit 0");
+        let after = r.shared().waiting.load(Ordering::SeqCst);
+        assert_eq!(after & 1, 0);
+        assert_eq!(after >> 1, 1, "take_waiter must preserve failed wake count");
     }
 
     /// The park handshake is a Dekker pair: never may the reader decide to
@@ -308,5 +338,98 @@ mod tests {
         }
         seen.sort_unstable();
         assert!(seen.iter().copied().eq(1..=4 * per));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_ring_try_publish_sequence_arithmetic() {
+        let r = Ring::new(2);
+        let base: u64 = kani::any();
+        // Initialize ring at an arbitrary starting sequence (including near u64::MAX
+        // wrap-around) to verify wrapping sequence arithmetic across boundaries.
+        r.shared.tail.store(base, Ordering::Relaxed);
+        r.slots[(base & r.mask) as usize]
+            .seq
+            .store(base, Ordering::Relaxed);
+        r.slots[(base.wrapping_add(1) & r.mask) as usize]
+            .seq
+            .store(base.wrapping_add(1), Ordering::Relaxed);
+
+        let rec1: [u8; 8] = kani::any();
+        let rec2: [u8; 8] = kani::any();
+        let rec3: [u8; 8] = kani::any();
+
+        // First two publishes fill capacity 2 and advance seq to pos + 1.
+        assert!(r.try_publish(&rec1));
+        assert_eq!(
+            r.slots[(base & r.mask) as usize]
+                .seq
+                .load(Ordering::Acquire),
+            base.wrapping_add(1)
+        );
+        assert_eq!(
+            r.slots[(base & r.mask) as usize].words[0].load(Ordering::Relaxed),
+            u64::from_ne_bytes(rec1)
+        );
+
+        assert!(r.try_publish(&rec2));
+        assert_eq!(
+            r.slots[(base.wrapping_add(1) & r.mask) as usize]
+                .seq
+                .load(Ordering::Acquire),
+            base.wrapping_add(2)
+        );
+        assert_eq!(r.shared.tail.load(Ordering::Relaxed), base.wrapping_add(2));
+
+        // Third publish sees a full ring and must refuse without mutating tail or slot 0.
+        assert!(!r.try_publish(&rec3));
+        assert_eq!(r.shared.tail.load(Ordering::Relaxed), base.wrapping_add(2));
+        assert_eq!(
+            r.slots[(base & r.mask) as usize].words[0].load(Ordering::Relaxed),
+            u64::from_ne_bytes(rec1)
+        );
+
+        // Consumer frees slot at `base` by storing `base + capacity`.
+        r.slots[(base & r.mask) as usize]
+            .seq
+            .store(base.wrapping_add(2), Ordering::Release);
+
+        // Now the third publish succeeds and writes into the freed slot.
+        assert!(r.try_publish(&rec3));
+        assert_eq!(
+            r.slots[(base & r.mask) as usize]
+                .seq
+                .load(Ordering::Acquire),
+            base.wrapping_add(3)
+        );
+        assert_eq!(
+            r.slots[(base & r.mask) as usize].words[0].load(Ordering::Relaxed),
+            u64::from_ne_bytes(rec3)
+        );
+        assert_eq!(r.shared.tail.load(Ordering::Relaxed), base.wrapping_add(3));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_ring_try_publish_full_slot_refusal() {
+        let r = Ring::new(2);
+        let pos: u64 = kani::any();
+        let neg_delta: i64 = kani::any();
+        kani::assume(neg_delta < 0);
+
+        r.shared.tail.store(pos, Ordering::Relaxed);
+        let idx = (pos & r.mask) as usize;
+        let slot_seq = pos.wrapping_add(neg_delta as u64);
+        r.slots[idx].seq.store(slot_seq, Ordering::Relaxed);
+
+        let rec: [u8; 8] = kani::any();
+        assert!(!r.try_publish(&rec));
+        assert_eq!(r.shared.tail.load(Ordering::Relaxed), pos);
+        assert_eq!(r.slots[idx].seq.load(Ordering::Relaxed), slot_seq);
     }
 }

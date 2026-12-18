@@ -105,6 +105,10 @@ func (s *handleState) releaseBudget(n int64) {
 // buffer of the handle under cgoMu held exclusively, so a write made after
 // this returns could land after Close and hit freed allocator memory (I1).
 // The caller fills it through Bytes, which refuses once the handle is closed.
+// bufAllocFn is ffi.BufAlloc, replaceable in internal tests to exercise
+// ErrPanic / ErrPoisoned latching without destabilizing the Rust handle.
+var bufAllocFn = ffi.BufAlloc
+
 func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 	if n <= 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: "buffer size must be greater than zero"}
@@ -135,13 +139,13 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
-	id, slice, err := ffi.BufAlloc(s.ptr, n)
+	id, slice, err := bufAllocFn(s.ptr, n)
 	s.cgoMu.RUnlock()
 
 	if err != nil {
 		s.releaseBudget(charge)
-		if errors.Is(err, ErrPoisoned) {
-			s.poisoned.Store(true)
+		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
+			s.latchPoisoned()
 		}
 		return nil, err
 	}

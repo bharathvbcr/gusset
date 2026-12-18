@@ -114,7 +114,7 @@ func drainPipe(s *handleState) {
 		switch {
 		case takeErr != nil:
 			if errors.Is(takeErr, ErrPanic) {
-				s.poisoned.Store(true)
+				s.latchPoisoned()
 			}
 			res = callResult{err: takeErr}
 		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > inlineResultBytes):
