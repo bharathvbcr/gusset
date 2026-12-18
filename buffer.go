@@ -29,6 +29,7 @@ type Buffer struct {
 	state   *handleState
 	data    []byte
 	freed   atomic.Bool
+	sealed  atomic.Bool
 	cleanup runtime.Cleanup
 	// owner keeps the Handle reachable for as long as this Buffer is. The
 	// Handle's AddCleanup closes it when it becomes unreachable, and closing
@@ -45,6 +46,10 @@ type Buffer struct {
 // ErrBufferBudget is returned by NewBuffer when the handle's live
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
+
+// ErrBufferSealed is returned by Buffer.View when the buffer has been sealed
+// explicitly via Buffer.Seal or automatically upon submission.
+var ErrBufferSealed = errors.New("gusset: buffer is sealed and cannot be mutated")
 
 type bufferCleanupInfo struct {
 	state *handleState
@@ -248,6 +253,12 @@ func (s *handleState) bufFree(id uint64) error {
 
 // Bytes returns the slice view of the Rust-owned buffer memory.
 //
+// Deprecated: Bytes releases internal locks before returning a slice backed by
+// Rust memory, so a concurrent Handle.Close or Free can unmap the backing
+// memory while the slice is still in use. Use [Buffer.View] for scoped access
+// to buffer memory, or [Handle.CallBytes] for arbitrary-size byte-slice calls
+// without managing a Buffer directly.
+//
 // Returns nil once the buffer has been freed or its handle closed, so the API can
 // never hand out a window onto released Rust memory. A slice obtained from an
 // earlier call is not retracted by this check: the Go garbage collector does not
@@ -287,6 +298,74 @@ func (b *Buffer) Bytes() []byte {
 		return nil
 	}
 	return b.data
+}
+
+// Seal permanently marks the buffer as read-only for the rest of its lifetime.
+// Once sealed (either explicitly via Seal or automatically when accepted by
+// Submit or CallBuffer), subsequent calls to [Buffer.View] return
+// [ErrBufferSealed], preventing writes to memory that a Rust worker may be
+// reading. A sealed buffer may still be submitted repeatedly as read-only input.
+func (b *Buffer) Seal() {
+	if b == nil {
+		return
+	}
+	b.sealed.Store(true)
+}
+
+// View invokes fn with the buffer's backing slice while holding the handle's
+// cgo read lock (for Rust-owned buffers) and the buffer lock, and keeps b
+// reachable across fn. This prevents a concurrent Handle.Close or Buffer.Free
+// from unmapping the backing memory while fn executes.
+//
+// Returns [ErrNilBuffer] on a nil receiver, an error matching [ErrBadArg] if fn
+// is nil, [ErrClosed] if the parent handle is closed, an error if the buffer
+// has been freed, or [ErrBufferSealed] if the buffer has been sealed.
+//
+// Do not retain the slice passed to fn after fn returns, and do not call
+// Buffer.Free, Buffer.View, or Handle.Close from inside fn.
+func (b *Buffer) View(fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "buffer view callback is nil"}
+	}
+	defer runtime.KeepAlive(b)
+
+	if b.id == 0 {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.state.closed.Load() {
+			return ErrClosed
+		}
+		if b.freed.Load() {
+			return errors.New("gusset: buffer is freed")
+		}
+		if b.sealed.Load() {
+			return ErrBufferSealed
+		}
+		return fn(b.data)
+	}
+
+	if !b.state.enterCgo() {
+		return ErrClosed
+	}
+	defer b.state.cgoMu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		return errors.New("gusset: buffer is freed")
+	}
+	if b.sealed.Load() {
+		return ErrBufferSealed
+	}
+	return fn(b.data)
 }
 
 // ID returns the Rust buffer id, or 0 for a buffer that owns no Rust memory: an
