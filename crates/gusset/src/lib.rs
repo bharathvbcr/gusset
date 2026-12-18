@@ -48,7 +48,11 @@ pub mod pool;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use alloc::{get_alloc_stats, AllocStats, BufferAlloc, Counting, ALLOCATOR_API, BUFFER_ALIGN};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+pub use ffi::status::{
+    FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_KIND_CANCELED, FFI_KIND_DEADLINE_EXCEEDED,
+    FFI_KIND_ENGINE, FFI_KIND_SHUTDOWN, FFI_KIND_SHUTDOWN_INCOMPLETE, FFI_OK, FFI_PANIC,
+    FFI_POISONED,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

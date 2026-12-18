@@ -10,10 +10,12 @@
 //! README advertised "graceful shutdown and worker drain".
 
 use gusset::ffi::status::FfiStatus;
-use gusset::ffi::{gusset_shutdown, gusset_status_free, gusset_take};
+use gusset::ffi::{gusset_shutdown, gusset_status_free, gusset_submit, gusset_take};
 use gusset::header::{CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use gusset::pool::{self, Handle};
-use gusset::FFI_ERR;
+use gusset::{
+    FFI_ERR, FFI_KIND_CANCELED, FFI_KIND_DEADLINE_EXCEEDED, FFI_KIND_ENGINE, FFI_KIND_SHUTDOWN,
+};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -72,8 +74,8 @@ fn wait_until_the_engine_is_running() {
     }
 }
 
-/// What `gusset_take` reports for `ticket`: its return code and message.
-fn take_failure(handle: &Arc<Handle>, ticket: u64) -> (i32, String) {
+/// What `gusset_take` reports for `ticket`: its return code, kind, and message.
+fn take_failure_with_kind(handle: &Arc<Handle>, ticket: u64) -> (i32, u32, String) {
     let handle_ptr = Arc::as_ptr(handle) as *mut Handle;
     let (mut buf_id, mut out_ptr, mut out_len) = (0u64, std::ptr::null_mut(), 0usize);
     let mut st = FfiStatus::ok();
@@ -89,6 +91,7 @@ fn take_failure(handle: &Arc<Handle>, ticket: u64) -> (i32, String) {
             &mut st,
         )
     };
+    let kind = st.kind;
     let msg = if st.msg.is_null() {
         String::new()
     } else {
@@ -98,7 +101,7 @@ fn take_failure(handle: &Arc<Handle>, ticket: u64) -> (i32, String) {
     };
     // SAFETY: `st` was initialised by gusset_take.
     unsafe { gusset_status_free(&mut st) };
-    (rc, msg)
+    (rc, kind, msg)
 }
 
 /// Drains the completion pipe so workers never block writing tickets.
@@ -299,12 +302,47 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     // Mode 5 checks between 10 ms units, so both cancels land.
     let input = [5u8, 100u8];
 
+    // Mode 19 returns an untrusted engine error with spoofed sentinel text:
+    // code must stay FFI_ERR and kind must be FFI_KIND_ENGINE.
+    let mut spoof = vec![19u8];
+    spoof.extend_from_slice(b"cancelled: DeadlineExceeded");
+    let ticket = handle.submit(diagnostic_header(), &spoof, 0).must("submit");
+    assert_eq!(read_ticket(r), ticket);
+    assert_eq!(
+        take_failure_with_kind(&handle, ticket),
+        (
+            FFI_ERR,
+            FFI_KIND_ENGINE,
+            "cancelled: DeadlineExceeded".to_string()
+        ),
+        "spoofed engine error must carry FFI_KIND_ENGINE"
+    );
+
+    // Genuine deadline exceeded via timeout_ns = 1.
+    let mut dl_header = diagnostic_header();
+    dl_header.timeout_ns = 1;
+    let ticket = handle.submit(dl_header, &input, 0).must("submit");
+    assert_eq!(read_ticket(r), ticket);
+    assert_eq!(
+        take_failure_with_kind(&handle, ticket),
+        (
+            FFI_ERR,
+            FFI_KIND_DEADLINE_EXCEEDED,
+            "cancelled: DeadlineExceeded".to_string()
+        ),
+        "deadline exceeded"
+    );
+
     let ticket = handle.submit(diagnostic_header(), &input, 0).must("submit");
     assert!(handle.cancel(ticket), "the job's cancel flag must be live");
     assert_eq!(read_ticket(r), ticket);
     assert_eq!(
-        take_failure(&handle, ticket),
-        (FFI_ERR, "cancelled: Explicit".to_string()),
+        take_failure_with_kind(&handle, ticket),
+        (
+            FFI_ERR,
+            FFI_KIND_CANCELED,
+            "cancelled: Explicit".to_string()
+        ),
         "an explicit cancel"
     );
 
@@ -316,10 +354,34 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     );
     assert_eq!(read_ticket(r), ticket);
     assert_eq!(
-        take_failure(&handle, ticket),
-        (FFI_ERR, "cancelled: Shutdown".to_string()),
+        take_failure_with_kind(&handle, ticket),
+        (
+            FFI_ERR,
+            FFI_KIND_SHUTDOWN,
+            "cancelled: Shutdown".to_string()
+        ),
         "work cancelled by shutdown"
     );
+
+    // A submission refused because the runtime is shutting down must also
+    // carry FFI_KIND_SHUTDOWN.
+    let mut out_ticket = 0u64;
+    let mut st = FfiStatus::ok();
+    let hdr = diagnostic_header();
+    let rc = unsafe {
+        gusset_submit(
+            Arc::as_ptr(&handle) as *mut Handle,
+            &hdr,
+            input.as_ptr(),
+            input.len(),
+            0,
+            &mut out_ticket,
+            &mut st,
+        )
+    };
+    assert_eq!(rc, FFI_ERR);
+    assert_eq!(st.kind, FFI_KIND_SHUTDOWN);
+    unsafe { gusset_status_free(&mut st) };
 
     pool::rearm();
     assert!(handle.close().is_ok());

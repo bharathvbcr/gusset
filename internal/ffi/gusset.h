@@ -43,6 +43,15 @@ extern "C" {
 #define FFI_POISONED 3
 #define FFI_BAD_ARG 4
 
+/* Runtime error kind discriminator in FfiStatus.kind. Only runtime-originated
+ * cancellations and shutdowns set a nonzero kind; untrusted engine errors
+ * always carry FFI_KIND_ENGINE (0). */
+#define FFI_KIND_ENGINE 0u
+#define FFI_KIND_CANCELED 1u
+#define FFI_KIND_DEADLINE_EXCEEDED 2u
+#define FFI_KIND_SHUTDOWN 3u
+#define FFI_KIND_SHUTDOWN_INCOMPLETE 4u
+
 /* CallHeader.flags bits. Bit 0 opts a submission into the built-in diagnostic
  * engine, which selects behaviour from the first input byte. Production callers
  * never set it, so untrusted payload data cannot steer a call into a panic. */
@@ -100,6 +109,7 @@ typedef struct {
  * file is static and never freed. */
 typedef struct {
     int32_t code;
+    uint32_t kind;
     uint8_t* msg;
     size_t msg_len;
     const uint8_t* file;

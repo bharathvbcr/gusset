@@ -59,7 +59,10 @@ fn go_const(src: &str, name: &str) -> u64 {
 
 #[test]
 fn constants_agree_across_rust_c_and_go() {
-    use gusset::ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+    use gusset::ffi::status::{
+        FFI_BAD_ARG, FFI_ERR, FFI_KIND_CANCELED, FFI_KIND_DEADLINE_EXCEEDED, FFI_KIND_ENGINE,
+        FFI_KIND_SHUTDOWN, FFI_KIND_SHUTDOWN_INCOMPLETE, FFI_OK, FFI_PANIC, FFI_POISONED,
+    };
     use gusset::header::{GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
     use gusset::pool::{
         ring, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, MAX_BUFFER_BYTES,
@@ -73,6 +76,17 @@ fn constants_agree_across_rust_c_and_go() {
         ("FFI_PANIC", FFI_PANIC as u64),
         ("FFI_POISONED", FFI_POISONED as u64),
         ("FFI_BAD_ARG", FFI_BAD_ARG as u64),
+        ("FFI_KIND_ENGINE", FFI_KIND_ENGINE as u64),
+        ("FFI_KIND_CANCELED", FFI_KIND_CANCELED as u64),
+        (
+            "FFI_KIND_DEADLINE_EXCEEDED",
+            FFI_KIND_DEADLINE_EXCEEDED as u64,
+        ),
+        ("FFI_KIND_SHUTDOWN", FFI_KIND_SHUTDOWN as u64),
+        (
+            "FFI_KIND_SHUTDOWN_INCOMPLETE",
+            FFI_KIND_SHUTDOWN_INCOMPLETE as u64,
+        ),
         (
             "GUSSET_FLAG_DIAGNOSTIC_ENGINE",
             GUSSET_FLAG_DIAGNOSTIC_ENGINE as u64,

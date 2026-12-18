@@ -288,6 +288,11 @@ pub fn diagnostic_dispatch(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, St
             let peak = IN_ENGINE_PEAK.swap(current, Ordering::AcqRel);
             Ok((peak as u64).to_le_bytes().to_vec())
         }
+        // Mode 19: return an engine error whose message is the remaining input
+        // bytes (UTF-8 lossy). Used by anti-spoofing tests to prove an untrusted
+        // engine returning sentinel text crosses with FFI_KIND_ENGINE and never
+        // matches Go's runtime sentinels.
+        19 => Err(String::from_utf8_lossy(&input[1..]).into_owned()),
         // Default: echo
         _ => Ok(input.to_vec()),
     }

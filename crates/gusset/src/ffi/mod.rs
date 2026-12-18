@@ -14,7 +14,10 @@ use guard::{
     drop_panic_payload, extract_panic_payload, ffi_guard_code, install_panic_hook, FfiError,
 };
 use static_assertions::{assert_eq_align, assert_eq_size};
-use status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+use status::{
+    FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_KIND_CANCELED, FFI_KIND_DEADLINE_EXCEEDED,
+    FFI_KIND_ENGINE, FFI_KIND_SHUTDOWN, FFI_OK, FFI_PANIC, FFI_POISONED,
+};
 use std::mem::{align_of, size_of};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -44,10 +47,11 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// Bumped to 3 when `FfiStatus.kind` joined the verified field set (occupying
+/// the 4-byte padding after `code` so `FfiStatus` remains 48 bytes on 64-bit
+/// targets). A Go binary built against version 2 refuses to start against this
+/// library rather than misreading runtime error kinds.
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -610,23 +614,36 @@ pub unsafe extern "C" fn gusset_take(
                 JobResult::Err(msg) => Err(FfiError::from(msg)),
                 JobResult::Panic { msg, file, line } => Err(FfiError {
                     code: FFI_PANIC,
+                    kind: FFI_KIND_ENGINE,
                     msg: format!("PANIC: {}", msg),
                     file,
                     line,
                 }),
                 // A cancel flag set by gusset_shutdown reads as Explicit to the
-                // engine. Reported that way, Go mapped it to context.Canceled
-                // although the caller's context was live; "Shutdown" lets it
-                // surface as ErrShutdown instead.
-                JobResult::Cancelled(reason) => Err(FfiError::from(
-                    if reason == crate::header::CancelReason::Explicit
+                // engine. Reported with FFI_KIND_SHUTDOWN (and "cancelled: Shutdown")
+                // so Go surfaces ErrShutdown without parsing msg.
+                JobResult::Cancelled(reason) => {
+                    let (kind, msg) = if reason == crate::header::CancelReason::Explicit
                         && crate::pool::is_shutting_down()
                     {
-                        "cancelled: Shutdown".to_string()
+                        (FFI_KIND_SHUTDOWN, "cancelled: Shutdown".to_string())
                     } else {
-                        String::from(reason)
-                    },
-                )),
+                        let kind = match reason {
+                            crate::header::CancelReason::Explicit => FFI_KIND_CANCELED,
+                            crate::header::CancelReason::DeadlineExceeded => {
+                                FFI_KIND_DEADLINE_EXCEEDED
+                            }
+                        };
+                        (kind, String::from(reason))
+                    };
+                    Err(FfiError {
+                        code: FFI_ERR,
+                        kind,
+                        msg,
+                        file: None,
+                        line: 0,
+                    })
+                }
             }
         })
     };
