@@ -92,7 +92,9 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 		}
 	}
 	tr := newTicketReader(r)
-	tr.attachRing(ring)
+	if err := tr.attachRing(ring); err != nil {
+		t.Fatal(err)
+	}
 	for i, tk := range want {
 		got, data, inline, err := tr.next()
 		if err != nil {
@@ -113,7 +115,9 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 	h, ring, r := rawRingHandle(t)
 	tr := newTicketReader(r)
-	tr.attachRing(ring)
+	if err := tr.attachRing(ring); err != nil {
+		t.Fatal(err)
+	}
 	for round := 0; round < 3; round++ {
 		type res struct {
 			t   uint64

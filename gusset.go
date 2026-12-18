@@ -323,7 +323,7 @@ func Threads() int64 {
 	metrics.Read(samples)
 	for _, s := range samples {
 		if s.Value.Kind() == metrics.KindUint64 {
-			return int64(s.Value.Uint64())
+			return clampUint64ToInt64(s.Value.Uint64())
 		}
 	}
 	return -1

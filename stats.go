@@ -27,6 +27,13 @@ func Stats() AllocStats {
 	}
 }
 
+func clampUint64ToInt64(v uint64) int64 {
+	if v > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
 // AdviseMemoryLimit adjusts Go's runtime memory limit based on total budget and Rust live memory.
 // Calls debug.SetMemoryLimit(max(total - rustLive, floor)).
 // If total < 0, queries the current limit non-destructively.
@@ -47,12 +54,7 @@ func AdviseMemoryLimit(total int64) int64 {
 
 	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
 	st := Stats()
-	var rustLive int64
-	if st.LiveBytes > uint64(math.MaxInt64) {
-		rustLive = math.MaxInt64
-	} else {
-		rustLive = int64(st.LiveBytes)
-	}
+	rustLive := clampUint64ToInt64(st.LiveBytes)
 
 	target := total - rustLive
 	if target < floor {

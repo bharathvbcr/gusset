@@ -534,7 +534,9 @@ func FuzzTicketReaderFakeRing(f *testing.F) {
 		defer r.Close()
 		fr := newFakeRing(capacity, w)
 		tr := newTicketReader(r)
-		tr.attachRing(fr.ring())
+		if err := tr.attachRing(fr.ring()); err != nil {
+			t.Fatal(err)
+		}
 
 		var wg sync.WaitGroup
 		for p := 0; p < nprod; p++ {
@@ -650,7 +652,9 @@ func FuzzTicketReaderRustRing(f *testing.F) {
 		}
 		h, ring, r := rawRingHandle(t)
 		tr := newTicketReader(r)
-		tr.attachRing(ring)
+		if err := tr.attachRing(ring); err != nil {
+			t.Fatal(err)
+		}
 
 		want := map[uint64][]byte{}
 		consumeOne := func() {
@@ -823,7 +827,9 @@ func FuzzRingSlotDecode(f *testing.F) {
 		slots[0] = 1 // published for position 0
 
 		tr := &ticketReader{}
-		tr.attachRing(ring)
+		if err := tr.attachRing(ring); err != nil {
+			t.Fatal(err)
+		}
 		ticket, got, inline, err := tr.next()
 		isInline := w0&ffi.InlineRecordFlag != 0
 		if isInline && n > uint64(ffi.InlineResultMax) {
