@@ -418,6 +418,14 @@ jobs:
       - name: Fuzz lockfile is current
         run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
 
+      - name: Restore and save libFuzzer corpus
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: fuzz/corpus/
+          key: cargo-fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-fuzz-corpus-${{ runner.os }}-
+
       - name: Fuzz each target
         working-directory: fuzz
         run: |
@@ -472,6 +480,17 @@ jobs:
         run: |
           cargo build --locked --release
           go generate ./internal/ffi
+
+      - name: Resolve Go fuzz cache path
+        run: echo "GO_FUZZ_CACHE=$(go env GOCACHE)/fuzz" >> "$GITHUB_ENV"
+
+      - name: Restore and save Go fuzz corpus
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.GO_FUZZ_CACHE }}
+          key: go-fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            go-fuzz-corpus-${{ runner.os }}-
 
       - name: Fuzz every target
         run: make fuzz FUZZTIME=240s
