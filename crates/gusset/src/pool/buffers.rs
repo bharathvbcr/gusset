@@ -24,6 +24,9 @@ pub(super) struct BufferSlot {
     /// Go still holds a view. The result path frees an output buffer when the
     /// waiter is done, which would release this memory under that view.
     caller_held: bool,
+    /// If this buffer carries a streaming chunk, `(ticket, byte_len)` so
+    /// [`Handle::buf_free`] releases the ticket's in-flight backpressure credit.
+    stream_chunk: Option<(u64, usize)>,
 }
 
 impl BufferSlot {
@@ -32,12 +35,23 @@ impl BufferSlot {
             buf: Arc::new(buf),
             output_claimed,
             caller_held,
+            stream_chunk: None,
         }
     }
 
     /// A buffer born as a job's output: nothing else may return it as one.
     fn output(buf: RawBuffer) -> Self {
         Self::new(buf, true, false)
+    }
+
+    /// A buffer born as a streaming chunk for `ticket`.
+    fn stream_chunk(buf: RawBuffer, ticket: u64, byte_len: usize) -> Self {
+        Self {
+            buf: Arc::new(buf),
+            output_claimed: true,
+            caller_held: false,
+            stream_chunk: Some((ticket, byte_len)),
+        }
     }
 }
 
@@ -113,6 +127,20 @@ impl Handle {
     /// panicked, and only for results small enough not to have been promoted.
     pub(crate) fn buf_from_bytes(&self, data: &[u8]) -> Result<(u64, *mut u8), String> {
         self.register(|| RawBuffer::from_bytes(data).map(BufferSlot::output))
+    }
+
+    /// Copies a streaming chunk into a new buffer tagged with `(ticket, data.len())`
+    /// so [`Handle::buf_free`] releases the ticket's backpressure credit when Go
+    /// finishes consuming the chunk.
+    pub(super) fn buf_from_stream_chunk(
+        &self,
+        ticket: u64,
+        data: &[u8],
+    ) -> Result<(u64, *mut u8), String> {
+        let byte_len = data.len();
+        self.register(|| {
+            RawBuffer::from_bytes(data).map(|b| BufferSlot::stream_chunk(b, ticket, byte_len))
+        })
     }
 
     /// Registers an engine's `BufferAlloc` output as a result buffer, zero-copy.
@@ -206,8 +234,15 @@ impl Handle {
     /// treating a second free as an error turns a safety net into a user-visible
     /// failure on the path that already released the memory.
     pub fn buf_free(&self, id: u64) -> Result<(), String> {
-        let mut map = lock_recover(&self.buffers);
-        map.remove(&id);
+        let removed = {
+            let mut map = lock_recover(&self.buffers);
+            map.remove(&id)
+        };
+        if let Some(slot) = removed {
+            if let Some((ticket, byte_len)) = slot.stream_chunk {
+                self.release_stream_credit(ticket, byte_len);
+            }
+        }
         Ok(())
     }
 }

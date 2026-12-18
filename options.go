@@ -1,6 +1,7 @@
 package gusset
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
@@ -29,6 +30,24 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	hostHandler       HostHandler
+}
+
+// HostHandler handles non-reentrant mid-job host callbacks initiated by Rust
+// workers via JobContext::host_call.
+//
+// Each callback runs on an independent bounded goroutine off the drain loop
+// and never acquires Handle.sem, so a full pool of workers can invoke the host
+// concurrently without deadlock. Any panic inside the handler is recovered and
+// returned to the parked Rust worker as a host error.
+type HostHandler func(ctx context.Context, hostOp uint32, payload []byte) ([]byte, error)
+
+// WithHostHandler registers a Go callback handler for JobContext::host_call
+// frames emitted by Rust workers on this handle.
+func WithHostHandler(fn HostHandler) Option {
+	return func(c *handleConfig) {
+		c.hostHandler = fn
+	}
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.

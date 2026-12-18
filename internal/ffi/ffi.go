@@ -69,6 +69,8 @@ package ffi
 #cgo nocallback gusset_handle_ring
 #cgo noescape gusset_ring_release
 #cgo nocallback gusset_ring_release
+#cgo noescape gusset_resume
+#cgo nocallback gusset_resume
 #include "gusset.h"
 */
 import "C"
@@ -266,11 +268,24 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
-// Completion record layout (gusset.h).
+// FlagStreaming marks a submission as a streaming job that may emit
+// intermediate chunk frames before completing. See GUSSET_FLAG_STREAMING in gusset.h.
+const FlagStreaming uint32 = C.GUSSET_FLAG_STREAMING
+
+// Completion record layout and frame kinds (gusset.h).
 const (
-	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
-	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
-	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
+	InlineRecordFlag  uint64 = C.GUSSET_INLINE_RECORD_FLAG
+	InlineResultMax          = int(C.GUSSET_INLINE_RESULT_MAX)
+	InlineRecordMax          = int(C.GUSSET_INLINE_RECORD_MAX)
+	IDCeiling         uint64 = C.GUSSET_ID_CEILING
+	FrameKindShift    uint32 = C.GUSSET_FRAME_KIND_SHIFT
+	FrameKindMask     uint64 = C.GUSSET_FRAME_KIND_MASK
+	FrameKindFinal    uint64 = C.GUSSET_FRAME_KIND_FINAL
+	FrameKindChunk    uint64 = C.GUSSET_FRAME_KIND_CHUNK
+	FrameKindHostCall uint64 = C.GUSSET_FRAME_KIND_HOST_CALL
+	ResumeOK          uint32 = C.GUSSET_RESUME_OK
+	ResumeErr         uint32 = C.GUSSET_RESUME_ERR
+	ResumeStreamAck   uint32 = C.GUSSET_RESUME_STREAM_ACK
 )
 
 // TakeOwnedFlag marks a Take buffer id as the result's own buffer, which the
@@ -647,4 +662,28 @@ func BufAlloc(h unsafe.Pointer, len int) (uint64, []byte, error) {
 func BufFree(h unsafe.Pointer, id uint64) error {
 	var st C.FfiStatus
 	return checkStatus(C.gusset_buf_free((*C.GussetHandle)(h), C.uint64_t(id), &st), &st)
+}
+
+// Resume wakes a worker parked on JobContext::host_call or acknowledges an
+// inline streaming chunk (ResumeStreamAck with byte length in bufID).
+func Resume(h unsafe.Pointer, ticket uint64, code uint32, payload []byte, bufID uint64) error {
+	var pPtr *C.uint8_t
+	var pLen C.size_t
+	if bufID == 0 && len(payload) > 0 {
+		pPtr = (*C.uint8_t)(unsafe.Pointer(&payload[0]))
+		pLen = C.size_t(len(payload))
+	}
+	var st C.FfiStatus
+	return checkStatus(
+		C.gusset_resume(
+			(*C.GussetHandle)(h),
+			C.uint64_t(ticket),
+			C.uint32_t(code),
+			pPtr,
+			pLen,
+			C.uint64_t(bufID),
+			&st,
+		),
+		&st,
+	)
 }

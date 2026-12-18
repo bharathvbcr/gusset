@@ -6,6 +6,7 @@ version = 4
 name = "gusset"
 version = "0.0.3"
 dependencies = [
+ "gusset-macros",
  "libc",
  "static_assertions",
 ]
@@ -17,6 +18,10 @@ dependencies = [
  "gusset",
  "libc",
 ]
+
+[[package]]
+name = "gusset-macros"
+version = "0.0.3"
 
 [[package]]
 name = "libc"

@@ -36,6 +36,7 @@ pub(super) struct Startup {
 /// input payload it owns — is consumed and dropped in here, inside that firewall.
 fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
     unit.ctx.mark_dequeued();
+    unit.ctx.attach_runtime(unit.ticket, weak.clone());
 
     // Check cancellation before starting
     if let Err(reason) = unit.ctx.check() {
@@ -55,7 +56,7 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
     let _ = take_panic_location();
     let dispatch_res = catch_unwind(AssertUnwindSafe(|| default_dispatch(&unit.ctx, slice)));
 
-    match dispatch_res {
+    let result = match dispatch_res {
         Ok(Ok(JobOutput::Bytes(out))) => JobResult::Ok(out),
         // An engine that returns its *input* buffer as its output aliases memory
         // the caller still owns. Go frees a take buffer once it has copied the
@@ -105,7 +106,13 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
             Ok(()) => JobResult::Err(err),
         },
         Err(payload) => caught_panic(weak, payload, |msg| msg),
+    };
+    if unit.ctx.is_streaming() {
+        if let Some(h) = weak.upgrade() {
+            h.wait_stream_drained(unit.ticket, &unit.ctx);
+        }
     }
+    result
 }
 
 /// The result for a panic caught on a worker, either firewall: the handle is
@@ -190,6 +197,7 @@ fn deliver(
         panic!("injected deliver panic (test)");
     }
     lock_recover(&h.cancel_flags).remove(&ticket);
+    h.cleanup_ticket_sync(ticket);
 }
 
 impl Handle {
@@ -463,6 +471,7 @@ impl Handle {
                             // `deliver` may not have reached its own removal.
                             if let Some(h) = weak_clone.upgrade() {
                                 lock_recover(&h.cancel_flags).remove(&ticket);
+                                h.cleanup_ticket_sync(ticket);
                             }
                         }
                         // Test-only worker death (see tests::KILL_TRACE):

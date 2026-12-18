@@ -10,6 +10,7 @@ gusset_handle_close
 gusset_handle_open
 gusset_handle_ring
 gusset_init
+gusset_resume
 gusset_ring_release
 gusset_shutdown
 gusset_status_free

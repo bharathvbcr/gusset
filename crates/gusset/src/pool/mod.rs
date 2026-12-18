@@ -18,7 +18,11 @@ pub mod ring;
 pub mod sys;
 mod worker;
 
-pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
+pub use completion::{
+    FRAME_KIND_CHUNK, FRAME_KIND_FINAL, FRAME_KIND_HOST_CALL, FRAME_KIND_MASK, FRAME_KIND_SHIFT,
+    INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, RESUME_ERR, RESUME_OK,
+    RESUME_STREAM_ACK,
+};
 pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
 pub use engine::{
     clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
@@ -28,15 +32,20 @@ pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_
 pub use worker::WORKER_STACK_SIZE;
 
 use crate::ffi::guard::install_panic_hook;
-use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
+use crate::header::{
+    CallHeader, CancelReason, HostCallError, JobContext, StreamError, GUSSET_FLAGS_KNOWN,
+};
 use buffers::BufferSlot;
-use completion::size_completion_pipe;
+use completion::{
+    buffer_chunk_record, buffer_host_call_record, inline_chunk_record, inline_host_call_record,
+    size_completion_pipe,
+};
 use lifecycle::LIVE_HANDLES;
 use queue::{JobQueue, PushError, QueueSender};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use sys::RawBuffer;
 
@@ -261,6 +270,49 @@ pub struct Handle {
     /// (`gusset_handle_ring`). Until then, and for any host that never does,
     /// completions go through the pipe.
     ring: std::sync::OnceLock<Arc<ring::Ring>>,
+    /// Per-ticket synchronization state for streaming backpressure and
+    /// host-callback park/wake. Allocated lazily only for tickets that call
+    /// `emit_chunk` or `host_call`, so single-shot jobs pay zero overhead.
+    ticket_syncs: Mutex<IdMap<u64, Arc<TicketSync>>>,
+}
+
+/// Maximum number of unacknowledged streaming chunks in flight per ticket.
+const MAX_IN_FLIGHT_CHUNKS: usize = 4;
+
+/// Maximum unacknowledged streaming bytes in flight per ticket (32 KiB).
+///
+/// A single chunk larger than this ceiling is still admitted once
+/// `in_flight_chunks == 0` so callers emitting large chunks never deadlock.
+/// For 16 KiB chunks this caps live Rust chunk buffer memory at 32 KiB (< 64 KiB).
+const MAX_IN_FLIGHT_BYTES: usize = 32 * 1024;
+
+/// Maximum condvar poll interval while waiting for backpressure credit or a
+/// host callback reply, so deadlines without an explicit `gusset_cancel` still
+/// wake promptly.
+const SYNC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+struct TicketSyncState {
+    in_flight_chunks: usize,
+    in_flight_bytes: usize,
+    host_reply: Option<Result<Vec<u8>, HostCallError>>,
+}
+
+struct TicketSync {
+    state: Mutex<TicketSyncState>,
+    cond: Condvar,
+}
+
+impl TicketSync {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TicketSyncState {
+                in_flight_chunks: 0,
+                in_flight_bytes: 0,
+                host_reply: None,
+            }),
+            cond: Condvar::new(),
+        }
+    }
 }
 
 /// Default worker count when the caller passes 0.
@@ -283,11 +335,13 @@ pub const MAX_BUFFER_BYTES: usize = sys::MAX_BUFFER_BYTES;
 /// a full pipe under the documented bounded-concurrency contract (I4, R11).
 pub const MAX_POOL_SIZE: usize = 1024;
 
-/// Tickets and buffer ids occupy the low 63 bits and start at 1.
+/// Tickets and buffer ids occupy the low 61 bits and start at 1.
 ///
-/// Zero means "no buffer" on the submit header. A counter that wraps, or that
-/// advances while refusing, later reissues an id that is still live.
-const ID_CEILING: u64 = TAKE_OWNED_FLAG;
+/// Bits 61..=62 carry the 2-bit frame-kind field in completion records, and
+/// bit 63 carries `INLINE_RECORD_FLAG` / `TAKE_OWNED_FLAG`. Zero means "no
+/// buffer" on the submit header. A counter that wraps, or that advances while
+/// refusing, later reissues an id that is still live.
+pub const ID_CEILING: u64 = 1 << 61;
 
 /// Set on `gusset_take`'s buffer id when that id is the result's own buffer,
 /// which the caller frees once consumed (`GUSSET_TAKE_OWNED_FLAG`). Every id is
@@ -427,6 +481,7 @@ impl Handle {
             respawn_lock: Mutex::new(()),
             inline_ok,
             ring: std::sync::OnceLock::new(),
+            ticket_syncs: Mutex::new(IdMap::default()),
         });
 
         // Store weak self reference for worker threads. If this were skipped the
@@ -593,14 +648,21 @@ impl Handle {
     /// unknown or already-completed ticket learns so instead of being told
     /// nothing; the C export `gusset_cancel` does not pass the answer on.
     pub fn cancel(&self, ticket: u64) -> bool {
-        let flags = lock_recover(&self.cancel_flags);
-        match flags.get(&ticket) {
-            Some(flag) => {
-                flag.store(true, Ordering::Release);
-                true
+        let found = {
+            let flags = lock_recover(&self.cancel_flags);
+            match flags.get(&ticket) {
+                Some(flag) => {
+                    flag.store(true, Ordering::Release);
+                    true
+                }
+                None => false,
             }
-            None => false,
+        };
+        if let Some(sync) = lock_recover(&self.ticket_syncs).get(&ticket).cloned() {
+            let _g = lock_recover(&sync.state);
+            sync.cond.notify_all();
         }
+        found
     }
 
     /// Cancels all currently pending jobs (I3).
@@ -609,11 +671,285 @@ impl Handle {
     /// a silently skipped cancel leaves cooperative jobs running while `close`
     /// waits for them in `join`.
     pub fn cancel_all(&self) -> usize {
-        let flags = lock_recover(&self.cancel_flags);
-        for flag in flags.values() {
-            flag.store(true, Ordering::Release);
+        let count = {
+            let flags = lock_recover(&self.cancel_flags);
+            for flag in flags.values() {
+                flag.store(true, Ordering::Release);
+            }
+            flags.len()
+        };
+        let syncs: Vec<Arc<TicketSync>> =
+            lock_recover(&self.ticket_syncs).values().cloned().collect();
+        for sync in syncs {
+            let _g = lock_recover(&sync.state);
+            sync.cond.notify_all();
         }
-        flags.len()
+        count
+    }
+
+    fn get_or_create_ticket_sync(&self, ticket: u64) -> Arc<TicketSync> {
+        let mut map = lock_recover(&self.ticket_syncs);
+        Arc::clone(
+            map.entry(ticket)
+                .or_insert_with(|| Arc::new(TicketSync::new())),
+        )
+    }
+
+    /// Removes the per-ticket sync entry when a job finishes, waking any
+    /// waiter just in case.
+    pub(super) fn cleanup_ticket_sync(&self, ticket: u64) {
+        if let Some(sync) = lock_recover(&self.ticket_syncs).remove(&ticket) {
+            let _g = lock_recover(&sync.state);
+            sync.cond.notify_all();
+        }
+    }
+
+    /// Releases streaming backpressure credit for `ticket` and wakes any
+    /// worker parked in [`Handle::emit_chunk`].
+    pub(super) fn release_stream_credit(&self, ticket: u64, byte_len: usize) {
+        let sync = lock_recover(&self.ticket_syncs).get(&ticket).cloned();
+        if let Some(sync) = sync {
+            let mut st = lock_recover(&sync.state);
+            st.in_flight_chunks = st.in_flight_chunks.saturating_sub(1);
+            st.in_flight_bytes = st.in_flight_bytes.saturating_sub(byte_len);
+            sync.cond.notify_all();
+        }
+    }
+
+    /// Emits a streaming chunk frame for `ticket`, applying bounded
+    /// backpressure that honours `ctx.check()`.
+    pub(crate) fn emit_chunk(
+        &self,
+        ctx: &JobContext,
+        ticket: u64,
+        data: &[u8],
+    ) -> Result<(), StreamError> {
+        if !ctx.is_streaming() {
+            return Err(StreamError::NotStreaming);
+        }
+        if let Err(reason) = ctx.check() {
+            return Err(StreamError::Cancelled(reason));
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StreamError::Closed);
+        }
+        if data.len() > MAX_BUFFER_BYTES {
+            return Err(StreamError::InvalidArgument(format!(
+                "chunk {} bytes exceeds maximum {} bytes",
+                data.len(),
+                MAX_BUFFER_BYTES
+            )));
+        }
+
+        let sync = self.get_or_create_ticket_sync(ticket);
+        {
+            let mut st = lock_recover(&sync.state);
+            loop {
+                if let Err(reason) = ctx.check() {
+                    return Err(StreamError::Cancelled(reason));
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(StreamError::Closed);
+                }
+                let fits_count = st.in_flight_chunks < MAX_IN_FLIGHT_CHUNKS;
+                let fits_bytes = st.in_flight_chunks == 0
+                    || st.in_flight_bytes.saturating_add(data.len()) <= MAX_IN_FLIGHT_BYTES;
+                if fits_count && fits_bytes {
+                    st.in_flight_chunks += 1;
+                    st.in_flight_bytes = st.in_flight_bytes.saturating_add(data.len());
+                    break;
+                }
+                let wait = ctx
+                    .remaining_deadline()
+                    .map_or(SYNC_POLL_INTERVAL, |d| d.min(SYNC_POLL_INTERVAL));
+                let (next_st, _) = sync
+                    .cond
+                    .wait_timeout(st, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next_st;
+            }
+        }
+
+        let mut record = [0u8; INLINE_RECORD_MAX];
+        let mut stored_key: Option<(u64, u64)> = None;
+        let len = if data.len() <= INLINE_RESULT_MAX {
+            inline_chunk_record(&mut record, ticket, data)
+        } else {
+            let (buf_id, _) = match self.buf_from_stream_chunk(ticket, data) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.release_stream_credit(ticket, data.len());
+                    return Err(StreamError::Transport(e));
+                }
+            };
+            let frame_key = match reserve_id(&NEXT_TICKET) {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = self.buf_free(buf_id);
+                    return Err(StreamError::Transport(e));
+                }
+            };
+            lock_recover(&self.results).insert(frame_key, JobResult::Buffer(buf_id));
+            stored_key = Some((frame_key, buf_id));
+            buffer_chunk_record(&mut record, ticket, frame_key)
+        };
+
+        if !self.publish_frame(ticket, &record[..len]) {
+            if let Some((frame_key, buf_id)) = stored_key {
+                lock_recover(&self.results).remove(&frame_key);
+                let _ = self.buf_free(buf_id);
+            } else {
+                self.release_stream_credit(ticket, data.len());
+            }
+            return Err(StreamError::Closed);
+        }
+        Ok(())
+    }
+
+    /// Publishes a host-call frame for `ticket`, parks the worker on its
+    /// per-ticket condvar, and returns the Go host handler's reply.
+    pub(crate) fn host_call(
+        &self,
+        ctx: &JobContext,
+        ticket: u64,
+        host_op: u32,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, HostCallError> {
+        if let Err(reason) = ctx.check() {
+            return Err(HostCallError::Cancelled(reason));
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(HostCallError::Closed);
+        }
+        if payload.len() > MAX_BUFFER_BYTES {
+            return Err(HostCallError::InvalidArgument(format!(
+                "host_call payload {} bytes exceeds maximum {} bytes",
+                payload.len(),
+                MAX_BUFFER_BYTES
+            )));
+        }
+
+        let sync = self.get_or_create_ticket_sync(ticket);
+        {
+            let mut st = lock_recover(&sync.state);
+            st.host_reply = None;
+        }
+
+        let mut record = [0u8; INLINE_RECORD_MAX];
+        let mut stored_key: Option<(u64, u64)> = None;
+        let len = if payload.len() <= INLINE_RESULT_MAX {
+            inline_host_call_record(&mut record, ticket, host_op, payload)
+        } else {
+            let (buf_id, _) = self
+                .buf_from_bytes(payload)
+                .map_err(HostCallError::Unavailable)?;
+            let frame_key = match reserve_id(&NEXT_TICKET) {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = self.buf_free(buf_id);
+                    return Err(HostCallError::Unavailable(e));
+                }
+            };
+            lock_recover(&self.results).insert(frame_key, JobResult::Buffer(buf_id));
+            stored_key = Some((frame_key, buf_id));
+            buffer_host_call_record(&mut record, ticket, frame_key, host_op)
+        };
+
+        if !self.publish_frame(ticket, &record[..len]) {
+            if let Some((frame_key, buf_id)) = stored_key {
+                lock_recover(&self.results).remove(&frame_key);
+                let _ = self.buf_free(buf_id);
+            }
+            return Err(HostCallError::Closed);
+        }
+
+        let mut st = lock_recover(&sync.state);
+        loop {
+            if let Some(reply) = st.host_reply.take() {
+                return reply;
+            }
+            if let Err(reason) = ctx.check() {
+                return Err(HostCallError::Cancelled(reason));
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(HostCallError::Closed);
+            }
+            let wait = ctx
+                .remaining_deadline()
+                .map_or(SYNC_POLL_INTERVAL, |d| d.min(SYNC_POLL_INTERVAL));
+            let (next_st, _) = sync
+                .cond
+                .wait_timeout(st, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+        }
+    }
+
+    /// Waits until all emitted streaming chunks for `ticket` have been
+    /// acknowledged by Go (or until the ticket is cancelled or the handle
+    /// closes). This guarantees that a final completion published into the ring
+    /// cannot overtake an earlier chunk frame that overflowed to the pipe.
+    pub(super) fn wait_stream_drained(&self, ticket: u64, ctx: &JobContext) {
+        let Some(sync) = lock_recover(&self.ticket_syncs).get(&ticket).cloned() else {
+            return;
+        };
+        let mut st = lock_recover(&sync.state);
+        while st.in_flight_chunks > 0 {
+            if ctx.check().is_err() || self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let wait = ctx
+                .remaining_deadline()
+                .map_or(SYNC_POLL_INTERVAL, |d| d.min(SYNC_POLL_INTERVAL));
+            let (next_st, _) = sync
+                .cond
+                .wait_timeout(st, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+        }
+    }
+
+    /// Resumes a parked worker after a host callback or acknowledges an inline
+    /// streaming chunk (`gusset_resume`).
+    pub(crate) fn resume_classified(
+        &self,
+        ticket: u64,
+        code: u32,
+        payload: &[u8],
+        buf_id: u64,
+    ) -> Result<(), PoolError> {
+        match code {
+            RESUME_STREAM_ACK => {
+                self.release_stream_credit(ticket, buf_id as usize);
+                Ok(())
+            }
+            RESUME_OK | RESUME_ERR => {
+                let bytes = if buf_id != 0 {
+                    let buffers = lock_recover(&self.buffers);
+                    let slot = buffers
+                        .get(&buf_id)
+                        .ok_or_else(|| format!("buffer id {} not found", buf_id))?;
+                    slot.buf.as_slice().to_vec()
+                } else {
+                    payload.to_vec()
+                };
+                let reply = if code == RESUME_OK {
+                    Ok(bytes)
+                } else {
+                    Err(HostCallError::HostError(
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ))
+                };
+                let sync = lock_recover(&self.ticket_syncs).get(&ticket).cloned();
+                if let Some(sync) = sync {
+                    let mut st = lock_recover(&sync.state);
+                    st.host_reply = Some(reply);
+                    sync.cond.notify_all();
+                }
+                Ok(())
+            }
+            other => Err(PoolError::BadArg(format!("unknown resume code: {}", other))),
+        }
     }
 
     /// Latches the poison flag: a panic was caught on this handle's behalf (I2).

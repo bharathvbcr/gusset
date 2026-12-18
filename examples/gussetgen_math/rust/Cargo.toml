@@ -1,0 +1,15 @@
+[package]
+name = "gussetgen-math-example"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "gusset"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+gusset_core = { package = "gusset", path = "../../../crates/gusset" }
+
+[workspace]

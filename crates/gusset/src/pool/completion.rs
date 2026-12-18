@@ -78,8 +78,32 @@ pub(super) fn write_completion(
 pub const INLINE_RESULT_MAX: usize = 48;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
-/// below 2^63 (`ID_CEILING`), so the bit never collides with a ticket.
+/// below 2^61 (`ID_CEILING`), so bits 61..=63 never collide with a ticket.
 pub const INLINE_RECORD_FLAG: u64 = 1 << 63;
+
+/// Bit shift of the 2-bit frame-kind field in completion record word 0.
+pub const FRAME_KIND_SHIFT: u32 = 61;
+
+/// Mask of the 2-bit frame-kind field (bits 61..=62) in completion record word 0.
+pub const FRAME_KIND_MASK: u64 = 3 << FRAME_KIND_SHIFT;
+
+/// Frame kind 0: final job completion (bare ticket or inline result).
+pub const FRAME_KIND_FINAL: u64 = 0;
+
+/// Frame kind 1: intermediate streaming chunk frame (`JobContext::emit_chunk`).
+pub const FRAME_KIND_CHUNK: u64 = 1 << FRAME_KIND_SHIFT;
+
+/// Frame kind 2: mid-job host-call request (`JobContext::host_call`).
+pub const FRAME_KIND_HOST_CALL: u64 = 2 << FRAME_KIND_SHIFT;
+
+/// `gusset_resume` code: Go host handler succeeded with optional payload.
+pub const RESUME_OK: u32 = 0;
+
+/// `gusset_resume` code: Go host handler returned an error or panicked.
+pub const RESUME_ERR: u32 = 1;
+
+/// `gusset_resume` code: Go stream consumer consumed an inline chunk (returns credit).
+pub const RESUME_STREAM_ACK: u32 = 2;
 
 /// Largest completion record: ticket word, length word, payload padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
@@ -95,6 +119,61 @@ fn inline_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, data: &[u8]) ->
     buf[16..16 + data.len()].copy_from_slice(data);
     buf[16 + data.len()..16 + padded].fill(0);
     16 + padded
+}
+
+/// Builds an inline chunk frame into `buf`, returning its length.
+pub(super) fn inline_chunk_record(
+    buf: &mut [u8; INLINE_RECORD_MAX],
+    ticket: u64,
+    data: &[u8],
+) -> usize {
+    buf[..8].copy_from_slice(&(ticket | FRAME_KIND_CHUNK | INLINE_RECORD_FLAG).to_ne_bytes());
+    buf[8..16].copy_from_slice(&(data.len() as u64).to_ne_bytes());
+    let padded = data.len().div_ceil(8) * 8;
+    buf[16..16 + data.len()].copy_from_slice(data);
+    buf[16 + data.len()..16 + padded].fill(0);
+    16 + padded
+}
+
+/// Builds a non-inline chunk frame carrying `frame_key` for `gusset_take`.
+pub(super) fn buffer_chunk_record(
+    buf: &mut [u8; INLINE_RECORD_MAX],
+    ticket: u64,
+    frame_key: u64,
+) -> usize {
+    buf[..8].copy_from_slice(&(ticket | FRAME_KIND_CHUNK).to_ne_bytes());
+    buf[8..16].copy_from_slice(&frame_key.to_ne_bytes());
+    16
+}
+
+/// Builds an inline host-call frame into `buf`, packing `host_op` in the high 32
+/// bits of word 1 and `payload.len()` in the low 32 bits.
+pub(super) fn inline_host_call_record(
+    buf: &mut [u8; INLINE_RECORD_MAX],
+    ticket: u64,
+    host_op: u32,
+    payload: &[u8],
+) -> usize {
+    let meta = ((host_op as u64) << 32) | (payload.len() as u64);
+    buf[..8].copy_from_slice(&(ticket | FRAME_KIND_HOST_CALL | INLINE_RECORD_FLAG).to_ne_bytes());
+    buf[8..16].copy_from_slice(&meta.to_ne_bytes());
+    let padded = payload.len().div_ceil(8) * 8;
+    buf[16..16 + payload.len()].copy_from_slice(payload);
+    buf[16 + payload.len()..16 + padded].fill(0);
+    16 + padded
+}
+
+/// Builds a non-inline host-call frame carrying `frame_key` and `host_op`.
+pub(super) fn buffer_host_call_record(
+    buf: &mut [u8; INLINE_RECORD_MAX],
+    ticket: u64,
+    frame_key: u64,
+    host_op: u32,
+) -> usize {
+    buf[..8].copy_from_slice(&(ticket | FRAME_KIND_HOST_CALL).to_ne_bytes());
+    buf[8..16].copy_from_slice(&frame_key.to_ne_bytes());
+    buf[16..24].copy_from_slice(&(host_op as u64).to_ne_bytes());
+    24
 }
 
 /// Sizes the completion pipe for `pool_size` unread completions and reports
@@ -187,6 +266,25 @@ impl Handle {
         if landed {
             r.note_overflow();
         }
+    }
+
+    /// Publishes an intermediate ring frame (streaming chunk or host-call
+    /// request) through the completion ring with pipe overflow fallback.
+    pub(super) fn publish_frame(&self, ticket: u64, record: &[u8]) -> bool {
+        let Some(r) = self.ring.get() else {
+            return self.publish_completion(ticket, record);
+        };
+        if r.try_publish(record) {
+            if r.take_waiter() {
+                self.publish_completion(ticket, &0u64.to_ne_bytes());
+            }
+            return true;
+        }
+        let landed = self.publish_completion(ticket, record);
+        if landed {
+            r.note_overflow();
+        }
+        landed
     }
 
     /// Writes a completion ticket (see [`write_completion`] for the retry rule).
