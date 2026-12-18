@@ -255,6 +255,10 @@ func (s *handleState) bufFree(id uint64) error {
 // must not use a previously obtained slice after Free or Handle.Close, and should
 // keep the *Buffer reachable (runtime.KeepAlive) for as long as they use its bytes.
 //
+// When Buffer.Free or Handle.Close may run concurrently with buffer access,
+// prefer [Buffer.WithBytes], [Buffer.CopyFrom], or [Buffer.CopyTo], which hold
+// the buffer and handle locks across the access and keep the Buffer reachable.
+//
 // Do not write to a Buffer while a job submitted with it as input is still
 // running: from Submit until that ticket's Wait/WaitBuffer returns (for an
 // abandoned ticket, until Close). The engine reads the same memory as a Rust
@@ -287,6 +291,129 @@ func (b *Buffer) Bytes() []byte {
 		return nil
 	}
 	return b.data
+}
+
+// WithBytes invokes fn with the buffer's backing slice while holding the
+// buffer lock (and, for Rust-backed buffers, the handle read lock) and keeping
+// b reachable until fn returns.
+//
+// Returns [ErrNilBuffer] if b is nil, an error matching [ErrBadArg] if fn is
+// nil, and an error matching [ErrClosed] if the buffer has been freed or its
+// handle is closing or closed. Otherwise returns the error returned by fn.
+//
+// Callbacks must not call [Buffer.Free] on b or [Handle.Close] on b's handle,
+// because holding the handle read lock and buffer lock would self-deadlock.
+// Callbacks must not retain the slice argument after fn returns, and must not
+// write to a Buffer while a job submitted with it as input is still running.
+func (b *Buffer) WithBytes(fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "WithBytes callback must not be nil"}
+	}
+	if b.state == nil {
+		return errBufferClosed
+	}
+	if b.id == 0 {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.freed.Load() || b.state.closed.Load() {
+			return errBufferClosed
+		}
+		err := fn(b.data)
+		runtime.KeepAlive(b)
+		return err
+	}
+	if !b.state.enterCgo() {
+		return errBufferClosed
+	}
+	defer b.state.cgoMu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.freed.Load() || b.state.closed.Load() {
+		return errBufferClosed
+	}
+	err := fn(b.data)
+	runtime.KeepAlive(b)
+	return err
+}
+
+// CopyFrom copies bytes from src into the buffer while holding the buffer lock
+// (and, for Rust-backed buffers, the handle read lock) and keeping b reachable
+// across the copy. Returns the number of bytes copied.
+//
+// Returns [ErrNilBuffer] if b is nil, and an error matching [ErrClosed] if the
+// buffer has been freed or its handle is closing or closed.
+//
+// Do not call CopyFrom on a Buffer while a job submitted with it as input is
+// still running.
+func (b *Buffer) CopyFrom(src []byte) (int, error) {
+	if b == nil {
+		return 0, ErrNilBuffer
+	}
+	if b.state == nil {
+		return 0, errBufferClosed
+	}
+	if b.id == 0 {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.freed.Load() || b.state.closed.Load() {
+			return 0, errBufferClosed
+		}
+		n := copy(b.data, src)
+		runtime.KeepAlive(b)
+		return n, nil
+	}
+	if !b.state.enterCgo() {
+		return 0, errBufferClosed
+	}
+	defer b.state.cgoMu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.freed.Load() || b.state.closed.Load() {
+		return 0, errBufferClosed
+	}
+	n := copy(b.data, src)
+	runtime.KeepAlive(b)
+	return n, nil
+}
+
+// CopyTo copies bytes from the buffer into dst while holding the buffer lock
+// (and, for Rust-backed buffers, the handle read lock) and keeping b reachable
+// across the copy. Returns the number of bytes copied.
+//
+// Returns [ErrNilBuffer] if b is nil, and an error matching [ErrClosed] if the
+// buffer has been freed or its handle is closing or closed.
+func (b *Buffer) CopyTo(dst []byte) (int, error) {
+	if b == nil {
+		return 0, ErrNilBuffer
+	}
+	if b.state == nil {
+		return 0, errBufferClosed
+	}
+	if b.id == 0 {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.freed.Load() || b.state.closed.Load() {
+			return 0, errBufferClosed
+		}
+		n := copy(dst, b.data)
+		runtime.KeepAlive(b)
+		return n, nil
+	}
+	if !b.state.enterCgo() {
+		return 0, errBufferClosed
+	}
+	defer b.state.cgoMu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.freed.Load() || b.state.closed.Load() {
+		return 0, errBufferClosed
+	}
+	n := copy(dst, b.data)
+	runtime.KeepAlive(b)
+	return n, nil
 }
 
 // ID returns the Rust buffer id, or 0 for a buffer that owns no Rust memory: an
