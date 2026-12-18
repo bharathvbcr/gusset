@@ -198,6 +198,10 @@ void gusset_drain_logs(uint8_t* buf, size_t len, size_t* out_written);
  * applied here), so a C host that takes len from untrusted input must cap it
  * itself. */
 int32_t gusset_buf_alloc(GussetHandle* handle, size_t len, uint64_t* out_id, uint8_t** out_ptr, FfiStatus* status);
+/* Allocates a Rust-owned buffer and retains an owning reference in one call.
+ * *out_buf keeps the buffer memory valid past gusset_handle_close until
+ * gusset_buf_release(*out_buf). */
+int32_t gusset_buf_alloc_retained(GussetHandle* handle, size_t len, uint64_t* out_id, uint8_t** out_ptr, const GussetBuffer** out_buf, FfiStatus* status);
 int32_t gusset_buf_free(GussetHandle* handle, uint64_t id, FfiStatus* status);
 /* Retains an owning reference to a live buffer by id. *out_buf keeps the buffer
  * memory valid past gusset_handle_close until gusset_buf_release(*out_buf). */

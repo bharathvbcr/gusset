@@ -63,17 +63,29 @@ package ffi
 #cgo nocallback gusset_drain_logs
 #cgo noescape gusset_buf_alloc
 #cgo nocallback gusset_buf_alloc
+#cgo noescape gusset_buf_alloc_retained
+#cgo nocallback gusset_buf_alloc_retained
 #cgo noescape gusset_buf_free
 #cgo nocallback gusset_buf_free
 #cgo noescape gusset_buf_retain
 #cgo nocallback gusset_buf_retain
 #cgo noescape gusset_buf_release
 #cgo nocallback gusset_buf_release
+#cgo noescape gusset_buf_free_and_release
+#cgo nocallback gusset_buf_free_and_release
 #cgo noescape gusset_handle_ring
 #cgo nocallback gusset_handle_ring
 #cgo noescape gusset_ring_release
 #cgo nocallback gusset_ring_release
 #include "gusset.h"
+
+static int32_t gusset_buf_free_and_release(
+    GussetHandle* handle, uint64_t id, const GussetBuffer* buf,
+    FfiStatus* status) {
+    int32_t rc = gusset_buf_free(handle, id, status);
+    gusset_buf_release(buf);
+    return rc;
+}
 */
 import "C"
 import (
@@ -670,4 +682,28 @@ func BufRetain(h unsafe.Pointer, id uint64) (unsafe.Pointer, error) {
 // Handle-independent: safe to call after HandleClose.
 func BufRelease(token unsafe.Pointer) {
 	C.gusset_buf_release((*C.GussetBuffer)(token))
+}
+
+// BufAllocRetain allocates a 64-byte aligned buffer in Rust memory and
+// retains an owning token for it in a single cgo call.
+func BufAllocRetain(h unsafe.Pointer, len int) (uint64, unsafe.Pointer, []byte, error) {
+	var id C.uint64_t
+	var ptr *C.uint8_t
+	var buf *C.GussetBuffer
+	var st C.FfiStatus
+
+	code := C.gusset_buf_alloc_retained((*C.GussetHandle)(h), C.size_t(len), &id, &ptr, &buf, &st)
+	if code != C.FFI_OK {
+		return 0, nil, nil, statusToError(&st)
+	}
+
+	slice := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len)
+	return uint64(id), unsafe.Pointer(buf), slice, nil
+}
+
+// BufFreeRelease removes a buffer from the handle's registry and drops its
+// retained owning token in a single cgo call.
+func BufFreeRelease(h unsafe.Pointer, id uint64, token unsafe.Pointer) error {
+	var st C.FfiStatus
+	return checkStatus(C.gusset_buf_free_and_release((*C.GussetHandle)(h), C.uint64_t(id), (*C.GussetBuffer)(token), &st), &st)
 }

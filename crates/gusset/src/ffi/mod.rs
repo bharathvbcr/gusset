@@ -922,6 +922,49 @@ pub unsafe extern "C" fn gusset_buf_alloc(
     unsafe { poison_checked_outcome(h, status, res) }
 }
 
+/// 20. Allocates a 64-byte aligned Rust buffer and retains an owning token (R16).
+///
+/// Performs allocation, registry insertion, and `Arc<RawBuffer>` retention in
+/// a single FFI call and registry lock. On success `*out_buf` keeps the buffer
+/// memory valid past `gusset_handle_close` until passed to `gusset_buf_release`.
+///
+/// # Safety
+///
+/// `handle` must be a valid handle pointer, and `out_id`, `out_ptr`, and
+/// `out_buf` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_buf_alloc_retained(
+    handle: *mut Handle,
+    len: usize,
+    out_id: *mut u64,
+    out_ptr: *mut *mut u8,
+    out_buf: *mut *const RawBuffer,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null() || out_id.is_null() || out_ptr.is_null() || out_buf.is_null() {
+        return unsafe { refuse_arg(status, "null argument passed to buf_alloc_retained") };
+    }
+
+    let h = unsafe { &*handle };
+    if h.is_poisoned() {
+        return unsafe { refuse_poisoned(status) };
+    }
+
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            #[cfg(test)]
+            fault::trip();
+            let (id, p, buf) = h.buf_alloc_published_retained_classified(len)?;
+            ptr::write(out_id, id);
+            ptr::write(out_ptr, p);
+            ptr::write(out_buf, Arc::into_raw(buf));
+            Ok(())
+        })
+    };
+
+    unsafe { poison_checked_outcome(h, status, res) }
+}
+
 /// 14. Frees a Rust-owned buffer by id (R4, R16).
 ///
 /// # Safety
@@ -1356,6 +1399,18 @@ mod export_panic_poisons_tests {
         unsafe { gusset_buf_alloc(raw, 64, &mut id, &mut p, st) }
     }
 
+    fn buf_alloc_retained(raw: *mut Handle, st: &mut FfiStatus) -> i32 {
+        let mut id = 0u64;
+        let mut p: *mut u8 = ptr::null_mut();
+        let mut buf: *const RawBuffer = ptr::null();
+        // SAFETY: as in `submit`. The token is released only if handed out.
+        unsafe {
+            let rc = gusset_buf_alloc_retained(raw, 64, &mut id, &mut p, &mut buf, st);
+            gusset_buf_release(buf);
+            rc
+        }
+    }
+
     fn buf_free(raw: *mut Handle, st: &mut FfiStatus) -> i32 {
         // SAFETY: as in `submit`.
         unsafe { gusset_buf_free(raw, 1, st) }
@@ -1385,12 +1440,13 @@ mod export_panic_poisons_tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_panic_caught_in_any_handle_export_poisons_the_handle() {
-        let calls: [(&str, Call); 8] = [
+        let calls: [(&str, Call); 9] = [
             ("gusset_submit", submit),
             ("gusset_take", take),
             ("gusset_cancel", cancel),
             ("gusset_cancel_all", cancel_all),
             ("gusset_buf_alloc", buf_alloc),
+            ("gusset_buf_alloc_retained", buf_alloc_retained),
             ("gusset_buf_free", buf_free),
             ("gusset_buf_retain", buf_retain),
             ("gusset_handle_ring", handle_ring),
@@ -1935,5 +1991,76 @@ mod buf_retain_tests {
 
         assert!(handle.close().is_ok());
         close_fd(r);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn buf_alloc_retained_survives_handle_close_and_validates_args() {
+        let (mut id, mut data_ptr, mut token) = (0u64, ptr::null_mut(), ptr::null());
+        let mut st = FfiStatus::ok();
+        // SAFETY: testing null handle refusal.
+        let rc = unsafe {
+            gusset_buf_alloc_retained(
+                ptr::null_mut(),
+                64,
+                &mut id,
+                &mut data_ptr,
+                &mut token,
+                &mut st,
+            )
+        };
+        assert_eq!(rc, FFI_BAD_ARG);
+        // SAFETY: `st` was populated by `gusset_buf_alloc_retained`.
+        unsafe { gusset_status_free(&mut st) };
+
+        let (r, w) = pipe();
+        let mut raw: *mut Handle = ptr::null_mut();
+        let mut st = FfiStatus::ok();
+        // SAFETY: `raw` and `st` are valid local out pointers; `w` is an open fd.
+        let rc = unsafe { gusset_handle_open(1, w, &mut raw, &mut st) };
+        assert_eq!(rc, FFI_OK, "gusset_handle_open failed");
+
+        let mut st = FfiStatus::ok();
+        // SAFETY: `raw` is live; zero length must return FFI_BAD_ARG.
+        let rc = unsafe {
+            gusset_buf_alloc_retained(raw, 0, &mut id, &mut data_ptr, &mut token, &mut st)
+        };
+        assert_eq!(rc, FFI_BAD_ARG);
+        // SAFETY: `st` was populated by `gusset_buf_alloc_retained`.
+        unsafe { gusset_status_free(&mut st) };
+
+        const LEN: usize = 2048;
+        let mut st = FfiStatus::ok();
+        // SAFETY: `raw` is live; out pointers are valid.
+        let rc = unsafe {
+            gusset_buf_alloc_retained(raw, LEN, &mut id, &mut data_ptr, &mut token, &mut st)
+        };
+        assert_eq!(rc, FFI_OK, "gusset_buf_alloc_retained failed");
+        assert_ne!(id, 0);
+        assert!(!data_ptr.is_null());
+        assert!(!token.is_null());
+        assert_eq!((data_ptr as usize) % 64, 0);
+
+        // SAFETY: `data_ptr` points to `LEN` writable bytes owned by the allocation.
+        let slice = unsafe { std::slice::from_raw_parts_mut(data_ptr, LEN) };
+        for (i, b) in slice.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(17) ^ 0x5A) as u8;
+        }
+
+        let mut st = FfiStatus::ok();
+        // SAFETY: `raw` is a live handle opened by `gusset_handle_open`.
+        let rc = unsafe { gusset_handle_close(raw, &mut st) };
+        assert_eq!(rc, FFI_OK, "gusset_handle_close failed");
+        close_fd(r);
+
+        // SAFETY: `token` holds an owning `Arc<RawBuffer>` for `data_ptr[..LEN]`.
+        let post_close = unsafe { std::slice::from_raw_parts(data_ptr, LEN) };
+        for (i, b) in post_close.iter().enumerate() {
+            let expected = (i.wrapping_mul(17) ^ 0x5A) as u8;
+            assert_eq!(*b, expected, "byte {i} corrupted after gusset_handle_close");
+        }
+
+        // SAFETY: `token` was returned by `gusset_buf_alloc_retained` and has not been released.
+        unsafe { gusset_buf_release(token) };
     }
 }

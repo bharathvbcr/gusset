@@ -132,14 +132,7 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
-	id, slice, err := ffi.BufAlloc(s.ptr, n)
-	var token unsafe.Pointer
-	if err == nil {
-		token, err = ffi.BufRetain(s.ptr, id)
-		if err != nil {
-			_ = ffi.BufFree(s.ptr, id)
-		}
-	}
+	id, token, slice, err := ffi.BufAllocRetain(s.ptr, n)
 	s.cgoMu.RUnlock()
 
 	if err != nil {
@@ -226,27 +219,34 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 // WithBufferBudget charge.
 func releaseForgottenBuffer(info bufferCleanupInfo) {
 	slog.Warn("gusset: Buffer was garbage collected without explicit Free()")
-	_ = info.state.bufFreeCleanup(info.id)
-	if info.token != nil {
+	if info.state != nil {
+		_ = info.state.bufFreeAndRelease(info.id, info.token)
+		info.state.releaseBudget(info.budgeted)
+	} else if info.token != nil {
 		ffi.BufRelease(info.token)
 	}
-	info.state.releaseBudget(info.budgeted)
 }
 
-func (s *handleState) bufFreeCleanup(id uint64) error {
+func (s *handleState) bufFreeAndRelease(id uint64, token unsafe.Pointer) error {
 	if id == 0 {
+		if token != nil {
+			ffi.BufRelease(token)
+		}
 		return nil
 	}
 	// Never blocks. Cleanups in one queued block run one after another, and a
 	// close in progress holds cgoMu exclusively across a worker join; parking
 	// here stalled every cleanup queued behind this one. If the handle is
 	// closing or closed, HandleClose drops the handle's registry reference and
-	// releaseForgottenBuffer drops the buffer's own token via ffi.BufRelease.
+	// BufRelease drops the buffer's own token without touching the handle.
 	if !s.enterCgo() {
+		if token != nil {
+			ffi.BufRelease(token)
+		}
 		return nil
 	}
 	defer s.cgoMu.RUnlock()
-	return ffi.BufFree(s.ptr, id)
+	return ffi.BufFreeRelease(s.ptr, id, token)
 }
 
 func (s *handleState) bufFree(id uint64) error {
@@ -332,13 +332,10 @@ func (b *Buffer) Free() error {
 
 	var err error
 	if state != nil {
-		err = state.bufFree(id)
-	}
-	if token != nil {
-		ffi.BufRelease(token)
-	}
-	if state != nil {
+		err = state.bufFreeAndRelease(id, token)
 		state.releaseBudget(charge)
+	} else if token != nil {
+		ffi.BufRelease(token)
 	}
 	return err
 }

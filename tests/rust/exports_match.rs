@@ -110,8 +110,8 @@ fn test_exports_match_list() {
 
     assert_eq!(
         expected_exports.len(),
-        19,
-        "expected exactly 19 ABI functions"
+        20,
+        "expected exactly 20 ABI functions"
     );
 
     // Honour CARGO_TARGET_DIR: with a separate target dir, a hard-coded
