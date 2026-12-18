@@ -200,6 +200,22 @@ impl Handle {
         }
     }
 
+    /// Clones an owning reference to a live buffer by id, independent of the
+    /// handle's buffer registry.
+    ///
+    /// Used by Go (`gusset_buf_retain`) so a `*Buffer` keeps its `RawBuffer`
+    /// alive across `Handle::close` until released via `gusset_buf_release`.
+    /// Deliberately not poison-checked: a finished result buffer from
+    /// `gusset_take` may still be wrapped after a sibling panics (I2).
+    pub fn buf_retain(&self, id: u64) -> Result<Arc<RawBuffer>, String> {
+        let map = lock_recover(&self.buffers);
+        if let Some(slot) = map.get(&id) {
+            Ok(Arc::clone(&slot.buf))
+        } else {
+            Err(format!("buffer id {} not found", id))
+        }
+    }
+
     /// Frees a Rust-owned buffer by id (R4, R16).
     ///
     /// Missing ids are success: `Free` and the `AddCleanup` backstop can race, and

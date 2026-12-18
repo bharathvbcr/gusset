@@ -145,17 +145,24 @@ func TestHardening_BufferBytesNotServedAfterRelease(t *testing.T) {
 		t.Fatalf("Bytes() must not serve released memory, got %d bytes", len(got))
 	}
 
-	// A buffer outlived by its handle is released when the handle closes, so the
-	// same rule applies there.
+	// A buffer outlives its handle's Close until explicitly freed.
 	buf2, err := h.NewBuffer(4096)
 	if err != nil {
 		t.Fatalf("NewBuffer failed: %v", err)
 	}
 	if err := h.Close(); err != nil {
+		_ = buf2.Free()
 		t.Fatalf("Close failed: %v", err)
 	}
+	if got := buf2.Bytes(); len(got) != 4096 {
+		_ = buf2.Free()
+		t.Fatalf("Bytes() must remain valid after Handle.Close until Free, got %d bytes", len(got))
+	}
+	if err := buf2.Free(); err != nil {
+		t.Fatalf("Free after Handle.Close failed: %v", err)
+	}
 	if got := buf2.Bytes(); got != nil {
-		t.Fatalf("Bytes() must not serve memory released by Handle.Close, got %d bytes", len(got))
+		t.Fatalf("Bytes() must not serve released memory after Free, got %d bytes", len(got))
 	}
 }
 

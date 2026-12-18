@@ -1104,13 +1104,16 @@ func TestBufferBudget_ViolentClose_ActiveBufferReclamation(t *testing.T) {
 
 	// Free all surviving buffers post-Close
 	for _, b := range surviving {
-		// Calling Bytes() on post-close buffer must return nil safely
-		if b.Bytes() != nil {
-			t.Errorf("post-close buffer returned non-nil Bytes()")
+		// Buffer memory outlives Handle.Close until Free().
+		if b.Bytes() == nil {
+			t.Errorf("post-close buffer returned nil Bytes() before Free()")
 		}
 		// Calling Free() on post-close buffer must succeed safely
 		if err := b.Free(); err != nil {
 			t.Errorf("post-close Free() returned error: %v", err)
+		}
+		if b.Bytes() != nil {
+			t.Errorf("post-free buffer returned non-nil Bytes()")
 		}
 	}
 

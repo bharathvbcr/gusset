@@ -746,21 +746,25 @@ func TestTier5_Adversarial_BufferSlice_UseAfterFreeDefenses(t *testing.T) {
 		t.Fatal("inline result buffer slice is not 64-byte aligned")
 	}
 
-	// 3. Handle Close frees all associated buffers
+	// 3. Handle Close leaves live Go-owned buffers valid until Free()
 	bufRemaining, err := h.NewBuffer(2048)
 	requireNoError(t, err, "NewBuffer before close")
 
 	err = h.Close()
 	requireNoError(t, err, "h.Close()")
 
-	// After handle Close, Bytes() on un-freed buffer must safely return nil
-	if bufRemaining.Bytes() != nil {
-		t.Fatal("expected bufRemaining.Bytes() == nil after Handle.Close()")
+	// After handle Close, Bytes() on un-freed buffer remains valid until Free()
+	if got := bufRemaining.Bytes(); len(got) != 2048 {
+		_ = bufRemaining.Free()
+		t.Fatalf("expected 2048 bytes from bufRemaining.Bytes() after Handle.Close(), got %d", len(got))
 	}
 
-	// Subsequent Free() on buffer after handle close must be safe no-op
+	// Subsequent Free() on buffer after handle close releases the Rust allocation cleanly
 	err = bufRemaining.Free()
 	requireNoError(t, err, "bufRemaining.Free() after handle close")
+	if bufRemaining.Bytes() != nil {
+		t.Fatal("expected bufRemaining.Bytes() == nil after Free()")
+	}
 }
 
 // TestTier5_Adversarial_ZeroAndOneByteEdgeCases tests extreme payload sizes including 0-byte, 1-byte,

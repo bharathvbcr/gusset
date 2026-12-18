@@ -65,6 +65,10 @@ package ffi
 #cgo nocallback gusset_buf_alloc
 #cgo noescape gusset_buf_free
 #cgo nocallback gusset_buf_free
+#cgo noescape gusset_buf_retain
+#cgo nocallback gusset_buf_retain
+#cgo noescape gusset_buf_release
+#cgo nocallback gusset_buf_release
 #cgo noescape gusset_handle_ring
 #cgo nocallback gusset_handle_ring
 #cgo noescape gusset_ring_release
@@ -647,4 +651,22 @@ func BufAlloc(h unsafe.Pointer, len int) (uint64, []byte, error) {
 func BufFree(h unsafe.Pointer, id uint64) error {
 	var st C.FfiStatus
 	return checkStatus(C.gusset_buf_free((*C.GussetHandle)(h), C.uint64_t(id), &st), &st)
+}
+
+// BufRetain clones an owning Rust reference to a live buffer by id, keeping its
+// backing memory alive across HandleClose until BufRelease is called.
+func BufRetain(h unsafe.Pointer, id uint64) (unsafe.Pointer, error) {
+	var owner *C.GussetBuffer
+	var st C.FfiStatus
+	code := C.gusset_buf_retain((*C.GussetHandle)(h), C.uint64_t(id), &owner, &st)
+	if code != C.FFI_OK {
+		return nil, statusToError(&st)
+	}
+	return unsafe.Pointer(owner), nil
+}
+
+// BufRelease drops an owning buffer reference returned by BufRetain without
+// needing a live Handle pointer.
+func BufRelease(buf unsafe.Pointer) {
+	C.gusset_buf_release((*C.GussetBuffer)(buf))
 }
