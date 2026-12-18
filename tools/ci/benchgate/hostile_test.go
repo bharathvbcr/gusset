@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -146,5 +148,102 @@ func TestRunMinSamplesFlag(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"regress", "-min-samples", "0", path}, &bytes.Buffer{}, &stderr); code == 0 || !strings.Contains(stderr.String(), "at least 1") {
 		t.Errorf("-min-samples 0: exit %d, stderr %q", code, stderr.String())
+	}
+}
+
+func TestHostileNonFiniteBoundsAndAllocsAreRejected(t *testing.T) {
+	for _, v := range []string{
+		"ChannelHop=NaN",
+		"ChannelHop=nan",
+		"ChannelHop=+Inf",
+		"ChannelHop=Inf",
+		"ChannelHop=-Inf",
+		"ChannelHop=Infinity",
+		"ChannelHop=-1",
+	} {
+		if err := (bounds{}).Set(v); err == nil {
+			t.Errorf("-max %q accepted", v)
+		}
+	}
+
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.txt")
+	if err := os.WriteFile(good, []byte(zeroAllocs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, maxArg := range []string{"ChannelHop=NaN", "ChannelHop=+Inf", "ChannelHop=-Inf"} {
+		var stderr bytes.Buffer
+		if code := run([]string{"allocs", "-max", maxArg, good}, &bytes.Buffer{}, &stderr); code == 0 {
+			t.Errorf("allocs -max %q exited 0", maxArg)
+		}
+	}
+
+	for name, b := range map[string]float64{
+		"NaN":      math.NaN(),
+		"+Inf":     math.Inf(1),
+		"-Inf":     math.Inf(-1),
+		"negative": -1,
+	} {
+		if err := checkAllocs(strings.NewReader(zeroAllocs), bounds{"ChannelHop": b}, &bytes.Buffer{}); err == nil {
+			t.Errorf("checkAllocs accepted %s bound", name)
+		}
+	}
+
+	for _, badVal := range []string{"NaN", "+Inf", "-Inf", "Inf"} {
+		in := zeroAllocs + "BenchmarkChannelHop-18 \t 1000 \t 55.0 ns/op \t 0 B/op \t " + badVal + " allocs/op\n"
+		if err := checkAllocs(strings.NewReader(in), gate(), &bytes.Buffer{}); err == nil {
+			t.Errorf("checkAllocs accepted %s allocs/op sample", badVal)
+		}
+	}
+}
+
+func TestHostileNonFiniteRegressInputsAreRejected(t *testing.T) {
+	path := "testdata/n6_steady.csv"
+	for _, thresh := range []string{"NaN", "nan", "+Inf", "Inf", "-Inf", "Infinity", "-1"} {
+		var stderr bytes.Buffer
+		if code := run([]string{"regress", "-threshold", thresh, path}, &bytes.Buffer{}, &stderr); code == 0 {
+			t.Errorf("regress -threshold %q exited 0", thresh)
+		}
+	}
+	for name, thresh := range map[string]float64{
+		"NaN":      math.NaN(),
+		"+Inf":     math.Inf(1),
+		"-Inf":     math.Inf(-1),
+		"negative": -0.1,
+	} {
+		in := csvHeader + "A-18,1.0,2%,1.3,3%,+30.00%,p=0.000 n=10\n"
+		if err := checkRegress(strings.NewReader(in), thresh, 6, nil, &bytes.Buffer{}); err == nil {
+			t.Errorf("checkRegress accepted %s threshold", name)
+		}
+	}
+
+	for _, s := range []string{"NaN%", "+NaN%", "nan%", "Inf%", "+Inf%", "-Inf%", "Infinity%"} {
+		if v, ok := parsePercent(s); ok {
+			t.Errorf("parsePercent(%q) = %v, true; want false", s, v)
+		}
+	}
+
+	rows := map[string]string{
+		"NaN delta":         "A-18,1.0,2%,1.3,3%,NaN%,p=0.000 n=10\n",
+		"+Inf delta":        "A-18,1.0,2%,1.3,3%,+Inf%,p=0.000 n=10\n",
+		"-Inf delta":        "A-18,1.0,2%,1.3,3%,-Inf%,p=0.000 n=10\n",
+		"NaN old median":    "A-18,NaN,2%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"+Inf old median":   "A-18,+Inf,2%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"-Inf old median":   "A-18,-Inf,2%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"NaN new median":    "A-18,1.0,2%,NaN,3%,+30.00%,p=0.000 n=10\n",
+		"+Inf new median":   "A-18,1.0,2%,+Inf,3%,+30.00%,p=0.000 n=10\n",
+		"-Inf new median":   "A-18,1.0,2%,-Inf,3%,+30.00%,p=0.000 n=10\n",
+		"NaN old CI":        "A-18,1.0,NaN%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"+Inf old CI":       "A-18,1.0,+Inf%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"-Inf old CI":       "A-18,1.0,-Inf%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"NaN new CI":        "A-18,1.0,2%,1.3,NaN%,+30.00%,p=0.000 n=10\n",
+		"+Inf new CI":       "A-18,1.0,2%,1.3,+Inf%,+30.00%,p=0.000 n=10\n",
+		"-Inf new CI":       "A-18,1.0,2%,1.3,-Inf%,+30.00%,p=0.000 n=10\n",
+		"CI float overflow": "A-18,1e308,100%,1e308,1%,+30.00%,p=0.000 n=10\n",
+	}
+	for name, row := range rows {
+		if err := checkRegress(strings.NewReader(csvHeader+row), 10, 6, nil, &bytes.Buffer{}); err == nil {
+			t.Errorf("%s: hostile row passed checkRegress", name)
+		}
 	}
 }

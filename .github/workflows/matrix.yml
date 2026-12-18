@@ -365,6 +365,10 @@ jobs:
         if: success() || failure()
         run: tools/ci/lint.sh cargo-deny
 
+      - name: ShellCheck
+        if: success() || failure()
+        run: tools/ci/lint.sh shellcheck
+
   cgocheck2:
     name: cgocheck2 (R6, R16)
     runs-on: ubuntu-latest

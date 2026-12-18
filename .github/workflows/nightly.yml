@@ -506,11 +506,13 @@ jobs:
       issues: write
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         with:
           script: |
             const prefix = 'Nightly sanity failed';
             const byResult = {};
-            for (const [name, job] of Object.entries(${{ toJSON(needs) }})) {
+            for (const [name, job] of Object.entries(JSON.parse(process.env.NEEDS_JSON))) {
               if (job.result !== 'success') {
                 (byResult[job.result] ??= []).push(name);
               }
@@ -529,13 +531,22 @@ jobs:
             ].join('\n');
 
             // One open issue collects every failing night instead of one per run.
-            const open = await github.paginate(github.rest.issues.listForRepo, {
+            // The issues API lists pull requests too, so skip those, and bound the
+            // listing to MAX_PAGES pages of 100.
+            const MAX_PAGES = 5;
+            let existing;
+            let pages = 0;
+            for await (const page of github.paginate.iterator(github.rest.issues.listForRepo, {
               owner: context.repo.owner,
               repo: context.repo.repo,
               state: 'open',
               labels: 'bug',
-            });
-            const existing = open.find((i) => i.title.startsWith(prefix));
+              per_page: 100,
+            })) {
+              existing = page.data.find((i) => !i.pull_request && i.title.startsWith(prefix));
+              pages += 1;
+              if (existing || pages >= MAX_PAGES) break;
+            }
             if (existing) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner,

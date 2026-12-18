@@ -28,6 +28,10 @@
 # which is reported as SKIPPED (explicit) and still exits non-zero, so an
 # incomplete run cannot be mistaken for a clean one. CI never sets LINT_SKIP.
 
+# run_step dispatches step_* dynamically via $fn, so shellcheck cannot see
+# static callers for the step functions or their helpers.
+# shellcheck disable=SC2329
+
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -37,7 +41,7 @@ cd "${LINT_ROOT:-$here/../..}" || exit 1
 
 lint_not_verified=
 
-STEPS="gofmt go-vet gussetvet staticcheck govulncheck forbidden-patterns version-parity cargo-clippy cargo-fmt cargo-deny"
+STEPS="gofmt go-vet gussetvet staticcheck govulncheck forbidden-patterns version-parity shellcheck cargo-clippy cargo-fmt cargo-deny"
 
 gobin=$(go env GOBIN 2>/dev/null)
 [ -n "$gobin" ] || gobin="$(go env GOPATH 2>/dev/null)/bin"
@@ -192,7 +196,7 @@ step_forbidden_patterns() {
 	# //nolint is golangci-lint syntax; staticcheck ignores it, so the
 	# suppression silently does nothing. Use `//lint:ignore <CHECK> <reason>`.
 	check '//nolint' '//nolint is not honored by staticcheck; use //lint:ignore <CHECK> <reason>'
-	return $fail
+	return "$fail"
 }
 
 # The release version is typed once, in Cargo.toml's [workspace.package]; the
@@ -238,8 +242,10 @@ step_version_parity() {
 	fail=0
 	vp_check "CHANGELOG.md newest release heading" \
 		"$(grep -E '^## \[[0-9]' CHANGELOG.md | head -n 1 | sed 's/^## \[\([^]]*\)\].*/\1/')" || fail=1
+	# shellcheck disable=SC2016
 	vp_check "SECURITY.md supported row" \
 		"$(sed -n 's/^| *`v\([^`]*\)` *| *:white_check_mark: *|.*/\1/p' SECURITY.md)" || fail=1
+	# shellcheck disable=SC2016
 	vp_check "SECURITY.md unsupported row" \
 		"$(sed -n 's/^| *`< *v\([^`]*\)` *| *:x: *|.*/\1/p' SECURITY.md)" || fail=1
 	vp_check "install.sh GUSSET_DEFAULT_REF" \
@@ -248,10 +254,10 @@ step_version_parity() {
 		"$(sed -n 's/^gusset_core = {.* git = .*tag = "v\([^"]*\)".*/\1/p' docs/adoption.md)" || fail=1
 	vp_release_window=0
 	vp_baked_commit || fail=1
-	[ $fail -eq 0 ] || return 1
+	[ "$fail" -eq 0 ] || return 1
 	# Only a step that otherwise verified everything may ask to be summarised as
 	# not verified; the loop reads this variable for this step's name alone.
-	[ $vp_release_window -eq 0 ] || lint_not_verified=version-parity
+	[ "$vp_release_window" -eq 0 ] || lint_not_verified=version-parity
 	return 0
 }
 
@@ -296,6 +302,27 @@ vp_baked_commit() {
 	echo "  install.sh GUSSET_DEFAULT_COMMIT: $vp_sha (= $vp_ref, from $vp_where)"
 }
 
+step_shellcheck() {
+	need shellcheck "version: $SHELLCHECK_VERSION" "tools/ci/lint.sh install" --version || return 1
+	list=$(mktemp) || {
+		echo "shellcheck: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	if ! git ls-files -z -- '*.sh' >"$list"; then
+		rm -f "$list"
+		echo "git ls-files failed; shellcheck did not run" >&2
+		return 1
+	fi
+	if [ ! -s "$list" ]; then
+		rm -f "$list"
+		return 0
+	fi
+	xargs -0 shellcheck -x -- <"$list"
+	sc_rc=$?
+	rm -f "$list"
+	return "$sc_rc"
+}
+
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
 # reach for unwrap.
@@ -311,7 +338,43 @@ step_cargo_deny() {
 	deny_rc=0
 	cargo deny check || deny_rc=1
 	cargo deny --manifest-path fuzz/Cargo.toml check || deny_rc=1
-	return $deny_rc
+	return "$deny_rc"
+}
+
+install_shellcheck() {
+	os=$(uname -s)
+	arch=$(uname -m)
+	if [ "$os" != Linux ] || [ "$arch" != x86_64 ]; then
+		echo "install_shellcheck: automatic install supports Linux x86_64 (found $os $arch); install shellcheck $SHELLCHECK_VERSION manually" >&2
+		return 1
+	fi
+	tmp=$(mktemp -d) || {
+		echo "install_shellcheck: cannot create temp dir" >&2
+		return 1
+	}
+	url="https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+	archive="$tmp/shellcheck.tar.xz"
+	if ! curl -fsSL -o "$archive" "$url"; then
+		rm -rf "$tmp"
+		return 1
+	fi
+	if ! printf '%s  %s\n' "$SHELLCHECK_SHA256_LINUX_X86_64" "$archive" | sha256sum -c -; then
+		rm -rf "$tmp"
+		return 1
+	fi
+	if ! tar -xJf "$archive" -C "$tmp"; then
+		rm -rf "$tmp"
+		return 1
+	fi
+	mkdir -p "$gobin" || {
+		rm -rf "$tmp"
+		return 1
+	}
+	if ! cp "$tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "$gobin/shellcheck" || ! chmod 0755 "$gobin/shellcheck"; then
+		rm -rf "$tmp"
+		return 1
+	fi
+	rm -rf "$tmp"
 }
 
 install_tools() {
@@ -321,7 +384,8 @@ install_tools() {
 	go install "honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" || failed=1
 	go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" || failed=1
 	cargo install cargo-deny --locked --version "$CARGO_DENY_VERSION" || failed=1
-	return $failed
+	install_shellcheck || failed=1
+	return "$failed"
 }
 
 run_step() {
@@ -347,6 +411,7 @@ list)
 	;;
 esac
 
+# shellcheck disable=SC2086
 [ $# -gt 0 ] || set -- $STEPS
 
 # setup-go's '1.27.x' floats, so the compiler a run used is part of its result.

@@ -105,3 +105,41 @@ func b2s(b bool) string {
 	}
 	return "0"
 }
+
+func TestShellcheckStepEnforcesVersionAndFailures(t *testing.T) {
+	versions, err := os.ReadFile("versions.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want string
+	for _, l := range strings.Split(string(versions), "\n") {
+		if v, ok := strings.CutPrefix(l, "SHELLCHECK_VERSION="); ok {
+			want = v
+		}
+	}
+	if want == "" {
+		t.Fatal("versions.env pins no SHELLCHECK_VERSION")
+	}
+	files := map[string]string{"ok.sh": "#!/bin/sh\necho ok\n"}
+
+	wrongVer := shimDir(t, map[string]string{
+		"shellcheck": `if [ "$1" = "--version" ]; then echo "version: 0.0.1"; exit 0; fi; exit 0`,
+	})
+	if out, err := lint(t, files, []string{wrongVer}, "shellcheck"); err == nil || !strings.Contains(out, "shellcheck FAIL") {
+		t.Fatalf("wrong shellcheck version passed: %v\n%s", err, out)
+	}
+
+	failing := shimDir(t, map[string]string{
+		"shellcheck": `if [ "$1" = "--version" ]; then echo "version: ` + want + `"; exit 0; fi; echo "SC2086" >&2; exit 1`,
+	})
+	if out, err := lint(t, files, []string{failing}, "shellcheck"); err == nil || !strings.Contains(out, "shellcheck FAIL") {
+		t.Fatalf("failing shellcheck run passed: %v\n%s", err, out)
+	}
+
+	passing := shimDir(t, map[string]string{
+		"shellcheck": `if [ "$1" = "--version" ]; then echo "version: ` + want + `"; exit 0; fi; exit 0`,
+	})
+	if out, err := lint(t, files, []string{passing}, "shellcheck"); err != nil || !strings.Contains(out, "shellcheck PASS") {
+		t.Fatalf("passing shellcheck run failed: %v\n%s", err, out)
+	}
+}
