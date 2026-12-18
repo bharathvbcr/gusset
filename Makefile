@@ -56,7 +56,8 @@ linked-target-dir:
 build: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
-	go build ./...
+	go build -o $(call shq,$(TARGET_DIR))/gussetvet ./tools/gussetvet
+	go build -toolexec="$(abspath $(TARGET_DIR))/gussetvet -gate" -a ./...
 
 # Installing builds the archive and gussetvet only. `build` is not a
 # dependency: an install needs the archive, not a Go tree linked against it,

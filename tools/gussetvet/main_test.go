@@ -672,3 +672,91 @@ func Init() { C.myservice_engine_init() }
 		t.Fatalf("a wrapper in wrap_%s.go: exit %d, want 0; stderr: %s", runtime.GOOS, code, stderr.String())
 	}
 }
+
+// Go's cmd/cgo attaches a GenDecl.Doc comment to `import "C"` only when
+// len(g.Specs) == 1. Directives placed above a grouped `import ("unsafe"; "C")`
+// are silently dropped by cmd/cgo, so gussetvet must reject them.
+func TestR5RejectsGroupedImportDirectives(t *testing.T) {
+	exports := []string{"gusset_a"}
+	dir := t.TempDir()
+	write(t, dir, "ffi.go", `package ffi
+/*
+#cgo noescape gusset_a
+#cgo nocallback gusset_a
+*/
+import (
+	"unsafe"
+	"C"
+)
+var _ unsafe.Pointer
+func A() { C.gusset_a() }
+`)
+	v, err := checkDirectives(buildContext(nil), dir, exports)
+	if err == nil && len(v) == 0 {
+		t.Fatalf("grouped import with directives on GenDecl.Doc must fail R5, got pass")
+	}
+
+	// Directives attached directly to the `"C"` spec inside a grouped import
+	// ARE read by cmd/cgo (imp.Doc != nil), so that form remains valid.
+	perSpec := t.TempDir()
+	write(t, perSpec, "ffi.go", `package ffi
+import (
+	"unsafe"
+	/*
+	#cgo noescape gusset_a
+	#cgo nocallback gusset_a
+	*/
+	"C"
+)
+var _ unsafe.Pointer
+func A() { C.gusset_a() }
+`)
+	if v, err := checkDirectives(buildContext(nil), perSpec, exports); err != nil || len(v) != 0 {
+		t.Fatalf("per-spec preamble on \"C\" inside grouped import should pass: %v %v", v, err)
+	}
+}
+
+// R5 must scan every package in the Go module that imports "C" and references
+// an export from exports.txt, not only targetDir.
+func TestR5ChecksEveryPackageInModule(t *testing.T) {
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/mod\n\ngo 1.27\n")
+	ffi := filepath.Join(mod, "internal", "ffi")
+	other := filepath.Join(mod, "pkg", "caller")
+	if err := os.MkdirAll(ffi, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, ffi, "exports.txt", "gusset_a\n")
+	write(t, ffi, "ffi.go", `package ffi
+/*
+#cgo noescape gusset_a
+#cgo nocallback gusset_a
+*/
+import "C"
+func A() { C.gusset_a() }
+`)
+	write(t, other, "caller.go", `package caller
+/*
+void gusset_a(void);
+*/
+import "C"
+func Direct() { C.gusset_a() }
+`)
+
+	var stdout, stderr strings.Builder
+	if code := run(ffi, &stdout, &stderr); code == 0 {
+		t.Fatalf("unannotated export in another package passed R5:\n%s", stdout.String())
+	}
+	got := stderr.String()
+	for _, want := range []string{
+		"caller.go: missing '#cgo noescape gusset_a'",
+		"caller.go: missing '#cgo nocallback gusset_a'",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}
