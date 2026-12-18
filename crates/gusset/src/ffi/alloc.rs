@@ -369,13 +369,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         let old_size = layout.size();
         let new_ptr = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
-            if new_size > old_size {
-                add_live_bytes(new_size - old_size);
-            } else if old_size > new_size {
-                let diff = old_size - new_size;
-                dec_live_bytes(diff);
-            }
-            add_alloc_count();
+            count_resize(old_size, new_size);
         }
         new_ptr
     }
