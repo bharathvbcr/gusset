@@ -280,7 +280,11 @@ jobs:
 
       - name: Go interop stress under the race detector
         if: success() || failure()
-        run: go test -race -run 'TestInterop' -count=3 -timeout 15m ./tests/pitfalls/
+        run: |
+          go test -race -run 'TestInterop' -count=3 -timeout 15m ./tests/pitfalls/
+          if [ "$(uname -s)" = "Darwin" ]; then
+            go test -race -count=1 -timeout 15m .
+          fi
 
   # Every step is one `tools/ci/lint.sh <step>`, the same pipeline `make lint`
   # runs, with the tool versions pinned in tools/ci/versions.env. Each step is
@@ -366,9 +370,13 @@ jobs:
         run: tools/ci/lint.sh cargo-deny
 
   cgocheck2:
-    name: cgocheck2 (R6, R16)
-    runs-on: ubuntu-latest
+    name: cgocheck2 (R6, R16, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -376,6 +384,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
+          # llvm-tools: the staging step removes the archive's LTO sections with
+          # its llvm-objcopy, and darwin has no other objcopy.
+          components: llvm-tools
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
@@ -391,9 +402,13 @@ jobs:
         run: GOEXPERIMENT=cgocheck2 go test -timeout 15m ./...
 
   memlimit:
-    name: Memory Limit Bridge
-    runs-on: ubuntu-latest
+    name: Memory Limit Bridge (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -401,6 +416,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
+          # llvm-tools: the staging step removes the archive's LTO sections with
+          # its llvm-objcopy, and darwin has no other objcopy.
+          components: llvm-tools
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
@@ -605,11 +623,11 @@ jobs:
   # toolchain setup as the musl job below.
   #
   # The image is pinned by the digest of the multi-arch index that
-  # golang:1.27-alpine resolved to on 2026-10-24 (Go 1.27.3 on Alpine 3.24.3,
-  # built 2026-10-21; its linux/amd64 manifest is sha256:bff16a94...). A tag
+  # golang:1.27-alpine resolved to on 2026-12-18 (Go 1.27.5 on Alpine 3.25.1,
+  # built 2026-12-16; its linux/amd64 manifest is sha256:bb0124fd...). A tag
   # can be moved under a required check; a digest cannot. The cost is that this
   # job no longer floats with the Go 1.27.x patch the other jobs get from
-  # setup-go: it tests Go 1.27.3 until the digest is bumped. Bump both musl jobs
+  # setup-go: it tests Go 1.27.5 until the digest is bumped. Bump both musl jobs
   # together (tests/ci fails if they differ):
   #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
   #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
@@ -627,7 +645,7 @@ jobs:
     name: R14 sealed staticlibs (musl)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -686,7 +704,7 @@ jobs:
     name: musl (I5, R8)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -703,34 +721,34 @@ jobs:
       - name: Install toolchain
         run: |
           . tools/ci/versions.env
-          apk add --no-cache build-base musl-dev
+          apk add --no-cache build-base musl-dev binutils git bash lsof
           apk info -v | sort
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
-          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal --component llvm-tools
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build Rust release
         run: cargo build --locked --release
 
-      # build-base brings binutils, whose objcopy removes the archive's LTO
-      # sections. The image's Go is older than 1.27.4 today; this keeps the job
-      # working the day the pinned image moves.
+      # build-base/binutils provides objcopy (and llvm-tools provides
+      # rust-objcopy) to strip the archive's LTO sections before Go 1.27.4+
+      # (GO-2026-6853) links it.
       - name: Stage the archive cgo links
         run: go generate ./internal/ffi
 
-      - name: Deep recursion and worker stack sizing
-        run: |
-          go test -v -timeout 20m \
-            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
-            ./tests/pitfalls/
+      # Covers the full Rust workspace suite on musl, including exports_match
+      # (R1) and worker_stack_is_explicitly_sized_not_inherited (R8).
+      - name: Run Rust test suite
+        run: cargo test --locked --workspace
 
-      # Reads the stack size back off the worker that ran the job. On musl this
-      # fails loudly if the explicit 8 MiB request were ever dropped, instead of
-      # waiting for a deep engine to overflow 128 KiB in production.
-      - name: Worker stack is explicitly sized
-        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+      # Covers the full Go suite on Go 1.27.5+ musl, including deep recursion,
+      # thread-cap soak, and the goroutineleak profile gate.
+      - name: Run Go test suite
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: go test -timeout 15m ./...
 
   cross:
     name: Cross-compile (supported platform set)
@@ -747,6 +765,7 @@ jobs:
             x86_64-unknown-linux-gnu,
             aarch64-unknown-linux-gnu,
             x86_64-unknown-linux-musl,
+            aarch64-unknown-linux-musl,
             x86_64-apple-darwin,
             aarch64-apple-darwin
 
