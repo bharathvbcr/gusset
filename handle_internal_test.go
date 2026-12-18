@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"runtime/metrics"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -866,5 +868,548 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 	// A leaked descriptor per Open is 50 or 100 here; 10 absorbs background noise.
 	if after := openFDCount(t); after-before > 10 {
 		t.Fatalf("descriptors grew from %d to %d over %d failed Opens", before, after, rounds)
+	}
+}
+
+func TestBufferScopedAccessors_Unit(t *testing.T) {
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	checkClosed := func(t *testing.T, label string, b *Buffer) {
+		t.Helper()
+		called := false
+		if err := b.WithBytes(func([]byte) error { called = true; return nil }); !errors.Is(err, ErrClosed) {
+			t.Errorf("%s: WithBytes = %v, want ErrClosed", label, err)
+		}
+		if called {
+			t.Errorf("%s: WithBytes invoked callback on unavailable buffer", label)
+		}
+		if n, err := b.CopyFrom([]byte{1, 2, 3}); n != 0 || !errors.Is(err, ErrClosed) {
+			t.Errorf("%s: CopyFrom = (%d, %v), want (0, ErrClosed)", label, n, err)
+		}
+		dst := make([]byte, 4)
+		if n, err := b.CopyTo(dst); n != 0 || !errors.Is(err, ErrClosed) {
+			t.Errorf("%s: CopyTo = (%d, %v), want (0, ErrClosed)", label, n, err)
+		}
+	}
+
+	t.Run("nil_and_uninitialized", func(t *testing.T) {
+		var nilBuf *Buffer
+		checkClosed(t, "nil", nilBuf)
+		checkClosed(t, "uninitialized", &Buffer{})
+	})
+
+	exerciseOpen := func(t *testing.T, b *Buffer, size int) {
+		t.Helper()
+		// CopyFrom shorter, exact, and longer slices.
+		if n, err := b.CopyFrom([]byte{1, 2, 3}); err != nil || n != min(3, size) {
+			t.Fatalf("CopyFrom short = (%d, %v), want (%d, nil)", n, err, min(3, size))
+		}
+		payload := make([]byte, size)
+		for i := range payload {
+			payload[i] = byte(i*31 + 7)
+		}
+		if n, err := b.CopyFrom(payload); err != nil || n != size {
+			t.Fatalf("CopyFrom exact = (%d, %v), want (%d, nil)", n, err, size)
+		}
+		oversized := append(append([]byte(nil), payload...), 0xFF, 0xFE)
+		if n, err := b.CopyFrom(oversized); err != nil || n != size {
+			t.Fatalf("CopyFrom oversized = (%d, %v), want (%d, nil)", n, err, size)
+		}
+
+		// CopyTo shorter, exact, and longer slices.
+		shortDst := make([]byte, min(4, size))
+		if n, err := b.CopyTo(shortDst); err != nil || n != len(shortDst) || !bytes.Equal(shortDst, payload[:len(shortDst)]) {
+			t.Fatalf("CopyTo short = (%d, %v, %x), want (%d, nil, %x)", n, err, shortDst, len(shortDst), payload[:len(shortDst)])
+		}
+		exactDst := make([]byte, size)
+		if n, err := b.CopyTo(exactDst); err != nil || n != size || !bytes.Equal(exactDst, payload) {
+			t.Fatalf("CopyTo exact = (%d, %v), match=%v", n, err, bytes.Equal(exactDst, payload))
+		}
+		longDst := make([]byte, size+10)
+		if n, err := b.CopyTo(longDst); err != nil || n != size || !bytes.Equal(longDst[:size], payload) {
+			t.Fatalf("CopyTo long = (%d, %v), match=%v", n, err, bytes.Equal(longDst[:size], payload))
+		}
+
+		// WithBytes in-place mutation and read back.
+		if err := b.WithBytes(func(data []byte) error {
+			if len(data) != size {
+				t.Errorf("WithBytes len = %d, want %d", len(data), size)
+			}
+			for i := range data {
+				data[i] ^= 0x5A
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithBytes mutate = %v", err)
+		}
+		if err := b.WithBytes(func(data []byte) error {
+			for i, v := range data {
+				if v != payload[i]^0x5A {
+					t.Fatalf("byte %d = %x, want %x", i, v, payload[i]^0x5A)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithBytes verify = %v", err)
+		}
+
+		// Custom error propagation unchanged.
+		sentinel := errors.New("custom callback error")
+		if err := b.WithBytes(func([]byte) error { return sentinel }); err != sentinel {
+			t.Fatalf("WithBytes custom error = %v, want exact sentinel %v", err, sentinel)
+		}
+
+		// Nil callback on open buffer returns ErrBadArg.
+		if err := b.WithBytes(nil); !errors.Is(err, ErrBadArg) {
+			t.Fatalf("WithBytes(nil) on open buffer = %v, want ErrBadArg", err)
+		}
+	}
+
+	t.Run("rust_owned_open_and_freed", func(t *testing.T) {
+		buf, err := h.NewBuffer(128)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if buf.ID() == 0 {
+			t.Fatal("expected non-zero ID for NewBuffer")
+		}
+		exerciseOpen(t, buf, 128)
+		if err := buf.Free(); err != nil {
+			t.Fatal(err)
+		}
+		checkClosed(t, "freed rust buffer", buf)
+		if err := buf.WithBytes(nil); !errors.Is(err, ErrClosed) {
+			t.Errorf("WithBytes(nil) on freed buffer = %v, want ErrClosed", err)
+		}
+	})
+
+	t.Run("go_heap_open_and_freed", func(t *testing.T) {
+		buf := newHeapBuffer(h.state, make([]byte, 64))
+		if buf.ID() != 0 {
+			t.Fatalf("expected ID == 0 for heap buffer, got %d", buf.ID())
+		}
+		exerciseOpen(t, buf, 64)
+		if err := buf.Free(); err != nil {
+			t.Fatal(err)
+		}
+		checkClosed(t, "freed heap buffer", buf)
+	})
+
+	t.Run("closed_handle_rust_and_heap", func(t *testing.T) {
+		h2, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rustBuf, err := h2.NewBuffer(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		heapBuf := newHeapBuffer(h2.state, make([]byte, 32))
+		if err := h2.Close(); err != nil {
+			t.Fatal(err)
+		}
+		checkClosed(t, "closed-handle rust buffer", rustBuf)
+		checkClosed(t, "closed-handle heap buffer", heapBuf)
+		_ = rustBuf.Free()
+		_ = heapBuf.Free()
+	})
+}
+
+// A panic inside WithBytes must still release both b.mu.RUnlock and
+// cgoMu.RUnlock so subsequent Free and Handle.Close complete without deadlock.
+func TestBufferWithBytes_PanicReleasesLocks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		goHeap bool
+	}{
+		{name: "rust_owned", goHeap: false},
+		{name: "go_heap", goHeap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf *Buffer
+			if tc.goHeap {
+				buf = newHeapBuffer(h.state, make([]byte, 64))
+			} else {
+				buf, err = h.NewBuffer(64)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_ = buf.WithBytes(func([]byte) error {
+					panic("boom in callback")
+				})
+			}()
+			if recovered != "boom in callback" {
+				t.Fatalf("recovered = %v, want %q", recovered, "boom in callback")
+			}
+
+			// If b.mu or cgoMu were still held, Free or Close would deadlock.
+			done := make(chan error, 1)
+			go func() {
+				if err := buf.Free(); err != nil {
+					done <- err
+					return
+				}
+				done <- h.Close()
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Free/Close after panic: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("deadlock: Free or Close blocked after WithBytes callback panicked")
+			}
+		})
+	}
+}
+
+// Verify WithBytes, CopyFrom, and CopyTo do not add heap allocations.
+func TestBufferScopedAccessors_ZeroAllocs(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	src := make([]byte, 64)
+	dst := make([]byte, 64)
+	for _, tc := range []struct {
+		name string
+		buf  *Buffer
+	}{
+		{name: "rust_owned", buf: func() *Buffer {
+			b, err := h.NewBuffer(64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}()},
+		{name: "go_heap", buf: newHeapBuffer(h.state, make([]byte, 64))},
+	} {
+		defer tc.buf.Free()
+		t.Run(tc.name, func(t *testing.T) {
+			if allocs := testing.AllocsPerRun(100, func() {
+				if err := tc.buf.WithBytes(func(b []byte) error {
+					b[0] = 42
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Errorf("WithBytes allocs/op = %v, want 0", allocs)
+			}
+			if allocs := testing.AllocsPerRun(100, func() {
+				if _, err := tc.buf.CopyFrom(src); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Errorf("CopyFrom allocs/op = %v, want 0", allocs)
+			}
+			if allocs := testing.AllocsPerRun(100, func() {
+				if _, err := tc.buf.CopyTo(dst); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Errorf("CopyTo allocs/op = %v, want 0", allocs)
+			}
+		})
+	}
+}
+
+// Verify Handle.Close and Buffer.Free wait for an active WithBytes callback to
+// finish before releasing backing memory, while new callers immediately see
+// ErrClosed during close.
+func TestBufferWithBytes_BlocksCloseAndFreeUntilCallbackReturns(t *testing.T) {
+	t.Run("Handle.Close_waits_for_WithBytes", func(t *testing.T) {
+		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf, err := h.NewBuffer(4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		cbDone := make(chan error, 1)
+		go func() {
+			cbDone <- buf.WithBytes(func(data []byte) error {
+				close(entered)
+				<-release
+				// Memory must still be valid here because Close is blocked on cgoMu.
+				for i := range data {
+					data[i] = byte(i)
+				}
+				return nil
+			})
+		}()
+		<-entered
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- h.Close() }()
+
+		// Give Close a moment to reach cgoMu.Lock and verify it has not returned.
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Handle.Close returned (%v) while WithBytes callback was still active", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// A new WithBytes racing the pending Close must not block; it gets ErrClosed.
+		if err := buf.WithBytes(func([]byte) error { return nil }); !errors.Is(err, ErrClosed) {
+			t.Errorf("WithBytes during pending Close = %v, want ErrClosed", err)
+		}
+
+		close(release)
+		if err := <-cbDone; err != nil {
+			t.Fatalf("active WithBytes returned %v, want nil", err)
+		}
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Handle.Close returned %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Handle.Close did not finish after WithBytes released")
+		}
+		_ = buf.Free()
+	})
+
+	t.Run("Buffer.Free_waits_for_WithBytes", func(t *testing.T) {
+		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		buf, err := h.NewBuffer(4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		cbDone := make(chan error, 1)
+		go func() {
+			cbDone <- buf.WithBytes(func(data []byte) error {
+				close(entered)
+				<-release
+				for i := range data {
+					data[i] = byte(i)
+				}
+				return nil
+			})
+		}()
+		<-entered
+
+		freeDone := make(chan error, 1)
+		go func() { freeDone <- buf.Free() }()
+
+		select {
+		case err := <-freeDone:
+			t.Fatalf("Buffer.Free returned (%v) while WithBytes callback was still active", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		if err := <-cbDone; err != nil {
+			t.Fatalf("active WithBytes returned %v, want nil", err)
+		}
+		select {
+		case err := <-freeDone:
+			if err != nil {
+				t.Fatalf("Buffer.Free returned %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Buffer.Free did not finish after WithBytes released")
+		}
+	})
+}
+
+// Concurrency stress tests exercising parallel WithBytes, CopyFrom, and CopyTo
+// calls racing against Handle.Close and Buffer.Free (I1).
+func TestBufferScopedAccessors_ConcurrentRaceWithCloseAndFree(t *testing.T) {
+	const rounds = 20
+	const workers = 8
+	const bufSize = 8192
+
+	for _, mode := range []string{"close", "free", "close_and_free", "heap_close_and_free"} {
+		t.Run(mode, func(t *testing.T) {
+			for r := 0; r < rounds; r++ {
+				h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var readBuf *Buffer
+				if mode == "heap_close_and_free" {
+					readBuf = newHeapBuffer(h.state, bytes.Repeat([]byte{0xAB}, bufSize))
+				} else {
+					readBuf, err = h.NewBuffer(bufSize)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := readBuf.CopyFrom(bytes.Repeat([]byte{0xAB}, bufSize)); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// Separate per-worker write buffers so parallel CopyFrom and
+				// in-place WithBytes writes race Handle.Close / Buffer.Free
+				// without introducing caller-level element races.
+				writeBufs := make([]*Buffer, workers)
+				for w := 0; w < workers; w++ {
+					if mode == "heap_close_and_free" {
+						writeBufs[w] = newHeapBuffer(h.state, make([]byte, bufSize))
+					} else {
+						writeBufs[w], err = h.NewBuffer(bufSize)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				var errCount atomic.Int64
+				var okCount atomic.Int64
+
+				// Parallel readers sharing readBuf (WithBytes + CopyTo) and
+				// parallel writers on writeBufs[id] (CopyFrom + WithBytes) all
+				// racing Handle.Close and/or Buffer.Free.
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func(id int) {
+						defer wg.Done()
+						<-start
+						dst := make([]byte, bufSize)
+						src := bytes.Repeat([]byte{byte(id + 1)}, bufSize)
+						wb := writeBufs[id]
+						for i := 0; i < 200; i++ {
+							switch i % 4 {
+							case 0:
+								err := readBuf.WithBytes(func(data []byte) error {
+									if len(data) != bufSize || data[0] != 0xAB || data[bufSize-1] != 0xAB {
+										t.Errorf("unexpected readBuf contents: len=%d first=%x last=%x", len(data), data[0], data[len(data)-1])
+									}
+									return nil
+								})
+								if err == nil {
+									okCount.Add(1)
+								} else if errors.Is(err, ErrClosed) {
+									errCount.Add(1)
+									return
+								} else {
+									t.Errorf("unexpected WithBytes read error: %v", err)
+									return
+								}
+							case 1:
+								n, err := readBuf.CopyTo(dst)
+								if err == nil {
+									if n != bufSize || dst[0] != 0xAB || dst[bufSize-1] != 0xAB {
+										t.Errorf("CopyTo = %d (first=%x last=%x), want %d (0xAB)", n, dst[0], dst[bufSize-1], bufSize)
+									}
+									okCount.Add(1)
+								} else if errors.Is(err, ErrClosed) {
+									errCount.Add(1)
+									return
+								} else {
+									t.Errorf("unexpected CopyTo error: %v", err)
+									return
+								}
+							case 2:
+								n, err := wb.CopyFrom(src)
+								if err == nil {
+									if n != bufSize {
+										t.Errorf("CopyFrom = %d, want %d", n, bufSize)
+									}
+									okCount.Add(1)
+								} else if errors.Is(err, ErrClosed) {
+									errCount.Add(1)
+									return
+								} else {
+									t.Errorf("unexpected CopyFrom error: %v", err)
+									return
+								}
+							case 3:
+								err := wb.WithBytes(func(data []byte) error {
+									data[0] = byte(id)
+									data[len(data)-1] = byte(i)
+									return nil
+								})
+								if err == nil {
+									okCount.Add(1)
+								} else if errors.Is(err, ErrClosed) {
+									errCount.Add(1)
+									return
+								} else {
+									t.Errorf("unexpected WithBytes write error: %v", err)
+									return
+								}
+							}
+						}
+					}(w)
+				}
+
+				// Teardown goroutine(s).
+				if mode == "close" || mode == "close_and_free" || mode == "heap_close_and_free" {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						runtime.Gosched()
+						if err := h.Close(); err != nil {
+							t.Errorf("Handle.Close: %v", err)
+						}
+					}()
+				}
+				if mode == "free" || mode == "close_and_free" || mode == "heap_close_and_free" {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						runtime.Gosched()
+						if err := readBuf.Free(); err != nil {
+							t.Errorf("readBuf.Free: %v", err)
+						}
+						for _, wb := range writeBufs {
+							if err := wb.Free(); err != nil {
+								t.Errorf("writeBuf.Free: %v", err)
+							}
+						}
+					}()
+				}
+
+				close(start)
+				wg.Wait()
+
+				_ = readBuf.Free()
+				for _, wb := range writeBufs {
+					_ = wb.Free()
+				}
+				_ = h.Close()
+
+				// After teardown, all accessors must return ErrClosed.
+				if err := readBuf.WithBytes(func([]byte) error { return nil }); !errors.Is(err, ErrClosed) {
+					t.Fatalf("post-teardown WithBytes = %v, want ErrClosed", err)
+				}
+				if _, err := writeBufs[0].CopyFrom([]byte{1}); !errors.Is(err, ErrClosed) {
+					t.Fatalf("post-teardown CopyFrom = %v, want ErrClosed", err)
+				}
+				if _, err := readBuf.CopyTo(make([]byte, 1)); !errors.Is(err, ErrClosed) {
+					t.Fatalf("post-teardown CopyTo = %v, want ErrClosed", err)
+				}
+			}
+		})
 	}
 }
