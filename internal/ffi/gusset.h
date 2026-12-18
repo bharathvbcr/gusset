@@ -42,6 +42,10 @@ extern "C" {
 #define FFI_PANIC 2
 #define FFI_POISONED 3
 #define FFI_BAD_ARG 4
+#define FFI_CANCELED 5
+#define FFI_DEADLINE_EXCEEDED 6
+#define FFI_SHUTDOWN 7
+#define FFI_SHUTDOWN_INCOMPLETE 8
 
 /* CallHeader.flags bits. Bit 0 opts a submission into the built-in diagnostic
  * engine, which selects behaviour from the first input byte. Production callers
@@ -160,7 +164,7 @@ void gusset_abi_layout(AbiLayout* out);
  * entries into each non-null pointer and returns the full field count. */
 uint32_t gusset_abi_fields(uint32_t* offsets, uint32_t* sizes, uint32_t cap);
 int32_t gusset_init(void);
-/* FFI_OK: drained. FFI_ERR: drain budget expired with work in flight.
+/* FFI_OK: drained. FFI_SHUTDOWN_INCOMPLETE: drain budget expired with work in flight.
  * FFI_PANIC: shutdown itself panicked; drain state unknown. */
 int32_t gusset_shutdown(uint32_t drain_ms);
 int32_t gusset_handle_open(uint32_t pool_size, int32_t pipe_write_fd, GussetHandle** out_handle, FfiStatus* status);

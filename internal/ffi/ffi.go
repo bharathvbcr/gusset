@@ -81,11 +81,15 @@ import (
 )
 
 const (
-	FFI_OK       = int(C.FFI_OK)
-	FFI_ERR      = int(C.FFI_ERR)
-	FFI_PANIC    = int(C.FFI_PANIC)
-	FFI_POISONED = int(C.FFI_POISONED)
-	FFI_BAD_ARG  = int(C.FFI_BAD_ARG)
+	FFI_OK                  = int(C.FFI_OK)
+	FFI_ERR                 = int(C.FFI_ERR)
+	FFI_PANIC               = int(C.FFI_PANIC)
+	FFI_POISONED            = int(C.FFI_POISONED)
+	FFI_BAD_ARG             = int(C.FFI_BAD_ARG)
+	FFI_CANCELED            = int(C.FFI_CANCELED)
+	FFI_DEADLINE_EXCEEDED   = int(C.FFI_DEADLINE_EXCEEDED)
+	FFI_SHUTDOWN            = int(C.FFI_SHUTDOWN)
+	FFI_SHUTDOWN_INCOMPLETE = int(C.FFI_SHUTDOWN_INCOMPLETE)
 )
 
 // Error represents an error returned across the FFI boundary.
@@ -110,19 +114,18 @@ func (e *Error) Is(target error) bool {
 	if t, ok := target.(*Error); ok {
 		return e.Code == t.Code
 	}
-	// Rust reports cooperative cancel as FFI_ERR with "cancelled: {reason}".
-	// Callers already use errors.Is(..., context.DeadlineExceeded / Canceled);
-	// matching only *Error by code made a correctly cancelled job look unexpected.
+	// Runtime-only status codes identify cancellation, timeout, and shutdown.
+	// Matching strictly by Code prevents untrusted engine error text from
+	// spoofing Go control-flow sentinels.
 	switch target {
 	case context.DeadlineExceeded:
-		return e.Msg == "cancelled: DeadlineExceeded"
+		return e.Code == FFI_DEADLINE_EXCEEDED
 	case context.Canceled:
-		return e.Msg == "cancelled: Explicit"
+		return e.Code == FFI_CANCELED
 	case ErrShutdown:
-		// Work cancelled by, or refused because of, gusset_shutdown.
-		return e.Msg == "cancelled: Shutdown" || e.Msg == "gusset runtime is shutting down"
+		return e.Code == FFI_SHUTDOWN
 	case ErrShutdownIncomplete:
-		return e.Msg == shutdownIncompleteMsg
+		return e.Code == FFI_SHUTDOWN_INCOMPLETE
 	}
 	return false
 }
@@ -453,14 +456,14 @@ func Shutdown(drainMS uint32) error {
 
 const shutdownPanicMsg = "shutdown panicked; drain state unknown"
 
-// shutdownError maps gusset_shutdown's return code. Only FFI_ERR means the
-// drain budget expired: every non-OK code used to become that message, so a
-// panic caught inside shutdown read as ErrShutdownIncomplete.
+// shutdownError maps gusset_shutdown's return code. Only FFI_SHUTDOWN_INCOMPLETE
+// means the drain budget expired: every non-OK code used to become that message,
+// so a panic caught inside shutdown read as ErrShutdownIncomplete.
 func shutdownError(code int) error {
 	switch code {
 	case FFI_OK:
 		return nil
-	case FFI_ERR:
+	case FFI_SHUTDOWN_INCOMPLETE:
 		return &Error{Code: code, Msg: shutdownIncompleteMsg}
 	case FFI_PANIC:
 		return &Error{Code: code, Msg: shutdownPanicMsg}

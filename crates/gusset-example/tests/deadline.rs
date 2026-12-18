@@ -14,7 +14,7 @@ use gusset::ffi::status::FfiStatus;
 use gusset::ffi::{gusset_status_free, gusset_take};
 use gusset::header::CallHeader;
 use gusset::pool::{Handle, JobResult};
-use gusset::{CancelReason, FFI_ERR};
+use gusset::{CancelReason, FFI_DEADLINE_EXCEEDED};
 use gusset_example::init_example_engine;
 
 #[path = "../../../tests/rust/common/mod.rs"]
@@ -111,7 +111,7 @@ fn an_engine_stopping_on_its_own_deadline_reports_deadline_exceeded() {
             &mut st,
         )
     };
-    assert_eq!(rc, FFI_ERR);
+    assert_eq!(rc, FFI_DEADLINE_EXCEEDED);
     let msg = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) };
     assert_eq!(msg, b"cancelled: DeadlineExceeded");
     assert!(

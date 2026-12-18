@@ -14,7 +14,12 @@ use guard::{
     drop_panic_payload, extract_panic_payload, ffi_guard_code, install_panic_hook, FfiError,
 };
 use static_assertions::{assert_eq_align, assert_eq_size};
-use status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+#[cfg(test)]
+use status::FFI_ERR;
+use status::{
+    FfiStatus, FFI_BAD_ARG, FFI_CANCELED, FFI_DEADLINE_EXCEEDED, FFI_OK, FFI_PANIC, FFI_POISONED,
+    FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE,
+};
 use std::mem::{align_of, size_of};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -399,7 +404,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
                 "gusset: shutdown drain budget of {} ms expired with {} work unit(s) still in flight",
                 drain_ms, remaining
             ));
-            FFI_ERR
+            FFI_SHUTDOWN_INCOMPLETE
         }
     })) {
         Ok(code) => code,
@@ -615,18 +620,30 @@ pub unsafe extern "C" fn gusset_take(
                     line,
                 }),
                 // A cancel flag set by gusset_shutdown reads as Explicit to the
-                // engine. Reported that way, Go mapped it to context.Canceled
-                // although the caller's context was live; "Shutdown" lets it
-                // surface as ErrShutdown instead.
-                JobResult::Cancelled(reason) => Err(FfiError::from(
-                    if reason == crate::header::CancelReason::Explicit
-                        && crate::pool::is_shutting_down()
-                    {
-                        "cancelled: Shutdown".to_string()
-                    } else {
-                        String::from(reason)
-                    },
-                )),
+                // engine. Emit dedicated runtime-only status codes so Go matches
+                // cancellation/timeout/shutdown sentinels strictly by code rather
+                // than by error message text.
+                JobResult::Cancelled(reason) => {
+                    let (code, msg) = match reason {
+                        crate::header::CancelReason::Explicit
+                            if crate::pool::is_shutting_down() =>
+                        {
+                            (FFI_SHUTDOWN, "cancelled: Shutdown".to_string())
+                        }
+                        crate::header::CancelReason::Explicit => {
+                            (FFI_CANCELED, String::from(reason))
+                        }
+                        crate::header::CancelReason::DeadlineExceeded => {
+                            (FFI_DEADLINE_EXCEEDED, String::from(reason))
+                        }
+                    };
+                    Err(FfiError {
+                        code,
+                        msg,
+                        file: None,
+                        line: 0,
+                    })
+                }
             }
         })
     };
@@ -1697,7 +1714,10 @@ mod lifecycle_panic_tests {
         // SAFETY: no pointer arguments.
         let rc = unsafe { gusset_shutdown(0) };
         assert_eq!(rc, FFI_PANIC, "a caught shutdown panic must be FFI_PANIC");
-        assert_ne!(rc, FFI_ERR, "FFI_ERR means the drain budget expired");
+        assert_ne!(
+            rc, FFI_SHUTDOWN_INCOMPLETE,
+            "FFI_SHUTDOWN_INCOMPLETE means the drain budget expired"
+        );
         assert!(
             !crate::pool::is_shutting_down(),
             "the injected fault must stop shutdown before it latches"

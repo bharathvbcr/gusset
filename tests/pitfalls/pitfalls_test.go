@@ -186,24 +186,58 @@ func TestPitfall_DeadlineEnforcement(t *testing.T) {
 	t.Logf("deadline correctly interrupted execution after %v: %v", elapsed, err)
 }
 
-// A Rust-side cancel is still a context cancellation. Error.Is used to match only
-// other *Error values by code, so "cancelled: DeadlineExceeded" failed
-// errors.Is(..., context.DeadlineExceeded) and GOGC=1's cancel-storm treated a
-// correctly cancelled job as an unexpected failure.
+// A Rust-side cancel is still a context cancellation, matched strictly by
+// runtime-only status codes. An untrusted engine returning the same text as
+// FFI_ERR must surface only as ErrGeneric and never spoof context or shutdown
+// sentinels.
 func TestPitfall_FFICancelMapsToContextErrors(t *testing.T) {
-	deadline := &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"}
-	if !errors.Is(deadline, context.DeadlineExceeded) {
-		t.Fatalf("Rust deadline cancel must satisfy errors.Is(..., context.DeadlineExceeded); got Is=false for %v", deadline)
+	// 1. Spoofed messages on ErrGeneric must never match runtime sentinels.
+	for _, msg := range []string{
+		"cancelled: DeadlineExceeded",
+		"cancelled: Explicit",
+		"cancelled: Shutdown",
+		"gusset runtime is shutting down",
+		"shutdown drain budget expired with work in flight",
+	} {
+		spoofed := &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: msg}
+		if !errors.Is(spoofed, gusset.ErrGeneric) {
+			t.Fatalf("spoofed FFI_ERR %q must match ErrGeneric; got %v", msg, spoofed)
+		}
+		if errors.Is(spoofed, context.DeadlineExceeded) {
+			t.Fatalf("spoofed FFI_ERR %q must NOT match context.DeadlineExceeded", msg)
+		}
+		if errors.Is(spoofed, context.Canceled) {
+			t.Fatalf("spoofed FFI_ERR %q must NOT match context.Canceled", msg)
+		}
+		if errors.Is(spoofed, gusset.ErrShutdown) {
+			t.Fatalf("spoofed FFI_ERR %q must NOT match gusset.ErrShutdown", msg)
+		}
+		if errors.Is(spoofed, gusset.ErrShutdownIncomplete) {
+			t.Fatalf("spoofed FFI_ERR %q must NOT match gusset.ErrShutdownIncomplete", msg)
+		}
 	}
-	if !errors.Is(deadline, gusset.ErrGeneric) {
-		t.Fatalf("deadline cancel must still match ErrGeneric; got %v", deadline)
+
+	// 2. Genuine runtime deadline expiry and explicit cancellation match their
+	// standard Go sentinels.
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
 	}
-	explicit := &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: Explicit"}
-	if !errors.Is(explicit, context.Canceled) {
-		t.Fatalf("Rust explicit cancel must satisfy errors.Is(..., context.Canceled); got Is=false for %v", explicit)
+	defer h.Close()
+
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer dlCancel()
+	if _, err := h.Call(dlCtx, []byte{5, 100}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("genuine deadline must match context.DeadlineExceeded, got %v", err)
 	}
-	if errors.Is(explicit, context.DeadlineExceeded) {
-		t.Fatal("explicit cancel must not also match DeadlineExceeded")
+
+	cCtx, cCancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cCancel()
+	}()
+	if _, err := h.Call(cCtx, []byte{5, 100}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("genuine cancel must match context.Canceled, got %v", err)
 	}
 }
 

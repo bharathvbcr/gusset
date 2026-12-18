@@ -13,6 +13,14 @@ pub const FFI_PANIC: i32 = 2;
 pub const FFI_POISONED: i32 = 3;
 /// Invalid argument passed across boundary (e.g. invalid UTF-8, null pointer).
 pub const FFI_BAD_ARG: i32 = 4;
+/// Job explicitly cancelled by the caller (runtime-only; never constructible by engines).
+pub const FFI_CANCELED: i32 = 5;
+/// Job deadline exceeded (runtime-only; never constructible by engines).
+pub const FFI_DEADLINE_EXCEEDED: i32 = 6;
+/// Job cancelled by or refused after runtime shutdown (runtime-only; never constructible by engines).
+pub const FFI_SHUTDOWN: i32 = 7;
+/// Shutdown drain budget expired with work still in flight (runtime-only; never constructible by engines).
+pub const FFI_SHUTDOWN_INCOMPLETE: i32 = 8;
 
 /// ABI status struct returned across FFI (R3).
 ///

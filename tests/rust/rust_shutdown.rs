@@ -10,10 +10,10 @@
 //! README advertised "graceful shutdown and worker drain".
 
 use gusset::ffi::status::FfiStatus;
-use gusset::ffi::{gusset_shutdown, gusset_status_free, gusset_take};
+use gusset::ffi::{gusset_shutdown, gusset_status_free, gusset_submit, gusset_take};
 use gusset::header::{CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use gusset::pool::{self, Handle};
-use gusset::FFI_ERR;
+use gusset::{FFI_CANCELED, FFI_ERR, FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -240,7 +240,7 @@ fn shutdown_reports_non_cooperative_work_that_outlives_its_budget() {
             "an incomplete drain still latches"
         );
 
-        // The export maps the same outcome to FFI_ERR, which Go reads as
+        // The export maps the same outcome to FFI_SHUTDOWN_INCOMPLETE, which Go reads as
         // ErrShutdownIncomplete. Nothing about the job has changed in between.
         // SAFETY: no pointer arguments.
         let rc = unsafe { gusset_shutdown(10) };
@@ -254,7 +254,7 @@ fn shutdown_reports_non_cooperative_work_that_outlives_its_budget() {
         // The job was never killed; it runs to its end and completes normally.
         assert_eq!(read_ticket(r), ticket);
 
-        if remaining > 0 && rc == FFI_ERR {
+        if remaining > 0 && rc == FFI_SHUTDOWN_INCOMPLETE {
             observed = true;
             break;
         }
@@ -262,7 +262,7 @@ fn shutdown_reports_non_cooperative_work_that_outlives_its_budget() {
             !job_certainly_running,
             "a non-cooperative job outlived the budget and was still running when both drains \
              returned, so shutdown must report it: pool::shutdown left {remaining} in flight \
-             (want more than 0), gusset_shutdown returned {rc} (want FFI_ERR = {FFI_ERR})"
+             (want more than 0), gusset_shutdown returned {rc} (want FFI_SHUTDOWN_INCOMPLETE = {FFI_SHUTDOWN_INCOMPLETE})"
         );
         eprintln!(
             "attempt {attempt}/{MAX_ATTEMPTS}: the host stalled the test past the job's {HOLD:?} \
@@ -304,7 +304,7 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     assert_eq!(read_ticket(r), ticket);
     assert_eq!(
         take_failure(&handle, ticket),
-        (FFI_ERR, "cancelled: Explicit".to_string()),
+        (FFI_CANCELED, "cancelled: Explicit".to_string()),
         "an explicit cancel"
     );
 
@@ -317,11 +317,81 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     assert_eq!(read_ticket(r), ticket);
     assert_eq!(
         take_failure(&handle, ticket),
-        (FFI_ERR, "cancelled: Shutdown".to_string()),
+        (FFI_SHUTDOWN, "cancelled: Shutdown".to_string()),
         "work cancelled by shutdown"
     );
 
+    // Post-shutdown gusset_submit must also classify the refusal as FFI_SHUTDOWN.
+    let handle_ptr = Arc::as_ptr(&handle) as *mut Handle;
+    let hdr = diagnostic_header();
+    let mut out_ticket = 0u64;
+    let mut st = FfiStatus::ok();
+    // SAFETY: `handle_ptr` is live and all pointers are valid locals.
+    let rc = unsafe {
+        gusset_submit(
+            handle_ptr,
+            &hdr,
+            input.as_ptr(),
+            input.len(),
+            0,
+            &mut out_ticket,
+            &mut st,
+        )
+    };
+    assert_eq!(
+        rc, FFI_SHUTDOWN,
+        "post-shutdown submit must return FFI_SHUTDOWN"
+    );
+    assert_eq!(
+        st.code, FFI_SHUTDOWN,
+        "post-shutdown submit status must be FFI_SHUTDOWN"
+    );
+    // SAFETY: `st` was initialised by gusset_submit.
+    unsafe { gusset_status_free(&mut st) };
+
     pool::rearm();
+    assert!(handle.close().is_ok());
+    // SAFETY: `r` is the read end this test opened.
+    unsafe { libc::close(r) };
+}
+
+/// An untrusted engine returning any runtime sentinel error text must always
+/// cross `gusset_take` as `FFI_ERR`, never as a runtime-only cancel or
+/// shutdown status code.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn engine_returning_spoofed_sentinel_strings_always_emits_ffi_err() {
+    let _serial = serial();
+    const SPOOF_OPCODE: u32 = 0x500f;
+    let _ = gusset::register_engine(SPOOF_OPCODE, |_ctx, input| -> Result<Vec<u8>, String> {
+        Err(String::from_utf8_lossy(input).into_owned())
+    });
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+
+    let spoof_msgs = [
+        "cancelled: DeadlineExceeded",
+        "cancelled: Explicit",
+        "cancelled: Shutdown",
+        "gusset runtime is shutting down",
+        "shutdown drain budget expired with work in flight",
+    ];
+    for msg in spoof_msgs {
+        let header = CallHeader {
+            reserved: SPOOF_OPCODE,
+            ..Default::default()
+        };
+        let ticket = handle.submit(header, msg.as_bytes(), 0).must("submit");
+        assert_eq!(read_ticket(r), ticket);
+        let (rc, got_msg) = take_failure(&handle, ticket);
+        assert_eq!(
+            rc, FFI_ERR,
+            "engine returning {msg:?} must emit FFI_ERR, got {rc}"
+        );
+        assert_eq!(got_msg, msg);
+    }
+
     assert!(handle.close().is_ok());
     // SAFETY: `r` is the read end this test opened.
     unsafe { libc::close(r) };

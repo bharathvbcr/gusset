@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
 )
 
@@ -812,7 +813,11 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 		err  error
 		want []error
 	}{
-		{&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"}, []error{gusset.ErrGeneric, context.DeadlineExceeded}},
+		{&gusset.Error{Code: ffi.FFI_DEADLINE_EXCEEDED, Msg: "cancelled: DeadlineExceeded"}, []error{context.DeadlineExceeded}},
+		{&gusset.Error{Code: ffi.FFI_CANCELED, Msg: "cancelled: Explicit"}, []error{context.Canceled}},
+		{&gusset.Error{Code: ffi.FFI_SHUTDOWN, Msg: "cancelled: Shutdown"}, []error{gusset.ErrShutdown}},
+		{&gusset.Error{Code: ffi.FFI_SHUTDOWN_INCOMPLETE, Msg: "shutdown drain budget expired with work in flight"}, []error{gusset.ErrShutdownIncomplete}},
+		{&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "engine failed"}, []error{gusset.ErrGeneric}},
 		{&gusset.Error{Code: gusset.ErrPanic.Code, Msg: "boom", File: "x.rs", Line: 3}, []error{gusset.ErrPanic}},
 		{fmt.Errorf("wrapped: %w", gusset.ErrClosed), []error{gusset.ErrClosed}},
 		{fmt.Errorf("wrapped: %w", context.Canceled), []error{context.Canceled}},
@@ -825,6 +830,56 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 		for _, w := range tc.want {
 			if !errors.Is(got, w) {
 				t.Errorf("%q no longer matches %v", got, w)
+			}
+		}
+	}
+}
+
+func TestWireError_BlocksSpoofedSentinelsAndInvalidCodes(t *testing.T) {
+	spoofMsgs := []string{
+		"cancelled: DeadlineExceeded",
+		"cancelled: Explicit",
+		"cancelled: Shutdown",
+		"gusset runtime is shutting down",
+		"shutdown drain budget expired with work in flight",
+	}
+	runtimeSentinels := []error{
+		context.DeadlineExceeded,
+		context.Canceled,
+		gusset.ErrShutdown,
+		gusset.ErrShutdownIncomplete,
+	}
+
+	// Spoofed messages on non-runtime FFI codes must never match runtime sentinels
+	// after wire round-trip.
+	for _, code := range []int{ffi.FFI_ERR, ffi.FFI_BAD_ARG, ffi.FFI_POISONED, ffi.FFI_PANIC} {
+		for _, msg := range spoofMsgs {
+			got := encodeError(&gusset.Error{Code: code, Msg: msg}).decode()
+			for _, s := range runtimeSentinels {
+				if errors.Is(got, s) {
+					t.Errorf("wire round-trip code=%d msg=%q must NOT match %v", code, msg, s)
+				}
+			}
+		}
+	}
+
+	// Invalid or unexpected kindFFI status codes must be rejected by decode()
+	// and never match any FFI or runtime sentinel.
+	allSentinels := append([]error{
+		gusset.ErrGeneric,
+		gusset.ErrBadArg,
+		gusset.ErrPoisoned,
+		gusset.ErrPanic,
+	}, runtimeSentinels...)
+	for _, badCode := range []int{ffi.FFI_OK, -1, 9, 999} {
+		w := &wireError{Code: badCode, Msg: "cancelled: DeadlineExceeded", Kind: kindFFI}
+		got := w.decode()
+		if !strings.Contains(got.Error(), "invalid FFI status code") {
+			t.Errorf("badCode=%d: got %q, want invalid FFI status code error", badCode, got)
+		}
+		for _, s := range allSentinels {
+			if errors.Is(got, s) {
+				t.Errorf("badCode=%d: decoded error %q must NOT match %v", badCode, got, s)
 			}
 		}
 	}
