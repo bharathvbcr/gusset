@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters loadgen-stress loadgen-soak lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -286,6 +286,30 @@ bench-dispatch:
 bench-alloc-counters:
 	RECORD_DIR=. bench/record.sh bench/results/alloc-counters/$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		cargo:gusset/alloc_counters
+
+# Open-loop adversarial stress and soak harness (tools/loadgen).
+# Writes JSON time-series reports into target/loadgen/ so bench/results/*.txt
+# and tools/benchdoc / tools/benchplot stay untouched.
+LOADGEN_DIR ?= target/loadgen
+LOADGEN_STRESS_DURATION ?= 5s
+SOAK_DURATION ?= 5m
+
+loadgen-stress: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	@mkdir -p $(LOADGEN_DIR)
+	@for s in oversubscribed deadline-storm panic-storm large-transfer memlimit; do \
+		echo "== loadgen stress: $$s ($(LOADGEN_STRESS_DURATION))"; \
+		go run ./tools/loadgen run --scenario=$$s --duration=$(LOADGEN_STRESS_DURATION) --out=$(LOADGEN_DIR)/$$s.json || exit 1; \
+		go run ./tools/loadgen compare --max-rss-slope-mib-per-min=0 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/$$s.json || exit 1; \
+	done
+
+loadgen-soak: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	@mkdir -p $(LOADGEN_DIR)
+	go run ./tools/loadgen run --scenario=soak-mixed --duration=$(SOAK_DURATION) --out=$(LOADGEN_DIR)/soak.json
+	go run ./tools/loadgen compare --max-rss-slope-mib-per-min=32 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/soak.json
 
 # Supported platform set, compile-verified. Gusset is unix-only by construction
 # (POSIX pipe, sigaltstack, pthread stack accounting); lib.rs fails the build on a

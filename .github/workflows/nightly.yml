@@ -485,6 +485,42 @@ jobs:
             testdata/fuzz/
             tests/pitfalls/testdata/fuzz/
 
+  # Unified open-loop adversarial stress and mixed soak harness (tools/loadgen).
+  # Threshold violations (tail latency, RSS slope, FD leaks, ring stalls, or
+  # unexpected errors) or job timeouts trigger the report job below.
+  loadgen:
+    name: Load generator stress & soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Run adversarial stress scenarios
+        run: make loadgen-stress
+
+      - name: Run mixed soak and threshold gate
+        run: make loadgen-soak SOAK_DURATION=5m
+
+      - name: Upload loadgen telemetry
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loadgen-telemetry
+          path: target/loadgen/
+
   # AGENTS.md: "nightly and tip failures open an issue automatically". tip did;
   # nightly did not, and on 2026-09-30 the chaos hammer took the test process
   # down with a SIGSEGV inside gusset_take that nobody was told about. Only on
@@ -496,7 +532,7 @@ jobs:
   # cancelled, this job skipped).
   report:
     name: Open an issue on failure
-    needs: [miri, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
+    needs: [miri, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz, loadgen]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))
