@@ -102,6 +102,10 @@ impl FfiStatus {
     /// `status` must be non-null and point to a valid, initialised `FfiStatus`
     /// whose message, if any, was allocated by [`FfiStatus::new_err`].
     pub unsafe fn overwrite(status: *mut FfiStatus, new: FfiStatus) {
+        // SAFETY: Caller guarantees `status` is non-null and points to an
+        // initialized `FfiStatus` whose `msg` allocation (if any) came from
+        // `FfiStatus::new_err`, so freeing the old message and overwriting via
+        // `ptr::write` is sound and avoids leaking the previous message.
         unsafe {
             (*status).free_msg();
             ptr::write(status, new);
@@ -118,6 +122,9 @@ impl FfiStatus {
     /// stack pointer.
     pub unsafe fn free_msg(&mut self) {
         if !self.msg.is_null() && self.msg_len > 0 {
+            // SAFETY: Caller guarantees `(self.msg, self.msg_len)` is the exact
+            // boxed slice previously leaked by `FfiStatus::new_err` and not yet
+            // freed; reconstructing and dropping `Box<[u8]>` releases it once.
             unsafe {
                 let slice_ptr = ptr::slice_from_raw_parts_mut(self.msg, self.msg_len);
                 drop(Box::from_raw(slice_ptr));

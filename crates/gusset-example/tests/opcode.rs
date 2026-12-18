@@ -5,6 +5,8 @@
 //! 2. Zero-copy buffer egress (`JobOutput::Buffer(buf_id)`) (R16).
 //! 3. JobContext observability metrics: opcode, queue delay, compute duration, total duration.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use gusset::header::CallHeader;
 use gusset::pool::{Handle, JobResult};
 

@@ -10,6 +10,7 @@
 //!
 //! Separate binary because it installs the global allocator.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
 #![allow(unsafe_code)]
 
 use gusset::ffi::status::FFI_OK;

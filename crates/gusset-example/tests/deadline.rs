@@ -10,6 +10,8 @@
 //!
 //! Its own test binary: `set_engine_handler` is process-global.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use gusset::ffi::status::FfiStatus;
 use gusset::ffi::{gusset_status_free, gusset_take};
 use gusset::header::CallHeader;

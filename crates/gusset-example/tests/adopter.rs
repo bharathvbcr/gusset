@@ -11,6 +11,8 @@
 //! Its own test binary: `set_engine_handler` installs a process-global handler, and
 //! a parallel test expecting the diagnostic engine would silently get this one.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use gusset::pool::{Handle, JobResult};
 use gusset_example::init_example_engine;

@@ -13,6 +13,7 @@
 //! Linux only (it reads `/proc/self`). One test in its own binary, so no other
 //! test's threads or descriptors move the counts while it measures.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 

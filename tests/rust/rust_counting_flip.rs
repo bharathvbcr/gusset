@@ -9,6 +9,8 @@
 //!
 //! Separate binary: the flip is process-wide and permanent.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use gusset::pool::sys::RawBuffer;
 use gusset::{get_alloc_stats, Counting};
 use std::alloc::{GlobalAlloc, Layout, System};

@@ -7,6 +7,8 @@
 //!
 //! Own binary: registers engines, which are process-global.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use gusset::header::CallHeader;
 use gusset::pool::{register_engine, Handle, JobResult};
 

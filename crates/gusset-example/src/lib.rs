@@ -4,6 +4,7 @@
 //! safe buffer mutations, and deliberate failure modes for testing.
 
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 use gusset::BufferAlloc;
 use gusset::{set_engine_handler, JobContext, JobOutput};

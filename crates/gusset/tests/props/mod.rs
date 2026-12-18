@@ -23,6 +23,7 @@
 //!   `inline_record` builds: any header bytes are either refused cleanly
 //!   (unknown flags) or run and complete exactly once with the right record.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
 #![allow(dead_code, unsafe_code)]
 
 use std::collections::VecDeque;

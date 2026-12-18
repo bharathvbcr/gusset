@@ -18,6 +18,7 @@
     improper_ctypes_definitions,
     missing_docs
 )]
+#![cfg_attr(test, allow(clippy::undocumented_unsafe_blocks))]
 
 // Supported platform set, enforced rather than described.
 //

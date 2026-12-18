@@ -7,6 +7,7 @@
 //! deltas off the process-global counters, so the checks run in sequence inside
 //! a single test.
 //!
+#![allow(clippy::undocumented_unsafe_blocks)]
 #![allow(unsafe_code)]
 
 mod common;
