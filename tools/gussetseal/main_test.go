@@ -372,3 +372,163 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 		t.Error("a non-numeric BSD name length was accepted")
 	}
 }
+
+func TestSeal_TreatsAtAndDashPrefixedRelativePathsAsFiles(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	validArchive := archive(t, dir, engineC)
+	validBytes, err := os.ReadFile(validArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(dir)
+
+	// Case 1: @file response-file injection into ld / toolchain.
+	if err := os.WriteFile("inert_rsp.a", []byte("--inert-marker-flag\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("@inert_rsp.a", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := seal("@inert_rsp.a", "eng_", "out1.a"); err == nil {
+		t.Fatal("seal of empty @inert_rsp.a unexpectedly succeeded")
+	} else if strings.Contains(err.Error(), "--inert-marker-flag") || strings.Contains(err.Error(), "unrecognized option") {
+		t.Fatalf("seal expanded @inert_rsp.a as a response file: %v", err)
+	}
+
+	// Case 2: leading '-' flag injection into ld / toolchain.
+	if err := os.WriteFile("--inert-dash-marker.a", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := seal("--inert-dash-marker.a", "eng_", "out2.a"); err == nil {
+		t.Fatal("seal of empty --inert-dash-marker.a unexpectedly succeeded")
+	} else if strings.Contains(err.Error(), "unrecognized option") || strings.Contains(err.Error(), "unknown flag") {
+		t.Fatalf("seal parsed --inert-dash-marker.a as a CLI option: %v", err)
+	}
+
+	// Valid archives with @-prefixed and --prefixed relative input/output paths must seal cleanly.
+	for _, tc := range []struct {
+		name string
+		in   string
+		out  string
+	}{
+		{name: "at-prefixed", in: "@valid_rsp.a", out: "@sealed_out.a"},
+		{name: "dash-prefixed", in: "--valid-dash.a", out: "--sealed-out.a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.HasPrefix(tc.in, "@") {
+				if err := os.WriteFile(strings.TrimPrefix(tc.in, "@"), []byte("--inert-marker-flag\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(tc.in, validBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := seal(tc.in, "ea_", tc.out); err != nil {
+				t.Fatalf("seal(%q, ea_, %q): %v", tc.in, tc.out, err)
+			}
+			if err := verifyObject(strings.TrimSuffix(tc.out, ".a")+".o", "ea_"); err != nil {
+				t.Fatalf("verifyObject: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateELFSymbol(t *testing.T) {
+	for _, good := range []string{
+		"DW.ref.rust_eh_personality",
+		"helper_common",
+		"_ZN3foo3barE",
+		"___asan_globals_registered",
+		"sym$1",
+	} {
+		if err := validateELFSymbol(good); err != nil {
+			t.Errorf("validateELFSymbol(%q) = %v, want nil", good, err)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"@rspfile",
+		"-flag",
+		"--redefine-sym",
+		"a=b",
+		"sym with space",
+		"sym\ttab",
+		"sym\nnewline",
+		"sym\x00nul",
+	} {
+		if err := validateELFSymbol(bad); err == nil {
+			t.Errorf("validateELFSymbol(%q) = nil, want error", bad)
+		}
+	}
+}
+
+func TestLinuxObjcopyArgs(t *testing.T) {
+	args, err := linuxObjcopyArgs("ea_", []string{"DW.ref.rust_eh_personality"}, []string{"helper_common", "___asan_globals_registered"}, "--obj.o")
+	if err != nil {
+		t.Fatalf("linuxObjcopyArgs: %v", err)
+	}
+	if len(args) < 2 || args[len(args)-2] != "--" || !filepath.IsAbs(args[len(args)-1]) {
+		t.Fatalf("args = %q, want trailing \"--\" followed by absolute obj path", args)
+	}
+	wantSub := []string{
+		"--redefine-sym=DW.ref.rust_eh_personality=DW.ref.rust_eh_personality.ea_",
+		"--redefine-sym=helper_common=helper_common.ea_",
+		"--keep-global-symbol=helper_common.ea_",
+		"--keep-global-symbol=___asan_globals_registered",
+	}
+	joined := "\n" + strings.Join(args, "\n") + "\n"
+	for _, w := range wantSub {
+		if !strings.Contains(joined, "\n"+w+"\n") {
+			t.Errorf("args %q missing %q", args, w)
+		}
+	}
+
+	for _, bad := range []string{"@rsp", "-opt", "old=new", "has space"} {
+		if _, err := linuxObjcopyArgs("ea_", []string{bad}, nil, "obj.o"); err == nil {
+			t.Errorf("linuxObjcopyArgs accepted bad COMDAT group %q", bad)
+		}
+		if _, err := linuxObjcopyArgs("ea_", nil, []string{bad}, "obj.o"); err == nil {
+			t.Errorf("linuxObjcopyArgs accepted bad common symbol %q", bad)
+		}
+	}
+}
+
+func TestDarwinLinkArgs_HandlesCommaAndSpecialPaths(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "dir,with,comma", "@in.a")
+	obj := filepath.Join(dir, "dir,with,comma", "--out.o")
+	list := filepath.Join(dir, "dir,with,comma", "--out.exports")
+
+	args, err := darwinLinkArgs("arm64", obj, in, list)
+	if err != nil {
+		t.Fatalf("darwinLinkArgs: %v", err)
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "-Wl,") {
+			t.Fatalf("darwinLinkArgs used -Wl, (vulnerable to comma splitting): %q", args)
+		}
+	}
+	// Verify -Xlinker pairs pass the exact comma-containing absolute paths intact.
+	foundForceLoad := false
+	foundExports := false
+	for i := 0; i+3 < len(args); i++ {
+		if args[i] == "-Xlinker" && args[i+1] == "-force_load" && args[i+2] == "-Xlinker" && args[i+3] == in {
+			foundForceLoad = true
+		}
+		if args[i] == "-Xlinker" && args[i+1] == "-exported_symbols_list" && args[i+2] == "-Xlinker" && args[i+3] == list {
+			foundExports = true
+		}
+	}
+	if !foundForceLoad || !foundExports {
+		t.Fatalf("darwinLinkArgs did not pass -Xlinker pairs with intact comma paths: %q", args)
+	}
+
+	if _, err := darwinLinkArgs("arm64", obj, "bad\x00.a", list); err == nil {
+		t.Error("darwinLinkArgs accepted NUL byte in archive path")
+	}
+	if _, err := darwinLinkArgs("-badarch", obj, in, list); err == nil {
+		t.Error("darwinLinkArgs accepted dash-prefixed arch")
+	}
+}

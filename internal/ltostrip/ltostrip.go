@@ -345,18 +345,25 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 		if err != nil {
 			return res, err
 		}
+		absTmp, err := canonicalToolPath(tmp.Name())
+		if err != nil {
+			return res, err
+		}
 		res.Tool = tool
-		args := make([]string, 0, len(res.Removed)+1)
+		args := make([]string, 0, len(res.Removed)+2)
 		for _, s := range res.Removed {
+			if strings.ContainsRune(s, '\x00') {
+				return res, fmt.Errorf("disallowed section name %q contains NUL byte", s)
+			}
 			args = append(args, "--remove-section="+s)
 		}
-		args = append(args, tmp.Name())
+		args = append(args, "--", absTmp)
 		rctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
 		if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
 			return res, fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
 		}
-		if err := verifyStripped(tmp.Name(), members, before); err != nil {
+		if err := verifyStripped(absTmp, members, before); err != nil {
 			return res, fmt.Errorf("%s did not produce a clean archive, %s not written: %w", filepath.Base(tool), out, err)
 		}
 	}
@@ -367,6 +374,26 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 		return res, fmt.Errorf("cannot replace %s: %w", out, err)
 	}
 	return res, nil
+}
+
+// canonicalToolPath resolves path to an absolute path and rejects values that
+// contain NUL bytes or could be parsed by external toolchain binaries as CLI
+// options or @file response files.
+func canonicalToolPath(path string) (string, error) {
+	if strings.ContainsRune(path, '\x00') {
+		return "", fmt.Errorf("path %q contains NUL byte", path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve path %q: %w", path, err)
+	}
+	if abs == "" || strings.ContainsRune(abs, '\x00') {
+		return "", fmt.Errorf("resolved path %q is invalid", abs)
+	}
+	if strings.HasPrefix(abs, "-") || strings.HasPrefix(abs, "@") {
+		return "", fmt.Errorf("resolved path %q starts with an unsafe prefix", abs)
+	}
+	return abs, nil
 }
 
 // verifyStripped re-reads the archive objcopy wrote: the same members in the
