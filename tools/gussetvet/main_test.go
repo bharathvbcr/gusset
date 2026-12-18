@@ -672,3 +672,125 @@ func Init() { C.myservice_engine_init() }
 		t.Fatalf("a wrapper in wrap_%s.go: exit %d, want 0; stderr: %s", runtime.GOOS, code, stderr.String())
 	}
 }
+
+func TestFFIUnsafeExportsAreRejected(t *testing.T) {
+	clean := t.TempDir()
+	write(t, clean, "ffi.go", `package ffi
+import "unsafe"
+type Handle struct { ptr unsafe.Pointer }
+type Ring struct {
+	owner unsafe.Pointer
+	Capacity uint64
+}
+func (h Handle) Valid() bool { return h.ptr != nil }
+func helper(p unsafe.Pointer) unsafe.Pointer { return p }
+`)
+	if v, err := checkFFIUnsafeExports(buildContext(nil), clean); err != nil || len(v) != 0 {
+		t.Fatalf("unexported unsafe.Pointer fields or helpers must pass, got: %v (err=%v)", v, err)
+	}
+
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "exported struct field",
+			src:  "package ffi\nimport \"unsafe\"\ntype Ring struct { Owner unsafe.Pointer }\n",
+			want: "Ring.Owner",
+		},
+		{
+			name: "exported function param",
+			src:  "package ffi\nimport \"unsafe\"\nfunc Close(h unsafe.Pointer) {}\n",
+			want: "exported function Close",
+		},
+		{
+			name: "exported function return",
+			src:  "package ffi\nimport \"unsafe\"\nfunc Open() (unsafe.Pointer, error) { return nil, nil }\n",
+			want: "exported function Open",
+		},
+		{
+			name: "exported type alias",
+			src:  "package ffi\nimport \"unsafe\"\ntype Ptr = unsafe.Pointer\n",
+			want: "exported type Ptr",
+		},
+		{
+			name: "exported defined type",
+			src:  "package ffi\nimport \"unsafe\"\ntype Ptr unsafe.Pointer\n",
+			want: "exported type Ptr",
+		},
+		{
+			name: "aliased unsafe import",
+			src:  "package ffi\nimport u \"unsafe\"\nfunc Leak() u.Pointer { return nil }\n",
+			want: "exported function Leak",
+		},
+		{
+			name: "dot unsafe import",
+			src:  "package ffi\nimport . \"unsafe\"\nfunc Leak() Pointer { return nil }\n",
+			want: "exported function Leak",
+		},
+		{
+			name: "exported variable",
+			src:  "package ffi\nimport \"unsafe\"\nvar Global unsafe.Pointer\n",
+			want: "exported variable Global",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, dir, "ffi.go", tc.src)
+			v, err := checkFFIUnsafeExports(buildContext(nil), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Join(v, "\n")
+			if len(v) == 0 || !strings.Contains(got, tc.want) {
+				t.Fatalf("want violation mentioning %q, got: %v", tc.want, v)
+			}
+		})
+	}
+}
+
+func TestUnsafeImportOutsideFFIIsRejected(t *testing.T) {
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/app\n\ngo 1.26\n")
+	ffiDir := filepath.Join(mod, "internal", "ffi")
+	if err := os.MkdirAll(ffiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, ffiDir, "exports.txt", "gusset_a\n")
+	write(t, ffiDir, "ffi.go", `package ffi
+/*
+#cgo noescape gusset_a
+#cgo nocallback gusset_a
+*/
+import "C"
+import "unsafe"
+type Handle struct { ptr unsafe.Pointer }
+func A() { C.gusset_a() }
+`)
+	// Test files outside internal/ffi may import unsafe.
+	write(t, mod, "helper_test.go", `package app
+import "unsafe"
+var _ = unsafe.Sizeof(0)
+`)
+
+	var stdout, stderr strings.Builder
+	if code := run(ffiDir, &stdout, &stderr); code != 0 {
+		t.Fatalf("clean module with unsafe in internal/ffi and _test.go failed (exit %d): %s", code, stderr.String())
+	}
+
+	// A non-test Go file outside internal/ffi importing unsafe must fail.
+	write(t, mod, "bad.go", `package app
+import "unsafe"
+func f() uintptr { return unsafe.Sizeof(0) }
+`)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(ffiDir, &stdout, &stderr); code == 0 {
+		t.Fatalf("non-test file importing unsafe outside internal/ffi passed:\n%s", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), `bad.go:2: non-test file imports "unsafe"`) {
+		t.Fatalf("missing unsafe-import violation for bad.go:2, got:\n%s", stderr.String())
+	}
+}
