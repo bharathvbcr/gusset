@@ -43,6 +43,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"sort"
@@ -86,8 +87,8 @@ func (b bounds) Set(v string) error {
 		return fmt.Errorf("-max %q: want Name=N", v)
 	}
 	n, err := strconv.ParseFloat(num, 64)
-	if err != nil || n < 0 {
-		return fmt.Errorf("-max %q: bound must be a non-negative number", v)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+		return fmt.Errorf("-max %q: bound must be a finite non-negative number", v)
 	}
 	b[name] = n
 	return nil
@@ -129,7 +130,7 @@ func checkAllocs(r io.Reader, limits bounds, stdout io.Writer) error {
 			continue
 		}
 		v, err := strconv.ParseFloat(m[2], 64)
-		if err != nil {
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return fmt.Errorf("%s: unreadable allocs/op %q", name, m[2])
 		}
 		samples[name]++
@@ -190,6 +191,9 @@ func runRegress(args []string, stdout io.Writer) error {
 	if fs.NArg() != 1 {
 		return errors.New("usage: benchgate regress -threshold PCT [-min-samples N] [-allow-one-sided Name]... benchstat.csv")
 	}
+	if math.IsNaN(*threshold) || math.IsInf(*threshold, 0) || *threshold < 0 {
+		return fmt.Errorf("-threshold %v: must be a finite non-negative number", *threshold)
+	}
 	if *minSamples < 1 {
 		return fmt.Errorf("-min-samples %d: must be at least 1", *minSamples)
 	}
@@ -204,10 +208,16 @@ func runRegress(args []string, stdout io.Writer) error {
 func parsePercent(s string) (float64, bool) {
 	s = strings.TrimSuffix(strings.TrimSpace(s), "%")
 	v, err := strconv.ParseFloat(strings.TrimPrefix(s, "+"), 64)
-	return v, err == nil
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
 }
 
 func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided map[string]struct{}, stdout io.Writer) error {
+	if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold < 0 {
+		return fmt.Errorf("-threshold %v: must be a finite non-negative number", threshold)
+	}
 	cr := csv.NewReader(r)
 	cr.FieldsPerRecord = -1
 	cr.LazyQuotes = true
@@ -279,8 +289,17 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 			failures = append(failures, fmt.Sprintf("%s: %d sample(s) on the smaller side, fewer than -min-samples %d; a comparison that thin reports \"~\" for everything and is not a pass", rec[0], lo, minSamples))
 			continue
 		}
+		oldC, e1 := strconv.ParseFloat(strings.TrimSpace(rec[1]), 64)
+		newC, e2 := strconv.ParseFloat(strings.TrimSpace(rec[3]), 64)
+		if e1 != nil || e2 != nil || math.IsNaN(oldC) || math.IsInf(oldC, 0) || math.IsNaN(newC) || math.IsInf(newC, 0) {
+			return fmt.Errorf("%s: unreadable sec/op value (%q, %q)", rec[0], rec[1], rec[3])
+		}
 		delta := strings.TrimSpace(rec[5])
-		if delta == "~" || delta == "" {
+		if delta == "" {
+			failures = append(failures, fmt.Sprintf("%s: empty delta cell in 7-field sec/op row; cannot verify regression", rec[0]))
+			continue
+		}
+		if delta == "~" {
 			continue
 		}
 		pct, ok := parsePercent(delta)
@@ -290,15 +309,16 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 		if pct <= threshold {
 			continue
 		}
-		oldC, e1 := strconv.ParseFloat(rec[1], 64)
-		newC, e2 := strconv.ParseFloat(rec[3], 64)
 		oldCI, ok1 := parsePercent(rec[2])
 		newCI, ok2 := parsePercent(rec[4])
-		if e1 != nil || e2 != nil || !ok1 || !ok2 {
+		if !ok1 || !ok2 {
 			return fmt.Errorf("%s: slower by %s but its confidence interval is unreadable (%q, %q); not enough samples to call it noise or a regression", rec[0], delta, rec[2], rec[4])
 		}
 		oldHigh := oldC * (1 + oldCI/100)
 		newLow := newC * (1 - newCI/100)
+		if math.IsNaN(oldHigh) || math.IsInf(oldHigh, 0) || math.IsNaN(newLow) || math.IsInf(newLow, 0) {
+			return fmt.Errorf("%s: slower by %s but its confidence interval is unreadable (%q, %q); non-finite interval bounds", rec[0], delta, rec[2], rec[4])
+		}
 		if newLow <= oldHigh {
 			fmt.Fprintf(stdout, "noise %s: %s but intervals overlap (old %v ± %v%%, new %v ± %v%%)\n", rec[0], delta, oldC, oldCI, newC, newCI)
 			continue

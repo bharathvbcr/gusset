@@ -88,7 +88,7 @@ jobs:
       - name: Miri seed sweep over the ring handshake
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..32
-        run: cargo miri test -p gusset --lib pool::ring
+        run: tools/ci/run_filtered_test.sh cargo miri test -p gusset --lib pool::ring
 
   sanitizer:
     name: AddressSanitizer
@@ -265,10 +265,10 @@ jobs:
           go generate ./internal/ffi
 
       - name: Hammer under the race detector with GOGC=1
-        run: GUSSET_STRESS=5m GOGC=1 go test -race -run Hammer -count=1 -timeout 30m -v .
+        run: GUSSET_STRESS=5m GOGC=1 tools/ci/run_filtered_test.sh go test -race -run Hammer -count=1 -timeout 30m -v .
 
       - name: Hammer without the race detector (more operations)
-        run: GUSSET_STRESS=5m GOGC=1 go test -run Hammer -count=1 -timeout 30m -v .
+        run: GUSSET_STRESS=5m GOGC=1 tools/ci/run_filtered_test.sh go test -run Hammer -count=1 -timeout 30m -v .
 
   # The 2026-09-30 SIGSEGV (seed 1790763872967289580) was glibc faulting inside
   # gusset_take's 973-byte posix_memalign: the 992-byte tcache bin on that
@@ -317,7 +317,7 @@ jobs:
           go test -c -o hammer.test .
           GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.perturb=165 \
             GOTRACEBACK=crash GUSSET_STRESS=5m GOGC=1 \
-            ./hammer.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
+            tools/ci/run_filtered_test.sh ./hammer.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
       # Rust instrumented with ASan, linked into a Go -asan binary, which brings
       # the ASan runtime and checks Go's own loads and stores, the unsafe.Slice
@@ -345,7 +345,7 @@ jobs:
             exit 1
           fi
           GUSSET_STRESS=5m GOGC=1 \
-            ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
+            tools/ci/run_filtered_test.sh ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
   # Stable does not have std::alloc::Allocator, so the adopter walkthrough
   # warns and does not compile the step-5 snippet. This nightly does: the same

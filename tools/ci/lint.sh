@@ -40,8 +40,11 @@ lint_not_verified=
 STEPS="gofmt go-vet gussetvet staticcheck govulncheck forbidden-patterns version-parity cargo-clippy cargo-fmt cargo-deny"
 
 gobin=$(go env GOBIN 2>/dev/null)
-[ -n "$gobin" ] || gobin="$(go env GOPATH 2>/dev/null)/bin"
-PATH="$PATH:$gobin"
+if [ -z "$gobin" ]; then
+	gopath=$(go env GOPATH 2>/dev/null)
+	[ -n "$gopath" ] && gobin="$gopath/bin"
+fi
+[ -n "$gobin" ] && PATH="$gobin:$PATH"
 
 # need <tool> <wanted version substring> <install command>
 need() {
@@ -128,21 +131,122 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() { go vet ./...; }
+go_modules() {
+	git ls-files -- 'go.mod' '*/go.mod'
+}
+
+# run_go_tag_passes <tool...>: runs explicit OS and build-tag passes on the root
+# Go module so platform- and tag-gated files (linux, darwin, windows, asan,
+# gusset_uniffi_engine, goexperiment.simd) are checked even on a Linux host.
+run_go_tag_passes() {
+	pass_fail=0
+	host_goos=$(go env GOHOSTOS 2>/dev/null)
+	for target_os in linux darwin windows; do
+		if [ "$target_os" = "$host_goos" ] || [ ! -f internal/ffi/unsupported.go ]; then
+			GOOS="$target_os" "$@" ./... || pass_fail=1
+		else
+			# internal/ffi/unsupported.go intentionally fails non-cgo and windows builds.
+			# Check all pure-Go packages that do not depend on internal/ffi.
+			pkgs=$(GOOS="$target_os" go list -f '{{if not (or (eq .ImportPath "github.com/bharathvbcr/gusset") (eq .ImportPath "github.com/bharathvbcr/gusset/internal/ffi") (eq .ImportPath "github.com/bharathvbcr/gusset/tests/cgoprobe"))}}{{.ImportPath}} {{.Deps}} {{.TestImports}} {{.XTestImports}}{{end}}' ./... 2>/dev/null \
+				| awk '!/internal\/ffi/ && !/tests\/cgoprobe/ && !/(^|[^[:alnum:]_\/-])github\.com\/bharathvbcr\/gusset([^[:alnum:]_\/-]|$)/ { print $1 }')
+			if [ -n "$pkgs" ]; then
+				# shellcheck disable=SC2086
+				GOOS="$target_os" "$@" $pkgs || pass_fail=1
+			fi
+		fi
+	done
+	for tag in asan gusset_uniffi_engine goexperiment.simd; do
+		"$@" -tags "$tag" ./... || pass_fail=1
+	done
+	return $pass_fail
+}
+
+step_go_vet() {
+	mods=$(go_modules)
+	if [ -z "$mods" ]; then
+		echo "go-vet: no tracked go.mod files found" >&2
+		return 1
+	fi
+	fail=0
+	for mod in $mods; do
+		dir=$(dirname "$mod")
+		echo "  go vet ($dir)"
+		(cd "$dir" && go vet ./...) || fail=1
+	done
+	echo "  go vet (tag passes)"
+	run_go_tag_passes go vet || fail=1
+	return $fail
+}
 
 # R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+step_gussetvet() {
+	mods=$(go_modules)
+	if [ -z "$mods" ]; then
+		echo "gussetvet: no tracked go.mod files found" >&2
+		return 1
+	fi
+	gv_tmp=$(mktemp -d) || {
+		echo "gussetvet: cannot create temp dir" >&2
+		return 1
+	}
+	gv_bin="$gv_tmp/gussetvet"
+	if ! (cd "$here/../.." && go build -o "$gv_bin" ./tools/gussetvet); then
+		rm -rf "$gv_tmp"
+		return 1
+	fi
+	fail=0
+	for mod in $mods; do
+		dir=$(dirname "$mod")
+		if [ -f "$dir/internal/ffi/exports.txt" ]; then
+			echo "  gussetvet ($dir/internal/ffi)"
+			"$gv_bin" "$dir/internal/ffi" || fail=1
+			if [ -f "$dir/examples/uniffi_bindgen_go/exports.txt" ]; then
+				echo "  gussetvet ($dir/examples/uniffi_bindgen_go, -tags gusset_uniffi_engine)"
+				"$gv_bin" -tags gusset_uniffi_engine "$dir/examples/uniffi_bindgen_go" || fail=1
+			fi
+		else
+			echo "  gussetvet ($dir, -scan-module)"
+			"$gv_bin" -scan-module "$dir" || fail=1
+		fi
+	done
+	rm -rf "$gv_tmp"
+	return $fail
+}
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
 	# The version in the log is what a future "export data" failure is read against.
 	staticcheck -version
-	staticcheck ./...
+	mods=$(go_modules)
+	if [ -z "$mods" ]; then
+		echo "staticcheck: no tracked go.mod files found" >&2
+		return 1
+	fi
+	fail=0
+	for mod in $mods; do
+		dir=$(dirname "$mod")
+		echo "  staticcheck ($dir)"
+		(cd "$dir" && staticcheck ./...) || fail=1
+	done
+	echo "  staticcheck (tag passes)"
+	run_go_tag_passes staticcheck || fail=1
+	return $fail
 }
 
 step_govulncheck() {
 	need govulncheck "govulncheck@$GOVULNCHECK_VERSION" "go install golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" -version || return 1
-	govulncheck ./...
+	mods=$(go_modules)
+	if [ -z "$mods" ]; then
+		echo "govulncheck: no tracked go.mod files found" >&2
+		return 1
+	fi
+	fail=0
+	for mod in $mods; do
+		dir=$(dirname "$mod")
+		echo "  govulncheck ($dir)"
+		(cd "$dir" && govulncheck ./...) || fail=1
+	done
+	return $fail
 }
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
@@ -296,21 +400,66 @@ vp_baked_commit() {
 	echo "  install.sh GUSSET_DEFAULT_COMMIT: $vp_sha (= $vp_ref, from $vp_where)"
 }
 
+# Standalone Cargo manifests are the root Cargo.toml and every tracked nested
+# Cargo.toml that declares its own [workspace] (workspace members like
+# crates/gusset/Cargo.toml are covered by their parent workspace).
+cargo_manifests() {
+	git ls-files -- 'Cargo.toml' '*/Cargo.toml' | while IFS= read -r m; do
+		if [ "$m" = "Cargo.toml" ] || grep -q '^\[workspace\]' "$m"; then
+			printf '%s\n' "$m"
+		fi
+	done
+}
+
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
 # reach for unwrap.
-step_cargo_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
+step_cargo_clippy() {
+	manifests=$(cargo_manifests)
+	if [ -z "$manifests" ]; then
+		echo "cargo-clippy: no standalone Cargo.toml manifests found" >&2
+		return 1
+	fi
+	fail=0
+	for m in $manifests; do
+		echo "  cargo clippy ($m)"
+		cargo clippy --locked --manifest-path "$m" --all-targets -- -D warnings || fail=1
+	done
+	return $fail
+}
 
-step_cargo_fmt() { cargo fmt --all -- --check; }
+step_cargo_fmt() {
+	manifests=$(cargo_manifests)
+	if [ -z "$manifests" ]; then
+		echo "cargo-fmt: no standalone Cargo.toml manifests found" >&2
+		return 1
+	fi
+	fail=0
+	for m in $manifests; do
+		echo "  cargo fmt ($m)"
+		cargo fmt --manifest-path "$m" --all -- --check || fail=1
+	done
+	return $fail
+}
 
-# fuzz/ is its own workspace, so the root check never sees its dependencies.
+# Every standalone Cargo manifest is checked against the root deny.toml; a
+# failure in one manifest must not hide another manifest's verdict.
 step_cargo_deny() {
 	need cargo-deny "cargo-deny $CARGO_DENY_VERSION" "cargo install cargo-deny --locked --version $CARGO_DENY_VERSION" --version || return 1
-	# Both workspaces always run: a failure in the root must not hide the fuzz
-	# workspace's verdict, which is the point of the second invocation.
+	manifests=$(cargo_manifests)
+	if [ -z "$manifests" ]; then
+		echo "cargo-deny: no standalone Cargo.toml manifests found" >&2
+		return 1
+	fi
 	deny_rc=0
-	cargo deny check || deny_rc=1
-	cargo deny --manifest-path fuzz/Cargo.toml check || deny_rc=1
+	for m in $manifests; do
+		echo "  cargo deny ($m)"
+		if [ "$m" = "Cargo.toml" ]; then
+			cargo deny --config deny.toml check || deny_rc=1
+		else
+			cargo deny --manifest-path "$m" --config deny.toml check || deny_rc=1
+		fi
+	done
 	return $deny_rc
 }
 

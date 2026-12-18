@@ -104,7 +104,7 @@ jobs:
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: |
-          go test -v -timeout 20m \
+          tools/ci/run_filtered_test.sh go test -v -timeout 20m \
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
 

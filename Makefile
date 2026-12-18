@@ -1,6 +1,9 @@
 .PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
-export PATH := $(PATH):$(shell go env GOPATH)/bin
+GOBIN_DIR := $(shell gobin=$$(go env GOBIN 2>/dev/null); if [ -n "$$gobin" ]; then printf '%s' "$$gobin"; else gopath=$$(go env GOPATH 2>/dev/null); [ -n "$$gopath" ] && printf '%s/bin' "$$gopath"; fi)
+ifneq ($(GOBIN_DIR),)
+export PATH := $(GOBIN_DIR):$(PATH)
+endif
 
 PREFIX ?= $(shell if [ -w /usr/local ]; then echo /usr/local; else echo $(HOME)/.local; fi)
 LIBDIR ?= $(PREFIX)/lib
@@ -86,12 +89,14 @@ install: $(INSTALL_BUILD)
 	install -m 644 $(call shq,$(ARCHIVE)) $(call shq,$(DESTDIR)$(LIBDIR))/libgusset.a || exit 1; \
 	install -m 644 internal/ffi/gusset.h $(call shq,$(DESTDIR)$(INCLUDEDIR))/gusset.h || exit 1; \
 	install -m 755 $(call shq,$(TARGET_DIR))/gussetvet $(call shq,$(DESTDIR)$(BINDIR))/gussetvet || exit 1; \
+	pc_tmp=$$(mktemp $(call shq,$(DESTDIR)$(PKGCONFIGDIR))/gusset.pc.XXXXXX) || exit 1; \
 	GUSSET_PC_LIBDIR=$(call shq,$(LIBDIR)) GUSSET_PC_INCLUDEDIR=$(call shq,$(INCLUDEDIR)) GUSSET_PC_VERSION="$$version" \
 	awk 'function repl(s, from, to,   out, i) { out = ""; while ((i = index(s, from)) > 0) { out = out substr(s, 1, i - 1) to; s = substr(s, i + length(from)) } return out s } \
 		{ $$0 = repl($$0, "@LIBDIR@", ENVIRON["GUSSET_PC_LIBDIR"]); $$0 = repl($$0, "@INCLUDEDIR@", ENVIRON["GUSSET_PC_INCLUDEDIR"]); \
 		  $$0 = repl($$0, "@VERSION@", ENVIRON["GUSSET_PC_VERSION"]); print }' gusset.pc.in \
-		> $(call shq,$(DESTDIR)$(PKGCONFIGDIR))/gusset.pc || exit 1; \
-	chmod 644 $(call shq,$(DESTDIR)$(PKGCONFIGDIR))/gusset.pc; \
+		> "$$pc_tmp" || { rm -f "$$pc_tmp"; exit 1; }; \
+	chmod 644 "$$pc_tmp" || { rm -f "$$pc_tmp"; exit 1; }; \
+	mv -f "$$pc_tmp" $(call shq,$(DESTDIR)$(PKGCONFIGDIR))/gusset.pc || { rm -f "$$pc_tmp"; exit 1; }; \
 	echo "Gusset $$version installed to" $(call shq,$(DESTDIR)$(PREFIX))
 
 uninstall:
