@@ -1,0 +1,430 @@
+name: Gusset Leading-Edge CI
+
+on:
+  schedule:
+    - cron: '0 5 * * *' # Daily
+  workflow_dispatch:
+
+# Read-only for every build and test job; only the report job below holds
+# issues: write to file or update the tracking issue on main.
+permissions:
+  contents: read
+
+concurrency:
+  group: leading-edge-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+# Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
+# skipping, so a probe that did not run cannot read as a pass. Set here and
+# nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
+env:
+  GUSSET_REQUIRE_PROBES: '1'
+
+jobs:
+  go-rc:
+    name: Go RC (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - name: Set up Go RC
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.28.0-rc.1'
+          cache: false
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        env:
+          GOTOOLCHAIN: local
+        run: go generate ./internal/ffi
+
+      - name: Run Go test suite on Go RC
+        env:
+          GOTOOLCHAIN: local
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: |
+          go version
+          go vet ./...
+          go test -v -timeout 20m ./...
+
+      - name: Go suite under GOEXPERIMENT=cgobindings
+        if: success() || failure()
+        env:
+          GOTOOLCHAIN: local
+          GOEXPERIMENT: cgobindings
+        run: |
+          go version
+          go vet ./...
+          go test -timeout 20m ./...
+
+  go-rc-musl:
+    name: Go RC (Linux musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain and Go RC
+        run: |
+          . tools/ci/versions.env
+          apk add --no-cache bash build-base musl-dev binutils curl python3
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          eval "$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | python3 -c '
+          import json, sys
+          releases = json.load(sys.stdin)
+          rc = next((r for r in releases if "rc" in r["version"]), releases[0])
+          f = next(x for x in rc["files"] if x["os"] == "linux" and x["arch"] == "amd64" and x["kind"] == "archive")
+          print("GO_RC_FILE=" + f["filename"])
+          print("GO_RC_SHA256=" + f["sha256"])
+          ')"
+          curl -fsSL "https://go.dev/dl/$GO_RC_FILE" -o "/tmp/$GO_RC_FILE"
+          echo "$GO_RC_SHA256  /tmp/$GO_RC_FILE" | sha256sum -c -
+          mkdir -p "$HOME/go-rc"
+          tar -xzf "/tmp/$GO_RC_FILE" -C "$HOME/go-rc" --strip-components=1
+          echo "$HOME/go-rc/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$HOME/go-rc" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Build Rust release and stage archive
+        run: |
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Run Go test suite on Go RC (musl)
+        run: |
+          go version
+          go vet ./...
+          go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
+            ./tests/pitfalls/
+          go test -timeout 20m ./...
+
+      - name: Go suite under GOEXPERIMENT=cgobindings (musl)
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: |
+          go version
+          go vet ./...
+          go test -timeout 20m ./...
+
+  go-tip:
+    name: Go Tip (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Set up Go bootstrap
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Set up Go Tip
+        run: |
+          gov="$(go env GOVERSION)"
+          bootstrap="$(go env GOROOT)"
+          echo "bootstrap ${gov} at ${bootstrap}"
+          ver="${gov#go}"
+          major="${ver%%.*}"
+          minor="${ver#*.}"
+          minor="${minor%%.*}"
+          minor="${minor%%[^0-9]*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; }; then
+            echo "bootstrap ${gov} is older than Go 1.26.0; src/cmd/dist/notgo126.go will refuse it" >&2
+            exit 1
+          fi
+          git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
+          cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash
+          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Confirm the test steps run on tip
+        run: |
+          go version
+          case "$(go version)" in
+            *devel*) ;;
+            *)
+              echo "expected a devel toolchain built from tip; got: $(go version)" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${GOROOT:-}" != "$HOME/gotip" ]; then
+            echo "GOROOT=${GOROOT:-<unset>} is not the tip tree at $HOME/gotip" >&2
+            exit 1
+          fi
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Run Tests on Go Tip
+        run: go test -v -timeout 30m ./...
+
+      - name: Soak on Go Tip
+        if: success() || failure()
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: |
+          go test -v -timeout 20m \
+            -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+            ./tests/pitfalls/
+
+      - name: Go suite under GOEXPERIMENT=cgobindings
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: |
+          go vet ./...
+          go test -timeout 20m ./...
+
+  go-tip-musl:
+    name: Go Tip (Linux musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain and build Go Tip
+        run: |
+          . tools/ci/versions.env
+          apk add --no-cache bash git build-base musl-dev binutils
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          bootstrap="$(go env GOROOT)"
+          echo "bootstrap $(go env GOVERSION) at ${bootstrap}"
+          git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
+          (cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash)
+          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Build Rust release and stage archive
+        run: |
+          go version
+          case "$(go version)" in
+            *devel*) ;;
+            *)
+              echo "expected a devel toolchain built from tip; got: $(go version)" >&2
+              exit 1
+              ;;
+          esac
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Run Go test suite on Go Tip (musl)
+        run: |
+          go vet ./...
+          go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
+            ./tests/pitfalls/
+          go test -timeout 20m ./...
+
+      - name: Go suite under GOEXPERIMENT=cgobindings (musl)
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: |
+          go vet ./...
+          go test -timeout 20m ./...
+
+  rust-leading-edge:
+    name: Rust ${{ matrix.channel }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        channel: [beta, nightly]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust ${{ matrix.channel }}
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ matrix.channel }}
+          components: llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Rust static library and stage archive
+        run: |
+          rustc --version
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Run Rust tests
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --workspace --release
+
+      - name: Run Go test suite
+        if: success() || failure()
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: go test -v -timeout 20m ./...
+
+  rust-leading-edge-musl:
+    name: Rust ${{ matrix.channel }} (Linux musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [beta, nightly]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain (Rust ${{ matrix.channel }})
+        env:
+          RUST_CHANNEL: ${{ matrix.channel }}
+        run: |
+          . tools/ci/versions.env
+          apk add --no-cache build-base musl-dev binutils
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain "$RUST_CHANNEL" --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust release and stage archive
+        run: |
+          rustc --version
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Worker stack sizing and musl deep recursion
+        run: |
+          cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+          go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
+            ./tests/pitfalls/
+          go test -timeout 20m ./...
+
+  report:
+    name: Open or update leading-edge tracking issue
+    needs: [go-rc, go-rc-musl, go-tip, go-tip-musl, rust-leading-edge, rust-leading-edge-musl]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: File or update tracking issue on main
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const title = 'Leading-edge CI failed on Gusset';
+            const byResult = {};
+            for (const [name, job] of Object.entries(${{ toJSON(needs) }})) {
+              if (job.result !== 'success') {
+                (byResult[job.result] ??= []).push(name);
+              }
+            }
+            if (Object.keys(byResult).length === 0) {
+              return;
+            }
+            const label = { failure: 'Failed', cancelled: 'Cancelled or timed out', skipped: 'Skipped' };
+            const lines = Object.entries(byResult)
+              .map(([result, names]) => `${label[result] ?? `Result ${result}`} jobs: ${names.join(', ')}`);
+            const body = [
+              'The scheduled leading-edge CI workflow failed or timed out on `main`.',
+              '',
+              ...lines,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              `Commit: ${context.sha}`,
+            ].join('\n');
+
+            const MAX_PAGES = 5;
+            let tracking;
+            let pages = 0;
+            for await (const page of github.paginate.iterator(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'toolchain',
+              per_page: 100,
+            })) {
+              tracking = page.data.find((i) => !i.pull_request && i.title === title);
+              pages += 1;
+              if (tracking || pages >= MAX_PAGES) break;
+            }
+            if (tracking) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: tracking.number,
+                body,
+              });
+              return;
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ['toolchain'],
+            });
