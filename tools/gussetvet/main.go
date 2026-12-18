@@ -230,6 +230,7 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 		refs     []string
 	}
 	packageDirectives := make(map[string]bool)
+	var violations []string
 	var files []cgoFile
 	sawCgo := false
 	for _, filename := range filenames {
@@ -238,10 +239,35 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 			return nil, fmt.Errorf("parse error in %s: %w", filename, err)
 		}
 		for _, line := range preambleLines(file) {
-			text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line.text), "//"))
+			var text string
+			if line.fromBlock {
+				trimmed := strings.TrimSpace(line.text)
+				if strings.HasPrefix(trimmed, "//") {
+					inner := strings.TrimSpace(strings.TrimPrefix(trimmed, "//"))
+					fields := strings.Fields(inner)
+					if len(fields) >= 2 && fields[0] == "#cgo" && (fields[1] == "noescape" || fields[1] == "nocallback") {
+						violations = append(violations, fmt.Sprintf(
+							"%s:%d: R5: commented-out '%s' inside /* */ block is ignored by cgo",
+							filename, fset.Position(line.pos).Line, inner))
+					}
+					continue
+				}
+				text = trimmed
+			} else {
+				text = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line.text), "//"))
+			}
 			if strings.HasPrefix(text, "#cgo ") {
 				packageDirectives[text] = true
 				sawCgo = true
+				fields := strings.Fields(text)
+				if len(fields) >= 3 && fields[0] == "#cgo" && (fields[1] == "noescape" || fields[1] == "nocallback") {
+					sym := fields[2]
+					if !exportSet[sym] {
+						violations = append(violations, fmt.Sprintf(
+							"%s:%d: R5: stale '#cgo %s %s' directive (%s is not in exports)",
+							filename, fset.Position(line.pos).Line, fields[1], sym, sym))
+					}
+				}
 			}
 		}
 		var refs []string
@@ -261,10 +287,9 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 		})
 		files = append(files, cgoFile{filename: filename, refs: refs})
 	}
-	if !sawCgo {
+	if !sawCgo && len(violations) == 0 {
 		return nil, fmt.Errorf("no cgo preamble with #cgo lines in %s", dir)
 	}
-	var violations []string
 	for _, f := range files {
 		for _, fn := range f.refs {
 			for _, kind := range []string{"noescape", "nocallback"} {
@@ -289,6 +314,11 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 // _test.go stays out: the library build does not merge it. A MatchFile error is
 // a failed check, not a file skipped: skipping it would hide its references.
 func packageFiles(ctx *build.Context, dir string) ([]string, error) {
+	evalDir, err := resolveBoundary(dir)
+	if err != nil {
+		return nil, err
+	}
+	allowed := []string{evalDir}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read %s: %w", dir, err)
@@ -299,15 +329,77 @@ func packageFiles(ctx *build.Context, dir string) ([]string, error) {
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
+		path := filepath.Join(dir, name)
+		if err := checkContained(path, dir, allowed); err != nil {
+			return nil, err
+		}
 		match, err := ctx.MatchFile(dir, name)
 		if err != nil {
-			return nil, fmt.Errorf("build constraints for %s: %w", filepath.Join(dir, name), err)
+			return nil, fmt.Errorf("build constraints for %s: %w", path, err)
 		}
 		if match {
-			files = append(files, filepath.Join(dir, name))
+			files = append(files, path)
 		}
 	}
 	return files, nil
+}
+
+// isUnderDir reports whether path is equal to or inside dir.
+func isUnderDir(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolveBoundary resolves dir to its canonical symlink-free absolute path.
+func resolveBoundary(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve %s: %w", dir, err)
+	}
+	eval, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve symlinks for %s: %w", dir, err)
+	}
+	return eval, nil
+}
+
+// checkContained verifies that both candidate's literal path and its
+// symlink-resolved target stay within boundary or one of allowedEvalDirs.
+func checkContained(candidate, boundary string, allowedEvalDirs []string) error {
+	abs, err := filepath.Abs(candidate)
+	if err != nil {
+		return fmt.Errorf("cannot resolve %s: %w", candidate, err)
+	}
+	cleanBoundary, err := filepath.Abs(boundary)
+	if err != nil {
+		return fmt.Errorf("cannot resolve %s: %w", boundary, err)
+	}
+	literalOK := isUnderDir(abs, cleanBoundary)
+	if !literalOK {
+		for _, allowed := range allowedEvalDirs {
+			if isUnderDir(abs, allowed) {
+				literalOK = true
+				break
+			}
+		}
+	}
+	if !literalOK {
+		return fmt.Errorf("path %s escapes %s", candidate, boundary)
+	}
+
+	evalAbs, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("cannot resolve symlink %s: %w", candidate, err)
+	}
+	for _, allowed := range allowedEvalDirs {
+		if isUnderDir(evalAbs, allowed) {
+			return nil
+		}
+	}
+	return fmt.Errorf("symlink %s escapes %s (resolves to %s)", candidate, boundary, evalAbs)
 }
 
 // moduleRoot returns the directory of the nearest go.mod at or above dir: the
@@ -452,8 +544,9 @@ func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, 
 }
 
 type preambleLine struct {
-	text string
-	pos  token.Pos
+	text      string
+	pos       token.Pos
+	fromBlock bool
 }
 
 // preambleLines returns the lines of the comment attached to `import "C"`.
@@ -484,9 +577,16 @@ func preambleLines(file *ast.File) []preambleLine {
 			// that first position made an R4 free() on a later line look like
 			// it was on the line of `/*`.
 			pos := c.Pos()
-			lines := strings.Split(c.Text, "\n")
+			fromBlock := strings.HasPrefix(c.Text, "/*")
+			raw := c.Text
+			if fromBlock {
+				raw = strings.TrimPrefix(raw, "/*")
+				raw = strings.TrimSuffix(raw, "*/")
+				pos += 2
+			}
+			lines := strings.Split(raw, "\n")
 			for i, l := range lines {
-				out = append(out, preambleLine{text: l, pos: pos})
+				out = append(out, preambleLine{text: l, pos: pos, fromBlock: fromBlock})
 				if i+1 < len(lines) {
 					pos += token.Pos(len(l) + 1)
 				}
@@ -518,9 +618,19 @@ func preambleLines(file *ast.File) []preambleLine {
 // linux-only file fails a run on darwin too.
 func walkGo(root string, visit func(rel string, fset *token.FileSet, file *ast.File)) error {
 	fset := token.NewFileSet()
+	evalRoot, err := resolveBoundary(root)
+	if err != nil {
+		return err
+	}
 	replaced, err := replacedDirs(root)
 	if err != nil {
 		return err
+	}
+	allowed := []string{evalRoot}
+	for repDir := range replaced {
+		if evalRep, err := filepath.EvalSymlinks(repDir); err == nil {
+			allowed = append(allowed, evalRep)
+		}
 	}
 	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -542,8 +652,27 @@ func walkGo(root string, visit func(rel string, fset *token.FileSet, file *ast.F
 			}
 			return nil
 		}
+		if d.Type()&os.ModeSymlink != 0 && !strings.HasSuffix(path, ".go") {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" {
+				return nil
+			}
+			if filepath.Dir(path) == root && (name == "target" || name == "vendor") {
+				return nil
+			}
+			info, statErr := os.Stat(path)
+			if statErr != nil || info.IsDir() {
+				if err := checkContained(path, root, allowed); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		if !strings.HasSuffix(path, ".go") {
 			return nil
+		}
+		if err := checkContained(path, root, allowed); err != nil {
+			return err
 		}
 		file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
 		if err != nil {
