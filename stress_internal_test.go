@@ -328,14 +328,105 @@ func (hm *hammer) check(h *Handle, op int, err error, short bool) {
 	}
 }
 
-func (hm *hammer) verify(op int, got, want []byte) {
+func checkEchoPayload(op int, got, want []byte) string {
 	if !bytes.Equal(got, want) {
 		i := firstDiff(got, want)
-		hm.failf("%s: corrupted result: got %d bytes, want %d (first diff at %d: got % x, want % x)",
+		return fmt.Sprintf("%s: corrupted result: got %d bytes, want %d (first diff at %d: got % x, want % x)",
 			opNames[op], len(got), len(want), i, got[i:min(i+8, len(got))], want[i:min(i+8, len(want))])
+	}
+	return ""
+}
+
+func (hm *hammer) verify(op int, got, want []byte) {
+	if msg := checkEchoPayload(op, got, want); msg != "" {
+		hm.failf("%s", msg)
 		return
 	}
 	hm.okBytes.Add(int64(len(got)))
+}
+
+// postChaosSnapshot holds the measurements checked once all chaos lanes have
+// stopped and every handle has been closed.
+type postChaosSnapshot struct {
+	states         []*handleState
+	goroutines     int
+	baseGoroutines int
+	liveBytes      uint64
+	baseLiveBytes  uint64
+	liveSlack      uint64
+	maxThreads     int64
+	threadBound    int64
+}
+
+// checkHandlePostCloseInvariants verifies that a single closed handle released
+// every pool permit, cleared all bookkeeping maps, and returned its buffer
+// budget charge to zero.
+func checkHandlePostCloseInvariants(i int, st *handleState) []string {
+	var problems []string
+	st.mu.Lock()
+	if n := len(st.sem); n != 0 {
+		problems = append(problems, fmt.Sprintf("handle %d: %d pool permits still held after Close (I4)", i, n))
+	}
+	if n := len(st.semTickets) + len(st.pending) + len(st.completed) + len(st.abandoned) + len(st.takeIDs); n != 0 {
+		problems = append(problems, fmt.Sprintf("handle %d: bookkeeping left behind: semTickets %d pending %d completed %d abandoned %d takeIDs %d",
+			i, len(st.semTickets), len(st.pending), len(st.completed), len(st.abandoned), len(st.takeIDs)))
+	}
+	st.mu.Unlock()
+	if n := st.bufBytes.Load(); n != 0 {
+		problems = append(problems, fmt.Sprintf("handle %d: buffer budget charge %d after every buffer was freed or collected", i, n))
+	}
+	return problems
+}
+
+// checkPostChaosInvariants evaluates every post-chaos hammer invariant over a
+// snapshot so both the live hammer and planted-fault self-tests run the exact
+// same oracle.
+func checkPostChaosInvariants(snap postChaosSnapshot) []string {
+	var problems []string
+	for i, st := range snap.states {
+		problems = append(problems, checkHandlePostCloseInvariants(i, st)...)
+	}
+	if snap.goroutines > snap.baseGoroutines {
+		problems = append(problems, fmt.Sprintf("goroutines: %d after, %d before", snap.goroutines, snap.baseGoroutines))
+	}
+	if snap.liveBytes > snap.baseLiveBytes+snap.liveSlack {
+		problems = append(problems, fmt.Sprintf("Rust live bytes %d after, %d before: %d leaked",
+			snap.liveBytes, snap.baseLiveBytes, snap.liveBytes-snap.baseLiveBytes))
+	}
+	if snap.maxThreads > snap.threadBound {
+		problems = append(problems, fmt.Sprintf("peak Go threads %d exceeds bound %d (R11)", snap.maxThreads, snap.threadBound))
+	}
+	return problems
+}
+
+// stressHoleReporter is the subset of testing.TB used by stressKnownHole so
+// planted-fault self-tests can capture Logf and Errorf calls without failing
+// the enclosing test.
+type stressHoleReporter interface {
+	Helper()
+	Logf(format string, args ...any)
+	Errorf(format string, args ...any)
+}
+
+// stressKnownHole tracks a known stress-suite hole bidirectionally:
+//   - every hole must carry a non-empty id and explicit reason,
+//   - while present is true it logs the active hole,
+//   - once present becomes false it fails with Errorf so stale entries cannot rot.
+func stressKnownHole(r stressHoleReporter, id, reason string, present bool) {
+	r.Helper()
+	if strings.TrimSpace(id) == "" {
+		r.Errorf("known hole recorded with empty id")
+		return
+	}
+	if strings.TrimSpace(reason) == "" {
+		r.Errorf("known hole %s recorded without a reason", id)
+		return
+	}
+	if present {
+		r.Logf("KNOWN HOLE %s (still present): %s", id, reason)
+		return
+	}
+	r.Errorf("known hole %s appears fixed: remove or flip this assertion (%s)", id, reason)
 }
 
 // ticketState describes where a ticket sits in the handle's bookkeeping, so a
@@ -773,21 +864,6 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	t.Logf("final close: %d handle states closed after %d GCs in %v", len(all), gcs, time.Since(tailStart).Round(time.Millisecond))
 	settle()
 
-	for i, st := range all {
-		st.mu.Lock()
-		if n := len(st.sem); n != 0 {
-			t.Errorf("handle %d: %d pool permits still held after Close (I4)", i, n)
-		}
-		if n := len(st.semTickets) + len(st.pending) + len(st.completed) + len(st.abandoned) + len(st.takeIDs); n != 0 {
-			t.Errorf("handle %d: bookkeeping left behind: semTickets %d pending %d completed %d abandoned %d takeIDs %d",
-				i, len(st.semTickets), len(st.pending), len(st.completed), len(st.abandoned), len(st.takeIDs))
-		}
-		st.mu.Unlock()
-		if n := st.bufBytes.Load(); n != 0 {
-			t.Errorf("handle %d: buffer budget charge %d after every buffer was freed or collected", i, n)
-		}
-	}
-
 	var goroutines int
 	for end := time.Now().Add(10 * time.Second); ; {
 		goroutines = runtime.NumGoroutine()
@@ -796,25 +872,34 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if goroutines > baseGoroutines {
-		buf := make([]byte, 1<<20)
-		t.Errorf("goroutines: %d after, %d before:\n%s", goroutines, baseGoroutines, buf[:runtime.Stack(buf, true)])
-	}
 
 	// Rust keeps a bounded log ring and panic-location map; anything beyond
 	// that is a leaked buffer, result or handle.
 	const slack = 512 << 10
 	live := Stats().LiveBytes
-	if live > baseLive+slack {
-		t.Errorf("Rust live bytes %d after, %d before: %d leaked", live, baseLive, live-baseLive)
-	}
 
 	// Each goroutine inside a cgo call pins at most one M; the calls are short
 	// and nothing parks on an OS thread, so threads stay near GOMAXPROCS plus
 	// the callers that can be in cgo at once.
 	bound := int64(runtime.GOMAXPROCS(0) + slots*(lanes+4) + 16)
-	if mt := maxThreads.Load(); mt > bound {
-		t.Errorf("peak Go threads %d exceeds bound %d (R11)", mt, bound)
+
+	problems := checkPostChaosInvariants(postChaosSnapshot{
+		states:         all,
+		goroutines:     goroutines,
+		baseGoroutines: baseGoroutines,
+		liveBytes:      live,
+		baseLiveBytes:  baseLive,
+		liveSlack:      slack,
+		maxThreads:     maxThreads.Load(),
+		threadBound:    bound,
+	})
+	for _, p := range problems {
+		if strings.HasPrefix(p, "goroutines: ") {
+			buf := make([]byte, 1<<20)
+			t.Errorf("%s:\n%s", p, buf[:runtime.Stack(buf, true)])
+			continue
+		}
+		t.Errorf("%s", p)
 	}
 
 	var summary []string
