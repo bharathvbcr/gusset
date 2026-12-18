@@ -13,8 +13,11 @@ const MaxBufferBytes
 const MaxDrain
 const MaxPoolSize
 func (b *Buffer) Bytes() []byte
+func (b *Buffer) CopyFrom(src []byte) (int, error)
+func (b *Buffer) CopyTo(dst []byte) (int, error)
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
+func (b *Buffer) WithBytes(fn func([]byte)) error
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) Close() error
