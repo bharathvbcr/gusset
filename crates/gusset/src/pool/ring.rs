@@ -271,10 +271,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn concurrent_producers_lose_and_duplicate_nothing() {
         let r = Arc::new(Ring::new(8));
-        let per = 20_000u64;
+        let per = if cfg!(miri) { 128u64 } else { 20_000u64 };
         let producers: Vec<_> = (0..4u64)
             .map(|p| {
                 let r = Arc::clone(&r);
