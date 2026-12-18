@@ -135,6 +135,18 @@ jobs:
           go test -timeout 10m ./...
           go test -run SIMD -count=1 ./bench
 
+      # Tool CLI contract tests run with GOWORK=off and -count=1 so parent
+      # workspace files or cached test results never hide exit-code regressions,
+      # and any skipped compiled-binary test fails the job.
+      - name: Tool CLI contract tests
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          GOWORK=off go test -count=1 -v ./tools/... | tee tools.txt
+          if grep -q -- '--- SKIP' tools.txt; then
+            echo "::error::a tool test skipped"; exit 1
+          fi
+
       # bench/record.sh is the one way a benchmark figure is recorded, and its
       # guards (the lock and its takeover, signal cleanup, the zero-row and COUNT
       # refusals, the cargo arm, the idle sampling) were code nothing ran: no
@@ -560,7 +572,7 @@ jobs:
       - name: gussetseal tests
         run: |
           set -o pipefail
-          go test -count=1 -v ./tools/gussetseal | tee seal.txt
+          GOWORK=off go test -count=1 -v ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
             echo "::error::a gussetseal test skipped"; exit 1
           fi
@@ -658,7 +670,7 @@ jobs:
       - name: gussetseal tests
         run: |
           set -o pipefail
-          go test -count=1 -v ./tools/gussetseal | tee seal.txt
+          GOWORK=off go test -count=1 -v ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
             echo "::error::a gussetseal test skipped"; exit 1
           fi
