@@ -28,6 +28,9 @@ const closeBudget = 30 * time.Second
 // memory transport the spike stands in for.
 var ErrBufferUnsupported = errors.New("isolate: *gusset.Buffer input needs a shared-memory transport; pass []byte")
 
+// errNilCommand is Start's answer to a nil *exec.Cmd.
+var errNilCommand = errors.New("isolate: nil command")
+
 // errProcClosed is what a waiter released by Close gets, with the text an
 // in-process waiter released by the drain reader sees.
 var errProcClosed error = &remoteError{msg: "gusset: handle closed", base: gusset.ErrClosed}
@@ -193,6 +196,9 @@ func Start(ctx context.Context, cmd *exec.Cmd) (*Proc, error) {
 func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.Duration) (*Proc, error) {
 	if ctx == nil {
 		return nil, gusset.ErrNilContext
+	}
+	if cmd == nil {
+		return nil, errNilCommand
 	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -549,7 +555,7 @@ func (p *Proc) deliver(resp response) bool {
 
 // Call submits in and waits for its result.
 func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -565,7 +571,7 @@ func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
 // Submit sends a job to the worker and returns its ticket. in is []byte (at
 // most 4096 bytes, as in process) or nil.
 func (p *Proc) Submit(ctx context.Context, in any) (uint64, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return 0, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -898,7 +904,7 @@ func (p *Proc) refusalLocked() error {
 // best-effort, gives up the ticket and returns ctx.Err() at once; the result,
 // when it lands, is dropped.
 func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -964,7 +970,7 @@ func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 
 // Discard gives up ticket's result without cancelling the work.
 func (p *Proc) Discard(ticket uint64) error {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return gusset.ErrNilHandle
 	}
 	p.mu.Lock()
@@ -992,7 +998,7 @@ func (p *Proc) Discard(ticket uint64) error {
 // killed and Close reports it. A second Close waits for the first and returns
 // its result.
 func (p *Proc) Close() error {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return gusset.ErrNilHandle
 	}
 	return p.close(closeBudget)
