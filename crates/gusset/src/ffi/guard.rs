@@ -270,6 +270,9 @@ where
     F: FnOnce() -> Result<R, FfiError>,
 {
     if !status.is_null() {
+        // SAFETY: Caller guarantees non-null `status` points to valid, aligned,
+        // writable memory for an `FfiStatus`; `ptr::write` initializes it without
+        // reading or dropping any prior uninitialized contents.
         unsafe {
             ptr::write(status, FfiStatus::ok());
         }
@@ -283,6 +286,9 @@ where
     match unwind_result {
         Ok(Ok(val)) => {
             if !status.is_null() {
+                // SAFETY: `status` was checked non-null and initialized with
+                // `FfiStatus::ok()` above, and remains valid and writable for
+                // the duration of this call.
                 unsafe {
                     (*status).code = FFI_OK;
                 }
@@ -302,6 +308,10 @@ where
                     Some(f) => (f.as_ptr(), f.len()),
                     None => (ptr::null(), 0),
                 };
+                // SAFETY: `status` is non-null, valid, and writable for an
+                // `FfiStatus`; it was initialized with `FfiStatus::ok()` (which
+                // owns no heap allocation), so overwriting via `ptr::write` does
+                // not leak.
                 unsafe {
                     ptr::write(
                         status,
@@ -339,6 +349,10 @@ where
                         }
                     }
                 };
+                // SAFETY: `status` is non-null, valid, and writable for an
+                // `FfiStatus`; it was initialized with `FfiStatus::ok()` (which
+                // owns no heap allocation), so overwriting via `ptr::write` does
+                // not leak.
                 unsafe {
                     ptr::write(status, st);
                 }

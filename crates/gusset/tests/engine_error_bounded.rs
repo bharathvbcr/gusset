@@ -9,6 +9,7 @@
 //!
 //! Separate binary: registers a process-global engine handler.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
 #![allow(unsafe_code)]
 
 use gusset::ffi::status::{FfiStatus, FFI_ERR, FFI_OK};

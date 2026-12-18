@@ -15,6 +15,7 @@
 //! Separate binary: registers a process-global engine handler and reads
 //! process-global counters, so it holds a single test.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
 #![allow(unsafe_code)]
 
 use gusset::ffi::status::FFI_OK;

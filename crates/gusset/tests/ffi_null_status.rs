@@ -12,6 +12,7 @@
 //! Separate binary: the diagnostic engine is used, which requires that no
 //! process-global engine handler is registered.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
 #![allow(unsafe_code)]
 
 use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};

@@ -227,6 +227,8 @@ unsafe fn poison_checked_outcome(h: &Handle, status: *mut FfiStatus, res: Result
         Err(FFI_PANIC) => poison_on_panic(h, FFI_PANIC),
         Err(_) if h.is_poisoned() => {
             if !status.is_null() {
+                // SAFETY: Caller guarantees non-null `status` points to the
+                // `FfiStatus` previously initialized by `ffi_guard_code`.
                 unsafe {
                     FfiStatus::overwrite(status, FfiStatus::poisoned("handle is poisoned"));
                 }
@@ -244,6 +246,8 @@ unsafe fn poison_checked_outcome(h: &Handle, status: *mut FfiStatus, res: Result
 /// `status` must be null or valid for a write of an `FfiStatus`.
 unsafe fn refuse_arg(status: *mut FfiStatus, msg: &str) -> i32 {
     if !status.is_null() {
+        // SAFETY: Caller guarantees non-null `status` is valid, aligned, and
+        // writable for an `FfiStatus`; `ptr::write` initializes it directly.
         unsafe {
             ptr::write(status, FfiStatus::bad_arg(msg));
         }
@@ -258,6 +262,8 @@ unsafe fn refuse_arg(status: *mut FfiStatus, msg: &str) -> i32 {
 /// `status` must be null or valid for a write of an `FfiStatus`.
 unsafe fn refuse_poisoned(status: *mut FfiStatus) -> i32 {
     if !status.is_null() {
+        // SAFETY: Caller guarantees non-null `status` is valid, aligned, and
+        // writable for an `FfiStatus`; `ptr::write` initializes it directly.
         unsafe {
             ptr::write(status, FfiStatus::poisoned("handle is poisoned"));
         }
@@ -293,6 +299,8 @@ pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
                     align_of::<AllocStats>() as u32,
                 ],
             };
+            // SAFETY: `out` was checked non-null and the FFI caller guarantees
+            // it points to valid, aligned, writable memory for an `AbiLayout`.
             unsafe {
                 ptr::write(out, layout);
             }
@@ -323,6 +331,9 @@ pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, c
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (off, sz) = fields::layout();
         let take = (cap as usize).min(fields::ABI_FIELD_COUNT);
+        // SAFETY: Caller guarantees each non-null pointer (`offsets`, `sizes`)
+        // addresses at least `cap` writable `u32` elements; `take <= cap` keeps
+        // every `add(i)` write strictly in bounds.
         unsafe {
             if !offsets.is_null() {
                 for (i, value) in off.iter().enumerate().take(take) {
@@ -428,9 +439,12 @@ pub unsafe extern "C" fn gusset_handle_open(
     status: *mut FfiStatus,
 ) -> i32 {
     if out_handle.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "out_handle is null") };
     }
 
+    // SAFETY: Caller guarantees `status` is null or writable for `FfiStatus`, and
+    // `out_handle` was checked non-null and is valid for writing `*mut Handle`.
     let res = unsafe {
         ffi_guard_code(status, || {
             let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
@@ -465,9 +479,12 @@ pub unsafe extern "C" fn gusset_handle_open(
 #[no_mangle]
 pub unsafe extern "C" fn gusset_handle_close(handle: *mut Handle, status: *mut FfiStatus) -> i32 {
     if handle.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "handle is null") };
     }
 
+    // SAFETY: Caller guarantees `status` is null or writable for `FfiStatus`, and
+    // `handle` is an exclusive, unclosed `Arc::into_raw` pointer from `gusset_handle_open`.
     let res = unsafe {
         ffi_guard_code(status, || {
             let arc = Arc::from_raw(handle);
@@ -508,11 +525,15 @@ pub unsafe extern "C" fn gusset_submit(
     status: *mut FfiStatus,
 ) -> i32 {
     if handle.is_null() || header.is_null() || out_ticket.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "null argument passed to submit") };
     }
 
+    // SAFETY: `handle` was checked non-null and caller guarantees it points to a
+    // live `Handle` for the duration of this call.
     let h = unsafe { &*handle };
     if h.is_poisoned() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_poisoned(status) };
     }
 
@@ -526,8 +547,10 @@ pub unsafe extern "C" fn gusset_submit(
     let input_slice: &[u8] = if buffer_id != 0 || input_len == 0 {
         &[]
     } else if input_ptr.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "input_ptr is null with a nonzero input_len") };
     } else if input_len > crate::pool::MAX_INLINE_INPUT {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe {
             refuse_arg(
                 status,
@@ -535,10 +558,17 @@ pub unsafe extern "C" fn gusset_submit(
             )
         };
     } else {
+        // SAFETY: `input_ptr` is non-null, `0 < input_len <= MAX_INLINE_INPUT`
+        // (well below `isize::MAX`), and caller guarantees `input_len` readable
+        // bytes for the duration of this call.
         unsafe { std::slice::from_raw_parts(input_ptr, input_len) }
     };
+    // SAFETY: `header` was checked non-null and caller guarantees it points to a
+    // valid, aligned `CallHeader` for the duration of this call.
     let call_header = unsafe { *header };
 
+    // SAFETY: Caller guarantees `status` is null or writable for `FfiStatus`, and
+    // `out_ticket` was checked non-null and is valid for writing a `u64`.
     let res = unsafe {
         ffi_guard_code(status, || {
             #[cfg(test)]
@@ -549,6 +579,7 @@ pub unsafe extern "C" fn gusset_submit(
         })
     };
 
+    // SAFETY: `status` is null or was initialized by `ffi_guard_code` above.
     unsafe { poison_checked_outcome(h, status, res) }
 }
 
@@ -567,11 +598,16 @@ pub unsafe extern "C" fn gusset_take(
     status: *mut FfiStatus,
 ) -> i32 {
     if handle.is_null() || out_buf_id.is_null() || out_ptr.is_null() || out_len.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "null argument passed to take") };
     }
 
+    // SAFETY: `handle` was checked non-null and caller guarantees it points to a
+    // live `Handle` for the duration of this call.
     let h = unsafe { &*handle };
 
+    // SAFETY: Caller guarantees `status` is null or writable for `FfiStatus`, and
+    // `out_buf_id`, `out_ptr`, and `out_len` are non-null writable out-pointers.
     let res = unsafe {
         ffi_guard_code(status, || -> Result<(), FfiError> {
             #[cfg(test)]
@@ -652,10 +688,14 @@ pub unsafe extern "C" fn gusset_cancel(
     status: *mut FfiStatus,
 ) -> i32 {
     if handle.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "handle is null") };
     }
 
+    // SAFETY: `handle` was checked non-null and caller guarantees it points to a
+    // live `Handle` for the duration of this call.
     let h = unsafe { &*handle };
+    // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
     let res = unsafe {
         ffi_guard_code(status, || {
             #[cfg(test)]
@@ -679,10 +719,14 @@ pub unsafe extern "C" fn gusset_cancel(
 #[no_mangle]
 pub unsafe extern "C" fn gusset_cancel_all(handle: *mut Handle, status: *mut FfiStatus) -> i32 {
     if handle.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "handle is null") };
     }
 
+    // SAFETY: `handle` was checked non-null and caller guarantees it points to a
+    // live `Handle` for the duration of this call.
     let h = unsafe { &*handle };
+    // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
     let res = unsafe {
         ffi_guard_code(status, || {
             #[cfg(test)]
@@ -727,10 +771,15 @@ pub unsafe extern "C" fn gusset_handle_ring(
         || out_slots.is_null()
         || out_capacity.is_null()
     {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "null handle or out pointer") };
     }
 
+    // SAFETY: `handle` was checked non-null and caller guarantees it points to a
+    // live `Handle` for the duration of this call.
     let h = unsafe { &*handle };
+    // SAFETY: Caller guarantees `status` is null or writable for `FfiStatus`, and
+    // `out_ring`, `out_shared`, `out_slots`, and `out_capacity` are non-null writable out-pointers.
     let res = unsafe {
         ffi_guard_code(status, || {
             #[cfg(test)]
@@ -761,6 +810,8 @@ pub unsafe extern "C" fn gusset_ring_release(ring: *const Ring) {
         return;
     }
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ring` is non-null and caller guarantees it is an unreleased
+        // `Arc::into_raw` pointer from `gusset_handle_ring` with no active readers.
         drop(unsafe { Arc::from_raw(ring) });
     })) {
         drop_panic_payload(payload);
@@ -775,8 +826,12 @@ pub unsafe extern "C" fn gusset_ring_release(ring: *const Ring) {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
     if !status.is_null() {
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            (*status).free_msg();
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `status` is non-null and caller guarantees it points to a
+            // valid `FfiStatus` whose `msg` (if any) was allocated by `FfiStatus::new_err`.
+            unsafe {
+                (*status).free_msg();
+            }
         })) {
             drop_panic_payload(payload);
         }
@@ -802,6 +857,8 @@ pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
                 }
             }
         };
+        // SAFETY: `out` was checked non-null and caller guarantees it points to
+        // valid, aligned, writable memory for an `AllocStats`.
         unsafe {
             ptr::write(out, stats);
         }
@@ -822,6 +879,8 @@ pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
 pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written: *mut usize) {
     if buf.is_null() || len == 0 || out_written.is_null() {
         if !out_written.is_null() {
+            // SAFETY: `out_written` was checked non-null and caller guarantees it
+            // points to valid, aligned, writable memory for a `usize`.
             unsafe {
                 ptr::write(out_written, 0);
             }
@@ -837,6 +896,9 @@ pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written
         };
         let log_buf = &mut *ring.buf;
         let count = drain_cut(log_buf, len);
+        // SAFETY: `count <= log_buf.len()` and `count <= len`; `log_buf` is
+        // locked Rust-owned memory disjoint from caller's `buf`, and caller
+        // guarantees `buf` is valid for `len` writable bytes.
         unsafe {
             ptr::copy_nonoverlapping(log_buf.as_ptr(), buf, count);
         }
@@ -849,6 +911,8 @@ pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written
             0
         }
     };
+    // SAFETY: `out_written` was checked non-null above and caller guarantees it
+    // points to valid, aligned, writable memory for a `usize`.
     unsafe {
         ptr::write(out_written, written);
     }
@@ -899,14 +963,20 @@ pub unsafe extern "C" fn gusset_buf_alloc(
     status: *mut FfiStatus,
 ) -> i32 {
     if handle.is_null() || out_id.is_null() || out_ptr.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "null argument passed to buf_alloc") };
     }
 
+    // SAFETY: `handle` was checked non-null and caller guarantees it points to a
+    // live `Handle` for the duration of this call.
     let h = unsafe { &*handle };
     if h.is_poisoned() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_poisoned(status) };
     }
 
+    // SAFETY: Caller guarantees `status` is null or writable for `FfiStatus`, and
+    // `out_id` and `out_ptr` are non-null writable out-pointers.
     let res = unsafe {
         ffi_guard_code(status, || {
             #[cfg(test)]
@@ -918,6 +988,7 @@ pub unsafe extern "C" fn gusset_buf_alloc(
         })
     };
 
+    // SAFETY: `status` is null or was initialized by `ffi_guard_code` above.
     unsafe { poison_checked_outcome(h, status, res) }
 }
 
@@ -933,10 +1004,14 @@ pub unsafe extern "C" fn gusset_buf_free(
     status: *mut FfiStatus,
 ) -> i32 {
     if handle.is_null() {
+        // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
         return unsafe { refuse_arg(status, "handle is null") };
     }
 
+    // SAFETY: `handle` was checked non-null and caller guarantees it points to a
+    // live `Handle` for the duration of this call.
     let h = unsafe { &*handle };
+    // SAFETY: Caller guarantees `status` is null or valid for writing `FfiStatus`.
     let res = unsafe {
         ffi_guard_code(status, || {
             #[cfg(test)]

@@ -12,6 +12,8 @@
 //!
 //! Separate binary because it installs the counting global allocator.
 
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use gusset::ffi::status::{FfiStatus, FFI_ERR};
 use gusset::{get_alloc_stats, Counting};
 use std::alloc::System;
