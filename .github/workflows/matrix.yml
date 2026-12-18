@@ -121,6 +121,16 @@ jobs:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: go test -v -timeout 10m ./...
 
+      # Optional contrib/otel submodule: verify it builds, vets, and passes its
+      # trace-correlation and log-bridge tests against the root module without
+      # adding any third-party dependencies to the root go.mod.
+      - name: Test optional contrib/otel submodule
+        if: success() || failure()
+        run: |
+          cd contrib/otel
+          go vet ./...
+          go test -v -count=1 ./...
+
       # Adopters may build with Go 1.27's SIMD experiment for their own
       # kernels; Gusset must keep working under it. Also checks that the SIMD
       # benchmark kernel agrees with the scalar Go and the Rust kernels.

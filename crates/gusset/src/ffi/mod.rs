@@ -52,6 +52,51 @@ pub const GUSSET_ABI_VERSION: u32 = 2;
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
 
+/// Binary log frame magic byte ('G').
+pub const LOG_FRAME_MAGIC: u8 = 0x47;
+
+/// Binary log frame wire format version.
+pub const LOG_FRAME_VERSION: u8 = 0x01;
+
+/// Fixed header size of a binary log frame, in bytes:
+/// magic(1) + version(1) + frame_len(2) + ts_ns(8) + level(1) + flags(1) +
+/// opcode(4) + handle_id(8) + ticket(8) + trace_id(16) + span_id(8) = 58.
+pub const LOG_FRAME_HEADER_LEN: usize = 58;
+
+/// Maximum total length of a single binary log frame (u16::MAX, fits inside LOG_RING_CAPACITY).
+pub const LOG_FRAME_MAX_LEN: usize = u16::MAX as usize;
+
+/// Log severity levels for binary log records.
+pub const LOG_LEVEL_DEBUG: u8 = 1;
+/// Informational log severity.
+pub const LOG_LEVEL_INFO: u8 = 2;
+/// Warning log severity.
+pub const LOG_LEVEL_WARN: u8 = 3;
+/// Error log severity.
+pub const LOG_LEVEL_ERROR: u8 = 4;
+
+/// Binary log frame flag: record carries a non-zero trace or span identifier.
+pub const LOG_FLAG_HAS_TRACE: u8 = 1 << 0;
+/// Binary log frame flag: UTF-8 message was truncated to fit `LOG_FRAME_MAX_LEN`.
+pub const LOG_FLAG_TRUNCATED: u8 = 1 << 1;
+
+/// Structured correlation metadata for a binary log record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LogRecordMeta {
+    /// Severity level (`LOG_LEVEL_DEBUG`..=`LOG_LEVEL_ERROR`).
+    pub level: u8,
+    /// Engine dispatch opcode (`CallHeader.reserved`), or 0 if unset.
+    pub opcode: u32,
+    /// Owning handle identifier, or 0 if process-global.
+    pub handle_id: u64,
+    /// Work-unit ticket identifier, or 0 if not ticket-scoped.
+    pub ticket: u64,
+    /// OpenTelemetry 16-byte trace ID (zeros if absent).
+    pub trace_id: [u8; 16],
+    /// OpenTelemetry 8-byte span ID (zeros if absent).
+    pub span_id: [u8; 8],
+}
+
 /// The log ring. Nothing done while holding it blocks, calls out, or logs: an
 /// append is one scan and one front shift (see [`evict_cut`]), a drain one copy
 /// and one shift. That is what lets every caller but a re-entrant one wait for
@@ -114,16 +159,25 @@ fn lock_log_ring() -> Option<LogRingGuard> {
     Some(LogRingGuard { buf })
 }
 
-/// Appends a log line to the bounded internal ring buffer.
+/// Appends a log line to the bounded internal ring buffer as a binary log frame.
 ///
-/// Evicts whole lines from the front until the new line fits, rather than clearing
-/// the ring: an overflow used to discard every diagnostic collected so far, which is
-/// exactly the moment those diagnostics matter. A line longer than the whole budget
-/// is truncated instead of being appended wholesale, which previously let one
-/// oversized message push the buffer past its cap without limit.
+/// Evicts whole binary frames from the front until the new frame fits, rather than
+/// clearing the ring. A message longer than `LOG_FRAME_MAX_LEN - LOG_FRAME_HEADER_LEN`
+/// is truncated on a UTF-8 character boundary and flagged with `LOG_FLAG_TRUNCATED`.
 /// Waits for the ring when another thread holds it; a call re-entered on the
-/// thread already holding it (a panic hook) drops its line instead of deadlocking.
+/// thread already holding it (a panic hook) drops its record instead of deadlocking.
 pub fn log_event(line: &str) {
+    log_record(
+        LogRecordMeta {
+            level: LOG_LEVEL_INFO,
+            ..LogRecordMeta::default()
+        },
+        line,
+    );
+}
+
+/// Appends a structured binary log frame to the bounded internal ring buffer.
+pub fn log_record(meta: LogRecordMeta, msg: &str) {
     let Some(mut ring) = lock_log_ring() else {
         LOG_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LOG_DROPPED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -137,53 +191,102 @@ pub fn log_event(line: &str) {
             "gusset: {} log line(s) dropped while the ring was busy",
             dropped
         );
-        append_line(buf, &note);
+        append_frame(
+            buf,
+            LogRecordMeta {
+                level: LOG_LEVEL_WARN,
+                ..LogRecordMeta::default()
+            },
+            &note,
+        );
     }
-    append_line(buf, line);
+    append_frame(buf, meta, msg);
 }
 
-/// Appends one line to the ring, evicting whole lines from the front.
-fn append_line(buf: &mut Vec<u8>, line: &str) {
-    // Reserve one byte for the newline. Truncate on a char boundary so the ring
-    // never hands Go a partial UTF-8 sequence.
-    let max_payload = LOG_RING_CAPACITY - 1;
-    let bytes = if line.len() > max_payload {
+fn now_unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Appends one versioned binary frame to the ring, evicting whole frames from the front.
+fn append_frame(buf: &mut Vec<u8>, meta: LogRecordMeta, msg: &str) {
+    let max_payload = LOG_FRAME_MAX_LEN - LOG_FRAME_HEADER_LEN;
+    let mut flags: u8 = 0;
+    if meta.trace_id != [0u8; 16] || meta.span_id != [0u8; 8] {
+        flags |= LOG_FLAG_HAS_TRACE;
+    }
+    let bytes = if msg.len() > max_payload {
+        flags |= LOG_FLAG_TRUNCATED;
         let mut end = max_payload;
-        while end > 0 && !line.is_char_boundary(end) {
+        while end > 0 && !msg.is_char_boundary(end) {
             end -= 1;
         }
-        &line.as_bytes()[..end]
+        &msg.as_bytes()[..end]
     } else {
-        line.as_bytes()
+        msg.as_bytes()
     };
-    let cut = evict_cut(buf, bytes.len() + 1);
+
+    let frame_len = LOG_FRAME_HEADER_LEN + bytes.len();
+    let cut = evict_cut(buf, frame_len);
     buf.drain(..cut);
+
+    let level = if meta.level == 0 {
+        LOG_LEVEL_INFO
+    } else {
+        meta.level
+    };
+    let ts_ns = now_unix_ns();
+    let mut hdr = [0u8; LOG_FRAME_HEADER_LEN];
+    hdr[0] = LOG_FRAME_MAGIC;
+    hdr[1] = LOG_FRAME_VERSION;
+    hdr[2..4].copy_from_slice(&(frame_len as u16).to_le_bytes());
+    hdr[4..12].copy_from_slice(&ts_ns.to_le_bytes());
+    hdr[12] = level;
+    hdr[13] = flags;
+    hdr[14..18].copy_from_slice(&meta.opcode.to_le_bytes());
+    hdr[18..26].copy_from_slice(&meta.handle_id.to_le_bytes());
+    hdr[26..34].copy_from_slice(&meta.ticket.to_le_bytes());
+    hdr[34..50].copy_from_slice(&meta.trace_id);
+    hdr[50..58].copy_from_slice(&meta.span_id);
+
+    buf.extend_from_slice(&hdr);
     buf.extend_from_slice(bytes);
-    buf.push(b'\n');
+}
+
+/// Reads the total byte length of the binary frame starting at `ring[pos..]`,
+/// returning `None` if the header is missing or malformed.
+#[inline]
+fn read_frame_len(ring: &[u8], pos: usize) -> Option<usize> {
+    if pos + 4 > ring.len() {
+        return None;
+    }
+    if ring[pos] != LOG_FRAME_MAGIC || ring[pos + 1] != LOG_FRAME_VERSION {
+        return None;
+    }
+    let len = u16::from_le_bytes([ring[pos + 2], ring[pos + 3]]) as usize;
+    if len < LOG_FRAME_HEADER_LEN || pos + len > ring.len() {
+        return None;
+    }
+    Some(len)
 }
 
 /// How many bytes to evict from the front of `ring` so that `needed` more fit
-/// in `LOG_RING_CAPACITY`: the fewest whole lines that make room, or all of
-/// `ring` when no line boundary does (the rest is one partial line).
-///
-/// Found in one forward scan and evicted in one shift. Evicting one line per
-/// shift moved the rest of the ring once per line under the ring lock: a
-/// 60 KiB line onto 8000 eight-byte lines took 2.8 ms in a release build,
-/// against 17 µs onto three large lines.
+/// in `LOG_RING_CAPACITY`: the fewest whole binary frames that make room, or all
+/// of `ring` if malformed or `needed` exceeds capacity.
 fn evict_cut(ring: &[u8], needed: usize) -> usize {
     let excess = (ring.len() + needed).saturating_sub(LOG_RING_CAPACITY);
     if excess == 0 {
         return 0;
     }
-    // The cut lands just past a newline at index excess - 1 or later. A
-    // `needed` beyond the capacity (`append_line` never asks) empties the ring.
-    match ring
-        .get(excess - 1..)
-        .and_then(|tail| tail.iter().position(|&b| b == b'\n'))
-    {
-        Some(at) => excess + at,
-        None => ring.len(),
+    let mut pos = 0usize;
+    while pos < excess {
+        match read_frame_len(ring, pos) {
+            Some(frame_len) => pos += frame_len,
+            None => return ring.len(),
+        }
     }
+    pos.min(ring.len())
 }
 
 /// Passes a handle-bound export's failure code through, poisoning the handle
@@ -364,7 +467,13 @@ pub unsafe extern "C" fn gusset_init() -> i32 {
         // payload whose destructor panics unwind out of `extern "C"`.
         Err(payload) => {
             let msg = extract_panic_payload(payload);
-            log_event(&format!("gusset: init panicked: {}", msg));
+            log_record(
+                LogRecordMeta {
+                    level: LOG_LEVEL_ERROR,
+                    ..LogRecordMeta::default()
+                },
+                &format!("gusset: init panicked: {}", msg),
+            );
             FFI_PANIC
         }
     }
@@ -395,17 +504,29 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
         if remaining == 0 {
             FFI_OK
         } else {
-            log_event(&format!(
-                "gusset: shutdown drain budget of {} ms expired with {} work unit(s) still in flight",
-                drain_ms, remaining
-            ));
+            log_record(
+                LogRecordMeta {
+                    level: LOG_LEVEL_WARN,
+                    ..LogRecordMeta::default()
+                },
+                &format!(
+                    "gusset: shutdown drain budget of {} ms expired with {} work unit(s) still in flight",
+                    drain_ms, remaining
+                ),
+            );
             FFI_ERR
         }
     })) {
         Ok(code) => code,
         Err(payload) => {
             let msg = extract_panic_payload(payload);
-            log_event(&format!("gusset: shutdown panicked: {}", msg));
+            log_record(
+                LogRecordMeta {
+                    level: LOG_LEVEL_ERROR,
+                    ..LogRecordMeta::default()
+                },
+                &format!("gusset: shutdown panicked: {}", msg),
+            );
             FFI_PANIC
         }
     }
@@ -856,30 +977,27 @@ pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written
 
 /// How many bytes of `ring` a drain into `cap` bytes hands over.
 ///
-/// Everything, when it fits. Otherwise up to the last whole line that fits,
-/// or, for a single line longer than `cap`, up to the last character boundary.
-/// Cutting at `cap` split lines across drains and characters across chunks,
-/// breaking `append_line`'s promise that Go never sees a partial UTF-8
-/// sequence. A `cap` smaller than the first character still hands over `cap`
-/// raw bytes: returning 0 would read as "empty" and strand the ring.
+/// Always lands on a whole binary frame boundary so `gusset_drain_logs` never
+/// splits a frame across calls. If `cap` is smaller than the first frame, returns
+/// `0` and leaves the frame intact in the ring for a caller with a larger buffer.
 fn drain_cut(ring: &[u8], cap: usize) -> usize {
-    let count = ring.len().min(cap);
-    if count == ring.len() {
-        return count;
+    if ring.is_empty() || cap == 0 {
+        return 0;
     }
-    if let Some(nl) = ring[..count].iter().rposition(|&b| b == b'\n') {
-        return nl + 1;
+    if ring.len() <= cap {
+        return ring.len();
     }
-    let mut cut = count;
-    // `ring[cut]` exists: count < ring.len(). A UTF-8 continuation byte is 10xxxxxx.
-    while cut > 0 && ring[cut] & 0xC0 == 0x80 {
-        cut -= 1;
+    let mut pos = 0usize;
+    while pos < ring.len() {
+        let Some(frame_len) = read_frame_len(ring, pos) else {
+            break;
+        };
+        if pos + frame_len > cap {
+            break;
+        }
+        pos += frame_len;
     }
-    if cut == 0 {
-        count
-    } else {
-        cut
-    }
+    pos
 }
 
 /// 13. Allocates 64-byte aligned Rust-owned buffer memory (R16).
@@ -1012,37 +1130,50 @@ mod abi_field_export_tests {
 
 #[cfg(test)]
 mod drain_cut_tests {
-    use super::drain_cut;
+    use super::{append_frame, drain_cut, LogRecordMeta, LOG_FRAME_HEADER_LEN, LOG_LEVEL_INFO};
 
     #[test]
-    fn a_cut_prefers_lines_then_characters_and_always_progresses() {
-        let ring = "ab\n€€\n".as_bytes();
-        assert_eq!(drain_cut(ring, 64), ring.len(), "everything that fits");
-        assert_eq!(drain_cut(ring, 5), 3, "the last whole line that fits");
-        // "€€\n" alone, cap 4: no newline, and byte 4 is mid-character.
-        let tail = "€€\n".as_bytes();
-        assert_eq!(drain_cut(tail, 4), 3, "back to the character boundary");
-        assert_eq!(drain_cut(tail, 1), 1, "smaller than a character: raw bytes");
+    fn a_cut_drains_whole_binary_frames_and_never_splits() {
+        let meta = LogRecordMeta {
+            level: LOG_LEVEL_INFO,
+            ..LogRecordMeta::default()
+        };
+        let mut ring = Vec::new();
+        append_frame(&mut ring, meta, "ab"); // 60 bytes
+        let first_len = LOG_FRAME_HEADER_LEN + 2;
+        append_frame(&mut ring, meta, "€€"); // 64 bytes
+        let second_len = LOG_FRAME_HEADER_LEN + 6;
+        assert_eq!(ring.len(), first_len + second_len);
+
+        assert_eq!(drain_cut(&ring, 256), ring.len(), "everything that fits");
         assert_eq!(
-            drain_cut(&tail[1..], 1),
-            1,
-            "starting mid-character still progresses"
+            drain_cut(&ring, first_len + 10),
+            first_len,
+            "the last whole binary frame that fits"
+        );
+        assert_eq!(
+            drain_cut(&ring, first_len - 1),
+            0,
+            "smaller than first frame returns 0 without splitting"
         );
         assert_eq!(drain_cut(&[], 8), 0);
+        assert_eq!(drain_cut(&ring, 0), 0);
     }
 }
 
 #[cfg(test)]
 mod evict_cut_tests {
-    use super::{append_line, evict_cut, LOG_RING_CAPACITY};
+    use super::{
+        append_frame, evict_cut, read_frame_len, LogRecordMeta, LOG_FRAME_HEADER_LEN,
+        LOG_FRAME_MAGIC, LOG_FRAME_VERSION, LOG_LEVEL_INFO, LOG_RING_CAPACITY,
+    };
 
-    /// Eviction as it was specified: drop the oldest line, newline included,
-    /// until `needed` fits; a remainder with no newline is one partial line.
-    fn evict_line_by_line(ring: &mut Vec<u8>, needed: usize) {
+    /// Eviction as specified: drop the oldest whole binary frame until `needed` fits.
+    fn evict_frame_by_frame(ring: &mut Vec<u8>, needed: usize) {
         while ring.len() + needed > LOG_RING_CAPACITY {
-            match ring.iter().position(|&b| b == b'\n') {
-                Some(nl) => {
-                    ring.drain(..=nl);
+            match read_frame_len(ring, 0) {
+                Some(len) => {
+                    ring.drain(..len);
                 }
                 None => {
                     ring.clear();
@@ -1052,8 +1183,19 @@ mod evict_cut_tests {
         }
     }
 
+    fn push_synthetic_frame(ring: &mut Vec<u8>, payload_len: usize) {
+        let frame_len = LOG_FRAME_HEADER_LEN + payload_len;
+        let mut hdr = [0u8; LOG_FRAME_HEADER_LEN];
+        hdr[0] = LOG_FRAME_MAGIC;
+        hdr[1] = LOG_FRAME_VERSION;
+        hdr[2..4].copy_from_slice(&(frame_len as u16).to_le_bytes());
+        hdr[12] = LOG_LEVEL_INFO;
+        ring.extend_from_slice(&hdr);
+        ring.extend(std::iter::repeat_n(b'x', payload_len));
+    }
+
     #[test]
-    fn one_cut_evicts_what_line_by_line_eviction_does() {
+    fn one_cut_evicts_what_frame_by_frame_eviction_does() {
         // xorshift64*: seeded, so a failure reproduces.
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move |bound: usize| {
@@ -1062,31 +1204,22 @@ mod evict_cut_tests {
             state ^= state >> 27;
             (state.wrapping_mul(0x2545_F491_4F6C_DD1D) % bound as u64) as usize
         };
-        // Each round builds a ring of up to LOG_RING_CAPACITY bytes and evicts
-        // a copy line by line. Under Miri the 2000 rounds took 3 h 30 m of the
-        // nightly job (117993651499), so Miri runs the first 20.
         let rounds = if cfg!(miri) { 20 } else { 2000 };
         for _ in 0..rounds {
             let mut ring = Vec::new();
-            // Sometimes start mid-line, as a drain split on a character
-            // boundary leaves it.
-            if next(4) == 0 {
-                ring.extend(std::iter::repeat_n(b'p', next(300)));
-            }
             loop {
-                let len = match next(8) {
-                    0 => next(30_000),
+                let payload_len = match next(8) {
+                    0 => next(10_000),
                     _ => next(40),
                 };
-                if ring.len() + len + 1 > LOG_RING_CAPACITY {
+                if ring.len() + LOG_FRAME_HEADER_LEN + payload_len > LOG_RING_CAPACITY {
                     break;
                 }
-                ring.extend(std::iter::repeat_n(b'x', len));
-                ring.push(b'\n');
+                push_synthetic_frame(&mut ring, payload_len);
             }
-            let needed = 1 + next(LOG_RING_CAPACITY);
+            let needed = LOG_FRAME_HEADER_LEN + next(LOG_RING_CAPACITY - LOG_FRAME_HEADER_LEN);
             let mut want = ring.clone();
-            evict_line_by_line(&mut want, needed);
+            evict_frame_by_frame(&mut want, needed);
             let cut = evict_cut(&ring, needed);
             assert_eq!(
                 &ring[cut..],
@@ -1096,27 +1229,30 @@ mod evict_cut_tests {
             );
         }
         assert_eq!(evict_cut(&[], 1), 0);
-        assert_eq!(evict_cut(b"partial", LOG_RING_CAPACITY), 7);
-        assert_eq!(evict_cut(b"a\n", LOG_RING_CAPACITY + 9), 2);
+        assert_eq!(evict_cut(b"corrupt", LOG_RING_CAPACITY), 7);
     }
 
-    /// 8000 eight-byte lines (64000 bytes) and a 60 KiB line: the ring must
-    /// lose bytes 0..59905 at least, and the first line boundary from there is
-    /// past byte 59911, so 7489 lines go in one shift. Evicting a line per
-    /// shift moved the ring 7489 times under the lock (2.8 ms in release).
     #[test]
-    fn a_long_line_onto_many_short_lines_evicts_in_one_cut() {
+    fn a_long_frame_onto_many_short_frames_evicts_in_one_cut() {
         let mut ring = Vec::new();
-        for _ in 0..8000 {
-            append_line(&mut ring, "1234567");
+        let meta = LogRecordMeta {
+            level: LOG_LEVEL_INFO,
+            ..LogRecordMeta::default()
+        };
+        let unit_len = LOG_FRAME_HEADER_LEN + 6; // 64 bytes per frame
+        for _ in 0..1000 {
+            append_frame(&mut ring, meta, "123456");
         }
-        assert_eq!(ring.len(), 64_000);
+        assert_eq!(ring.len(), 1000 * unit_len);
         let long = "x".repeat(60 * 1024);
-        assert_eq!(evict_cut(&ring, long.len() + 1), 7489 * 8);
-        append_line(&mut ring, &long);
-        assert_eq!(ring.len(), 511 * 8 + long.len() + 1);
-        assert!(ring.starts_with(b"1234567\n"));
-        assert!(ring.ends_with(format!("{long}\n").as_bytes()));
+        let needed = LOG_FRAME_HEADER_LEN + long.len();
+        let cut = evict_cut(&ring, needed);
+        assert_eq!(cut % unit_len, 0, "cut must land on a whole frame boundary");
+        append_frame(&mut ring, meta, &long);
+        assert!(ring.len() <= LOG_RING_CAPACITY);
+        assert_eq!(ring[0], LOG_FRAME_MAGIC);
+        assert_eq!(ring[1], LOG_FRAME_VERSION);
+        assert!(ring.ends_with(long.as_bytes()));
     }
 }
 
@@ -1178,27 +1314,42 @@ mod log_reentry_tests {
         log_event("the line after the drops");
 
         let ring = LOG_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-        let text = match String::from_utf8(ring.clone()) {
-            Ok(t) => t,
-            Err(e) => panic!("ring is not UTF-8: {e}"),
-        };
         assert!(
             ring.len() <= LOG_RING_CAPACITY,
             "ring grew to {}",
             ring.len()
         );
-        let note_at = text
-            .find("log line(s) dropped while the ring was busy")
+        let mut messages = Vec::new();
+        let mut pos = 0usize;
+        while pos < ring.len() {
+            let Some(len) = super::read_frame_len(&ring, pos) else {
+                panic!("malformed binary frame at offset {pos}");
+            };
+            let msg = match std::str::from_utf8(&ring[pos + super::LOG_FRAME_HEADER_LEN..pos + len])
+            {
+                Ok(s) => s.to_string(),
+                Err(e) => panic!("frame message is not UTF-8: {e}"),
+            };
+            messages.push(msg);
+            pos += len;
+        }
+        assert_eq!(pos, ring.len(), "ring ended with trailing bytes");
+        let note_idx = messages
+            .iter()
+            .position(|m| m.contains("log line(s) dropped while the ring was busy"))
             .unwrap_or_else(|| panic!("no dropped-lines note in the ring"));
-        let line_at = text
-            .find("the line after the drops")
+        let line_idx = messages
+            .iter()
+            .position(|m| m == "the line after the drops")
             .unwrap_or_else(|| panic!("the post-drop line is missing"));
         assert!(
-            note_at < line_at,
+            note_idx < line_idx,
             "the note must precede the line that got in"
         );
         assert!(
-            !text.contains("dropped-one") && !text.contains("dropped-two"),
+            !messages
+                .iter()
+                .any(|m| m == "dropped-one" || m == "dropped-two"),
             "a dropped line must not appear in the ring"
         );
     }
@@ -1736,10 +1887,22 @@ mod lifecycle_panic_tests {
             }
             drained.extend_from_slice(&buf[..written]);
         }
-        let text = String::from_utf8_lossy(&drained);
+        let mut messages = Vec::new();
+        let mut pos = 0usize;
+        while pos < drained.len() {
+            let Some(len) = read_frame_len(&drained, pos) else {
+                panic!("malformed binary frame at offset {pos}");
+            };
+            let msg = String::from_utf8_lossy(&drained[pos + LOG_FRAME_HEADER_LEN..pos + len])
+                .into_owned();
+            messages.push(msg);
+            pos += len;
+        }
         assert!(
-            text.lines().any(|l| l.contains("gusset: init panicked: ")),
-            "the init panic text never reached the log ring: {text:?}"
+            messages
+                .iter()
+                .any(|m| m.contains("gusset: init panicked: ")),
+            "the init panic text never reached the log ring: {messages:?}"
         );
     }
 }

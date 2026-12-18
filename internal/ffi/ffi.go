@@ -440,8 +440,35 @@ func Init() error {
 	return &Error{Code: code, Msg: msg}
 }
 
-// lastLogLine returns the last non-empty line of drained log bytes.
+// lastLogLine returns the last non-empty message from drained log bytes.
+// It decodes binary log frames (magic 0x47, version 0x01, 58-byte header)
+// and falls back to plain-text newline splitting for unit test stubs.
 func lastLogLine(b []byte) string {
+	const (
+		frameMagic     = 0x47
+		frameVersion   = 0x01
+		frameHeaderLen = 58
+	)
+	if len(b) >= frameHeaderLen && b[0] == frameMagic && b[1] == frameVersion {
+		var last string
+		pos := 0
+		for pos+frameHeaderLen <= len(b) {
+			if b[pos] != frameMagic || b[pos+1] != frameVersion {
+				break
+			}
+			frameLen := int(uint16(b[pos+2]) | uint16(b[pos+3])<<8)
+			if frameLen < frameHeaderLen || pos+frameLen > len(b) {
+				break
+			}
+			if msg := strings.TrimSpace(string(b[pos+frameHeaderLen : pos+frameLen])); msg != "" {
+				last = msg
+			}
+			pos += frameLen
+		}
+		if last != "" {
+			return last
+		}
+	}
 	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
 	return strings.TrimSpace(lines[len(lines)-1])
 }

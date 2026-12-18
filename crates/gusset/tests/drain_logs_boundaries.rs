@@ -12,73 +12,55 @@
 
 #![allow(unsafe_code)]
 
-use gusset::ffi::log_event;
+use gusset::ffi::{log_event, LOG_FRAME_HEADER_LEN, LOG_FRAME_MAGIC, LOG_FRAME_VERSION};
 
 mod props;
 
 use props::{drain_everything, drain_real as drain};
 
+fn decode_messages(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        assert!(pos + LOG_FRAME_HEADER_LEN <= bytes.len());
+        assert_eq!(bytes[pos], LOG_FRAME_MAGIC);
+        assert_eq!(bytes[pos + 1], LOG_FRAME_VERSION);
+        let len = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        assert!(len >= LOG_FRAME_HEADER_LEN && pos + len <= bytes.len());
+        let msg = std::str::from_utf8(&bytes[pos + LOG_FRAME_HEADER_LEN..pos + len])
+            .unwrap_or_else(|e| panic!("binary frame message must be valid UTF-8: {e}"));
+        out.push(msg.to_string());
+        pos += len;
+    }
+    out
+}
+
 #[test]
-fn drain_returns_whole_lines_and_whole_characters() {
+fn drain_returns_whole_binary_frames_never_splitting() {
     drain_everything();
 
-    // 3-byte characters: a cut at an arbitrary byte count lands mid-character
-    // two times out of three.
-    let first = "€".repeat(10); // 30 bytes + '\n'
+    // 3-byte characters: 30 bytes payload + 58-byte header = 88 bytes per frame.
+    let first = "€".repeat(10);
     let second = "€".repeat(10);
     log_event(&first);
     log_event(&second);
 
-    // Room for the first line and part of the second, ending mid-character.
-    let chunk = drain(31 + 5);
+    let frame_len = LOG_FRAME_HEADER_LEN + first.len();
+
+    // A buffer smaller than the first frame returns 0 and leaves the frame intact.
+    let tiny = drain(frame_len - 1);
     assert!(
-        std::str::from_utf8(&chunk).is_ok(),
-        "a drained chunk split a UTF-8 sequence: {chunk:?}"
+        tiny.is_empty(),
+        "drain must never split a binary frame when cap < frame_len"
     );
-    assert_eq!(
-        chunk,
-        format!("{first}\n").into_bytes(),
-        "a drain with room for one whole line must return exactly that line"
-    );
+
+    // Room for the first frame plus part of the second: returns exactly the first frame.
+    let chunk = drain(frame_len + 15);
+    assert_eq!(chunk.len(), frame_len);
+    assert_eq!(decode_messages(&chunk), vec![first]);
+
+    // Remaining frame drains whole.
     let rest = drain(1 << 16);
-    assert_eq!(
-        rest,
-        format!("{second}\n").into_bytes(),
-        "nothing may be lost"
-    );
-
-    // A line longer than the caller's buffer still makes progress, and each
-    // piece is valid UTF-8 on its own.
-    let long = "€".repeat(100);
-    log_event(&long);
-    let mut got = Vec::new();
-    for _ in 0..1000 {
-        let piece = drain(32);
-        if piece.is_empty() {
-            break;
-        }
-        assert!(
-            std::str::from_utf8(&piece).is_ok(),
-            "a partial-line drain split a UTF-8 sequence: {piece:?}"
-        );
-        got.extend_from_slice(&piece);
-    }
-    assert_eq!(got, format!("{long}\n").into_bytes());
-
-    // A buffer too small for even one character must not wedge the drain:
-    // returning 0 forever would read as "empty" and strand the ring.
-    log_event("€");
-    let mut got = Vec::new();
-    for _ in 0..16 {
-        let piece = drain(1);
-        if piece.is_empty() {
-            break;
-        }
-        got.extend_from_slice(&piece);
-    }
-    assert_eq!(
-        got,
-        "€\n".as_bytes(),
-        "a 1-byte buffer must still drain the ring"
-    );
+    assert_eq!(rest.len(), frame_len);
+    assert_eq!(decode_messages(&rest), vec![second]);
 }

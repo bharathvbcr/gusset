@@ -329,12 +329,13 @@ func Threads() int64 {
 	return -1
 }
 
-// DrainLogs drains logs from the internal Rust log ring into the provided
-// buffer and returns the bytes written.
+// DrainLogs drains raw binary-framed log records from the internal Rust log ring
+// into the provided buffer and returns the bytes written.
 //
-// It hands over whole lines when they fit and never splits a UTF-8
-// character, so a short return does not mean the ring is empty: call again
-// until it returns 0.
+// It hands over whole binary frames when they fit and never splits a frame
+// across calls, so a short return does not mean the ring is empty: call again
+// until it returns 0. Use [DrainLogRecords] or [DecodeLogFrames] to decode the
+// drained frames without per-record allocations.
 func DrainLogs(buf []byte) int {
 	return ffi.DrainLogs(buf)
 }
@@ -446,7 +447,7 @@ func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 //
 // An opcode that does not fit in the header's u32 is an error. Narrowing it
 // used to store the low 32 bits, and `1<<32` became 0 — the diagnostic engine.
-func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi.CallHeader, error) {
+func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, traceExtractor func(context.Context) ([16]byte, [8]byte, bool)) (ffi.CallHeader, error) {
 	header := ffi.CallHeader{
 		Flags:    flags,
 		Reserved: defaultOpcode,
@@ -458,6 +459,10 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi
 
 	if sc, ok := ctx.Value(SpanContextKey).(TraceCarrier); ok && sc != nil {
 		if err := readTraceCarrier(sc, &header); err != nil {
+			return header, err
+		}
+	} else if traceExtractor != nil {
+		if err := readTraceExtractor(ctx, traceExtractor, &header); err != nil {
 			return header, err
 		}
 	}
@@ -511,6 +516,22 @@ func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) (err error) {
 	}()
 	header.TraceID = sc.TraceID()
 	header.SpanID = sc.SpanID()
+	return nil
+}
+
+// readTraceExtractor invokes a Handle-level trace extractor configured via
+// WithTraceExtractor, turning any panic into an error before a pool permit is
+// acquired (I4). The defer is open-coded so the hot path stays allocation-free.
+func readTraceExtractor(ctx context.Context, fn func(context.Context) ([16]byte, [8]byte, bool), header *ffi.CallHeader) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("gusset: trace extractor panicked: %v", r)
+		}
+	}()
+	if tid, sid, ok := fn(ctx); ok {
+		header.TraceID = tid
+		header.SpanID = sid
+	}
 	return nil
 }
 

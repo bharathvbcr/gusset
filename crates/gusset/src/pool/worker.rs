@@ -155,14 +155,14 @@ fn deliver(
     ticket: u64,
     result: JobResult,
     wants_inline: bool,
-    #[cfg(test)] trace: [u8; 16],
+    header: crate::header::CallHeader,
 ) {
     let Some(h) = weak.upgrade() else {
         return;
     };
     let stored = catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
-        if trace == super::tests::POST_ENGINE_PANIC_TRACE {
+        if header.trace_id == super::tests::POST_ENGINE_PANIC_TRACE {
             panic!("injected post-engine panic (test)");
         }
         materialize_result(&h, result)
@@ -174,19 +174,29 @@ fn deliver(
         }),
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        h.complete(ticket, result, wants_inline)
+        h.complete(ticket, result, wants_inline, header)
     })) {
         if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
-            crate::ffi::log_event(&format!(
-                "gusset: panic while publishing the completion for ticket {}: {}; \
-                 the handle is poisoned and the ticket may have no completion",
-                ticket, msg
-            ));
+            crate::ffi::log_record(
+                crate::ffi::LogRecordMeta {
+                    level: crate::ffi::LOG_LEVEL_ERROR,
+                    opcode: header.reserved,
+                    handle_id: h.id(),
+                    ticket,
+                    trace_id: header.trace_id,
+                    span_id: header.span_id,
+                },
+                &format!(
+                    "gusset: panic while publishing the completion for ticket {}: {}; \
+                     the handle is poisoned and the ticket may have no completion",
+                    ticket, msg
+                ),
+            );
         }
     }
     // Test-only: a fault in `deliver` itself, past both inner guards.
     #[cfg(test)]
-    if trace == super::tests::DELIVER_PANIC_TRACE {
+    if header.trace_id == super::tests::DELIVER_PANIC_TRACE {
         panic!("injected deliver panic (test)");
     }
     lock_recover(&h.cancel_flags).remove(&ticket);
@@ -228,11 +238,18 @@ impl Handle {
             let outcome = match s.ready.recv_timeout(left) {
                 Ok(r) => r,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    crate::ffi::log_event(&format!(
-                        "gusset: worker gusset-w{} did not report ready within {:?}; \
-                         continuing without confirmation of its sigaltstack",
-                        s.worker_id, WORKER_READY_TIMEOUT
-                    ));
+                    crate::ffi::log_record(
+                        crate::ffi::LogRecordMeta {
+                            level: crate::ffi::LOG_LEVEL_WARN,
+                            handle_id: self.id(),
+                            ..crate::ffi::LogRecordMeta::default()
+                        },
+                        &format!(
+                            "gusset: worker gusset-w{} did not report ready within {:?}; \
+                             continuing without confirmation of its sigaltstack",
+                            s.worker_id, WORKER_READY_TIMEOUT
+                        ),
+                    );
                     Ok(())
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
@@ -292,6 +309,7 @@ impl Handle {
             let exit_delay_ms = super::tests::injected_delay_ms(&super::tests::DELAY_AFTER_EXIT);
 
             let weak_clone = weak_handle.clone();
+            let handle_id = self.id();
             let exited = Arc::clone(&self.exited);
             let receiver_clone = Arc::clone(&self.receiver);
             // Monotonic, so a respawned worker never reuses a retired worker's name
@@ -329,11 +347,18 @@ impl Handle {
                     // from the panic hook printing to a closed stderr. Blocked
                     // here, the write returns EPIPE and is handled as an error.
                     if !sys::block_sigpipe_on_this_thread() {
-                        crate::ffi::log_event(&format!(
-                            "gusset: worker gusset-w{} could not block SIGPIPE; a write to a \
-                             closed pipe from this thread will terminate the process",
-                            worker_id
-                        ));
+                        crate::ffi::log_record(
+                            crate::ffi::LogRecordMeta {
+                                level: crate::ffi::LOG_LEVEL_WARN,
+                                handle_id,
+                                ..crate::ffi::LogRecordMeta::default()
+                            },
+                            &format!(
+                                "gusset: worker gusset-w{} could not block SIGPIPE; a write to a \
+                                 closed pipe from this thread will terminate the process",
+                                worker_id
+                            ),
+                        );
                     }
 
                     // I5/R8: a staticlib never runs std::rt::init, so nothing has
@@ -363,7 +388,14 @@ impl Handle {
                                  (I5/R8)",
                                 worker_id
                             );
-                            crate::ffi::log_event(&format!("gusset: {}", msg));
+                            crate::ffi::log_record(
+                                crate::ffi::LogRecordMeta {
+                                    level: crate::ffi::LOG_LEVEL_ERROR,
+                                    handle_id,
+                                    ..crate::ffi::LogRecordMeta::default()
+                                },
+                                &format!("gusset: {}", msg),
+                            );
                             #[cfg(test)]
                             std::thread::sleep(std::time::Duration::from_millis(
                                 super::tests::FAILING_WORKER_MS.load(Ordering::Acquire),
@@ -382,19 +414,33 @@ impl Handle {
                     // until a deep engine blew the stack in production.
                     match sys::current_thread_stack_size() {
                         Some(got) if got < WORKER_STACK_SIZE => {
-                            crate::ffi::log_event(&format!(
-                                "gusset: worker gusset-w{} has a {} byte stack, below the \
-                                 requested {} bytes; deep engine recursion may overflow (I5/R8)",
-                                worker_id, got, WORKER_STACK_SIZE
-                            ));
+                            crate::ffi::log_record(
+                                crate::ffi::LogRecordMeta {
+                                    level: crate::ffi::LOG_LEVEL_WARN,
+                                    handle_id,
+                                    ..crate::ffi::LogRecordMeta::default()
+                                },
+                                &format!(
+                                    "gusset: worker gusset-w{} has a {} byte stack, below the \
+                                     requested {} bytes; deep engine recursion may overflow (I5/R8)",
+                                    worker_id, got, WORKER_STACK_SIZE
+                                ),
+                            );
                         }
                         Some(_) => {}
                         None => {
-                            crate::ffi::log_event(&format!(
-                                "gusset: worker gusset-w{} could not read back its stack size; \
-                                 the 8 MiB guarantee is unverified on this platform (I5/R8)",
-                                worker_id
-                            ));
+                            crate::ffi::log_record(
+                                crate::ffi::LogRecordMeta {
+                                    level: crate::ffi::LOG_LEVEL_WARN,
+                                    handle_id,
+                                    ..crate::ffi::LogRecordMeta::default()
+                                },
+                                &format!(
+                                    "gusset: worker gusset-w{} could not read back its stack size; \
+                                     the 8 MiB guarantee is unverified on this platform (I5/R8)",
+                                    worker_id
+                                ),
+                            );
                         }
                     }
 
@@ -406,11 +452,10 @@ impl Handle {
                             None => break,
                         };
                         let ticket = unit.ticket;
+                        let header = *unit.ctx.header();
                         #[cfg(test)]
-                        let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
-                        #[cfg(test)]
-                        let trace = unit.ctx.header().trace_id;
-                        let wants_inline = unit.ctx.header().flags
+                        let kill_me = header.trace_id == super::tests::KILL_TRACE;
+                        let wants_inline = header.flags
                             & crate::header::GUSSET_FLAG_INLINE_COMPLETION
                             != 0;
 
@@ -441,24 +486,27 @@ impl Handle {
                         // catches poisons the handle, is logged, and still takes
                         // the unit out of flight.
                         let delivered = catch_unwind(AssertUnwindSafe(|| {
-                            deliver(
-                                &weak_clone,
-                                ticket,
-                                result,
-                                wants_inline,
-                                #[cfg(test)]
-                                trace,
-                            )
+                            deliver(&weak_clone, ticket, result, wants_inline, header)
                         }));
                         if let Err(payload) = delivered {
                             if let JobResult::Panic { msg, .. } =
                                 caught_panic(&weak_clone, payload, |msg| msg)
                             {
-                                crate::ffi::log_event(&format!(
-                                    "gusset: panic delivering the completion for ticket {}: \
-                                     {}; the handle is poisoned",
-                                    ticket, msg
-                                ));
+                                crate::ffi::log_record(
+                                    crate::ffi::LogRecordMeta {
+                                        level: crate::ffi::LOG_LEVEL_ERROR,
+                                        opcode: header.reserved,
+                                        handle_id,
+                                        ticket,
+                                        trace_id: header.trace_id,
+                                        span_id: header.span_id,
+                                    },
+                                    &format!(
+                                        "gusset: panic delivering the completion for ticket {}: \
+                                         {}; the handle is poisoned",
+                                        ticket, msg
+                                    ),
+                                );
                             }
                             // `deliver` may not have reached its own removal.
                             if let Some(h) = weak_clone.upgrade() {

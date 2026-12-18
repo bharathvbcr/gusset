@@ -158,6 +158,31 @@ fn log_ring_evicts_oldest_and_stays_bounded() {
         out
     }
 
+    fn decode_messages(bytes: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            assert!(
+                pos + gusset::ffi::LOG_FRAME_HEADER_LEN <= bytes.len(),
+                "truncated binary frame header at offset {pos}"
+            );
+            assert_eq!(bytes[pos], gusset::ffi::LOG_FRAME_MAGIC);
+            assert_eq!(bytes[pos + 1], gusset::ffi::LOG_FRAME_VERSION);
+            let frame_len = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            assert!(
+                frame_len >= gusset::ffi::LOG_FRAME_HEADER_LEN && pos + frame_len <= bytes.len(),
+                "invalid binary frame length {frame_len} at offset {pos}"
+            );
+            let msg = std::str::from_utf8(
+                &bytes[pos + gusset::ffi::LOG_FRAME_HEADER_LEN..pos + frame_len],
+            )
+            .unwrap_or_else(|e| panic!("binary frame message must be valid UTF-8: {e}"));
+            out.push(msg.to_string());
+            pos += frame_len;
+        }
+        out
+    }
+
     // Part 1: a line larger than the whole ring is truncated, not stored whole.
     // Previously nothing capped a single line, so one oversized message grew the
     // buffer past its budget without limit.
@@ -169,10 +194,13 @@ fn log_ring_evicts_oldest_and_stays_bounded() {
         "an oversized line must be truncated to the ring budget, stored {} bytes",
         stored.len()
     );
+    let stored_msgs = decode_messages(&stored);
+    assert!(
+        !stored_msgs.is_empty(),
+        "truncated frame must still decode cleanly"
+    );
 
-    // Part 2: overflow evicts the oldest lines and keeps the newest. The old
-    // implementation called buf.clear() instead, discarding every diagnostic
-    // collected so far at exactly the moment they were worth having.
+    // Part 2: overflow evicts the oldest frames and keeps the newest.
     const LINES: usize = 20_000;
     for i in 0..LINES {
         log_event(&format!("line-{}", i));
@@ -189,27 +217,18 @@ fn log_ring_evicts_oldest_and_stays_bounded() {
         "overflow must evict, not clear: the ring should still hold recent lines"
     );
 
-    let text = String::from_utf8_lossy(&out);
+    let messages = decode_messages(&out);
     assert!(
-        text.contains(&format!("line-{}", LINES - 1)),
+        messages.iter().any(|m| m == &format!("line-{}", LINES - 1)),
         "the newest line must survive eviction"
     );
     assert!(
-        !text.contains("line-0\n"),
+        !messages.iter().any(|m| m == "line-0"),
         "the oldest lines must have been evicted"
     );
 
-    // The ring is process-wide and this binary's other tests can log into it
-    // (LOG_RING_DRAIN_LOCK is crate-internal, so it cannot be taken here), so
-    // the drain may hold foreign lines between ours. Only this test's own
-    // `line-N` lines are judged, and they are judged strictly:
-    //  * each is whole, `line-` and digits only;
-    //  * their numbers rise by exactly one, so eviction took the oldest first
-    //    and never a line from the middle;
-    //  * the first line is not the tail of the line evicted before ours (a
-    //    half-evicted line would be left at the front of the ring).
     let mut previous: Option<usize> = None;
-    for line in text.lines() {
+    for line in &messages {
         let Some(digits) = line.strip_prefix("line-") else {
             continue;
         };
@@ -217,41 +236,18 @@ fn log_ring_evicts_oldest_and_stays_bounded() {
             .parse()
             .unwrap_or_else(|_| panic!("a line-N line must be whole, found {line:?}"));
         if let Some(prev) = previous {
-            assert_eq!(n, prev + 1, "lines must be evicted oldest first, in order");
+            assert_eq!(n, prev + 1, "frames must be evicted oldest first, in order");
         }
         previous = Some(n);
     }
     let Some(last) = previous else {
-        panic!("no line-N line survived in {text:?}");
+        panic!("no line-N line survived in {messages:?}");
     };
     assert_eq!(
         last,
         LINES - 1,
         "the newest line must be the last one retained"
     );
-    let first_ours = text
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("line-")
-                .and_then(|d| d.parse::<usize>().ok())
-        })
-        .unwrap_or_else(|| panic!("no line-N line survived"));
-    // Scope of the front-fragment check: it catches only a cut of this test's
-    // own `line-{first_ours - 1}` line (the line evicted just before our first
-    // retained one), left at the front as a proper suffix. It cannot catch a
-    // cut foreign line: a foreign line has no known text to compare with, and a
-    // front line that does not start with `line-` is indistinguishable from a
-    // whole foreign line logged by another test in this binary. It is skipped
-    // when the front line is a `line-` line, which the loop above already
-    // judges as a whole one, and when our first retained line is `line-0`.
-    if let Some(front) = text.lines().next() {
-        if !front.starts_with("line-") && first_ours > 0 {
-            assert!(
-                !format!("line-{}", first_ours - 1).ends_with(front),
-                "eviction must drop whole lines, found fragment at the front: {front:?}"
-            );
-        }
-    }
 }
 
 /// The panic-location map was an unbounded `Vec<(ThreadId, PanicLocation)>` that only

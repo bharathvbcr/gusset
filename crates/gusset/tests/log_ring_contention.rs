@@ -22,7 +22,7 @@ use gusset::ffi::{log_dropped_total, log_event};
 
 mod props;
 
-use props::{drain_everything, drain_real};
+use props::{decode_binary_frames, drain_everything, drain_real};
 
 /// Each the production wording, numbered so the last one is recognisable.
 fn critical_lines(i: usize) -> [String; 3] {
@@ -97,14 +97,20 @@ fn critical_lines_survive_two_thread_contention_on_a_full_ring() {
         rest.extend(chunk);
     }
     assert!(rest.len() <= 65536, "ring grew to {} bytes", rest.len());
-    let text = String::from_utf8(rest).unwrap_or_else(|e| panic!("ring not UTF-8: {e}"));
+    let frames = decode_binary_frames(&rest);
+    let messages: Vec<String> = frames
+        .into_iter()
+        .map(|m| String::from_utf8(m).unwrap_or_else(|e| panic!("frame message not UTF-8: {e}")))
+        .collect();
     let [_, _, last] = critical_lines(ROUNDS - 1);
     assert!(
-        text.lines().any(|l| l == last),
+        messages.iter().any(|l| l == &last),
         "the last critical line is missing from the ring"
     );
     assert!(
-        !text.contains("dropped while the ring was busy"),
+        !messages
+            .iter()
+            .any(|l| l.contains("dropped while the ring was busy")),
         "the ring reports dropped lines"
     );
 }

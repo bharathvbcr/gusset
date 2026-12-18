@@ -251,13 +251,29 @@ func TestTier1_DrainLogs_WorkerLogging(t *testing.T) {
 	}
 
 	logBuf := make([]byte, 4096)
-	drained := gusset.DrainLogs(logBuf)
-	if drained == 0 {
-		t.Log("Note: DrainLogs returned 0 (log ring might have been drained by previous tests or async)")
+	var records []gusset.LogRecord
+	for {
+		n := gusset.DrainLogRecords(logBuf, func(rec gusset.LogRecord) {
+			cp := rec
+			cp.Message = append([]byte(nil), rec.Message...)
+			records = append(records, cp)
+		})
+		if n == 0 {
+			break
+		}
+	}
+	if len(records) == 0 {
+		t.Log("Note: DrainLogRecords returned 0 (log ring might have been drained by previous tests or async)")
 	} else {
-		logs := string(logBuf[:drained])
-		if !strings.Contains(logs, "worker log event") {
-			t.Logf("drained logs did not contain expected pattern: %q", logs)
+		found := false
+		for _, rec := range records {
+			if strings.Contains(string(rec.Message), "worker log event") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("drained %d binary log records, none contained expected pattern %q", len(records), "worker log event")
 		}
 	}
 }

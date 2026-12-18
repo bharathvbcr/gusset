@@ -234,8 +234,17 @@ pub fn diagnostic_dispatch(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, St
         // Mode 14: Log burst from worker thread to test log ring concurrency
         14 => {
             let count = input.get(1).copied().unwrap_or(10) as usize;
+            let header = ctx.header();
+            let meta = crate::ffi::LogRecordMeta {
+                level: crate::ffi::LOG_LEVEL_INFO,
+                opcode: header.reserved,
+                handle_id: ctx.handle_id(),
+                ticket: ctx.ticket(),
+                trace_id: header.trace_id,
+                span_id: header.span_id,
+            };
             for i in 0..count {
-                crate::ffi::log_event(&format!("worker log event {}", i));
+                crate::ffi::log_record(meta, &format!("worker log event {}", i));
             }
             Ok(vec![14, count as u8])
         }
