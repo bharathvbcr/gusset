@@ -5,15 +5,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -209,7 +212,35 @@ func misbehave(mode string, out *os.File) int {
 		time.Sleep(time.Minute)
 		return 0
 	}
-	if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: workerPool}, maxResponseFrame); err != nil {
+	switch mode {
+	case "hello-v1":
+		_ = writeFrame(out, &response{Op: opHello, Version: 1, PoolSize: workerPool}, maxResponseFrame)
+		time.Sleep(time.Minute)
+		return 0
+	case "hello-bad-pool-zero":
+		_ = writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: 0, MaxInlineInput: maxInlineInput, MaxRequestFrame: maxRequestFrame}, maxResponseFrame)
+		time.Sleep(time.Minute)
+		return 0
+	case "hello-bad-pool-high":
+		_ = writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: gusset.MaxPoolSize + 1, MaxInlineInput: maxInlineInput, MaxRequestFrame: maxRequestFrame}, maxResponseFrame)
+		time.Sleep(time.Minute)
+		return 0
+	case "hello-bad-inline":
+		_ = writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: workerPool, MaxInlineInput: maxInlineInput + 1, MaxRequestFrame: maxRequestFrame}, maxResponseFrame)
+		time.Sleep(time.Minute)
+		return 0
+	case "hello-bad-frame":
+		_ = writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: workerPool, MaxInlineInput: maxInlineInput, MaxRequestFrame: maxRequestFrame + 1}, maxResponseFrame)
+		time.Sleep(time.Minute)
+		return 0
+	}
+	if err := writeFrame(out, &response{
+		Op:              opHello,
+		Version:         protocolVersion,
+		PoolSize:        workerPool,
+		MaxInlineInput:  maxInlineInput,
+		MaxRequestFrame: maxRequestFrame,
+	}, maxResponseFrame); err != nil {
 		return 1
 	}
 	switch mode {
@@ -2132,5 +2163,380 @@ func assertFollowingFrameRefused(t *testing.T, payload []byte, dead error, got r
 	}
 	if dead == nil || !strings.Contains(dead.Error(), want) {
 		t.Fatalf("dead = %v; want it to mention %q", dead, want)
+	}
+}
+
+func TestStart_HandshakeV2Validation(t *testing.T) {
+	t.Run("accepts valid v2 worker", func(t *testing.T) {
+		p := startWorker(t)
+		out, err := p.Call(bg(t), []byte{0, 42})
+		if err != nil || !bytes.Equal(out, []byte{0, 42}) {
+			t.Fatalf("Call = %v, %v; want [0 42], nil", out, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		mode string
+		want string
+	}{
+		{"rejects v1 worker", "hello-v1", "version 1"},
+		{"rejects pool size 0", "hello-bad-pool-zero", "pool size 0"},
+		{"rejects pool size over max", "hello-bad-pool-high", "pool size"},
+		{"rejects mismatched max_inline_input", "hello-bad-inline", "max_inline_input"},
+		{"rejects mismatched max_request_frame", "hello-bad-frame", "max_request_frame"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0])
+			cmd.Env = append(os.Environ(), workerEnv+"=1", modeEnv+"="+tc.mode)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			p, err := Start(ctx, cmd)
+			if p != nil {
+				_ = p.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Start(%s) = %v; want error containing %q", tc.mode, err, tc.want)
+			}
+			if cmd.ProcessState == nil {
+				t.Fatalf("Start(%s) did not reap rejected worker", tc.mode)
+			}
+		})
+	}
+}
+
+type countingCaller struct {
+	submits atomic.Int64
+	started chan uint64
+	release chan struct{}
+}
+
+func (c *countingCaller) Call(ctx context.Context, in []byte) ([]byte, error) {
+	t, err := c.Submit(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	return c.Wait(ctx, t)
+}
+
+func (c *countingCaller) Submit(ctx context.Context, in any) (uint64, error) {
+	n := uint64(c.submits.Add(1))
+	if c.started != nil {
+		c.started <- n
+	}
+	return n, nil
+}
+
+func (c *countingCaller) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
+	if c.release != nil {
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return []byte{byte(ticket)}, nil
+}
+
+func (c *countingCaller) Discard(ticket uint64) error { return nil }
+func (c *countingCaller) Close() error                { return nil }
+
+func TestServe_PreAllocationValidationAndCredits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  request
+		want string
+	}{
+		{"id zero", request{Op: opSubmit, ID: 0, In: []byte{0}}, "invalid submit id"},
+		{"id at ceiling", request{Op: opSubmit, ID: supervisorIDCeiling, In: []byte{0}}, "invalid submit id"},
+		{"id max uint64", request{Op: opSubmit, ID: math.MaxUint64, In: []byte{0}}, "invalid submit id"},
+		{"inline input over limit", request{Op: opSubmit, ID: 1, In: make([]byte, maxInlineInput+1)}, "exceeds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var in bytes.Buffer
+			if err := writeFrame(&in, &tc.req, maxRequestFrame); err != nil {
+				t.Fatal(err)
+			}
+			c := &countingCaller{}
+			err := Serve(&in, io.Discard, c, 2)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Serve = %v; want error containing %q", err, tc.want)
+			}
+			if got := c.submits.Load(); got != 0 {
+				t.Fatalf("Submit called %d times on invalid frame; want 0 (strictly pre-allocation)", got)
+			}
+		})
+	}
+
+	t.Run("credit exhaustion fails closed before spawn", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer func() { _ = pr.Close(); _ = pw.Close() }()
+
+		c := &countingCaller{
+			started: make(chan uint64, 4),
+			release: make(chan struct{}),
+		}
+		serveErr := make(chan error, 1)
+		go func() {
+			serveErr <- Serve(pr, io.Discard, c, 2)
+		}()
+
+		for id := uint64(1); id <= 2; id++ {
+			if err := writeFrame(pw, &request{Op: opSubmit, ID: id, In: []byte{0}}, maxRequestFrame); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			select {
+			case <-c.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight jobs did not start")
+			}
+		}
+		// Third concurrent submit exceeds poolSize=2 credits.
+		if err := writeFrame(pw, &request{Op: opSubmit, ID: 3, In: []byte{0}}, maxRequestFrame); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-serveErr:
+			if err == nil || !strings.Contains(err.Error(), "credit limit") {
+				t.Fatalf("Serve = %v; want credit limit error", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not fail closed on credit exhaustion")
+		}
+		if got := c.submits.Load(); got != 2 {
+			t.Fatalf("Submit called %d times; want exactly 2 (3rd rejected before spawn)", got)
+		}
+	})
+
+	t.Run("hello advertises v2 limits and credits replenish", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		defer func() { _ = inR.Close(); _ = inW.Close(); _ = outR.Close(); _ = outW.Close() }()
+
+		c := &countingCaller{}
+		serveErr := make(chan error, 1)
+		go func() {
+			serveErr <- Serve(inR, outW, c, 1)
+		}()
+
+		br := bufio.NewReader(outR)
+		var hello response
+		if err := readFrame(br, maxResponseFrame, &hello); err != nil {
+			t.Fatalf("read hello: %v", err)
+		}
+		if hello.Op != opHello || hello.Version != protocolVersion || hello.PoolSize != 1 ||
+			hello.MaxInlineInput != maxInlineInput || hello.MaxRequestFrame != maxRequestFrame {
+			t.Fatalf("unexpected hello: %+v", hello)
+		}
+
+		for id := uint64(1); id <= 3; id++ {
+			if err := writeFrame(inW, &request{Op: opSubmit, ID: id, In: []byte{0}}, maxRequestFrame); err != nil {
+				t.Fatal(err)
+			}
+			var resp response
+			if err := readFrame(br, maxResponseFrame, &resp); err != nil {
+				t.Fatalf("read resp %d: %v", id, err)
+			}
+			if resp.ID != id || resp.Err != nil {
+				t.Fatalf("resp %d = %+v; want ok", id, resp)
+			}
+		}
+		_ = inW.Close()
+		if err := <-serveErr; err != nil {
+			t.Fatalf("Serve clean exit = %v", err)
+		}
+	})
+}
+
+func TestWireError_V2RoundTripAllSentinelsAndFFI(t *testing.T) {
+	allSentinels := []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{"ErrClosed", gusset.ErrClosed, "closed"},
+		{"ErrShutdown", gusset.ErrShutdown, "shutdown"},
+		{"ErrShutdownIncomplete", gusset.ErrShutdownIncomplete, "shutdown_incomplete"},
+		{"ErrNilHandle", gusset.ErrNilHandle, "nil_handle"},
+		{"ErrNilContext", gusset.ErrNilContext, "nil_context"},
+		{"ErrNilBuffer", gusset.ErrNilBuffer, "nil_buffer"},
+		{"ErrInputTooLarge", gusset.ErrInputTooLarge, "input_too_large"},
+		{"ErrUnknownTicket", gusset.ErrUnknownTicket, "unknown_ticket"},
+		{"ErrTicketBusy", gusset.ErrTicketBusy, "ticket_busy"},
+		{"ErrTooManyUncollected", gusset.ErrTooManyUncollected, "too_many_uncollected"},
+		{"ErrBufferBudget", gusset.ErrBufferBudget, "buffer_budget"},
+		{"DeadlineExceeded", context.DeadlineExceeded, "deadline_exceeded"},
+		{"Canceled", context.Canceled, "canceled"},
+	}
+
+	roundTrip := func(t *testing.T, err error) (*wireError, error) {
+		t.Helper()
+		encoded := encodeError(err)
+		raw, merr := json.Marshal(encoded)
+		if merr != nil {
+			t.Fatalf("json.Marshal(%v): %v", err, merr)
+		}
+		var wire wireError
+		if uerr := json.Unmarshal(raw, &wire); uerr != nil {
+			t.Fatalf("json.Unmarshal(%s): %v", raw, uerr)
+		}
+		return &wire, wire.decode()
+	}
+
+	for _, tc := range allSentinels {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := fmt.Errorf("context wrap: %w", tc.err)
+			wire, got := roundTrip(t, wrapped)
+			if got.Error() != wrapped.Error() {
+				t.Fatalf("text %q became %q", wrapped, got)
+			}
+			if !errors.Is(got, tc.err) {
+				t.Fatalf("decoded %q does not match %v", got, tc.err)
+			}
+			if len(wire.ErrorCodes) == 0 || wire.ErrorCodes[0] != tc.wantCode {
+				t.Fatalf("ErrorCodes = %v; want [%q]", wire.ErrorCodes, tc.wantCode)
+			}
+			var multi interface{ Unwrap() []error }
+			if !errors.As(got, &multi) {
+				t.Fatalf("decoded error %T does not implement Unwrap() []error", got)
+			}
+		})
+	}
+
+	t.Run("FFI with wrapped ErrShutdown preserves both", func(t *testing.T) {
+		ffiErr := &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "engine failed", File: "engine.rs", Line: 99}
+		combined := fmt.Errorf("shutting down: %w: %w", gusset.ErrShutdown, ffiErr)
+		wire, got := roundTrip(t, combined)
+		if got.Error() != combined.Error() {
+			t.Fatalf("text %q became %q", combined, got)
+		}
+		if wire.FFI == nil {
+			t.Fatal("wire.FFI is nil; want structured FFI sub-object")
+		}
+		if !errors.Is(got, gusset.ErrShutdown) {
+			t.Fatalf("decoded %q lost ErrShutdown wrapper", got)
+		}
+		if !errors.Is(got, gusset.ErrGeneric) {
+			t.Fatalf("decoded %q lost ErrGeneric match", got)
+		}
+		var fe *gusset.Error
+		if !errors.As(got, &fe) {
+			t.Fatalf("errors.As(*gusset.Error) = false on %v", got)
+		}
+		if fe.Code != ffiErr.Code || fe.Msg != ffiErr.Msg || fe.File != ffiErr.File || fe.Line != ffiErr.Line {
+			t.Fatalf("decoded FFI = %+v; want %+v", fe, ffiErr)
+		}
+	})
+
+	t.Run("unknown error codes are ignored safely", func(t *testing.T) {
+		w := &wireError{
+			Msg:        "future error",
+			ErrorCodes: []string{"future_unknown_code", "closed", "closed"},
+		}
+		got := w.decode()
+		if got.Error() != "future error" {
+			t.Fatalf("Error() = %q; want %q", got.Error(), "future error")
+		}
+		if !errors.Is(got, gusset.ErrClosed) {
+			t.Fatal("decoded error did not match ErrClosed")
+		}
+	})
+}
+
+func TestProc_TicketIDCeiling(t *testing.T) {
+	p := startWorker(t)
+	p.mu.Lock()
+	p.next = supervisorIDCeiling - 2
+	p.mu.Unlock()
+
+	id, unsent, err := p.submitCounted(bg(t), []byte{0, 7})
+	if err != nil || unsent || id != supervisorIDCeiling-1 {
+		t.Fatalf("submitCounted at ceiling-1 = (%d, %v, %v); want (%d, false, nil)", id, unsent, err, supervisorIDCeiling-1)
+	}
+	out, err := p.Wait(bg(t), id)
+	if err != nil || !bytes.Equal(out, []byte{0, 7}) {
+		t.Fatalf("Wait(%d) = %v, %v; want [0 7], nil", id, out, err)
+	}
+
+	id, unsent, err = p.submitCounted(bg(t), []byte{0, 8})
+	if !errors.Is(err, errTicketSpace) || !unsent || id != 0 {
+		t.Fatalf("submitCounted at ceiling = (%d, %v, %v); want (0, true, %v)", id, unsent, err, errTicketSpace)
+	}
+	p.mu.Lock()
+	next := p.next
+	p.mu.Unlock()
+	if next != supervisorIDCeiling-1 {
+		t.Fatalf("p.next advanced to %d after ceiling refusal; want %d", next, supervisorIDCeiling-1)
+	}
+	if got := len(p.sem); got != 0 {
+		t.Fatalf("semaphore permit leaked on ceiling refusal: len(p.sem) = %d", got)
+	}
+}
+
+func TestProc_OpcodeContextParity(t *testing.T) {
+	type namedInt int
+	type namedUint16 uint16
+	type namedUint64 uint64
+
+	validCases := []struct {
+		name string
+		val  any
+		want uint32
+	}{
+		{"int", int(7), 7},
+		{"int8", int8(8), 8},
+		{"int16", int16(16), 16},
+		{"int32", int32(32), 32},
+		{"int64", int64(math.MaxUint32), math.MaxUint32},
+		{"uint", uint(0), 0},
+		{"uint8", uint8(255), 255},
+		{"uint16", uint16(1024), 1024},
+		{"uint32", uint32(42), 42},
+		{"uint64", uint64(math.MaxUint32), math.MaxUint32},
+		{"uintptr", uintptr(99), 99},
+		{"namedInt", namedInt(123), 123},
+		{"namedUint16", namedUint16(456), 456},
+		{"namedUint64", namedUint64(789), 789},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			ctx := context.WithValue(context.Background(), gusset.OpcodeContextKey, tc.val)
+			var req request
+			if err := readContext(ctx, &req); err != nil {
+				t.Fatalf("readContext(%T=%v) = %v; want nil", tc.val, tc.val, err)
+			}
+			if req.Opcode == nil || *req.Opcode != tc.want {
+				t.Fatalf("req.Opcode = %v; want %d", req.Opcode, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		val  any
+		want string
+	}{
+		{"negative int", int(-1), "does not fit in uint32"},
+		{"negative int8", int8(-5), "does not fit in uint32"},
+		{"int64 over max", int64(math.MaxUint32) + 1, "does not fit in uint32"},
+		{"uint64 over max", uint64(math.MaxUint32) + 1, "does not fit in uint32"},
+		{"uint64 1<<32", uint64(1 << 32), "does not fit in uint32"},
+		{"namedInt negative", namedInt(-2), "does not fit in uint32"},
+		{"namedUint64 over max", namedUint64(math.MaxUint32) + 1, "does not fit in uint32"},
+		{"string", "1", "must be an integer"},
+		{"float64", 1.5, "must be an integer"},
+		{"struct", struct{}{}, "must be an integer"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			ctx := context.WithValue(context.Background(), gusset.OpcodeContextKey, tc.val)
+			var req request
+			err := readContext(ctx, &req)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("readContext(%T=%v) = %v; want error containing %q", tc.val, tc.val, err, tc.want)
+			}
+		})
 	}
 }

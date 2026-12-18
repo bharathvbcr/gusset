@@ -3,6 +3,9 @@
 package isolate
 
 import (
+	"context"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 )
@@ -108,4 +111,102 @@ func TestStall_ProgressEveryWindowIsNotRetired(t *testing.T) {
 	if retired(p, 0) {
 		t.Fatal("a generation answering inside every window was retired")
 	}
+}
+
+func TestStall_TimerStoppedImmediatelyOnCloseRetireAndReadExit(t *testing.T) {
+	startSupervisedProc := func(t *testing.T) *Proc {
+		t.Helper()
+		cmd := exec.Command(os.Args[0])
+		cmd.Env = append(os.Environ(), workerEnv+"=1")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		p, err := start(ctx, cmd, make(chan struct{}, 1), time.Hour)
+		if err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		t.Cleanup(func() { _ = p.close(5 * time.Second) })
+		return p
+	}
+
+	t.Run("notifyRetireLocked stops timer", func(t *testing.T) {
+		p := stallProc(time.Hour)
+		p.strand(1)
+		p.strand(2)
+
+		p.mu.Lock()
+		timer := p.stallTimer
+		if timer == nil || !p.stallArmed {
+			p.mu.Unlock()
+			t.Fatalf("stall timer not armed: timer=%v armed=%v", timer, p.stallArmed)
+		}
+		p.notifyRetireLocked("engine poison")
+		afterTimer, afterArmed := p.stallTimer, p.stallArmed
+		p.mu.Unlock()
+
+		if afterTimer != nil || afterArmed {
+			t.Fatalf("after notifyRetireLocked: timer=%v armed=%v; want nil, false", afterTimer, afterArmed)
+		}
+		if timer.Stop() {
+			t.Fatal("timer was still active after notifyRetireLocked")
+		}
+	})
+
+	t.Run("Proc.close stops timer immediately", func(t *testing.T) {
+		p := startSupervisedProc(t)
+		p.strand(1)
+		p.strand(2)
+
+		p.mu.Lock()
+		timer := p.stallTimer
+		if timer == nil || !p.stallArmed {
+			p.mu.Unlock()
+			t.Fatalf("stall timer not armed: timer=%v armed=%v", timer, p.stallArmed)
+		}
+		p.mu.Unlock()
+
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		p.mu.Lock()
+		afterTimer, afterArmed := p.stallTimer, p.stallArmed
+		p.mu.Unlock()
+		if afterTimer != nil || afterArmed {
+			t.Fatalf("after Close: timer=%v armed=%v; want nil, false", afterTimer, afterArmed)
+		}
+		if timer.Stop() {
+			t.Fatal("timer was still active after Close")
+		}
+	})
+
+	t.Run("Proc.read exit stops timer immediately", func(t *testing.T) {
+		p := startSupervisedProc(t)
+		p.strand(1)
+		p.strand(2)
+
+		p.mu.Lock()
+		timer := p.stallTimer
+		if timer == nil || !p.stallArmed {
+			p.mu.Unlock()
+			t.Fatalf("stall timer not armed: timer=%v armed=%v", timer, p.stallArmed)
+		}
+		p.mu.Unlock()
+
+		p.killTree()
+		select {
+		case <-p.readerDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("reader did not exit after killTree")
+		}
+
+		p.mu.Lock()
+		afterTimer, afterArmed := p.stallTimer, p.stallArmed
+		p.mu.Unlock()
+		if afterTimer != nil || afterArmed {
+			t.Fatalf("after read exit: timer=%v armed=%v; want nil, false", afterTimer, afterArmed)
+		}
+		if timer.Stop() {
+			t.Fatal("timer was still active after read exit")
+		}
+	})
 }
