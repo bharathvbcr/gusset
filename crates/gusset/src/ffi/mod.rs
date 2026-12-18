@@ -8,6 +8,7 @@ pub mod status;
 
 use crate::header::CallHeader;
 use crate::pool::ring::Ring;
+use crate::pool::sys::RawBuffer;
 use crate::pool::{Handle, JobResult};
 use alloc::{get_alloc_stats, AllocStats};
 use guard::{
@@ -266,7 +267,7 @@ unsafe fn refuse_poisoned(status: *mut FfiStatus) -> i32 {
 }
 
 // ----------------------------------------------------------------------------
-// The 17 Exported C Functions (R1)
+// The 19 Exported C Functions (R1)
 // ----------------------------------------------------------------------------
 
 /// 1. Exports the ABI layout and sizes of all repr(C) types (R12).
@@ -948,6 +949,66 @@ pub unsafe extern "C" fn gusset_buf_free(
     handle_outcome(h, res)
 }
 
+/// 15. Retains an owning reference to a Rust-owned buffer by id, independent of
+///     the handle's lifetime (R16).
+///
+/// On `FFI_OK`, `*out_buf` holds a cloned `Arc<RawBuffer>` that keeps the
+/// backing allocation alive even after `gusset_handle_close` until it is passed
+/// to `gusset_buf_release`.
+///
+/// # Safety
+///
+/// `handle` must be a valid handle pointer and `out_buf` must be a valid
+/// writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_buf_retain(
+    handle: *mut Handle,
+    id: u64,
+    out_buf: *mut *const RawBuffer,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null() || out_buf.is_null() {
+        return unsafe { refuse_arg(status, "null argument passed to buf_retain") };
+    }
+
+    let h = unsafe { &*handle };
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            #[cfg(test)]
+            fault::trip();
+            let buf = h.buf_retain(id).map_err(FfiError::from)?;
+            ptr::write(out_buf, Arc::into_raw(buf));
+            Ok(())
+        })
+    };
+
+    handle_outcome(h, res)
+}
+
+/// 16. Drops an owning buffer reference returned by `gusset_buf_retain` (R4, R16).
+///
+/// Does not require a live `Handle` pointer and may be called before or after
+/// `gusset_handle_close`. NULL is a no-op.
+///
+/// # Safety
+///
+/// `buf` must be NULL or a pointer from `gusset_buf_retain` not yet released,
+/// and nothing may read or write the buffer bytes afterwards if this was the
+/// last owner. Buffer owner pointers are not authenticated: releasing one twice
+/// is a use-after-free, the same as `gusset_ring_release` and
+/// `gusset_handle_close`.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_buf_release(buf: *const RawBuffer) {
+    if buf.is_null() {
+        return;
+    }
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(unsafe { Arc::from_raw(buf) });
+    })) {
+        drop_panic_payload(payload);
+    }
+}
+
 #[cfg(test)]
 mod abi_field_export_tests {
     use super::*;
@@ -1302,6 +1363,16 @@ mod export_panic_poisons_tests {
         unsafe { gusset_buf_free(raw, 1, st) }
     }
 
+    fn buf_retain(raw: *mut Handle, st: &mut FfiStatus) -> i32 {
+        let mut owner: *const RawBuffer = ptr::null();
+        // SAFETY: as in `submit`. The retained pointer is released only if handed out.
+        unsafe {
+            let rc = gusset_buf_retain(raw, 1, &mut owner, st);
+            gusset_buf_release(owner);
+            rc
+        }
+    }
+
     fn handle_ring(raw: *mut Handle, st: &mut FfiStatus) -> i32 {
         let mut ring: *const Ring = ptr::null();
         let (mut sh, mut sl, mut cap) = (ptr::null(), ptr::null(), 0u64);
@@ -1316,13 +1387,14 @@ mod export_panic_poisons_tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_panic_caught_in_any_handle_export_poisons_the_handle() {
-        let calls: [(&str, Call); 7] = [
+        let calls: [(&str, Call); 8] = [
             ("gusset_submit", submit),
             ("gusset_take", take),
             ("gusset_cancel", cancel),
             ("gusset_cancel_all", cancel_all),
             ("gusset_buf_alloc", buf_alloc),
             ("gusset_buf_free", buf_free),
+            ("gusset_buf_retain", buf_retain),
             ("gusset_handle_ring", handle_ring),
         ];
 
@@ -1741,5 +1813,81 @@ mod lifecycle_panic_tests {
             text.lines().any(|l| l.contains("gusset: init panicked: ")),
             "the init panic text never reached the log ring: {text:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod buf_retain_release_tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn retained_buffer_outlives_handle_close_until_released() {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid two-element array for pipe(2).
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
+        let mut handle: *mut Handle = ptr::null_mut();
+        let mut st = FfiStatus::ok();
+        let rc = unsafe { gusset_handle_open(1, fds[1], &mut handle, &mut st) };
+        assert_eq!(rc, FFI_OK);
+
+        const LEN: usize = 16384;
+        let baseline = get_alloc_stats().live_bytes;
+
+        let mut id = 0u64;
+        let mut ptr_bytes: *mut u8 = ptr::null_mut();
+        let rc = unsafe { gusset_buf_alloc(handle, LEN, &mut id, &mut ptr_bytes, &mut st) };
+        assert_eq!(rc, FFI_OK);
+        assert!(id > 0 && !ptr_bytes.is_null());
+
+        let mut owner: *const RawBuffer = ptr::null();
+        let rc = unsafe { gusset_buf_retain(handle, id, &mut owner, &mut st) };
+        assert_eq!(rc, FFI_OK);
+        assert!(!owner.is_null());
+
+        // Write a pattern into the buffer.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr_bytes, LEN);
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+            }
+        }
+
+        // Close the handle: Handle.buffers is dropped, but the retained Arc keeps RawBuffer alive.
+        let rc = unsafe { gusset_handle_close(handle, &mut st) };
+        assert_eq!(rc, FFI_OK);
+        // SAFETY: `fds[0]` is the read end opened by this test.
+        unsafe { libc::close(fds[0]) };
+
+        assert!(
+            get_alloc_stats().live_bytes >= baseline + LEN,
+            "retained RawBuffer was freed by gusset_handle_close"
+        );
+        unsafe {
+            let slice = std::slice::from_raw_parts(ptr_bytes, LEN);
+            for (i, &b) in slice.iter().enumerate() {
+                assert_eq!(b, (i as u8).wrapping_mul(31).wrapping_add(7));
+            }
+        }
+
+        // Releasing the handle-independent token drops the last Arc<RawBuffer>.
+        unsafe { gusset_buf_release(owner) };
+        assert!(
+            get_alloc_stats().live_bytes <= baseline,
+            "LiveBytes did not drop after gusset_buf_release: got {}, baseline {}",
+            get_alloc_stats().live_bytes,
+            baseline
+        );
+    }
+
+    #[test]
+    fn buf_release_null_is_noop_and_retain_null_is_bad_arg() {
+        unsafe { gusset_buf_release(ptr::null()) };
+
+        let mut st = FfiStatus::ok();
+        let mut owner: *const RawBuffer = ptr::null();
+        let rc = unsafe { gusset_buf_retain(ptr::null_mut(), 1, &mut owner, &mut st) };
+        assert_eq!(rc, FFI_BAD_ARG);
+        unsafe { gusset_status_free(&mut st) };
     }
 }

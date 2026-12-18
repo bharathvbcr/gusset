@@ -69,6 +69,9 @@ fn rust_type_to_c(t: &str) -> String {
         // The completion ring is opaque the same way; C reads it through the
         // pointers and GUSSET_RING_* offsets, never through this type.
         "Ring" => "GussetRing",
+        // A retained buffer owner token is opaque across the boundary; C/Go
+        // holds it only to release via gusset_buf_release.
+        "RawBuffer" => "GussetBuffer",
         other => other,
     };
 

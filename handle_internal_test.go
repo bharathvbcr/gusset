@@ -448,12 +448,15 @@ func TestErrClosed_EveryEntryPointAfterClose(t *testing.T) {
 	wantClosed(t, "Discard(outstanding ticket)", h.Discard(outstanding), is)
 	wantClosed(t, "Discard(unknown ticket)", h.Discard(1<<62), is)
 
-	// Buffer operations after Close are contract, not errors.
-	if b := buf.Bytes(); b != nil {
-		t.Errorf("Bytes after Close returned %d bytes, want nil", len(b))
+	// Buffer memory outlives Handle.Close until explicitly freed.
+	if b := buf.Bytes(); len(b) != 8<<10 {
+		t.Errorf("Bytes after Close returned %d bytes, want %d", len(b), 8<<10)
 	}
 	if err := buf.Free(); err != nil {
 		t.Errorf("Free after Close: %v, want nil", err)
+	}
+	if b := buf.Bytes(); b != nil {
+		t.Errorf("Bytes after Free returned %d bytes, want nil", len(b))
 	}
 	// A second Close reports the first Close's outcome, not ErrClosed.
 	if err := h.Close(); err != nil {
