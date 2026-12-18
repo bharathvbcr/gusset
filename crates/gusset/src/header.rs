@@ -2,7 +2,7 @@
 
 use static_assertions::{assert_eq_align, assert_eq_size};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// 40-byte call header passed from Go to Rust across FFI.
@@ -50,11 +50,20 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
+/// Header flag: the caller opened a streaming invocation (`Handle.Stream`) and
+/// expects zero or more intermediate chunk frames before the final completion.
+///
+/// Leaving this bit clear preserves the single-shot `Handle.Call` /
+/// `Handle.CallBuffer` contract with zero extra allocations; calling
+/// [`JobContext::emit_chunk`] without this bit returns [`StreamError::NotStreaming`].
+pub const GUSSET_FLAG_STREAMING: u32 = 1 << 2;
+
 /// Mask of every `flags` bit this ABI version understands.
 ///
 /// A submission carrying an unknown bit is rejected rather than silently ignored,
 /// so a newer caller cannot believe a flag took effect against an older library.
-pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION;
+pub const GUSSET_FLAGS_KNOWN: u32 =
+    GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_STREAMING;
 
 /// Cancellation or timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +99,91 @@ impl From<CancelReason> for String {
     }
 }
 
+/// Error returned by [`JobContext::emit_chunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamError {
+    /// The submission did not set [`GUSSET_FLAG_STREAMING`].
+    NotStreaming,
+    /// The job was cancelled or exceeded its deadline while emitting or waiting
+    /// for backpressure credit.
+    Cancelled(CancelReason),
+    /// The handle was closed while emitting.
+    Closed,
+    /// The chunk payload violated runtime bounds (e.g. exceeded `MAX_BUFFER_BYTES`).
+    InvalidArgument(String),
+    /// Internal runtime or transport error.
+    Transport(String),
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamError::NotStreaming => {
+                write!(
+                    f,
+                    "stream error: call was not submitted with GUSSET_FLAG_STREAMING"
+                )
+            }
+            StreamError::Cancelled(reason) => write!(f, "{}", reason),
+            StreamError::Closed => write!(f, "stream error: handle is closed"),
+            StreamError::InvalidArgument(msg) => write!(f, "stream error: {}", msg),
+            StreamError::Transport(msg) => write!(f, "stream error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+impl From<StreamError> for String {
+    fn from(err: StreamError) -> Self {
+        err.to_string()
+    }
+}
+
+/// Error returned by [`JobContext::host_call`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCallError {
+    /// The job was cancelled or exceeded its deadline while waiting for Go to resume.
+    Cancelled(CancelReason),
+    /// The handle was closed while waiting for Go to resume.
+    Closed,
+    /// The Go host handler returned an error (or panicked and was recovered by Go).
+    HostError(String),
+    /// The payload violated runtime bounds (e.g. exceeded `MAX_BUFFER_BYTES`).
+    InvalidArgument(String),
+    /// No active runtime handle is attached to this `JobContext`.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for HostCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostCallError::Cancelled(reason) => write!(f, "{}", reason),
+            HostCallError::Closed => write!(f, "host call error: handle is closed"),
+            HostCallError::HostError(msg) => write!(f, "host call error: {}", msg),
+            HostCallError::InvalidArgument(msg) => write!(f, "host call error: {}", msg),
+            HostCallError::Unavailable(msg) => write!(f, "host call error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for HostCallError {}
+
+impl From<HostCallError> for String {
+    fn from(err: HostCallError) -> Self {
+        err.to_string()
+    }
+}
+
+#[derive(Clone)]
+struct RuntimeRef(Weak<crate::pool::Handle>);
+
+impl std::fmt::Debug for RuntimeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeRef").finish()
+    }
+}
+
 /// Context for a job executing in the worker pool.
 #[derive(Debug, Clone)]
 pub struct JobContext {
@@ -98,6 +192,8 @@ pub struct JobContext {
     deadline: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
     dequeued_at: Option<Instant>,
+    ticket: u64,
+    runtime: Option<RuntimeRef>,
 }
 
 impl JobContext {
@@ -111,7 +207,68 @@ impl JobContext {
             deadline,
             cancel_flag,
             dequeued_at: None,
+            ticket: 0,
+            runtime: None,
         }
+    }
+
+    /// Attaches the executing ticket and handle reference so `emit_chunk` and
+    /// `host_call` can publish frames and park on per-ticket condvars without
+    /// allocating on the single-shot submit path.
+    pub(crate) fn attach_runtime(&mut self, ticket: u64, handle: Weak<crate::pool::Handle>) {
+        self.ticket = ticket;
+        self.runtime = Some(RuntimeRef(handle));
+    }
+
+    /// Returns whether this job was submitted with [`GUSSET_FLAG_STREAMING`].
+    pub fn is_streaming(&self) -> bool {
+        self.header.flags & GUSSET_FLAG_STREAMING != 0
+    }
+
+    /// Returns the remaining time until this job's deadline, if any.
+    pub(crate) fn remaining_deadline(&self) -> Option<Duration> {
+        self.deadline
+            .map(|dl| dl.saturating_duration_since(Instant::now()))
+    }
+
+    /// Emits an intermediate chunk frame to the Go consumer on a streaming call.
+    ///
+    /// Enforces bounded backpressure: if the Go consumer has not drained prior
+    /// chunks, this call parks on a per-ticket condvar and wakes promptly on
+    /// chunk consumption or cancellation (`ctx.check()`).
+    pub fn emit_chunk(&self, data: &[u8]) -> Result<(), StreamError> {
+        if !self.is_streaming() {
+            return Err(StreamError::NotStreaming);
+        }
+        self.check().map_err(StreamError::Cancelled)?;
+        let Some(ref rt) = self.runtime else {
+            return Err(StreamError::Transport(
+                "no active runtime attached to JobContext".to_string(),
+            ));
+        };
+        let Some(handle) = rt.0.upgrade() else {
+            return Err(StreamError::Closed);
+        };
+        handle.emit_chunk(self, self.ticket, data)
+    }
+
+    /// Invokes a Go host handler mid-job without re-entering Go via a function
+    /// pointer (preserving `#cgo nocallback`, R5).
+    ///
+    /// Publishes a host-call frame onto the completion ring (or pipe fallback),
+    /// parks this worker thread on a per-ticket condvar, and wakes when Go
+    /// invokes `gusset_resume` or when this job is cancelled / timed out.
+    pub fn host_call(&self, host_op: u32, payload: &[u8]) -> Result<Vec<u8>, HostCallError> {
+        self.check().map_err(HostCallError::Cancelled)?;
+        let Some(ref rt) = self.runtime else {
+            return Err(HostCallError::Unavailable(
+                "no active runtime attached to JobContext".to_string(),
+            ));
+        };
+        let Some(handle) = rt.0.upgrade() else {
+            return Err(HostCallError::Closed);
+        };
+        handle.host_call(self, self.ticket, host_op, payload)
     }
 
     /// Returns a reference to the call header.
@@ -271,9 +428,10 @@ mod tests {
     fn known_flags_are_exactly_the_documented_bits() {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
+        assert_eq!(GUSSET_FLAG_STREAMING, 4);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
-            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION
+            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_STREAMING
         );
         // Anything outside the known mask must be detectable as unknown.
         assert_ne!((1u32 << 31) & !GUSSET_FLAGS_KNOWN, 0);

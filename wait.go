@@ -326,6 +326,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	// Never blocks: a close in progress cancels every job itself, and
 	// parking behind its worker join would hold this caller past the
 	// deadline it is returning for.
+	if s.hostHandler != nil {
+		s.cancelHostCall(ticket)
+	}
 	if s.enterCgo() {
 		_ = ffi.Cancel(s.ptr, ticket)
 		s.cgoMu.RUnlock()

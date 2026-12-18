@@ -288,6 +288,91 @@ pub fn diagnostic_dispatch(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, St
             let peak = IN_ENGINE_PEAK.swap(current, Ordering::AcqRel);
             Ok((peak as u64).to_le_bytes().to_vec())
         }
+        // Mode 19: streaming / single-shot chunk generator for TTFB, memory,
+        // and backpressure tests.
+        //
+        // Layout: [19, chunks_lo, chunks_hi, chunk_size_lo, chunk_size_hi, seed, delay_us_lo, delay_us_hi]
+        // Defaults to 64 chunks of 16 KiB (1 MiB total), seed 0, 0 us delay.
+        // When `ctx.is_streaming()`, emits each chunk via `ctx.emit_chunk` and
+        // returns empty final output; otherwise accumulates all chunks into a
+        // single response buffer for direct latency comparison.
+        19 => {
+            let chunks = if input.len() >= 3 {
+                u16::from_le_bytes([input[1], input[2]]) as usize
+            } else {
+                64
+            };
+            let chunk_size = if input.len() >= 5 {
+                u16::from_le_bytes([input[3], input[4]]) as usize
+            } else {
+                16 * 1024
+            };
+            let seed = input.get(5).copied().unwrap_or(0);
+            let delay_us = if input.len() >= 8 {
+                u16::from_le_bytes([input[6], input[7]]) as u64
+            } else {
+                0
+            };
+            let total = chunks.saturating_mul(chunk_size);
+            if total > MAX_BUFFER_BYTES {
+                return Err(format!(
+                    "mode 19 total {} bytes exceeds maximum {} bytes",
+                    total, MAX_BUFFER_BYTES
+                ));
+            }
+            if ctx.is_streaming() {
+                let mut buf = vec![0u8; chunk_size];
+                for c in 0..chunks {
+                    ctx.check()?;
+                    let base = c * chunk_size;
+                    for (j, slot) in buf.iter_mut().enumerate() {
+                        *slot = ((base + j) as u8) ^ seed;
+                    }
+                    if delay_us > 0 {
+                        thread::sleep(std::time::Duration::from_micros(delay_us));
+                    }
+                    ctx.emit_chunk(&buf).map_err(|e| e.to_string())?;
+                }
+                Ok(Vec::new())
+            } else {
+                let mut out = Vec::with_capacity(total);
+                for c in 0..chunks {
+                    ctx.check()?;
+                    let base = c * chunk_size;
+                    out.extend((0..chunk_size).map(|j| ((base + j) as u8) ^ seed));
+                    if delay_us > 0 {
+                        thread::sleep(std::time::Duration::from_micros(delay_us));
+                    }
+                }
+                Ok(out)
+            }
+        }
+        // Mode 20: host callback driver for non-reentrant host_call tests.
+        //
+        // Layout: [20, op_b0, op_b1, op_b2, op_b3, submode, payload...]
+        // submode 0: single host_call, return host response
+        // submode 1: single host_call, then panic in Rust (panic containment)
+        // submode 2: two sequential host_calls, return concatenated responses
+        20 => {
+            let host_op = if input.len() >= 5 {
+                u32::from_le_bytes([input[1], input[2], input[3], input[4]])
+            } else {
+                1
+            };
+            let submode = input.get(5).copied().unwrap_or(0);
+            let payload = if input.len() > 6 { &input[6..] } else { &[] };
+            let first = ctx.host_call(host_op, payload).map_err(|e| e.to_string())?;
+            match submode {
+                1 => panic!("rust panic after host_call"),
+                2 => {
+                    let second = ctx.host_call(host_op, &first).map_err(|e| e.to_string())?;
+                    let mut out = first;
+                    out.extend_from_slice(&second);
+                    Ok(out)
+                }
+                _ => Ok(first),
+            }
+        }
         // Default: echo
         _ => Ok(input.to_vec()),
     }

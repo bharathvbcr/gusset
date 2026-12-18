@@ -96,6 +96,18 @@ type handleState struct {
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// streams maps active streaming tickets to their per-ticket chunk channel
+	// and completion channel (guarded by mu).
+	streams map[uint64]*streamState
+	// hostHandler serves JobContext::host_call frames on independent goroutines
+	// bounded by hostSem (independent of sem so pool_size concurrent callbacks
+	// never deadlock).
+	hostHandler HostHandler
+	hostSem     chan struct{}
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	hostMu      sync.Mutex
+	hostCancels map[uint64]context.CancelFunc
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -207,6 +219,11 @@ func Open(opts ...Option) (*Handle, error) {
 		}
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	hostSemCap := int(cfg.poolSize)
+	if hostSemCap < 4 {
+		hostSemCap = 4
+	}
 	state := &handleState{
 		ptr:           hPtr,
 		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
@@ -230,6 +247,12 @@ func Open(opts ...Option) (*Handle, error) {
 			return DefaultMaxUncollected
 		}(),
 		uncollectedCh: make(chan struct{}, 1),
+		streams:       make(map[uint64]*streamState),
+		hostHandler:   cfg.hostHandler,
+		hostSem:       make(chan struct{}, hostSemCap),
+		closeCtx:      closeCtx,
+		closeCancel:   closeCancel,
+		hostCancels:   make(map[uint64]context.CancelFunc),
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -284,7 +307,8 @@ func (s *handleState) close() error {
 		close(s.closeDone)
 	}()
 
-	// 1. Cancel in-flight jobs in Rust memory (R9, I3)
+	// 1. Cancel any active Go host callbacks and in-flight jobs in Rust memory (R9, I3)
+	s.closeCancel()
 	s.cgoMu.RLock()
 	if s.ptr != nil {
 		_ = ffi.CancelAll(s.ptr)

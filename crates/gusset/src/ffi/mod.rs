@@ -266,7 +266,7 @@ unsafe fn refuse_poisoned(status: *mut FfiStatus) -> i32 {
 }
 
 // ----------------------------------------------------------------------------
-// The 17 Exported C Functions (R1)
+// The 18 Exported C Functions (R1)
 // ----------------------------------------------------------------------------
 
 /// 1. Exports the ABI layout and sizes of all repr(C) types (R12).
@@ -942,6 +942,60 @@ pub unsafe extern "C" fn gusset_buf_free(
             #[cfg(test)]
             fault::trip();
             h.buf_free(id).map_err(FfiError::from)
+        })
+    };
+
+    handle_outcome(h, res)
+}
+
+/// 18. Resumes a worker parked on `JobContext::host_call` or acknowledges an
+///     inline streaming chunk.
+///
+/// Returns `FFI_BAD_ARG` for a null handle, unknown `code`, a null
+/// `payload_ptr` with nonzero `payload_len`, or an inline payload over
+/// `MAX_INLINE_INPUT`.
+///
+/// # Safety
+///
+/// `handle` must be a valid handle pointer. If `buf_id == 0` and
+/// `payload_len > 0`, `payload_ptr` must point to at least `payload_len`
+/// readable bytes for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_resume(
+    handle: *mut Handle,
+    ticket: u64,
+    code: u32,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    buf_id: u64,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null() {
+        return unsafe { refuse_arg(status, "handle is null") };
+    }
+
+    let payload_slice: &[u8] = if buf_id != 0 || payload_len == 0 {
+        &[]
+    } else if payload_ptr.is_null() {
+        return unsafe { refuse_arg(status, "payload_ptr is null with a nonzero payload_len") };
+    } else if payload_len > crate::pool::MAX_INLINE_INPUT {
+        return unsafe {
+            refuse_arg(
+                status,
+                "inline resume payload exceeds the 4096-byte copy limit; use a Buffer",
+            )
+        };
+    } else {
+        unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) }
+    };
+
+    let h = unsafe { &*handle };
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            #[cfg(test)]
+            fault::trip();
+            h.resume_classified(ticket, code, payload_slice, buf_id)?;
+            Ok(())
         })
     };
 

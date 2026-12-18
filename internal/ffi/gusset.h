@@ -60,9 +60,24 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: the caller opens a streaming job and reads intermediate chunk frames
+ * (GUSSET_FRAME_KIND_CHUNK) before the final completion record. */
+#define GUSSET_FLAG_STREAMING 4u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
+/* Tickets and buffer ids stay below 2^61 so bits 61..=62 carry the 2-bit
+ * frame-kind field and bit 63 carries GUSSET_INLINE_RECORD_FLAG. */
+#define GUSSET_ID_CEILING (1ull << 61)
+#define GUSSET_FRAME_KIND_SHIFT 61u
+#define GUSSET_FRAME_KIND_MASK (3ull << 61)
+#define GUSSET_FRAME_KIND_FINAL 0ull
+#define GUSSET_FRAME_KIND_CHUNK (1ull << 61)
+#define GUSSET_FRAME_KIND_HOST_CALL (2ull << 61)
+/* Codes passed to gusset_resume. */
+#define GUSSET_RESUME_OK 0u
+#define GUSSET_RESUME_ERR 1u
+#define GUSSET_RESUME_STREAM_ACK 2u
 
 /* Limits and encodings a C host must honour. tests/rust/constants_match.rs checks
  * each against the Rust constant and the Go constant that mirror it. */
@@ -197,6 +212,10 @@ void gusset_drain_logs(uint8_t* buf, size_t len, size_t* out_written);
  * itself. */
 int32_t gusset_buf_alloc(GussetHandle* handle, size_t len, uint64_t* out_id, uint8_t** out_ptr, FfiStatus* status);
 int32_t gusset_buf_free(GussetHandle* handle, uint64_t id, FfiStatus* status);
+/* Resumes a worker parked on JobContext::host_call (GUSSET_RESUME_OK /
+ * GUSSET_RESUME_ERR) or acknowledges an inline streaming chunk
+ * (GUSSET_RESUME_STREAM_ACK, passing byte length in buf_id). */
+int32_t gusset_resume(GussetHandle* handle, uint64_t ticket, uint32_t code, const uint8_t* payload_ptr, size_t payload_len, uint64_t buf_id, FfiStatus* status);
 
 #ifdef __cplusplus
 }

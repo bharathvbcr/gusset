@@ -51,7 +51,10 @@ pub use alloc::{get_alloc_stats, AllocStats, BufferAlloc, Counting, ALLOCATOR_AP
 pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
+pub use gusset_macros::service;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use header::{CallHeader, CancelReason, JobContext};
+pub use header::{
+    CallHeader, CancelReason, HostCallError, JobContext, StreamError, GUSSET_FLAG_STREAMING,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use pool::{clear_engine_handlers, register_engine, set_engine_handler, Handle, JobOutput};

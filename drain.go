@@ -38,7 +38,7 @@ func drainPipe(s *handleState) {
 	var procsAt time.Time
 
 	for {
-		ticket, inlineData, inline, err := tr.next()
+		frame, err := tr.nextFrame()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
 			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -59,6 +59,13 @@ func drainPipe(s *handleState) {
 					s.pending[t] = nil
 					ch <- callResult{err: waiterErr}
 				}
+			}
+			for t, st := range s.streams {
+				if st != nil && !st.doneSent {
+					st.doneSent = true
+					st.done <- callResult{err: waiterErr}
+				}
+				delete(s.streams, t)
 			}
 			var toFree []uint64
 			if !s.closed.Load() {
@@ -82,14 +89,31 @@ func drainPipe(s *handleState) {
 			return
 		}
 
+		ticket := frame.ticket
+
+		// Intermediate streaming chunk frame: route to per-ticket channel
+		// without blocking drainPipe.
+		if frame.kind == ffi.FrameKindChunk {
+			s.deliverChunkFrame(frame)
+			continue
+		}
+
+		// Intermediate host-call frame: extract payload and dispatch onto an
+		// independent goroutine bounded by hostSem (never blocking drainPipe
+		// or acquiring s.sem).
+		if frame.kind == ffi.FrameKindHostCall {
+			s.dispatchHostCallFrame(frame)
+			continue
+		}
+
 		// A small success arrived whole in its record: no gusset_take, no
 		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
 		// the reader's buffer, so they are copied out before the next read.
-		if inline {
+		if frame.inline {
 			var out []byte
-			if len(inlineData) > 0 {
-				out = make([]byte, len(inlineData))
-				copy(out, inlineData)
+			if len(frame.data) > 0 {
+				out = make([]byte, len(frame.data))
+				copy(out, frame.data)
 			}
 			handOff(ticket, callResult{data: out}, 0)
 			continue
@@ -208,6 +232,15 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		return heldPermit
 	}
 
+	if st := s.streams[ticket]; st != nil {
+		if !st.doneSent {
+			st.doneSent = true
+			st.done <- res
+		}
+		s.mu.Unlock()
+		s.discardTake(takeID)
+		return true
+	}
 	if takeID != 0 {
 		s.takeIDs[ticket] = takeID
 	}

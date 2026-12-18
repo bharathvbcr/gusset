@@ -146,6 +146,16 @@ test-uniffi-link:
 	test $${#umbrella_sha} -eq 64 || { echo "cannot hash $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
 	CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/debug" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
 
+GUSSETGEN_UMBRELLA := examples/gussetgen_math/rust/target/debug/libgusset.a
+
+test-gussetgen-link:
+	go run ./tools/gussetgen -in examples/gussetgen_math/rust/src/lib.rs -out examples/gussetgen_math/math_service_gen.go -pkg gussetgen_math -build-tag gusset_gussetgen_math
+	cargo build --manifest-path examples/gussetgen_math/rust/Cargo.toml --target-dir examples/gussetgen_math/rust/target
+	go run ./tools/gussetvet -tags gusset_gussetgen_math examples/gussetgen_math
+	umbrella_sha=$$( { sha256sum $(GUSSETGEN_UMBRELLA) 2>/dev/null || shasum -a 256 $(GUSSETGEN_UMBRELLA); } | cut -d' ' -f1 ); \
+	test $${#umbrella_sha} -eq 64 || { echo "cannot hash $(GUSSETGEN_UMBRELLA)" >&2; exit 1; }; \
+	CGO_LDFLAGS="-L$(CURDIR)/examples/gussetgen_math/rust/target/debug" go test -count=1 -tags gusset_gussetgen_math -ldflags "-X github.com/bharathvbcr/gusset/examples/gussetgen_math.umbrellaSHA256=$$umbrella_sha" -v ./examples/gussetgen_math/...
+
 # -count=10: benchstat refuses to quote a confidence interval below 6 samples, and
 # the committed data used to have 5 — so every README figure was a point estimate
 # with no dispersion behind it.
