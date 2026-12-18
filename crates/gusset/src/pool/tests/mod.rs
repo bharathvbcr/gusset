@@ -12,6 +12,7 @@ pub(super) use respawn::{
     FAILING_WORKER_MS,
 };
 
+use super::completion::MemorySink;
 use super::*;
 use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
 
@@ -425,6 +426,48 @@ fn kill_workers(handle: &Handle, read_fd: i32, n: usize) {
     }
 }
 
+/// Kills `n` distinct workers on a sink-backed handle: each runs one marked
+/// job, delivers its completion to `sink` and exits. Returns once all `n` are
+/// joinable.
+fn kill_workers_sink(handle: &Handle, sink: &MemorySink, n: usize) {
+    let header = CallHeader {
+        trace_id: KILL_TRACE,
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+        ..Default::default()
+    };
+    let before = handle.exited.load(Ordering::Acquire);
+    for _ in 0..n {
+        if let Err(e) = handle.submit(header, &[9, 2], 0) {
+            panic!("submit to kill a worker failed: {e}");
+        }
+    }
+    for _ in 0..n {
+        assert!(
+            sink.wait_ready(std::time::Duration::from_secs(10)),
+            "kill job never completed"
+        );
+        sink.read_ticket();
+    }
+    let start = std::time::Instant::now();
+    loop {
+        let (finished, len) = {
+            let w = lock_recover(&handle.workers);
+            (w.iter().filter(|h| h.is_finished()).count(), w.len())
+        };
+        let exited = handle.exited.load(Ordering::Acquire);
+        if exited >= before + n && finished >= n {
+            return;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            panic!(
+                "marked workers never exited: exited {exited} (from {before}), \
+                     {finished} of {len} finished, {n} expected"
+            );
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// A respawn that fails must be retried by the next submit (I4, I5).
 ///
 /// `ensure_workers` consumed the `exited` count before spawning the
@@ -435,7 +478,6 @@ fn kill_workers(handle: &Handle, read_fd: i32, n: usize) {
 /// total failure (pool of 1) and a partial one (pool of 3, one of two
 /// replacements spawned before the failure).
 #[test]
-#[cfg_attr(miri, ignore)]
 fn failed_respawn_is_retried_by_the_next_submit() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let header = CallHeader {
@@ -444,12 +486,9 @@ fn failed_respawn_is_retried_by_the_next_submit() {
     };
     // (pool size, workers to kill, spawns allowed before the failure)
     for (pool, kill, allow) in [(1usize, 1usize, 0i64), (3, 2, 1)] {
-        let (r, w) = make_pipe();
-        let handle = match Handle::open(pool as u32, w) {
-            Ok(h) => h,
-            Err(e) => panic!("open failed: {e}"),
-        };
-        kill_workers(&handle, r, kill);
+        let sink = MemorySink::new();
+        let handle = Handle::open_with_sink(pool as u32, Arc::clone(&sink) as Arc<_>).must("open");
+        kill_workers_sink(&handle, &sink, kill);
 
         arm_spawn_failure(allow);
         let refused = handle.submit(header, &[0, 1], 0);
@@ -476,7 +515,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
             panic!("pool {pool}: submit after the failed respawn refused: {e}");
         }
         assert!(
-            completion_ready_within(r, 5_000),
+            sink.wait_ready(std::time::Duration::from_secs(10)),
             "pool {pool}: a submission after a failed respawn never ran; {} of {pool} \
                  workers alive",
             lock_recover(&handle.workers)
@@ -484,7 +523,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
                 .filter(|h| !h.is_finished())
                 .count()
         );
-        read_ticket(r);
+        sink.read_ticket();
         assert_eq!(
             lock_recover(&handle.workers).len(),
             pool,
@@ -492,10 +531,6 @@ fn failed_respawn_is_retried_by_the_next_submit() {
         );
 
         handle.close().must("close");
-        // SAFETY: the read end is still owned by this test.
-        unsafe {
-            libc::close(r);
-        }
     }
 }
 
@@ -709,22 +744,21 @@ pub(super) const DELIVER_PANIC_TRACE: [u8; 16] = *b"gusset:deliv-pnc";
 /// flight. Before, the payload was dropped silently: the handle stayed
 /// healthy and the cancel flag stayed registered, so a drain never finished.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
-    let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
     let header = CallHeader {
         trace_id: DELIVER_PANIC_TRACE,
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
         ..Default::default()
     };
     let ticket = handle.submit(header, &[9, 2], 0).must("submit");
-    assert!(completion_ready_within(r, 5_000));
-    assert_eq!(read_ticket(r), ticket);
+    assert!(sink.wait_ready(std::time::Duration::from_secs(10)));
+    assert_eq!(sink.read_ticket(), ticket);
     let start = std::time::Instant::now();
     while handle.in_flight() != 0 {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
+            start.elapsed() < std::time::Duration::from_secs(10),
             "the cancel flag was never removed"
         );
         std::thread::yield_now();
@@ -734,10 +768,6 @@ fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
         "an unexplained worker fault must poison"
     );
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
 }
 
 /// Whether the next worker spawned by the arming thread must behave as if its
@@ -763,10 +793,9 @@ pub(super) fn sigaltstack_should_fail() -> bool {
 /// outside both guards: the worker died between dequeue and write, and its Go
 /// waiter parked forever on a permit that never came back.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_panic_after_the_engine_still_completes_the_ticket() {
-    let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
     let header = CallHeader {
         trace_id: POST_ENGINE_PANIC_TRACE,
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
@@ -774,10 +803,10 @@ fn a_panic_after_the_engine_still_completes_the_ticket() {
     };
     let ticket = handle.submit(header, &[9, 2], 0).must("submit");
     assert!(
-        completion_ready_within(r, 5_000),
+        sink.wait_ready(std::time::Duration::from_secs(10)),
         "a post-engine panic left the ticket without a completion"
     );
-    assert_eq!(read_ticket(r), ticket);
+    assert_eq!(sink.read_ticket(), ticket);
     assert!(matches!(handle.take(ticket), Ok(JobResult::Panic { .. })));
     assert!(handle.is_poisoned(), "the panic must poison the handle");
     // The unit leaves flight: shutdown's drain must not wait on it. `deliver`
@@ -785,16 +814,12 @@ fn a_panic_after_the_engine_still_completes_the_ticket() {
     let start = std::time::Instant::now();
     while handle.in_flight() != 0 {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
+            start.elapsed() < std::time::Duration::from_secs(10),
             "the unit never left flight"
         );
         std::thread::yield_now();
     }
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
 }
 
 /// I5/R8: a worker that cannot install its sigaltstack is a refused open and

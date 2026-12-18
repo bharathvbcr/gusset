@@ -1073,3 +1073,44 @@ jobs:
             tests/pitfalls/testdata/
             testdata/fuzz/
           if-no-files-found: ignore
+
+  # Runs Miri on every PR and push to main over all pure-Rust tests and
+  # CompletionSink-backed Handle unit tests, so UB and data-race regressions are
+  # caught before merge rather than waiting for the nightly schedule.
+  miri:
+    name: Miri Undefined Behavior Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: miri
+
+      - name: Confirm the lib has tests for Miri to run
+        run: |
+          count=$(cargo test --locked -p gusset --lib -- --list 2>/dev/null | grep -c ': test$' || true)
+          echo "lib unit tests: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no lib unit tests; a Miri run over nothing is not a check"
+            exit 1
+          fi
+
+      - name: Run Miri on lib unit tests
+        env:
+          # Instant::now() is a host clock read, which Miri refuses under isolation.
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          set -o pipefail
+          cargo miri test --locked -p gusset --lib 2>&1 | tee miri.txt
+          passed=$(grep -oE '[0-9]+ passed' miri.txt | head -1 | grep -oE '[0-9]+')
+          echo "miri executed: ${passed:-0} test(s)"
+          if [ "${passed:-0}" -eq 0 ]; then
+            echo "::error::Miri executed zero tests; the job proves nothing"
+            exit 1
+          fi

@@ -51,12 +51,11 @@ fn header() -> CallHeader {
 /// released across the wait, the second submit blocked until the first had
 /// removed the failed worker, then respawned it itself.
 #[test]
-#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn concurrent_respawn_does_not_lose_a_failed_worker() {
     let _serialise = lock_recover(&INJECT_LOCK);
-    let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
-    kill_workers(&handle, r, 1);
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
+    kill_workers_sink(&handle, &sink, 1);
 
     FAILING_WORKER_MS.store(300, Ordering::Release);
     let h_a = Arc::clone(&handle);
@@ -82,16 +81,12 @@ fn concurrent_respawn_does_not_lose_a_failed_worker() {
     let tc = handle.submit(header(), &[0, 1], 0).must("c's submit");
     let mut seen = Vec::new();
     for _ in 0..2 {
-        if !completion_ready_within(r, 3_000) {
+        if !sink.wait_ready(std::time::Duration::from_secs(10)) {
             break;
         }
-        seen.push(read_ticket(r));
+        seen.push(sink.read_ticket());
     }
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
     assert!(
         seen.contains(&tb) && seen.contains(&tc),
         "accepted work never ran: completions {seen:?}, expected {tb} and {tc}"
@@ -102,12 +97,11 @@ fn concurrent_respawn_does_not_lose_a_failed_worker() {
 /// exit: when a concurrent reap took it first, `await_ready` must not
 /// subtract again (that wraps `exited` to usize::MAX).
 #[test]
-#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn only_the_remover_uncounts_a_failed_worker() {
     let _serialise = lock_recover(&INJECT_LOCK);
-    let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
-    kill_workers(&handle, r, 1);
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
+    kill_workers_sink(&handle, &sink, 1);
 
     let h_a = Arc::clone(&handle);
     let a = thread::spawn(move || {
@@ -125,14 +119,13 @@ fn only_the_remover_uncounts_a_failed_worker() {
     let ra = a.join().must("thread a");
     *lock_recover(&DELAY_BEFORE_REMOVE) = None;
     assert!(ra.is_err(), "the armed respawn must fail");
-    assert!(completion_ready_within(r, 3_000), "b's unit never ran");
-    assert_eq!(read_ticket(r), tb);
+    assert!(
+        sink.wait_ready(std::time::Duration::from_secs(10)),
+        "b's unit never ran"
+    );
+    assert_eq!(sink.read_ticket(), tb);
     let exited = handle.exited.load(Ordering::Acquire);
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
     assert_eq!(exited, 0, "a failed worker's exit was uncounted twice");
 }
 
@@ -142,12 +135,11 @@ fn only_the_remover_uncounts_a_failed_worker() {
 /// `await_ready` finds nothing to remove and must leave the worker's exit
 /// counted: uncounting it as well would subtract an exit nobody reaped.
 #[test]
-#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn a_failed_worker_closed_away_is_not_uncounted() {
     let _serialise = lock_recover(&INJECT_LOCK);
-    let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
-    kill_workers(&handle, r, 1);
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
+    kill_workers_sink(&handle, &sink, 1);
 
     let h_a = Arc::clone(&handle);
     let a = thread::spawn(move || {
@@ -170,10 +162,6 @@ fn a_failed_worker_closed_away_is_not_uncounted() {
         1,
         "a worker removed by close was uncounted by the respawn too"
     );
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
 }
 
 /// A worker that has counted its exit but not yet ended must still be
@@ -182,12 +170,11 @@ fn a_failed_worker_closed_away_is_not_uncounted() {
 /// nothing, spawned nothing, and queued its unit with no thread to run it
 /// until some later submit retried.
 #[test]
-#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn a_submit_replaces_a_worker_that_is_still_dying() {
     let _serialise = lock_recover(&INJECT_LOCK);
-    let (r, w) = make_pipe();
+    let sink = MemorySink::new();
     set(&DELAY_AFTER_EXIT, 1_500);
-    let opened = Handle::open(1, w);
+    let opened = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>);
     *lock_recover(&DELAY_AFTER_EXIT) = None;
     let handle = opened.must("open");
 
@@ -198,15 +185,15 @@ fn a_submit_replaces_a_worker_that_is_still_dying() {
     };
     handle.submit(kill, &[9, 2], 0).must("kill submit");
     assert!(
-        completion_ready_within(r, 5_000),
+        sink.wait_ready(std::time::Duration::from_secs(10)),
         "kill job never completed"
     );
-    read_ticket(r);
+    sink.read_ticket();
     // Counted, and held in its drop by the injected delay: not finished.
     let start = std::time::Instant::now();
     while handle.exited.load(Ordering::Acquire) == 0 {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
+            start.elapsed() < std::time::Duration::from_secs(10),
             "worker never exited"
         );
         thread::yield_now();
@@ -220,23 +207,22 @@ fn a_submit_replaces_a_worker_that_is_still_dying() {
 
     // One submit, no retry: the unit must run well inside the delay.
     let t = handle.submit(header(), &[0, 1], 0).must("submit");
-    let ran = completion_ready_within(r, 1_000);
-    let seen = if ran { Some(read_ticket(r)) } else { None };
+    let ran = sink.wait_ready(std::time::Duration::from_secs(1));
+    let seen = if ran { Some(sink.read_ticket()) } else { None };
     // Once the dying worker has ended, the next submit reaps it and the pool
     // settles at its size.
     thread::sleep(std::time::Duration::from_millis(1_700));
     handle.submit(header(), &[0, 1], 0).must("settling submit");
-    assert!(completion_ready_within(r, 3_000), "settling unit never ran");
-    read_ticket(r);
+    assert!(
+        sink.wait_ready(std::time::Duration::from_secs(10)),
+        "settling unit never ran"
+    );
+    sink.read_ticket();
     let (len, exited) = (
         lock_recover(&handle.workers).len(),
         handle.exited.load(Ordering::Acquire),
     );
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
     assert_eq!(
         seen,
         Some(t),

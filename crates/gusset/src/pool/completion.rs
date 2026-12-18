@@ -4,6 +4,281 @@ use super::{lock_recover, ring, sys, Handle, JobResult};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Internal completion destination for a [`Handle`] (I4).
+///
+/// Production handles always write to an OS pipe via [`PipeWriter`]; unit tests
+/// can supply an in-memory sink via [`Handle::open_with_sink`] so core pool
+/// lifecycle paths run under Miri without `pipe(2)` or `fcntl(2)`.
+pub(super) trait CompletionSink: Send + Sync {
+    /// Writes a single completion record (bare ticket, inline record, or wake
+    /// token), blocking/retrying on transient backpressure until it lands, the
+    /// handle closes, or a hard error occurs.
+    fn write_record(&self, record: &[u8]) -> Result<(), WriteEnd>;
+    /// Releases the underlying completion resource once all workers have exited.
+    fn close(&self);
+    /// Signals that the handle has begun closing so a blocked writer can abort
+    /// its retry loop before workers are joined.
+    fn mark_closing(&self) {}
+}
+
+/// Production [`CompletionSink`] backed by an OS pipe write descriptor.
+///
+/// Preserves the single-ownership swap semantics of `pipe_write_fd` and
+/// serializes descriptor reads against [`PipeWriter::release_with`] via
+/// `pipe_write_lock`.
+pub(super) struct PipeWriter {
+    pipe_write_fd: AtomicI32,
+    pipe_write_lock: Mutex<()>,
+    closed: AtomicBool,
+}
+
+impl PipeWriter {
+    pub(super) fn new() -> Self {
+        Self {
+            pipe_write_fd: AtomicI32::new(-1),
+            pipe_write_lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn publish_fd(&self, fd: i32) {
+        self.pipe_write_fd.store(fd, Ordering::Release);
+    }
+
+    pub(super) fn release_with(&self, close: impl FnOnce(i32)) {
+        let _w = lock_recover(&self.pipe_write_lock);
+        let fd = self.pipe_write_fd.swap(-1, Ordering::AcqRel);
+        close(fd);
+    }
+
+    #[cfg(test)]
+    pub(super) fn swap_fd(&self, new_fd: i32) -> i32 {
+        self.pipe_write_fd.swap(new_fd, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(super) fn store_fd(&self, fd: i32) {
+        self.pipe_write_fd.store(fd, Ordering::Release);
+    }
+}
+
+impl CompletionSink for PipeWriter {
+    fn write_record(&self, record: &[u8]) -> Result<(), WriteEnd> {
+        let ticket = if record.len() >= 8 {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&record[..8]);
+            u64::from_ne_bytes(w) & !INLINE_RECORD_FLAG
+        } else {
+            0
+        };
+        write_completion(
+            &self.pipe_write_lock,
+            &self.pipe_write_fd,
+            &self.closed,
+            ticket,
+            record,
+        )
+    }
+
+    fn close(&self) {
+        self.release_with(sys::close_fd);
+    }
+
+    fn mark_closing(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// Zero-overhead completion target: in non-test builds this is a single-variant
+/// enum wrapping [`PipeWriter`], incurring no dynamic dispatch or heap
+/// allocation on the completion hot path.
+pub(super) enum CompletionTarget {
+    Pipe(PipeWriter),
+    #[cfg(test)]
+    Sink(Arc<dyn CompletionSink>),
+}
+
+impl CompletionTarget {
+    pub(super) fn write_record(&self, record: &[u8]) -> Result<(), WriteEnd> {
+        match self {
+            Self::Pipe(p) => p.write_record(record),
+            #[cfg(test)]
+            Self::Sink(s) => s.write_record(record),
+        }
+    }
+
+    pub(super) fn mark_closing(&self) {
+        match self {
+            Self::Pipe(p) => p.mark_closing(),
+            #[cfg(test)]
+            Self::Sink(s) => s.mark_closing(),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        match self {
+            Self::Pipe(p) => p.close(),
+            #[cfg(test)]
+            Self::Sink(s) => s.close(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_pipe_with(&self, close: impl FnOnce(i32)) {
+        match self {
+            Self::Pipe(p) => p.release_with(close),
+            Self::Sink(s) => s.close(),
+        }
+    }
+
+    pub(super) fn publish_fd(&self, fd: i32) {
+        match self {
+            Self::Pipe(p) => p.publish_fd(fd),
+            #[cfg(test)]
+            Self::Sink(_) => {}
+        }
+    }
+
+    #[cfg(all(test, miri))]
+    pub(super) fn is_sink(&self) -> bool {
+        matches!(self, Self::Sink(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_pipe(&self) -> Option<&PipeWriter> {
+        match self {
+            Self::Pipe(p) => Some(p),
+            Self::Sink(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct MemorySinkState {
+    bytes: std::collections::VecDeque<u8>,
+    full: bool,
+    closing: bool,
+    closed: bool,
+}
+
+/// In-memory [`CompletionSink`] for unit tests that do not need OS pipe fds.
+#[cfg(test)]
+pub(super) struct MemorySink {
+    state: Mutex<MemorySinkState>,
+    cvar: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl MemorySink {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(MemorySinkState::default()),
+            cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Blocks until at least `n` bytes are buffered and returns them.
+    pub(super) fn read_exact(&self, n: usize) -> Vec<u8> {
+        let mut st = lock_recover(&self.state);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while st.bytes.len() < n {
+            if st.closed {
+                panic!(
+                    "memory sink closed before {n} bytes arrived (had {})",
+                    st.bytes.len()
+                );
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                panic!(
+                    "timed out waiting for {n} bytes from memory sink (had {})",
+                    st.bytes.len()
+                );
+            }
+            let (guard, _) = self
+                .cvar
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        st.bytes.drain(..n).collect()
+    }
+
+    /// Blocks until an 8-byte ticket word is available and returns it.
+    pub(super) fn read_ticket(&self) -> u64 {
+        let b = self.read_exact(8);
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&b);
+        u64::from_ne_bytes(w)
+    }
+
+    /// Waits up to `timeout` for at least one byte to be buffered.
+    pub(super) fn wait_ready(&self, timeout: std::time::Duration) -> bool {
+        let mut st = lock_recover(&self.state);
+        let deadline = std::time::Instant::now() + timeout;
+        while st.bytes.is_empty() && !st.closed {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .cvar
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        !st.bytes.is_empty()
+    }
+
+    /// Non-blocking drain of all currently buffered bytes.
+    pub(super) fn drain_into(&self, dst: &mut Vec<u8>) {
+        let mut st = lock_recover(&self.state);
+        dst.extend(st.bytes.drain(..));
+    }
+
+    /// Reports whether no bytes are currently buffered.
+    pub(super) fn is_empty(&self) -> bool {
+        lock_recover(&self.state).bytes.is_empty()
+    }
+
+    /// Simulates a full pipe: `write_record` blocks until `set_full(false)` or
+    /// handle close.
+    pub(super) fn set_full(&self, full: bool) {
+        let mut st = lock_recover(&self.state);
+        st.full = full;
+        self.cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl CompletionSink for MemorySink {
+    fn write_record(&self, record: &[u8]) -> Result<(), WriteEnd> {
+        let mut st = lock_recover(&self.state);
+        while st.full && !st.closing && !st.closed {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.closing || st.closed {
+            return Err(WriteEnd::Closed);
+        }
+        st.bytes.extend(record);
+        self.cvar.notify_all();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut st = lock_recover(&self.state);
+        st.closed = true;
+        self.cvar.notify_all();
+    }
+
+    fn mark_closing(&self) {
+        let mut st = lock_recover(&self.state);
+        st.closing = true;
+        self.cvar.notify_all();
+    }
+}
+
 /// Why [`write_completion`] stopped without delivering a record.
 #[derive(Debug)]
 pub(super) enum WriteEnd {
@@ -191,15 +466,9 @@ impl Handle {
 
     /// Writes a completion ticket (see [`write_completion`] for the retry rule).
     ///
-    /// Returns whether the record reached the pipe.
+    /// Returns whether the record reached the completion target.
     fn publish_completion(&self, ticket: u64, record: &[u8]) -> bool {
-        match write_completion(
-            &self.pipe_write_lock,
-            &self.pipe_write_fd,
-            &self.closed,
-            ticket,
-            record,
-        ) {
+        match self.completion.write_record(record) {
             Ok(()) => true,
             // Closing: the waiter is told "closed" by Go.
             Err(WriteEnd::Closed) => false,

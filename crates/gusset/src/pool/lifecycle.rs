@@ -1,6 +1,6 @@
 //! Process-wide shutdown, the live-handle registry, and closing a handle (I4).
 
-use super::{lock_recover, sys, Handle};
+use super::{lock_recover, Handle};
 use crate::ffi::guard::drop_panic_payload;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -131,6 +131,7 @@ impl Handle {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.completion.mark_closing();
 
         // 1. Close the queue so workers unblock from pop(). Skipping this
         // would leave every worker parked forever and hang the join.
@@ -253,20 +254,18 @@ impl Handle {
         }
     }
 
-    /// Closes the completion-pipe write end once. A second call finds -1.
-    ///
-    /// Under `pipe_write_lock`, so no writer holds a loaded copy of the number
+    /// Closes the completion target once. For OS pipes, a second call finds -1
+    /// under `pipe_write_lock`, so no writer holds a loaded copy of the number
     /// while it is closed and possibly reused.
     fn release_pipe(&self) {
-        self.release_pipe_with(sys::close_fd);
+        self.completion.close();
     }
 
     /// [`release_pipe`](Self::release_pipe) with the close supplied; see
     /// [`sys::close_fd_with`].
+    #[cfg(test)]
     pub(super) fn release_pipe_with(&self, close: impl FnOnce(i32)) {
-        let _w = lock_recover(&self.pipe_write_lock);
-        let fd = self.pipe_write_fd.swap(-1, Ordering::AcqRel);
-        close(fd);
+        self.completion.release_pipe_with(close);
     }
 }
 
