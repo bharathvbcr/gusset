@@ -24,6 +24,7 @@ func main() {
 }
 
 const usage = `Usage: gussetvet [-exports file] [-tags list] [dir]
+       gussetvet -gate [-exports file] <tool> [tool-args...]
 
 Checks the cgo shim in dir (default internal/ffi) against the Gusset rules:
 R5 (every referenced export carries #cgo noescape and #cgo nocallback,
@@ -32,8 +33,16 @@ has a Go wrapper). R5's directive check and R1 read the files of dir that
 go build compiles; R4 and the //export scan walk every file of the Go module
 that contains dir, whatever its build constraints.
 
+In -gate mode, gussetvet acts as a Go -toolexec compiler gate wrapper
+(go build -toolexec="gussetvet -gate" ./...): it intercepts cgo and compile
+invocations before object emission, skips verified GOROOT packages, exits 3 on
+rule violations or 1 on parse/configuration errors, and delegates to <tool>
+when clean.
+
   -exports file   list of exported C symbols, one per line, '#' comments allowed
-                  (default dir/exports.txt). An adopter names its own list here.
+                  (default dir/exports.txt, or GUSSETVET_EXPORTS in -gate mode).
+                  An adopter names its own list here.
+  -gate           run as a go build/test -toolexec compiler gate wrapper.
   -tags list      comma-separated build tags, as for go build -tags. Run once per
                   tag set you build with: -tags gusset_pkgconfig for Option A.
 
@@ -41,12 +50,14 @@ An empty or unreadable export list is an error: no export was checked.
 `
 
 // realMain parses args and returns the process exit status: 0 clean (or -h),
-// 1 a violation or a check that could not run, 2 a usage error.
+// 1 a violation or a check that could not run (in -gate mode: parse/config
+// error), 2 a usage error, 3 a rule violation in -gate mode.
 func realMain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gussetvet", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	exports := fs.String("exports", "", "")
 	tagList := fs.String("tags", "", "")
+	gate := fs.Bool("gate", false, "")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
@@ -55,14 +66,21 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gussetvet: %v\n\n%s", err, usage)
 		return 2
 	}
-	if fs.NArg() > 1 {
-		fmt.Fprintf(stderr, "gussetvet: want at most one directory, got %d\n\n%s", fs.NArg(), usage)
-		return 2
-	}
 	exportsSet := false
 	fs.Visit(func(f *flag.Flag) { exportsSet = exportsSet || f.Name == "exports" })
 	if exportsSet && *exports == "" {
 		fmt.Fprintf(stderr, "gussetvet: -exports needs a file\n\n%s", usage)
+		return 2
+	}
+	if *gate {
+		if fs.NArg() < 1 {
+			fmt.Fprintf(stderr, "gussetvet: -gate requires a tool path\n\n%s", usage)
+			return 2
+		}
+		return runGate(fs.Arg(0), fs.Args()[1:], *exports, os.Stdin, stdout, stderr)
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "gussetvet: want at most one directory, got %d\n\n%s", fs.NArg(), usage)
 		return 2
 	}
 	tags, err := parseTags(*tagList)
@@ -216,6 +234,19 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 	if err != nil {
 		return nil, err
 	}
+	fset := token.NewFileSet()
+	parsed := make([]parsedGoFile, 0, len(filenames))
+	for _, filename := range filenames {
+		file, err := parser.ParseFile(fset, filename, nil, parser.ParseComments)
+		if err != nil {
+			return nil, fmt.Errorf("parse error in %s: %w", filename, err)
+		}
+		parsed = append(parsed, parsedGoFile{filename: filename, file: file})
+	}
+	return checkDirectivesParsed(dir, parsed, exports)
+}
+
+func checkDirectivesParsed(dir string, parsed []parsedGoFile, exports []string) ([]string, error) {
 	exportSet := make(map[string]bool)
 	for _, fn := range exports {
 		fn = strings.TrimSpace(fn)
@@ -224,7 +255,6 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 		}
 		exportSet[fn] = true
 	}
-	fset := token.NewFileSet()
 	type cgoFile struct {
 		filename string
 		refs     []string
@@ -232,12 +262,8 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 	packageDirectives := make(map[string]bool)
 	var files []cgoFile
 	sawCgo := false
-	for _, filename := range filenames {
-		file, err := parser.ParseFile(fset, filename, nil, parser.ParseComments)
-		if err != nil {
-			return nil, fmt.Errorf("parse error in %s: %w", filename, err)
-		}
-		for _, line := range preambleLines(file) {
+	for _, pf := range parsed {
+		for _, line := range preambleLines(pf.file) {
 			text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line.text), "//"))
 			if strings.HasPrefix(text, "#cgo ") {
 				packageDirectives[text] = true
@@ -246,7 +272,7 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 		}
 		var refs []string
 		seen := make(map[string]bool)
-		ast.Inspect(file, func(n ast.Node) bool {
+		ast.Inspect(pf.file, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
 				return true
@@ -259,7 +285,7 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 			refs = append(refs, sel.Sel.Name)
 			return true
 		})
-		files = append(files, cgoFile{filename: filename, refs: refs})
+		files = append(files, cgoFile{filename: pf.filename, refs: refs})
 	}
 	if !sawCgo {
 		return nil, fmt.Errorf("no cgo preamble with #cgo lines in %s", dir)
@@ -362,30 +388,36 @@ var crossFreeAllowed = map[string]bool{
 func checkAllocatorSymmetry(root string) ([]string, error) {
 	var violations []string
 	err := walkGo(root, func(rel string, fset *token.FileSet, file *ast.File) {
-		if crossFreeAllowed[rel] {
-			return
-		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "C" && sel.Sel.Name == "free" {
-				violations = append(violations, fmt.Sprintf(
-					"%s:%d: R4: C.free on Rust-owned memory; use gusset_buf_free / Buffer.Free",
-					rel, fset.Position(sel.Pos()).Line))
-			}
-			return true
-		})
-		for _, line := range preambleLines(file) {
-			if preambleFree.MatchString(line.text) {
-				violations = append(violations, fmt.Sprintf(
-					"%s:%d: R4: free() in a cgo preamble; Rust memory is released only by its own *_free export",
-					rel, fset.Position(line.pos).Line))
-			}
-		}
+		violations = append(violations, checkAllocatorSymmetryFile(rel, fset, file)...)
 	})
 	return violations, err
+}
+
+func checkAllocatorSymmetryFile(rel string, fset *token.FileSet, file *ast.File) []string {
+	if crossFreeAllowed[rel] {
+		return nil
+	}
+	var violations []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "C" && sel.Sel.Name == "free" {
+			violations = append(violations, fmt.Sprintf(
+				"%s:%d: R4: C.free on Rust-owned memory; use gusset_buf_free / Buffer.Free",
+				rel, fset.Position(sel.Pos()).Line))
+		}
+		return true
+	})
+	for _, line := range preambleLines(file) {
+		if preambleFree.MatchString(line.text) {
+			violations = append(violations, fmt.Sprintf(
+				"%s:%d: R4: free() in a cgo preamble; Rust memory is released only by its own *_free export",
+				rel, fset.Position(line.pos).Line))
+		}
+	}
+	return violations
 }
 
 // preambleFree matches a call to free( in C code, not gusset_buf_free( or
@@ -399,17 +431,23 @@ var preambleFree = regexp.MustCompile(`(^|[^A-Za-z0-9_])free\s*\(`)
 func checkNoCallbacks(root string) ([]string, error) {
 	var violations []string
 	err := walkGo(root, func(rel string, fset *token.FileSet, file *ast.File) {
-		for _, cg := range file.Comments {
-			for _, c := range cg.List {
-				if strings.HasPrefix(c.Text, "//export ") {
-					violations = append(violations, fmt.Sprintf(
-						"%s:%d: R5: //export makes Go callable from C; Gusset exports must never call back into Go",
-						rel, fset.Position(c.Pos()).Line))
-				}
-			}
-		}
+		violations = append(violations, checkNoCallbacksFile(rel, fset, file)...)
 	})
 	return violations, err
+}
+
+func checkNoCallbacksFile(rel string, fset *token.FileSet, file *ast.File) []string {
+	var violations []string
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			if strings.HasPrefix(c.Text, "//export ") {
+				violations = append(violations, fmt.Sprintf(
+					"%s:%d: R5: //export makes Go callable from C; Gusset exports must never call back into Go",
+					rel, fset.Position(c.Pos()).Line))
+			}
+		}
+	}
+	return violations
 }
 
 // checkWrappers requires a Go reference to every export in exports.txt from the
@@ -422,13 +460,21 @@ func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, 
 		return nil, err
 	}
 	fset := token.NewFileSet()
-	used := map[string]bool{}
+	parsed := make([]parsedGoFile, 0, len(filenames))
 	for _, filename := range filenames {
 		file, err := parser.ParseFile(fset, filename, nil, 0)
 		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", filename, err)
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
+		parsed = append(parsed, parsedGoFile{filename: filename, file: file})
+	}
+	return checkWrappersParsed(dir, parsed, exports), nil
+}
+
+func checkWrappersParsed(dir string, parsed []parsedGoFile, exports []string) []string {
+	used := map[string]bool{}
+	for _, pf := range parsed {
+		ast.Inspect(pf.file, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok {
 				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "C" {
 					used[sel.Sel.Name] = true
@@ -448,7 +494,7 @@ func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, 
 				"%s: R1: export %s has no Go wrapper (no C.%s reference)", dir, fn, fn))
 		}
 	}
-	return violations, nil
+	return violations
 }
 
 type preambleLine struct {

@@ -13,6 +13,7 @@ DESTDIR ?=
 
 # Cargo's output directory, as cargo itself resolves it from the environment.
 TARGET_DIR ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
+GUSSETVET_BIN := $(abspath $(TARGET_DIR))/gussetvet
 
 # The archive `install` puts at $(LIBDIR)/libgusset.a. By default Gusset's own,
 # built here. Pass ARCHIVE=<umbrella>/target/release/libgusset.a to install the
@@ -56,7 +57,8 @@ linked-target-dir:
 build: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
-	go build ./...
+	go build -o $(call shq,$(GUSSETVET_BIN)) ./tools/gussetvet
+	go build -toolexec="$(GUSSETVET_BIN) -gate" ./...
 
 # Installing builds the archive and gussetvet only. `build` is not a
 # dependency: an install needs the archive, not a Go tree linked against it,
@@ -105,7 +107,8 @@ test: linked-target-dir
 	cargo test --locked --workspace
 	cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go generate ./internal/ffi
-	go test -v ./...
+	go build -o $(call shq,$(GUSSETVET_BIN)) ./tools/gussetvet
+	go test -toolexec="$(GUSSETVET_BIN) -gate" -v ./...
 
 # The typed Go client of examples/uniffi_bindgen_go against its compiled Rust
 # engine, through a real handle. The example crate is the umbrella of
@@ -141,10 +144,11 @@ UNIFFI_UMBRELLA := examples/uniffi_bindgen_go/rust/target/debug/libgusset.a
 
 test-uniffi-link:
 	cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
-	go run ./tools/gussetvet -tags gusset_uniffi_engine examples/uniffi_bindgen_go
+	go build -o $(call shq,$(GUSSETVET_BIN)) ./tools/gussetvet
+	$(call shq,$(GUSSETVET_BIN)) -tags gusset_uniffi_engine examples/uniffi_bindgen_go
 	umbrella_sha=$$( { sha256sum $(UNIFFI_UMBRELLA) 2>/dev/null || shasum -a 256 $(UNIFFI_UMBRELLA); } | cut -d' ' -f1 ); \
 	test $${#umbrella_sha} -eq 64 || { echo "cannot hash $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
-	CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/debug" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
+	CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/debug" go test -toolexec="$(GUSSETVET_BIN) -gate" -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
 
 # -count=10: benchstat refuses to quote a confidence interval below 6 samples, and
 # the committed data used to have 5 — so every README figure was a point estimate

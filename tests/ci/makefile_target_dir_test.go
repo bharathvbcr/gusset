@@ -83,7 +83,7 @@ func TestMakefile_RedirectedTargetDirIsRefused(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CARGO_TARGET_DIR=%q make -n build: %v\n%s", dir, err, out)
 			}
-			for _, step := range []string{"cargo build --locked --release", "go generate ./internal/ffi", "go build ./..."} {
+			for _, step := range []string{"cargo build --locked --release", "go generate ./internal/ffi", "go build -o", "go build -toolexec="} {
 				if !strings.Contains(out, step) {
 					t.Errorf("make -n build does not run %q:\n%s", step, out)
 				}
