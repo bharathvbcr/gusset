@@ -3,6 +3,7 @@ package isolate
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"log/slog"
 	"runtime"
 	"syscall"
@@ -143,4 +144,76 @@ func BenchmarkSupervisorRestart(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(failed)/float64(b.N), "failed-calls/op")
+}
+
+// BenchmarkPayloadScaling measures isolate.Proc.CallBuffer latency and host
+// heap allocation across 64 B, 4 KiB, 64 KiB, 256 KiB, and 1 MiB payloads
+// using the diagnostic engine's mode 16 (generated output of requested size).
+func BenchmarkPayloadScaling(b *testing.B) {
+	sizes := []struct {
+		name string
+		n    int
+	}{
+		{"64B", 64},
+		{"4KiB", 4 << 10},
+		{"64KiB", 64 << 10},
+		{"256KiB", 256 << 10},
+		{"1MiB", 1 << 20},
+	}
+	for _, sz := range sizes {
+		b.Run("ProcCallBuffer/"+sz.name, func(b *testing.B) {
+			h := &supHarness{}
+			cmd, err := h.factory()
+			if err != nil {
+				b.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			p, err := Start(ctx, cmd)
+			if err != nil {
+				b.Fatalf("Start: %v\nworker stderr:\n%s", err, h.stderr[0].String())
+			}
+			defer func() { _ = p.close(5 * time.Second) }()
+
+			inBuf, err := p.NewBuffer(6)
+			if err != nil {
+				b.Fatalf("NewBuffer(6): %v", err)
+			}
+			defer func() { _ = inBuf.Free() }()
+			in := inBuf.Bytes()
+			in[0] = 16
+			binary.LittleEndian.PutUint32(in[1:5], uint32(sz.n))
+			in[5] = 0x5a
+			call := context.Background()
+
+			// Warm up the shared-memory output segment pool.
+			for range 2 {
+				buf, err := p.CallBuffer(call, inBuf)
+				if err != nil {
+					b.Fatalf("warmup CallBuffer(%d): %v", sz.n, err)
+				}
+				if len(buf.Bytes()) != sz.n {
+					b.Fatalf("warmup len = %d, want %d", len(buf.Bytes()), sz.n)
+				}
+				if err := buf.Free(); err != nil {
+					b.Fatalf("warmup Free: %v", err)
+				}
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				buf, err := p.CallBuffer(call, inBuf)
+				if err != nil {
+					b.Fatalf("CallBuffer(%d): %v", sz.n, err)
+				}
+				if len(buf.Bytes()) != sz.n {
+					b.Fatalf("len = %d, want %d", len(buf.Bytes()), sz.n)
+				}
+				if err := buf.Free(); err != nil {
+					b.Fatalf("Free: %v", err)
+				}
+			}
+		})
+	}
 }

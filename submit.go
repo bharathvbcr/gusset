@@ -56,6 +56,9 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 	if in == nil {
 		return nil, ErrNilBuffer
 	}
+	if in.shm != nil {
+		return nil, errors.New("gusset: buffer belongs to a different handle")
+	}
 	if in.state == nil {
 		return nil, errors.New("gusset: buffer is not initialized")
 	}
@@ -154,6 +157,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		rawInput = raw
 	} else {
 		v := buf
+		if v.shm != nil {
+			return 0, errors.New("gusset: buffer belongs to a different handle")
+		}
 		if v.state == nil {
 			return 0, errors.New("gusset: buffer is not initialized")
 		}

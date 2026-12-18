@@ -1568,7 +1568,7 @@ func TestSupervisor_SubmitOnDyingGeneration(t *testing.T) {
 			}
 			<-g.proc.procExited // the generation has died; the caller still holds it
 
-			id, err := s.submitVia(ctx, []byte{0, 0x42}, g)
+			id, err := s.submitVia(ctx, []byte{0, 0x42}, g, false)
 			switch {
 			case tc.healthy && !tc.budget:
 				if err != nil {

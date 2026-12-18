@@ -5,6 +5,7 @@ import (
 	"runtime/debug"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/remotestats"
 )
 
 // AllocStats represents memory statistics exported by the Rust allocator.
@@ -14,16 +15,19 @@ type AllocStats struct {
 	AllocCount uint64
 }
 
-// Stats returns the current memory allocation statistics from Rust.
+// Stats returns the current memory allocation statistics from Rust,
+// aggregating both in-process allocations and live snapshots reported by
+// active out-of-process isolated workers.
 //
 // The figures are process-global: they count the Rust allocations of every
 // handle in the process, not of one handle.
 func Stats() AllocStats {
 	raw := ffi.GetAllocStats()
+	rem := remotestats.Aggregate()
 	return AllocStats{
-		LiveBytes:  raw.LiveBytes,
-		PeakBytes:  raw.PeakBytes,
-		AllocCount: raw.AllocCount,
+		LiveBytes:  remotestats.AddSat(raw.LiveBytes, rem.LiveBytes),
+		PeakBytes:  remotestats.AddSat(raw.PeakBytes, rem.PeakBytes),
+		AllocCount: remotestats.AddSat(raw.AllocCount, rem.AllocCount),
 	}
 }
 
