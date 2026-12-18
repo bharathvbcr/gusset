@@ -534,3 +534,48 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
         libc::close(r);
     }
 }
+
+/// Sharded `cancel_flags` tracks `in_flight`, `cancel`, and `cancel_all` across
+/// tickets spanning every shard (I3).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn sharded_cancel_flags_cancel_and_cancel_all_across_shards() {
+    let (r, w) = make_pipe();
+    // 32 workers -> queue capacity 64, enough to keep 40 slow jobs in flight
+    // across all 32 cancel-flag shards simultaneously.
+    let handle = match Handle::open(32, w) {
+        Ok(h) => h,
+        Err(e) => panic!("open failed: {}", e),
+    };
+    let header = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+        ..Default::default()
+    };
+    // Diagnostic mode 9 sleeps 10ms * input[1] with cooperative cancel checks.
+    let slow = [9u8, 200, 0];
+    let mut tickets = Vec::with_capacity(40);
+    for _ in 0..40 {
+        match handle.submit(header, &slow, 0) {
+            Ok(tk) => tickets.push(tk),
+            Err(e) => panic!("submit failed: {}", e),
+        }
+    }
+    assert_eq!(handle.in_flight(), 40);
+    assert!(handle.cancel(tickets[0]), "live ticket must cancel");
+    assert!(
+        !handle.cancel(u64::MAX - 1),
+        "unknown ticket must return false"
+    );
+    let cancelled = handle.cancel_all();
+    assert!(
+        cancelled >= 39,
+        "cancel_all must visit every shard (got {cancelled})"
+    );
+
+    handle.close().must("close");
+    assert_eq!(handle.in_flight(), 0);
+    // SAFETY: the read end is still owned by this test; close() took the write end.
+    unsafe {
+        libc::close(r);
+    }
+}

@@ -61,21 +61,25 @@ type handleState struct {
 	drainErr atomic.Pointer[drainExitError]
 	mu       sync.Mutex
 	cgoMu    sync.RWMutex
-	// pending maps a ticket to its waiter's channel. deliver, and drainPipe's
-	// exit when it sends "handle closed", set the entry to nil as they send;
-	// the waiter deletes it once it has collected (see collectLocked), so a
-	// ticket being collected still reads as busy.
+	// pending maps an async ticket to its waiter's channel. deliver, and
+	// drainPipe's exit when it sends "handle closed", set the entry to nil as
+	// they send; the waiter deletes it once it has collected (see
+	// collectLocked), so a ticket being collected still reads as busy.
 	pending map[uint64]chan callResult
-	// waitChans holds empty result channels for reuse (guarded by mu). A
-	// buffered channel of callResult is two allocations, the header and the
-	// buffer, and they were the only two a Call made. A channel is recycled
-	// only once it is empty and no longer referenced by pending: every send
-	// happens under mu and replaces the channel's pending entry with nil
-	// first, so nothing can send to one here. At most cap(sem) waiters exist
-	// at once (each holds a permit), so the list never outgrows that.
-	waitChans  []chan callResult
-	completed  map[uint64]callResult
-	semTickets map[uint64]struct{}
+	// syncPending maps a synchronous Call/CallBuffer ticket to its waiter's
+	// channel. Registered in the same mu hold as semTickets; for inline
+	// completions (takeID == 0), deliver clears syncPending and releases the
+	// permit directly so the waiter skips a post-receive mu hold.
+	syncPending map[uint64]chan callResult
+	// waitChanPool holds empty result channels for lock-free reuse without
+	// acquiring mu on recycle. A channel is recycled only once it is empty and
+	// unreachable by any future send. Bounded to cap(sem).
+	waitChanPool chan chan callResult
+	completed    map[uint64]callResult
+	// completedCount mirrors len(completed) so submitInput can skip mu when
+	// below maxUncollected.
+	completedCount atomic.Int64
+	semTickets     map[uint64]struct{}
 	// abandoned holds tickets whose owner was released by its context before
 	// the engine finished. The permit stays in semTickets — the worker is still
 	// busy — and deliver reclaims both the result and the permit when the
@@ -88,10 +92,18 @@ type handleState struct {
 	// quietProcs caches quietAt(runtime.GOMAXPROCS(0)), whose read takes the
 	// scheduler's global lock. drainPipe refreshes it every gomaxprocsRefresh.
 	quietProcs atomic.Bool
+	// maxSpinners caches max(0, GOMAXPROCS-2), bounding concurrent polling
+	// waiters so spare Ps remain for the reader, workers, and scheduler.
+	maxSpinners atomic.Int32
+	// activeSpinners counts waiters currently polling in pollResult.
+	activeSpinners atomic.Int32
 	// takeIDs holds Rust buffer ids for large take() results until a waiter
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
+	// pendingTakes mirrors len(takeIDs) so synchronous inline completions can
+	// skip mu after receiving when no take buffer ids are outstanding.
+	pendingTakes atomic.Int32
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
@@ -218,7 +230,8 @@ func Open(opts ...Option) (*Handle, error) {
 		drainDone:     make(chan struct{}),
 		closeDone:     make(chan struct{}),
 		pending:       make(map[uint64]chan callResult),
-		waitChans:     make([]chan callResult, 0, cfg.poolSize),
+		syncPending:   make(map[uint64]chan callResult),
+		waitChanPool:  make(chan chan callResult, cfg.poolSize),
 		completed:     make(map[uint64]callResult),
 		semTickets:    make(map[uint64]struct{}),
 		abandoned:     make(map[uint64]struct{}),
@@ -232,7 +245,7 @@ func Open(opts ...Option) (*Handle, error) {
 		uncollectedCh: make(chan struct{}, 1),
 	}
 
-	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+	state.setProcs(runtime.GOMAXPROCS(0))
 
 	h := &Handle{state: state}
 

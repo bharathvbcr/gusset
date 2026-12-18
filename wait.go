@@ -66,6 +66,10 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
 	}
+	return s.finishWait(res, takeID)
+}
+
+func (s *handleState) finishWait(res callResult, takeID uint64) ([]byte, error) {
 	if takeID != 0 {
 		// Close takes cgoMu exclusively before HandleClose frees Rust memory.
 		// Copying without that lock raced Close: the view was still readable and
@@ -111,6 +115,10 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
 	}
+	return s.finishWaitBuffer(res, takeID)
+}
+
+func (s *handleState) finishWaitBuffer(res callResult, takeID uint64) (*Buffer, error) {
 
 	if takeID != 0 {
 		// Wrap under cgoMu so Close cannot HandleClose the take buffer between
@@ -183,6 +191,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64, done bool, err error) {
 	if res, done := s.completed[ticket]; done {
 		delete(s.completed, ticket)
+		s.completedCount.Store(int64(len(s.completed)))
 		s.notifyUncollectedLocked()
 		return res, s.collectLocked(ticket), true, nil
 	}
@@ -220,6 +229,9 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 	// return used to consume it, so a third Submit could enter while the job
 	// was still running (I4).
 	if _, busy := s.pending[ticket]; busy {
+		return callResult{}, 0, false, ErrTicketBusy
+	}
+	if _, busy := s.syncPending[ticket]; busy {
 		return callResult{}, 0, false, ErrTicketBusy
 	}
 	return callResult{}, 0, false, nil
@@ -281,20 +293,13 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		return res, takeID, nil
 	}
 
-	ticketCh := s.waitChanLocked()
+	ticketCh := s.waitChan()
 	s.pending[ticket] = ticketCh
 	s.mu.Unlock()
 
 	res, received := s.pollResult(ctx, ticketCh)
 	if !received {
-		// Counted before the receive, read by deliver after its send: see
-		// deliver's readied. Only with at most one call in flight, the one
-		// case the reader reads it in (drainPipe's yieldEachPoll): under
-		// parallel load every caller bumping one shared counter would bounce
-		// its cache line between them. A waiter that parked under load and is
-		// delivered to once the load has drained is not counted, and runs
-		// when another P steals it, a few microseconds later.
-		counted := len(s.sem) <= 1
+		counted := s.shouldCountParkedWaiter()
 		if counted {
 			s.parkedWaiters.Add(1)
 		}
@@ -309,9 +314,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	}
 	if received {
 		s.mu.Lock()
-		s.recycleWaitChanLocked(ticketCh)
 		takeID := s.collectLocked(ticket)
 		s.mu.Unlock()
+		s.recycleWaitChan(ticketCh)
 		if res.err != nil {
 			s.discardTake(takeID)
 			return callResult{}, 0, res.err
@@ -349,9 +354,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	case res := <-ticketCh:
 		// Raced: the completion landed between ctx firing and this lock, so
 		// there is nothing to abandon and the permit is free now.
-		s.recycleWaitChanLocked(ticketCh)
 		takeID := s.collectLocked(ticket)
 		s.mu.Unlock()
+		s.recycleWaitChan(ticketCh)
 		s.discardTake(takeID)
 		// A panic that arrived in the race window is reported as the panic,
 		// not as the deadline: the caller asked what happened to its work
@@ -364,52 +369,147 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	default:
 		// Out of pending under mu with nothing sent: no send can reach it.
 		delete(s.pending, ticket)
-		s.recycleWaitChanLocked(ticketCh)
 	}
 	s.abandoned[ticket] = struct{}{}
 	s.mu.Unlock()
+	s.recycleWaitChan(ticketCh)
 	return callResult{}, 0, ctx.Err()
 }
 
-// waiterSpin is how long a lone waiter polls for its result before parking.
-const waiterSpin = ticketReaderSpin
+// waitSync waits for a synchronous Call/CallBuffer whose ticket and channel
+// were already registered in syncPending by submitSync. For inline completions
+// (takeID == 0), deliver has already removed syncPending and released the
+// semaphore permit, so this path acquires no mu after receiving.
+func (s *handleState) waitSync(ctx context.Context, ticket uint64, ticketCh chan callResult) (callResult, uint64, error) {
+	res, received := s.pollResult(ctx, ticketCh)
+	if !received {
+		counted := s.shouldCountParkedWaiter()
+		if counted {
+			s.parkedWaiters.Add(1)
+		}
+		select {
+		case res = <-ticketCh:
+			received = true
+		case <-ctx.Done():
+		}
+		if counted {
+			s.parkedWaiters.Add(-1)
+		}
+	}
+	if received {
+		s.recycleWaitChan(ticketCh)
+		var takeID uint64
+		if s.pendingTakes.Load() > 0 {
+			s.mu.Lock()
+			takeID = s.collectLocked(ticket)
+			s.mu.Unlock()
+		}
+		if res.err != nil {
+			s.discardTake(takeID)
+			return callResult{}, 0, res.err
+		}
+		return res, takeID, nil
+	}
 
-// pollResult polls a lone in-flight call's result channel for up to
-// waiterSpin, so a result that lands meanwhile is taken without the waiter
-// ever parking.
+	if s.enterCgo() {
+		_ = ffi.Cancel(s.ptr, ticket)
+		s.cgoMu.RUnlock()
+	}
+
+	s.mu.Lock()
+	select {
+	case res := <-ticketCh:
+		takeID := s.collectLocked(ticket)
+		s.mu.Unlock()
+		s.recycleWaitChan(ticketCh)
+		s.discardTake(takeID)
+		if res.err != nil && errors.Is(res.err, ErrPanic) {
+			return callResult{}, 0, res.err
+		}
+		return callResult{}, 0, ctx.Err()
+	default:
+		delete(s.syncPending, ticket)
+	}
+	s.abandoned[ticket] = struct{}{}
+	s.mu.Unlock()
+	s.recycleWaitChan(ticketCh)
+	return callResult{}, 0, ctx.Err()
+}
+
+// shouldCountParkedWaiter reports whether a parking waiter should bump
+// parkedWaiters so deliver yields when drainPipe may not yield on every poll.
+// Only waiters that actually miss pollResult and park on their channel hit
+// this path, so fast spinning callers never touch parkedWaiters.
+func (s *handleState) shouldCountParkedWaiter() bool {
+	return s.quietProcs.Load()
+}
+
+// tryClaimSpinner reserves a waiter spin slot if in-flight calls and active
+// spinners stay within the GOMAXPROCS-derived budget max(0, procs-2).
+// When more calls are in flight than spare Ps (e.g. 4 callers on 4 Ps),
+// spinning waiters would steal CPUs from the Rust workers producing their
+// results, so waiters park instead.
+func (s *handleState) tryClaimSpinner() bool {
+	limit := s.maxSpinners.Load()
+	if limit <= 0 || len(s.sem) > int(limit) {
+		return false
+	}
+	for {
+		cur := s.activeSpinners.Load()
+		if cur >= limit {
+			return false
+		}
+		if s.activeSpinners.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+// waiterSpin is how long a lone polling waiter spins for its result before
+// parking. waiterSpinConcurrent is the shorter window used when multiple calls
+// are in flight so spinning waiters catch fast inline completions without
+// starving Rust workers when CPUs are saturated.
+const (
+	waiterSpin           = ticketReaderSpin
+	waiterSpinConcurrent = 4 * time.Microsecond
+)
+
+// pollResult polls a call's result channel while active spinners stay below
+// the proc-aware budget max(0, GOMAXPROCS-2), so a result that lands meanwhile
+// is taken without the waiter ever parking.
 //
-// A parked waiter is made runnable by the reader's send, and with a P idle
-// and no thread spinning that costs a system call to wake a thread
-// (pthread_cond_signal on darwin), several microseconds on the reader's
-// critical path; the reader then has to yield its P to run it. A send into
-// the buffered channel of a waiter that is still polling does neither. Only
-// a lone call polls, so a parallel load parks exactly as before and spends no
-// extra core, and only with a P to spare beside this one and the reader's
-// (quietAt): with one P the reader cannot run until this goroutine stops, so a
-// poll would only delay the result it waits for, and with two the pair held
-// both and nothing else ran.
+// With 1 or 2 Ps the budget is 0 so waiters park immediately and never starve
+// the reader or other goroutines. With 3+ Ps up to procs-2 waiters may spin
+// concurrently while leaving Ps for the reader, workers, and scheduler.
 //
-// ok is false when the window ran out or ctx ended; the caller then waits
-// as before, and its select sees ctx.
+// ok is false when the budget is exhausted, the window ran out, or ctx ended;
+// the caller then waits on its channel select as before.
 func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res callResult, ok bool) {
-	if len(s.sem) != 1 || !s.quietProcs.Load() {
+	if !s.tryClaimSpinner() {
 		return callResult{}, false
+	}
+	budget := waiterSpin
+	if len(s.sem) > 1 {
+		budget = waiterSpinConcurrent
 	}
 	done := ctx.Done()
 	start := time.Now()
 	for i := 0; ; i++ {
 		select {
 		case res = <-ch:
+			s.activeSpinners.Add(-1)
 			return res, true
 		default:
 		}
 		if i&7 == 7 {
 			select {
 			case <-done:
+				s.activeSpinners.Add(-1)
 				return callResult{}, false
 			default:
 			}
-			if time.Since(start) >= waiterSpin {
+			if time.Since(start) >= budget {
+				s.activeSpinners.Add(-1)
 				return callResult{}, false
 			}
 		}

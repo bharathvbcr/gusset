@@ -209,6 +209,17 @@ fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Power-of-two shard count for `Handle.cancel_flags`.
+///
+/// Tickets are sequential (`NEXT_TICKET`), so masking by `CANCEL_FLAG_SHARDS - 1`
+/// spreads concurrent submits and worker deliveries round-robin across shards
+/// without contending on a single mutex.
+const CANCEL_FLAG_SHARDS: usize = 32;
+
+/// One cache-line-aligned shard of `Handle.cancel_flags` to prevent false sharing.
+#[repr(align(64))]
+pub(super) struct CancelFlagShard(Mutex<IdMap<u64, Arc<AtomicBool>>>);
+
 /// Represents an active Gusset runtime handle (I4).
 pub struct Handle {
     pool_size: usize,
@@ -229,7 +240,7 @@ pub struct Handle {
     /// parallel load that was most of the time Rust threads waited on a mutex.
     sender: QueueSender<WorkUnit>,
     results: Mutex<IdMap<u64, JobResult>>,
-    cancel_flags: Mutex<IdMap<u64, Arc<AtomicBool>>>,
+    cancel_flags: [CancelFlagShard; CANCEL_FLAG_SHARDS],
     buffers: Mutex<IdMap<u64, BufferSlot>>,
     next_worker_id: AtomicU64,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
@@ -416,7 +427,7 @@ impl Handle {
             closed: AtomicBool::new(false),
             sender,
             results: Mutex::new(IdMap::default()),
-            cancel_flags: Mutex::new(IdMap::default()),
+            cancel_flags: std::array::from_fn(|_| CancelFlagShard(Mutex::new(IdMap::default()))),
             buffers: Mutex::new(IdMap::default()),
             next_worker_id: AtomicU64::new(0),
             workers: Mutex::new(Vec::with_capacity(pool_size)),
@@ -464,12 +475,21 @@ impl Handle {
         Ok(handle)
     }
 
+    /// Returns the cancel-flag shard for `ticket`.
+    #[inline]
+    pub(super) fn cancel_shard(&self, ticket: u64) -> &Mutex<IdMap<u64, Arc<AtomicBool>>> {
+        &self.cancel_flags[(ticket as usize) & (CANCEL_FLAG_SHARDS - 1)].0
+    }
+
     /// Work units queued or running on this handle.
     ///
     /// A cancel flag is registered at submit and removed by the worker once the
     /// result is stored, so the flag count is exactly the in-flight count.
     pub fn in_flight(&self) -> usize {
-        lock_recover(&self.cancel_flags).len()
+        self.cancel_flags
+            .iter()
+            .map(|shard| lock_recover(&shard.0).len())
+            .sum()
     }
 
     /// Submits a task to the pool (R16 zero-copy for buffers).
@@ -556,19 +576,19 @@ impl Handle {
         // made it in. A full queue is a contract break (the Go semaphore is the
         // bound): `try_send` refuses it rather than blocking the cgo thread.
         {
-            let mut flags = lock_recover(&self.cancel_flags);
+            let mut flags = lock_recover(self.cancel_shard(ticket));
             flags.insert(ticket, Arc::clone(&cancel_flag));
             // begin_shutdown sets SHUTTING_DOWN and then cancels every
-            // flag under this lock. A submit that passed the check above
-            // before the store, but inserts after that cancel_all, would
-            // run uncancelled and eat the whole drain budget. Under the
-            // lock, the store is visible here if cancel_all already ran.
+            // flag under each shard's lock. A submit that passed the check above
+            // before the store, but inserts after that shard's cancel_all, would
+            // run uncancelled and eat the whole drain budget. Under the shard
+            // lock, the store is visible here if cancel_all already visited it.
             if is_shutting_down() {
                 cancel_flag.store(true, Ordering::Release);
             }
         }
         if let Err(err) = self.sender.try_send(unit) {
-            lock_recover(&self.cancel_flags).remove(&ticket);
+            lock_recover(self.cancel_shard(ticket)).remove(&ticket);
             return Err(match err {
                 PushError::Full(_) => "submission queue is full".to_string(),
                 PushError::Closed(_) => "handle is closed".to_string(),
@@ -593,7 +613,7 @@ impl Handle {
     /// unknown or already-completed ticket learns so instead of being told
     /// nothing; the C export `gusset_cancel` does not pass the answer on.
     pub fn cancel(&self, ticket: u64) -> bool {
-        let flags = lock_recover(&self.cancel_flags);
+        let flags = lock_recover(self.cancel_shard(ticket));
         match flags.get(&ticket) {
             Some(flag) => {
                 flag.store(true, Ordering::Release);
@@ -609,11 +629,15 @@ impl Handle {
     /// a silently skipped cancel leaves cooperative jobs running while `close`
     /// waits for them in `join`.
     pub fn cancel_all(&self) -> usize {
-        let flags = lock_recover(&self.cancel_flags);
-        for flag in flags.values() {
-            flag.store(true, Ordering::Release);
+        let mut count = 0;
+        for shard in &self.cancel_flags {
+            let flags = lock_recover(&shard.0);
+            for flag in flags.values() {
+                flag.store(true, Ordering::Release);
+            }
+            count += flags.len();
         }
-        flags.len()
+        count
     }
 
     /// Latches the poison flag: a panic was caught on this handle's behalf (I2).

@@ -1,29 +1,36 @@
 package gusset
 
-// waitChanLocked returns an empty result channel, reused when one is free.
-func (s *handleState) waitChanLocked() chan callResult {
-	if n := len(s.waitChans); n > 0 {
-		ch := s.waitChans[n-1]
-		s.waitChans[n-1] = nil
-		s.waitChans = s.waitChans[:n-1]
-		return ch
+// waitChan returns an empty result channel, reused lock-free when one is free.
+func (s *handleState) waitChan() chan callResult {
+	if s.waitChanPool != nil {
+		select {
+		case ch := <-s.waitChanPool:
+			return ch
+		default:
+		}
 	}
 	return make(chan callResult, 1)
 }
 
-// recycleWaitChanLocked returns a channel for reuse. The caller has taken it
-// out of pending under mu, so no send can reach it any more; a channel that
-// still holds a value, which that rule excludes, is dropped rather than
-// reused, so a stale result can never reach the next waiter.
-func (s *handleState) recycleWaitChanLocked(ch chan callResult) {
-	if len(ch) == 0 && len(s.waitChans) < cap(s.sem) {
-		s.waitChans = append(s.waitChans, ch)
+// recycleWaitChan returns a channel for lock-free reuse without holding mu.
+// The caller guarantees the channel is no longer reachable by any send; a
+// channel that still holds a value is dropped rather than reused, so a stale
+// result can never reach the next waiter.
+func (s *handleState) recycleWaitChan(ch chan callResult) {
+	if len(ch) == 0 && s.waitChanPool != nil {
+		select {
+		case s.waitChanPool <- ch:
+		default:
+		}
 	}
 }
 
 func (s *handleState) popTakeIDLocked(ticket uint64) uint64 {
 	id := s.takeIDs[ticket]
-	delete(s.takeIDs, ticket)
+	if id != 0 {
+		delete(s.takeIDs, ticket)
+		s.pendingTakes.Store(int32(len(s.takeIDs)))
+	}
 	return id
 }
 
@@ -44,6 +51,7 @@ func (s *handleState) takeUnclaimedLocked() []uint64 {
 		}
 	}
 	s.completed = make(map[uint64]callResult)
+	s.completedCount.Store(0)
 	s.notifyUncollectedLocked()
 	return ids
 }
@@ -67,6 +75,7 @@ func (s *handleState) notifyUncollectedLocked() {
 // parked, to its deadline or forever, on a completion already handed out.
 func (s *handleState) collectLocked(ticket uint64) uint64 {
 	delete(s.pending, ticket)
+	delete(s.syncPending, ticket)
 	takeID := s.popTakeIDLocked(ticket)
 	s.releaseSemLocked(ticket)
 	return takeID

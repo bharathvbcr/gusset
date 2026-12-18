@@ -47,30 +47,33 @@ func TestCallAllocatesOnlyItsResult(t *testing.T) {
 	}
 }
 
-// The free list hands back empty channels, refuses one that still holds a
+// The pool hands back empty channels, refuses one that still holds a
 // value, and never grows past the number of waiters that can exist.
 func TestWaitChanFreeListRules(t *testing.T) {
-	s := &handleState{sem: make(chan struct{}, 2)}
-	a := s.waitChanLocked()
-	b := s.waitChanLocked()
-	c := s.waitChanLocked()
+	s := &handleState{
+		sem:          make(chan struct{}, 2),
+		waitChanPool: make(chan chan callResult, 2),
+	}
+	a := s.waitChan()
+	b := s.waitChan()
+	c := s.waitChan()
 	if cap(a) != 1 || len(a) != 0 {
 		t.Fatal("a result channel must be empty with a buffer of one")
 	}
-	s.recycleWaitChanLocked(a)
-	s.recycleWaitChanLocked(b)
-	s.recycleWaitChanLocked(c)
-	if len(s.waitChans) != 2 {
-		t.Fatalf("free list holds %d, want at most cap(sem)=2", len(s.waitChans))
+	s.recycleWaitChan(a)
+	s.recycleWaitChan(b)
+	s.recycleWaitChan(c)
+	if len(s.waitChanPool) != 2 {
+		t.Fatalf("pool holds %d, want at most cap(sem)=2", len(s.waitChanPool))
 	}
-	if got := s.waitChanLocked(); got != b {
-		t.Fatal("the most recently returned channel should be reused first")
+	if got := s.waitChan(); got != a {
+		t.Fatal("pooled channel should be reused")
 	}
+	_ = s.waitChan()
 	full := make(chan callResult, 1)
 	full <- callResult{data: []byte("stale")}
-	s.waitChans = s.waitChans[:0]
-	s.recycleWaitChanLocked(full)
-	if len(s.waitChans) != 0 {
+	s.recycleWaitChan(full)
+	if len(s.waitChanPool) != 0 {
 		t.Fatal("a channel holding a value was recycled; its stale result would reach the next waiter")
 	}
 }
@@ -153,11 +156,9 @@ func TestReusedWaitChansNeverCrossDeliver(t *testing.T) {
 		t.Fatalf("results %d, deadlines %d: need both", ok.Load(), expired.Load())
 	}
 	t.Logf("results %d, deadlines %d", ok.Load(), expired.Load())
-	h.state.mu.Lock()
-	n := len(h.state.waitChans)
-	h.state.mu.Unlock()
+	n := len(h.state.waitChanPool)
 	if n > cap(h.state.sem) {
-		t.Fatalf("free list grew to %d, past cap(sem)=%d", n, cap(h.state.sem))
+		t.Fatalf("pool grew to %d, past cap(sem)=%d", n, cap(h.state.sem))
 	}
 }
 
@@ -180,12 +181,14 @@ func (c *crossDelivery) Error() string {
 // Rust handle behind it (ptr nil: enterCgo refuses, so no cgo call is made).
 func fakeWaitState(ticket uint64) *handleState {
 	s := &handleState{
-		sem:        make(chan struct{}, 1),
-		pending:    make(map[uint64]chan callResult),
-		completed:  make(map[uint64]callResult),
-		semTickets: map[uint64]struct{}{ticket: {}},
-		abandoned:  make(map[uint64]struct{}),
-		takeIDs:    make(map[uint64]uint64),
+		sem:          make(chan struct{}, 1),
+		pending:      make(map[uint64]chan callResult),
+		syncPending:  make(map[uint64]chan callResult),
+		waitChanPool: make(chan chan callResult, 1),
+		completed:    make(map[uint64]callResult),
+		semTickets:   map[uint64]struct{}{ticket: {}},
+		abandoned:    make(map[uint64]struct{}),
+		takeIDs:      make(map[uint64]uint64),
 	}
 	s.sem <- struct{}{} // the ticket's permit
 	return s
@@ -232,9 +235,17 @@ func TestWaitDeadlineBranchesRecycleTheirChannel(t *testing.T) {
 			got := <-done
 			s.mu.Lock()
 			_, isAbandoned := s.abandoned[ticket]
-			free := len(s.waitChans)
-			reused := free == 1 && s.waitChans[0] == ch
 			s.mu.Unlock()
+			free := len(s.waitChanPool)
+			reused := false
+			if free == 1 {
+				select {
+				case gotCh := <-s.waitChanPool:
+					reused = gotCh == ch
+					s.waitChanPool <- gotCh
+				default:
+				}
+			}
 			switch {
 			case raced && got.err == nil:
 				// A starved runner woke the waiter only after the send, with
@@ -285,22 +296,48 @@ func checkWaitChans(s *handleState) error {
 		time.Sleep(100 * time.Microsecond)
 	}
 	defer s.mu.Unlock()
-	if len(s.waitChans) > cap(s.sem) {
-		return fmt.Errorf("free list holds %d channels, past cap(sem)=%d", len(s.waitChans), cap(s.sem))
+	if cap(s.waitChanPool) > cap(s.sem) {
+		return fmt.Errorf("pool capacity %d exceeds cap(sem)=%d", cap(s.waitChanPool), cap(s.sem))
 	}
-	seen := make(map[chan callResult]bool, len(s.waitChans))
-	for _, ch := range s.waitChans {
+	var drained []chan callResult
+	for {
+		select {
+		case ch := <-s.waitChanPool:
+			drained = append(drained, ch)
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
+	defer func() {
+		for _, ch := range drained {
+			select {
+			case s.waitChanPool <- ch:
+			default:
+			}
+		}
+	}()
+	if len(drained) > cap(s.sem) {
+		return fmt.Errorf("pool holds %d channels, past cap(sem)=%d", len(drained), cap(s.sem))
+	}
+	seen := make(map[chan callResult]bool, len(drained))
+	for _, ch := range drained {
 		if n := len(ch); n != 0 {
 			return fmt.Errorf("a recycled channel holds %d value(s): a stale result for the next waiter", n)
 		}
 		if seen[ch] {
-			return errors.New("a channel is on the free list twice: two waiters would share it")
+			return errors.New("a channel is in the pool twice: two waiters would share it")
 		}
 		seen[ch] = true
 	}
 	for tk, ch := range s.pending {
 		if ch != nil && seen[ch] {
-			return fmt.Errorf("ticket %d's pending channel is also on the free list: a send can reach a recycled channel", tk)
+			return fmt.Errorf("ticket %d's pending channel is also in the pool: a send can reach a recycled channel", tk)
+		}
+	}
+	for tk, ch := range s.syncPending {
+		if ch != nil && seen[ch] {
+			return fmt.Errorf("ticket %d's syncPending channel is also in the pool: a send can reach a recycled channel", tk)
 		}
 	}
 	return nil
@@ -478,6 +515,11 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 		s.mu.Lock()
 		leftover := 0
 		for _, ch := range s.pending {
+			if ch != nil {
+				leftover++
+			}
+		}
+		for _, ch := range s.syncPending {
 			if ch != nil {
 				leftover++
 			}
@@ -875,18 +917,17 @@ func TestSerialCall_LeavesAPForOtherGoroutines(t *testing.T) {
 	t.Logf("%d wakes beside serial Calls: median %v late (%v with none), max %v", len(late), median, base, late[len(late)-1])
 }
 
-// pollResult polls only for a lone call, and only with a P to spare.
+// pollResult polls only while active spinners stay below max(0, procs-2).
 //
-// With one P the reader cannot run while the waiter polls, so a polling
-// waiter only delays the result it is waiting for: a version that polled
-// there took 56 us per serial Call at GOMAXPROCS=1, against 3.5 us parked.
-// With two, the polling waiter and the quiet reader held both Ps
-// (TestSerialCall_LeavesAPForOtherGoroutines). With several calls in flight a
-// poll would hold a core per caller.
+// With one or two Ps the budget is 0 so waiters park immediately without
+// starving the reader or other goroutines. With 3+ Ps up to procs-2 waiters
+// may spin concurrently; once the budget is full, additional waiters return
+// immediately and park.
 func TestPollResult_Gates(t *testing.T) {
-	newState := func(procs int, inFlight int) *handleState {
+	newState := func(procs int, inFlight int, active int32) *handleState {
 		s := &handleState{sem: make(chan struct{}, 4)}
-		s.quietProcs.Store(quietAt(procs))
+		s.setProcs(procs)
+		s.activeSpinners.Store(active)
 		for i := 0; i < inFlight; i++ {
 			s.sem <- struct{}{}
 		}
@@ -898,13 +939,15 @@ func TestPollResult_Gates(t *testing.T) {
 		name     string
 		procs    int
 		inFlight int
+		active   int32
 	}{
-		{"one P", 1, 1},
-		{"two Ps", 2, 1},
-		{"two in flight", quietMinProcs, 2},
+		{"one P", 1, 1, 0},
+		{"two Ps", 2, 1, 0},
+		{"budget exhausted on 3 Ps", quietMinProcs, 2, 1},
+		{"budget exhausted on 4 Ps", 4, 4, 2},
 	} {
 		ch := make(chan callResult, 1)
-		s := newState(tc.procs, tc.inFlight)
+		s := newState(tc.procs, tc.inFlight, tc.active)
 		d := minElapsed(5, func() {
 			if _, ok := s.pollResult(ctx, ch); ok {
 				t.Fatalf("%s: pollResult took a result that was never sent", tc.name)
@@ -915,23 +958,36 @@ func TestPollResult_Gates(t *testing.T) {
 		}
 	}
 
-	// Lone, a P to spare: a result sent meanwhile is taken without parking.
-	ch := make(chan callResult, 1)
-	go func() { ch <- callResult{data: []byte("x")} }()
-	s := newState(quietMinProcs, 1)
-	var res callResult
-	var ok bool
-	for deadline := time.Now().Add(5 * time.Second); !ok && time.Now().Before(deadline); {
-		res, ok = s.pollResult(ctx, ch)
-	}
-	if !ok || string(res.data) != "x" {
-		t.Fatalf("pollResult = %q, %v; want the sent result", res.data, ok)
+	// Within proc-aware budget (including 2 in flight on 4 Ps): a result sent
+	// meanwhile is taken without parking and activeSpinners returns to 0.
+	for _, tc := range []struct {
+		name     string
+		procs    int
+		inFlight int
+	}{
+		{"lone on 3 Ps", quietMinProcs, 1},
+		{"two in flight on 4 Ps", 4, 2},
+	} {
+		ch := make(chan callResult, 1)
+		go func() { ch <- callResult{data: []byte("x")} }()
+		s := newState(tc.procs, tc.inFlight, 0)
+		var res callResult
+		var ok bool
+		for deadline := time.Now().Add(5 * time.Second); !ok && time.Now().Before(deadline); {
+			res, ok = s.pollResult(ctx, ch)
+		}
+		if !ok || string(res.data) != "x" {
+			t.Fatalf("%s: pollResult = %q, %v; want the sent result", tc.name, res.data, ok)
+		}
+		if got := s.activeSpinners.Load(); got != 0 {
+			t.Fatalf("%s: activeSpinners = %d after pollResult returned, want 0", tc.name, got)
+		}
 	}
 
 	// An ended context stops the poll at once.
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	ended := newState(quietMinProcs, 1)
+	ended := newState(quietMinProcs, 1, 0)
 	d := minElapsed(5, func() {
 		if _, ok := ended.pollResult(cctx, make(chan callResult, 1)); ok {
 			t.Fatal("pollResult reported a result on a cancelled context")
@@ -939,6 +995,9 @@ func TestPollResult_Gates(t *testing.T) {
 	})
 	if d >= waiterSpin {
 		t.Fatalf("pollResult ran %v past a cancelled context at best of 5", d)
+	}
+	if got := ended.activeSpinners.Load(); got != 0 {
+		t.Fatalf("activeSpinners = %d after cancelled pollResult, want 0", got)
 	}
 }
 
@@ -1001,4 +1060,82 @@ func TestQuietProcs_FollowsGOMAXPROCS(t *testing.T) {
 	callUntil(true)
 	runtime.GOMAXPROCS(2)
 	callUntil(false)
+}
+
+func TestMaxWaiterSpinners_BoundsByGOMAXPROCS(t *testing.T) {
+	want := map[int]int32{1: 0, 2: 0, 3: 1, 4: 2, 8: 6}
+	for procs, w := range want {
+		if got := maxWaiterSpinners(procs); got != w {
+			t.Errorf("maxWaiterSpinners(%d) = %d, want %d", procs, got, w)
+		}
+	}
+}
+
+func TestSyncInlineDeliver_CleansPendingAndSemWithoutWaiterLock(t *testing.T) {
+	const ticket = 1 << 61
+	s := fakeWaitState(ticket)
+	ch := s.waitChan()
+	s.mu.Lock()
+	s.syncPending[ticket] = ch
+	s.mu.Unlock()
+
+	s.deliver(ticket, callResult{data: []byte("inline")}, 0)
+
+	// Inline sync delivery must have cleared syncPending, released semTickets
+	// and the semaphore permit, and left pendingTakes at 0 so waitSync skips mu.
+	if got := len(s.sem); got != 0 {
+		t.Fatalf("len(s.sem) = %d after sync inline deliver, want 0", got)
+	}
+	if got := s.pendingTakes.Load(); got != 0 {
+		t.Fatalf("pendingTakes = %d after sync inline deliver, want 0", got)
+	}
+	s.mu.Lock()
+	_, stillPending := s.syncPending[ticket]
+	_, stillSem := s.semTickets[ticket]
+	s.mu.Unlock()
+	if stillPending || stillSem {
+		t.Fatalf("sync inline deliver left state: syncPending=%v semTickets=%v", stillPending, stillSem)
+	}
+
+	res, takeID, err := s.waitSync(context.Background(), ticket, ch)
+	if err != nil || takeID != 0 || string(res.data) != "inline" {
+		t.Fatalf("waitSync = (%q, %d, %v), want (\"inline\", 0, nil)", res.data, takeID, err)
+	}
+	if got := len(s.waitChanPool); got != 1 {
+		t.Fatalf("waitChanPool len = %d after waitSync, want 1", got)
+	}
+}
+
+func TestCompletedCount_TracksCompletedMap(t *testing.T) {
+	const t1, t2 = 1 << 60, (1 << 60) + 1
+	s := fakeWaitState(t1)
+	s.sem = make(chan struct{}, 2)
+	s.sem <- struct{}{}
+	s.sem <- struct{}{}
+	s.mu.Lock()
+	s.semTickets[t2] = struct{}{}
+	s.mu.Unlock()
+
+	s.deliver(t1, callResult{data: []byte("a")}, 0)
+	if got := s.completedCount.Load(); got != 1 {
+		t.Fatalf("completedCount = %d after first deliver, want 1", got)
+	}
+	s.deliver(t2, callResult{data: []byte("b")}, 0)
+	if got := s.completedCount.Load(); got != 2 {
+		t.Fatalf("completedCount = %d after second deliver, want 2", got)
+	}
+
+	if err := s.discard(t1); err != nil {
+		t.Fatalf("discard(t1): %v", err)
+	}
+	if got := s.completedCount.Load(); got != 1 {
+		t.Fatalf("completedCount = %d after discard(t1), want 1", got)
+	}
+
+	s.mu.Lock()
+	_ = s.takeUnclaimedLocked()
+	s.mu.Unlock()
+	if got := s.completedCount.Load(); got != 0 {
+		t.Fatalf("completedCount = %d after takeUnclaimedLocked, want 0", got)
+	}
 }
