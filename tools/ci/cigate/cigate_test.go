@@ -1,0 +1,342 @@
+package main
+
+import (
+	"bytes"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestPrependGoBinPrecedesSystemPath(t *testing.T) {
+	gobin := t.TempDir()
+	sysbin := t.TempDir()
+	env := []string{
+		"GOBIN=" + gobin,
+		"PATH=" + sysbin + string(os.PathListSeparator) + "/usr/bin",
+	}
+	got := prependGoBin(env)
+	pathVal := getEnv(got, "PATH")
+	parts := filepath.SplitList(pathVal)
+	if len(parts) < 2 || parts[0] != gobin || parts[1] != sysbin {
+		t.Fatalf("PATH=%q: want %q prepended before %q", pathVal, gobin, sysbin)
+	}
+
+	// Fallback to GOPATH/bin when GOBIN is unset.
+	gopath := t.TempDir()
+	envFallback := []string{
+		"GOBIN=",
+		"GOPATH=" + gopath,
+		"PATH=" + sysbin,
+	}
+	gotFallback := prependGoBin(envFallback)
+	wantBin := filepath.Join(gopath, "bin")
+	partsFallback := filepath.SplitList(getEnv(gotFallback, "PATH"))
+	if len(partsFallback) < 2 || partsFallback[0] != wantBin || partsFallback[1] != sysbin {
+		t.Fatalf("fallback PATH=%q: want %q prepended before %q", getEnv(gotFallback, "PATH"), wantBin, sysbin)
+	}
+}
+
+func TestDiscoverGoModulesAndBuildTagsInRepo(t *testing.T) {
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mods, err := discoverGoModules(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMods := []string{".", "bench/r14/host", "bench/seed/esc", "bench/seed/go"}
+	if !slices.Equal(mods, wantMods) {
+		t.Fatalf("discoverGoModules = %v, want %v", mods, wantMods)
+	}
+
+	tags, err := discoverModuleBuildTags(root, ".", mods)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantOS := range []string{"darwin", "linux", "windows"} {
+		if !slices.Contains(tags.osTags, wantOS) {
+			t.Errorf("osTags = %v, missing %q", tags.osTags, wantOS)
+		}
+	}
+	for _, wantCustom := range []string{"asan", "gusset_uniffi_engine"} {
+		if !slices.Contains(tags.customTags, wantCustom) {
+			t.Errorf("customTags = %v, missing %q", tags.customTags, wantCustom)
+		}
+	}
+	if !slices.Contains(tags.experimentTags, "simd") {
+		t.Errorf("experimentTags = %v, missing %q", tags.experimentTags, "simd")
+	}
+}
+
+func TestDiscoverStandaloneCargoManifestsInRepo(t *testing.T) {
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := discoverStandaloneCargoManifests(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"Cargo.toml",
+		"bench/r14/engine_a/Cargo.toml",
+		"bench/r14/engine_b/Cargo.toml",
+		"bench/seed/rs/Cargo.toml",
+		"examples/uniffi_bindgen_go/rust/Cargo.toml",
+		"fuzz/Cargo.toml",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("discoverStandaloneCargoManifests = %v, want %v", got, want)
+	}
+}
+
+func TestTestFilteredGoJSONPassesAndRejectsZeroMatches(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/sample\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sample_test.go"), []byte("package sample\n\nimport \"testing\"\n\nfunc TestAlpha(t *testing.T) {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"test-filtered", "--", "go", "test", "-run", "^TestAlpha$", "."}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("matching go test failed (exit %d):\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "1 test(s) passed") {
+		t.Errorf("expected pass count in stdout, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"test-filtered", "--", "go", "test", "-run", "^TestDoesNotExist$", "."}, &out, &errBuf)
+	if code == 0 {
+		t.Fatalf("zero-match go test exited 0:\nstdout: %s\nstderr: %s", out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "0 test(s) passed") {
+		t.Errorf("expected zero-match diagnostic in stderr, got:\n%s", errBuf.String())
+	}
+}
+
+func TestTestFilteredGoBinAndEnvPreservation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "hammer.test")
+	script := `#!/bin/sh
+echo "ENV:$GLIBC_TUNABLES|$ASAN_OPTIONS|$MIRIFLAGS"
+if [ "$PASS_ONE" = "1" ]; then
+  echo "--- PASS: TestHammer (0.01s)"
+fi
+echo "PASS"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+	t.Setenv("MIRIFLAGS", "-Zmiri-disable-isolation")
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"test-filtered",
+		"-env", "GLIBC_TUNABLES=glibc.malloc.tcache_count=0",
+		"-env", "PASS_ONE=1",
+		"--", bin, "-test.run", "Hammer",
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("matching .test binary failed (exit %d):\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+	}
+	wantEnv := "ENV:glibc.malloc.tcache_count=0|detect_leaks=0:halt_on_error=1|-Zmiri-disable-isolation"
+	if !strings.Contains(out.String(), wantEnv) {
+		t.Errorf("child env not preserved; want %q in:\n%s", wantEnv, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"test-filtered", "-env", "PASS_ONE=0", "--", bin, "-test.run", "Missing"}, &out, &errBuf)
+	if code == 0 {
+		t.Fatalf("zero-match .test binary exited 0:\nstdout: %s\nstderr: %s", out.String(), errBuf.String())
+	}
+}
+
+func TestTestFilteredCargoAndMiri(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	dir := t.TempDir()
+	cargoShim := filepath.Join(dir, "cargo")
+	script := `#!/bin/sh
+echo "MIRIFLAGS=$MIRIFLAGS"
+if [ "$CARGO_PASSED" = "0" ]; then
+  echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s"
+else
+  echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s"
+fi
+`
+	if err := os.WriteFile(cargoShim, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MIRIFLAGS", "-Zmiri-many-seeds=0..32")
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"test-filtered", "-env", "CARGO_PASSED=3", "--", "cargo", "miri", "test", "-p", "gusset", "--lib", "pool::ring"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("matching cargo miri test failed (exit %d):\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "3 test(s) passed") || !strings.Contains(out.String(), "MIRIFLAGS=-Zmiri-many-seeds=0..32") {
+		t.Errorf("unexpected output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"test-filtered", "-env", "CARGO_PASSED=0", "--", "cargo", "test", "--locked", "-p", "gusset", "--lib", "no_such_test"}, &out, &errBuf)
+	if code == 0 {
+		t.Fatalf("zero-match cargo test exited 0:\nstdout: %s\nstderr: %s", out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "0 test(s) passed") {
+		t.Errorf("expected zero-match error in stderr, got:\n%s", errBuf.String())
+	}
+}
+
+func TestInstallPCAtomicPermissionsAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	tmpl := filepath.Join(dir, "gusset.pc.in")
+	if err := os.WriteFile(tmpl, []byte("libdir=@LIBDIR@\nincludedir=@INCLUDEDIR@\nVersion: @VERSION@\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	destDir := filepath.Join(dir, "pkgconfig")
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(destDir, "gusset.pc")
+
+	// Special characters (|, &, \) must be preserved byte-for-byte.
+	libdir := `/opt/a&b|c\d/lib`
+	incdir := `/opt/a&b|c\d/include`
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"install-pc",
+		"-in", tmpl,
+		"-out", outPath,
+		"-libdir", libdir,
+		"-includedir", incdir,
+		"-version", "0.0.3",
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("install-pc failed (exit %d): %s", code, errBuf.String())
+	}
+
+	body, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "libdir=" + libdir + "\nincludedir=" + incdir + "\nVersion: 0.0.3\n"
+	if string(body) != want {
+		t.Fatalf("gusset.pc content = %q, want %q", string(body), want)
+	}
+	info, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("gusset.pc mode = %04o, want 0644", info.Mode().Perm())
+	}
+
+	// No stray temp files left in destDir.
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "gusset.pc" {
+		t.Fatalf("unexpected files in destDir: %v", entries)
+	}
+
+	// Failing invocation (missing template) must leave existing gusset.pc intact
+	// and leave no temp files behind.
+	errBuf.Reset()
+	code = run([]string{
+		"install-pc",
+		"-in", filepath.Join(dir, "missing.pc.in"),
+		"-out", outPath,
+		"-libdir", "/x/lib",
+		"-includedir", "/x/inc",
+		"-version", "0.0.4",
+	}, &out, &errBuf)
+	if code == 0 {
+		t.Fatal("missing template exited 0")
+	}
+	afterBody, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBody) != want {
+		t.Fatalf("failed install-pc overwrote existing gusset.pc: %q", string(afterBody))
+	}
+
+	// Whitespace in libdir is refused.
+	errBuf.Reset()
+	code = run([]string{
+		"install-pc",
+		"-in", tmpl,
+		"-out", outPath,
+		"-libdir", "/opt/has space/lib",
+		"-includedir", "/opt/inc",
+		"-version", "0.0.3",
+	}, &out, &errBuf)
+	if code == 0 || !strings.Contains(errBuf.String(), "whitespace") {
+		t.Fatalf("whitespace libdir was not rejected: exit=%d stderr=%q", code, errBuf.String())
+	}
+
+	// Verify no temp files remain even when destination is a directory (rename fails).
+	badOut := filepath.Join(destDir, "as_dir")
+	if err := os.Mkdir(badOut, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	errBuf.Reset()
+	code = run([]string{
+		"install-pc",
+		"-in", tmpl,
+		"-out", badOut,
+		"-libdir", "/opt/lib",
+		"-includedir", "/opt/inc",
+		"-version", "0.0.3",
+	}, &out, &errBuf)
+	if code == 0 {
+		t.Fatal("rename over directory exited 0")
+	}
+	entries, err = os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".gusset.pc.tmp.") {
+			t.Errorf("temp file leaked after failed rename: %s", e.Name())
+		}
+	}
+}
+
+// Keep unused imports out; ensure stdlib-only check compiles cleanly.
+var (
+	_ = exec.Command
+	_ = math.IsNaN
+)
