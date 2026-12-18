@@ -69,7 +69,7 @@ func drainPipe(s *handleState) {
 			// drains every entry in semTickets. Clearing the set here only stops
 			// a late completion from being treated as abandoned after the drain
 			// reader has already given up on the pipe.
-			s.abandoned = make(map[uint64]struct{})
+			s.clearAbandonedLocked()
 			s.mu.Unlock()
 
 			if exit != nil {
@@ -86,6 +86,14 @@ func drainPipe(s *handleState) {
 		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
 		// the reader's buffer, so they are copied out before the next read.
 		if inline {
+			if s.abandonedCount.Load() > 0 {
+				if abandoned, readied := s.consumeAbandoned(ticket); abandoned {
+					if readied && !tr.yieldsEachPoll() {
+						runtime.Gosched()
+					}
+					continue
+				}
+			}
 			var out []byte
 			if len(inlineData) > 0 {
 				out = make([]byte, len(inlineData))
@@ -104,6 +112,19 @@ func drainPipe(s *handleState) {
 		// anyway, so keep reading and hand each waiter "closed".
 		if !s.enterCgo() {
 			handOff(ticket, callResult{err: errDrainClosed}, 0)
+			continue
+		}
+
+		// Abandoned non-inline ticket: discard directly in Rust in one FFI call
+		// without allocating a take buffer or calling BufFree, while still
+		// latching handle poisoning on FFI_PANIC (I2).
+		if s.abandonedCount.Load() > 0 && s.isAbandoned(ticket) {
+			takeErr := ffi.TakeDiscard(s.ptr, ticket)
+			if takeErr != nil && errors.Is(takeErr, ErrPanic) {
+				s.poisoned.Store(true)
+			}
+			s.cgoMu.RUnlock()
+			handOff(ticket, callResult{err: takeErr}, 0)
 			continue
 		}
 
@@ -188,6 +209,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 	s.mu.Lock()
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
+		s.abandonedCount.Add(-1)
 		heldPermit := false
 		if _, held := s.semTickets[ticket]; held {
 			delete(s.semTickets, ticket)

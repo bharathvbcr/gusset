@@ -3,9 +3,11 @@
 
 use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
 use crate::pool::PoolError;
+use std::cell::Cell;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 
 /// Panic location with static lifetime guarantees (R3).
@@ -42,34 +44,74 @@ pub fn intern_file_string(file: &str) -> &'static str {
     leaked
 }
 
-use std::thread::{self, ThreadId};
+use std::thread;
 
-/// Upper bound on remembered panic locations.
+/// Number of live threads currently holding an unclaimed panic location.
 ///
-/// An entry is added by the hook and removed by `take_panic_location` on the same
-/// thread, immediately after `catch_unwind` returns. Panics that nobody takes —
-/// adopter code, threads Gusset does not own, a worker dying outside its
-/// `catch_unwind` — leave an entry behind, and `ThreadId`s are never reused, so an
-/// unbounded list grew forever and made every panic an O(n) scan of it.
-///
-/// Overflow evicts the oldest entry. Losing a location degrades one error message to
-/// "unknown", never to a wrong location: entries are keyed by thread id, so an
-/// evicted entry can only ever be missing, not mismatched.
-const MAX_PANIC_LOCATIONS: usize = 256;
+/// Maintained by [`PanicLocationSlot`] on set, take, and thread exit (`Drop`)
+/// so [`panic_location_count`] stays accurate without any global mutex.
+static PANIC_LOCATION_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-static PANIC_LOCATIONS: Mutex<Vec<(ThreadId, PanicLocation)>> = Mutex::new(Vec::new());
+/// Per-thread panic location cell with a drop guard that decrements
+/// [`PANIC_LOCATION_COUNT`] if a thread exits with an unclaimed panic location.
+struct PanicLocationSlot {
+    loc: Cell<Option<PanicLocation>>,
+}
+
+impl PanicLocationSlot {
+    fn new() -> Self {
+        Self {
+            loc: Cell::new(None),
+        }
+    }
+
+    fn set(&self, loc: PanicLocation) {
+        if self.loc.replace(Some(loc)).is_none() {
+            PANIC_LOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&self) -> Option<PanicLocation> {
+        let loc = self.loc.take()?;
+        PANIC_LOCATION_COUNT.fetch_sub(1, Ordering::Relaxed);
+        Some(loc)
+    }
+}
+
+impl Drop for PanicLocationSlot {
+    fn drop(&mut self) {
+        if self.loc.get().is_some() {
+            PANIC_LOCATION_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+// This slot never carries state across FFI calls or goroutine migrations (R7):
+// it is written by the panic hook while unwinding on the current OS thread and
+// immediately taken on the same OS thread before `catch_unwind` returns to Go
+// or the worker moves to its next unit.
+thread_local! {
+    static PANIC_LOCATION_SLOT: PanicLocationSlot = PanicLocationSlot::new();
+}
+
+fn record_panic_location(loc: PanicLocation) {
+    let _ = PANIC_LOCATION_SLOT.try_with(|slot| slot.set(loc));
+}
 
 /// Takes the last recorded panic location on the current thread.
+///
+/// On the normal (non-panicking) path this reads the thread-local cell and
+/// returns `None` with no mutex and no atomic operations.
 pub fn take_panic_location() -> Option<PanicLocation> {
-    let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let id = thread::current().id();
-    let pos = list.iter().position(|(t, _)| *t == id)?;
-    Some(list.swap_remove(pos).1)
+    PANIC_LOCATION_SLOT
+        .try_with(PanicLocationSlot::take)
+        .ok()
+        .flatten()
 }
 
 /// Installs the Gusset global panic hook once (R2).
 ///
-/// Records source location keyed by thread id for the firewall to read.
+/// Records source location in the current thread's slot for the firewall to read.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
     // second caller (another handle opening, gusset_init) returned while the
@@ -85,20 +127,10 @@ pub fn install_panic_hook() {
         let previous = take_hook();
         set_hook(Box::new(move |info| {
             if let Some(l) = info.location() {
-                let loc = PanicLocation {
+                record_panic_location(PanicLocation {
                     file: intern_file_string(l.file()),
                     line: l.line(),
-                };
-                let id = thread::current().id();
-                let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = list.iter().position(|(t, _)| *t == id) {
-                    list[pos].1 = loc;
-                } else {
-                    if list.len() >= MAX_PANIC_LOCATIONS {
-                        list.remove(0);
-                    }
-                    list.push((id, loc));
-                }
+                });
             }
             if !thread::current()
                 .name()
@@ -112,10 +144,7 @@ pub fn install_panic_hook() {
 
 /// Number of panic locations currently remembered. Test and diagnostic use.
 pub fn panic_location_count() -> usize {
-    PANIC_LOCATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
+    PANIC_LOCATION_COUNT.load(Ordering::Relaxed)
 }
 
 const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
@@ -525,5 +554,82 @@ mod tests {
         };
         assert_eq!(st.code, FFI_PANIC);
         unsafe { gusset_status_free(&mut st) };
+    }
+
+    #[test]
+    fn thread_local_panic_slot_tracks_set_overwrite_take_and_drop() {
+        // Normal path returns None without touching the counter.
+        let _ = take_panic_location();
+        assert!(take_panic_location().is_none());
+
+        // Set, overwrite (must not double-count), and take.
+        let first = PanicLocation {
+            file: "first.rs",
+            line: 10,
+        };
+        let second = PanicLocation {
+            file: "second.rs",
+            line: 20,
+        };
+        record_panic_location(first);
+        record_panic_location(second);
+        let got = take_panic_location();
+        assert!(got.is_some());
+        if let Some(loc) = got {
+            assert_eq!(loc.file, "second.rs");
+            assert_eq!(loc.line, 20);
+        }
+        assert!(take_panic_location().is_none());
+
+        // Drop guard decrements PANIC_LOCATION_COUNT when an unclaimed slot is dropped.
+        let before = panic_location_count();
+        {
+            let slot = PanicLocationSlot::new();
+            slot.set(first);
+            assert!(panic_location_count() > before);
+            // Overwrite keeps the delta at 1.
+            slot.set(second);
+        }
+        // After dropping the slot, our contribution is gone.
+        let after = panic_location_count();
+        assert!(
+            after <= before,
+            "dropped unclaimed slot leaked count: before={before}, after={after}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn unclaimed_panic_location_is_dropped_when_thread_exits() {
+        install_panic_hook();
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let (tx_exit, rx_exit) = std::sync::mpsc::channel();
+
+        let t = thread::spawn(move || {
+            let _ = catch_unwind(|| panic!("unclaimed thread panic"));
+            let _ = tx_ready.send(());
+            let _ = rx_exit.recv();
+        });
+
+        let _ = rx_ready.recv();
+        assert!(
+            panic_location_count() >= 1,
+            "live thread with unclaimed panic must be counted"
+        );
+        let _ = tx_exit.send(());
+        let _ = t.join();
+
+        // Spawn and join a wave of panicking threads; none may leak past exit.
+        for _ in 0..64 {
+            let h = thread::spawn(|| {
+                let _ = catch_unwind(|| panic!("unclaimed wave"));
+            });
+            let _ = h.join();
+        }
+        assert!(
+            panic_location_count() < 64,
+            "thread-exit drop guard leaked panic locations: count={}",
+            panic_location_count()
+        );
     }
 }

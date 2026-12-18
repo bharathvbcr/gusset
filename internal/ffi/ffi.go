@@ -594,6 +594,24 @@ func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
 	return uint64(bufID), slice, nil
 }
 
+// TakeDiscard removes and discards a completed job result in one FFI call,
+// without allocating a result buffer or returning a view. Panics and errors
+// are still reported so the caller can latch handle poisoning (I2).
+func TakeDiscard(h unsafe.Pointer, ticket uint64) error {
+	var st C.FfiStatus
+	return checkStatus(
+		C.gusset_take(
+			(*C.GussetHandle)(h),
+			C.uint64_t(ticket),
+			nil,
+			nil,
+			nil,
+			&st,
+		),
+		&st,
+	)
+}
+
 // Cancel cancels a task by ticket. A nil error does not mean the ticket was
 // live: gusset_cancel does not report whether it found one.
 func Cancel(h unsafe.Pointer, ticket uint64) error {
