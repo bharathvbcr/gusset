@@ -133,7 +133,7 @@ jobs:
         run: |
           go vet ./...
           go test -timeout 10m ./...
-          go test -run SIMD -count=1 ./bench
+          go run ./tools/ci/cigate test-filtered -- go test -run SIMD -count=1 ./bench
 
       # bench/record.sh is the one way a benchmark figure is recorded, and its
       # guards (the lock and its takeover, signal cleanup, the zero-row and COUNT
@@ -281,7 +281,7 @@ jobs:
 
       - name: Go interop stress under the race detector
         if: success() || failure()
-        run: go test -race -run 'TestInterop' -count=3 -timeout 15m ./tests/pitfalls/
+        run: go run ./tools/ci/cigate test-filtered -- go test -race -run 'TestInterop' -count=3 -timeout 15m ./tests/pitfalls/
 
   # Every step is one `tools/ci/lint.sh <step>`, the same pipeline `make lint`
   # runs, with the tool versions pinned in tools/ci/versions.env. Each step is
@@ -413,7 +413,7 @@ jobs:
         run: go generate ./internal/ffi
       - name: Allocator stats and AdviseMemoryLimit under a Go heap cap
         run: |
-          GOMEMLIMIT=256MiB go test -v -count=1 \
+          GOMEMLIMIT=256MiB go run ./tools/ci/cigate test-filtered -- go test -v -count=1 \
             -run 'TestPitfall_AllocatorStatsAndLimit|TestMemLimit' \
             -timeout 10m ./tests/pitfalls/
 
@@ -456,7 +456,7 @@ jobs:
       - name: Run Soak Tests
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
-        run: go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
+        run: go run ./tools/ci/cigate test-filtered -- go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
 
   race:
     name: Race & Aggressive GC
@@ -725,7 +725,7 @@ jobs:
 
       - name: Deep recursion and worker stack sizing
         run: |
-          go test -v -timeout 20m \
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
 
@@ -733,7 +733,7 @@ jobs:
       # fails loudly if the explicit 8 MiB request were ever dropped, instead of
       # waiting for a deep engine to overflow 128 KiB in production.
       - name: Worker stack is explicitly sized
-        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+        run: go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
 
   cross:
     name: Cross-compile (supported platform set)
