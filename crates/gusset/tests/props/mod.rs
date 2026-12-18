@@ -34,7 +34,7 @@ use gusset::ffi::guard::extract_panic_payload;
 use gusset::ffi::{gusset_drain_logs, log_event};
 use gusset::header::{CallHeader, JobContext};
 use gusset::pool::ring::{Ring, RING_SLOT_BYTES, RING_SLOT_OFF_RECORD};
-use gusset::pool::{Handle, JobResult, INLINE_RECORD_FLAG, INLINE_RESULT_MAX};
+use gusset::pool::{Handle, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
 
 /// Small deterministic PRNG (xorshift64*) for the seeded loops.
 pub struct Rng(pub u64);
@@ -294,8 +294,10 @@ pub fn check_log_ring(ops: &[u8]) {
 
 // ------------------------------------------------------------ completion ring
 
+const RING_RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
+
 /// Reads the next published record the way the Go reader does (gusset.h).
-fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; 8]> {
+fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; RING_RECORD_WORDS]> {
     let cap = ring.shared().capacity;
     let base = ring.slots_ptr() as *const u8;
     let slot = unsafe { base.add(((*head & (cap - 1)) as usize) * RING_SLOT_BYTES) };
@@ -303,7 +305,7 @@ fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; 8]> {
     if seq.load(Ordering::Acquire) != *head + 1 {
         return None;
     }
-    let mut words = [0u64; 8];
+    let mut words = [0u64; RING_RECORD_WORDS];
     for (i, w) in words.iter_mut().enumerate() {
         let a = unsafe { &*(slot.add(RING_SLOT_OFF_RECORD + i * 8) as *const AtomicU64) };
         *w = a.load(Ordering::Relaxed);

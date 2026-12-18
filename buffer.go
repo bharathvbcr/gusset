@@ -40,10 +40,14 @@ type Buffer struct {
 	// budgeted is the bytes this buffer holds against WithBufferBudget,
 	// returned exactly once by Free or the cleanup backstop.
 	budgeted int64
+	// rustSize is the Rust-owned byte length (0 for Go-backed buffers), used to
+	// drive automatic AdviseMemoryLimit refreshes on Free/cleanup.
+	rustSize int64
 }
 
-// ErrBufferBudget is returned by NewBuffer when the handle's live
-// caller-allocated buffers would exceed WithBufferBudget.
+// ErrBufferBudget is returned by NewBuffer when allocating would exceed
+// WithBufferBudget, and wrapped with ctx.Err() by Submit, Call, CallBuffer, and
+// CallInto when admission backpressure times out or is cancelled.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
 
 type bufferCleanupInfo struct {
@@ -51,6 +55,7 @@ type bufferCleanupInfo struct {
 	id    uint64
 	// budgeted is the bytes this buffer holds against WithBufferBudget.
 	budgeted int64
+	rustSize int64
 }
 
 // NewBuffer allocates a 64-byte aligned buffer in Rust-owned memory (R16).
@@ -90,9 +95,41 @@ func (s *handleState) reserveBudget(n int64) bool {
 	}
 }
 
+// budgetCharge returns the budget charge for an n-byte Rust buffer on this handle.
+func (s *handleState) budgetCharge(n int) int64 {
+	if s.bufBudget <= 0 || n <= 0 {
+		return 0
+	}
+	return int64(n)
+}
+
+// chargeBudget unconditionally adds n bytes to bufBytes when a budget is set.
+// Used for completed Rust result buffers so finished work is never dropped;
+// admission backpressure in submitInput throttles new work while over cap.
+func (s *handleState) chargeBudget(n int64) int64 {
+	if s.bufBudget <= 0 || n <= 0 {
+		return 0
+	}
+	s.bufBytes.Add(n)
+	return n
+}
+
+func (s *handleState) notifyBudget() {
+	if s.budgetCh != nil {
+		select {
+		case s.budgetCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (s *handleState) releaseBudget(n int64) {
-	if n > 0 {
-		s.bufBytes.Add(-n)
+	if n <= 0 {
+		return
+	}
+	cur := s.bufBytes.Add(-n)
+	if s.bufBudget > 0 && cur < s.bufBudget {
+		s.notifyBudget()
 	}
 }
 
@@ -146,6 +183,7 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, err
 	}
 
+	s.maybeAdviseMemoryLimit(int64(n))
 	return newBufferCharged(s, id, slice, charge), nil
 }
 
@@ -154,18 +192,23 @@ func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
 }
 
 func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
+	var rustSize int64
+	if id > 0 {
+		rustSize = int64(len(slice))
+	}
 	buf := &Buffer{
 		id:       id,
 		state:    s,
 		data:     slice,
 		budgeted: charge,
+		rustSize: rustSize,
 	}
 
 	if id > 0 {
 		// AddCleanup backstop if caller forgets to explicitly Free.
 		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
 			releaseForgottenBuffer(info)
-		}, bufferCleanupInfo{state: s, id: id, budgeted: charge})
+		}, bufferCleanupInfo{state: s, id: id, budgeted: charge, rustSize: rustSize})
 	}
 
 	return buf
@@ -173,6 +216,28 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Bu
 
 // heapBufferAlign is the alignment of every Buffer, Rust-owned or Go-owned (R16).
 const heapBufferAlign = 64
+
+// allocAlignedBytes allocates a Go byte slice of length n whose first byte is
+// 64-byte aligned, with cap == n. Rounding up to a 64-byte size class hits Go's
+// 64-byte-aligned spans in a single allocation (zero alignment-miss copies in
+// adoptHeapBuffer); if the allocator ever returns an unaligned block, it falls
+// back to over-allocating by heapBufferAlign-1 bytes.
+func allocAlignedBytes(n int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	rounded := (n + heapBufferAlign - 1) &^ (heapBufferAlign - 1)
+	b := make([]byte, rounded)
+	if uintptr(unsafe.Pointer(unsafe.SliceData(b)))%heapBufferAlign == 0 {
+		return b[:n:n]
+	}
+	backing := make([]byte, n+heapBufferAlign-1)
+	off := 0
+	if rem := int(uintptr(unsafe.Pointer(unsafe.SliceData(backing))) % heapBufferAlign); rem != 0 {
+		off = heapBufferAlign - rem
+	}
+	return backing[off : off+n : off+n]
+}
 
 // newHeapBuffer copies an inline result into 64-byte aligned Go memory.
 //
@@ -217,6 +282,7 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 func releaseForgottenBuffer(info bufferCleanupInfo) {
 	_ = info.state.bufFreeCleanup(info.id)
 	info.state.releaseBudget(info.budgeted)
+	info.state.maybeAdviseMemoryLimit(-info.rustSize)
 }
 
 func (s *handleState) bufFreeCleanup(id uint64) error {
@@ -316,6 +382,7 @@ func (b *Buffer) Free() error {
 	id := b.id
 	state := b.state
 	charge := b.budgeted
+	rustSize := b.rustSize
 	// Drop our own view before releasing the lock, so a Bytes that acquires it
 	// next sees freed and never copies this header out.
 	// An id-0 buffer's data is Go memory and is never written after
@@ -332,6 +399,7 @@ func (b *Buffer) Free() error {
 	if state != nil {
 		err = state.bufFree(id)
 		state.releaseBudget(charge)
+		state.maybeAdviseMemoryLimit(-rustSize)
 	}
 	return err
 }

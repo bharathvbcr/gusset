@@ -27,8 +27,14 @@ func (s *handleState) popTakeIDLocked(ticket uint64) uint64 {
 	return id
 }
 
+type unclaimedTake struct {
+	id   uint64
+	size int
+}
+
 // takeUnclaimedLocked drops every result no waiter has claimed (the completed
-// map) and returns the take buffer ids among them for the caller to free.
+// map) and returns the take buffer ids and byte sizes among them for the caller
+// to free and uncharge.
 //
 // A result already handed to a waiter keeps its id. That waiter holds a view of
 // the buffer and pops the id itself; resetting takeIDs wholesale, as close and
@@ -36,16 +42,16 @@ func (s *handleState) popTakeIDLocked(ticket uint64) uint64 {
 // memory — read after Close freed it, or after this very path had freed it
 // through bufFree. The id is how wait knows to copy under cgoMu, and how it
 // learns the handle closed in between.
-func (s *handleState) takeUnclaimedLocked() []uint64 {
-	var ids []uint64
-	for ticket := range s.completed {
+func (s *handleState) takeUnclaimedLocked() []unclaimedTake {
+	var takes []unclaimedTake
+	for ticket, res := range s.completed {
 		if id := s.popTakeIDLocked(ticket); id != 0 {
-			ids = append(ids, id)
+			takes = append(takes, unclaimedTake{id: id, size: len(res.data)})
 		}
 	}
 	s.completed = make(map[uint64]callResult)
 	s.notifyUncollectedLocked()
-	return ids
+	return takes
 }
 
 func (s *handleState) notifyUncollectedLocked() {
@@ -73,9 +79,11 @@ func (s *handleState) collectLocked(ticket uint64) uint64 {
 }
 
 // discardTake releases a take() buffer nobody is going to consume.
-func (s *handleState) discardTake(takeID uint64) {
+func (s *handleState) discardTake(takeID uint64, size int) {
 	if takeID != 0 {
 		_ = s.bufFree(takeID)
+		s.releaseBudget(s.budgetCharge(size))
+		s.maybeAdviseMemoryLimit(-int64(size))
 	}
 }
 

@@ -15,3 +15,4 @@ gusset_shutdown
 gusset_status_free
 gusset_submit
 gusset_take
+gusset_take_into

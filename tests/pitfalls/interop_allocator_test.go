@@ -613,15 +613,24 @@ func TestInterop_BufferBudget(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Results are never charged: a large WaitBuffer succeeds at full budget.
+	// Full budget applies admission backpressure on new submissions, while
+	// already-submitted work that finishes over budget is never dropped.
 	full, err := h.NewBuffer(64 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer full.Free()
+	blockedCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := h.Call(blockedCtx, allocatedInput(200_000, 1)); !errors.Is(err, gusset.ErrBufferBudget) || !errors.Is(err, context.DeadlineExceeded) {
+		_ = full.Free()
+		t.Fatalf("submission at full budget must block until ctx expiry with ErrBufferBudget: got %v", err)
+	}
+	if err := full.Free(); err != nil {
+		t.Fatal(err)
+	}
 	out, err := h.Call(context.Background(), allocatedInput(200_000, 1))
 	if err != nil || len(out) != 200_000 {
-		t.Fatalf("a result must not be refused by the buffer budget: %d, %v", len(out), err)
+		t.Fatalf("an admitted job whose result exceeds budget must not be dropped: %d, %v", len(out), err)
 	}
 }
 

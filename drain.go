@@ -36,6 +36,7 @@ func drainPipe(s *handleState) {
 		}
 	}
 	var procsAt time.Time
+	var takeScratch [inlineResultBytes]byte
 
 	for {
 		ticket, inlineData, inline, err := tr.next()
@@ -60,7 +61,7 @@ func drainPipe(s *handleState) {
 					ch <- callResult{err: waiterErr}
 				}
 			}
-			var toFree []uint64
+			var toFree []unclaimedTake
 			if !s.closed.Load() {
 				toFree = s.takeUnclaimedLocked()
 			}
@@ -76,8 +77,10 @@ func drainPipe(s *handleState) {
 				slog.Warn("gusset: completion reader stopped while the handle was open; "+
 					"its waiters and every later call fail with ErrClosed", "err", exit.cause)
 			}
-			for _, id := range toFree {
-				_ = s.bufFree(id)
+			for _, u := range toFree {
+				_ = s.bufFree(u.id)
+				s.releaseBudget(s.budgetCharge(u.size))
+				s.maybeAdviseMemoryLimit(-int64(u.size))
 			}
 			return
 		}
@@ -88,7 +91,7 @@ func drainPipe(s *handleState) {
 		if inline {
 			var out []byte
 			if len(inlineData) > 0 {
-				out = make([]byte, len(inlineData))
+				out = allocAlignedBytes(len(inlineData))
 				copy(out, inlineData)
 			}
 			handOff(ticket, callResult{data: out}, 0)
@@ -107,8 +110,10 @@ func drainPipe(s *handleState) {
 			continue
 		}
 
-		// Retrieve result from Rust
-		bufID, outBytes, takeErr := ffi.Take(s.ptr, ticket)
+		// Retrieve result from Rust. Small JobResult::Ok payloads (up to
+		// inlineResultBytes) copy directly into takeScratch in one cgo crossing
+		// without allocating a Rust RawBuffer or calling ffi.BufFree.
+		bufID, outBytes, outLen, takeErr := ffi.TakeInto(s.ptr, ticket, takeScratch[:])
 		var res callResult
 		var takeID uint64
 		switch {
@@ -117,6 +122,10 @@ func drainPipe(s *handleState) {
 				s.poisoned.Store(true)
 			}
 			res = callResult{err: takeErr}
+		case bufID == 0 && outLen > 0:
+			out := allocAlignedBytes(outLen)
+			copy(out, takeScratch[:outLen])
+			res = callResult{data: out}
 		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > inlineResultBytes):
 			// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
 			// wraps with no Go copy; Wait copies out and frees. Wrapping here
@@ -125,10 +134,12 @@ func drainPipe(s *handleState) {
 			// so a one-byte Call does not pay a larger completion object.
 			res = callResult{data: outBytes}
 			takeID = bufID &^ ffi.TakeOwnedFlag
+			s.chargeBudget(int64(len(outBytes)))
+			s.maybeAdviseMemoryLimit(int64(len(outBytes)))
 		default:
 			var out []byte
 			if len(outBytes) > 0 {
-				out = make([]byte, len(outBytes))
+				out = allocAlignedBytes(len(outBytes))
 				copy(out, outBytes)
 			}
 			if bufID > 0 {
@@ -200,7 +211,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		// as much as for a collected one (I2). A second store here read as a
 		// safety net but was unkillable by any mutation, which is how a line
 		// that guards nothing comes to look like a line that guards something.
-		s.discardTake(takeID)
+		s.discardTake(takeID, len(res.data))
 		if heldPermit {
 			// Never blocks: the permit for this ticket is held by definition.
 			<-s.sem

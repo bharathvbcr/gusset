@@ -32,6 +32,26 @@ func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	return res, err
 }
 
+// WaitInto waits for completion of an asynchronously submitted job ticket and
+// writes the result into dst[:len(result)] when cap(dst) >= len(result),
+// allocating a new slice only when dst is too small.
+//
+// For Rust-backed results (> 4 KiB or engine-owned buffers), the bytes are
+// copied directly from Rust memory into dst under cgoMu and the Rust buffer is
+// freed immediately, allowing callers to reuse pooled slices with zero per-call
+// Go heap allocations.
+func (h *Handle) WaitInto(ctx context.Context, ticket uint64, dst []byte) ([]byte, error) {
+	if h == nil || h.state == nil {
+		return nil, ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	res, err := h.state.waitInto(ctx, ticket, dst)
+	runtime.KeepAlive(h)
+	return res, err
+}
+
 // WaitBuffer waits for completion of an asynchronously submitted job ticket,
 // returning a *Buffer that holds the result.
 //
@@ -67,20 +87,71 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		return nil, shutdownCause(ctx, err)
 	}
 	if takeID != 0 {
+		n := len(res.data)
 		// Close takes cgoMu exclusively before HandleClose frees Rust memory.
 		// Copying without that lock raced Close: the view was still readable and
 		// the destination was filled from freed pages (GOGC=1
 		// TestStress_ConcurrentCallAndCloseRace).
 		if !s.enterCgo() {
+			s.releaseBudget(s.budgetCharge(n))
+			s.maybeAdviseMemoryLimit(-int64(n))
 			return nil, ErrClosed
 		}
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
 			(*hook)(s)
 		}
-		out := make([]byte, len(res.data))
+		out := make([]byte, n)
 		copy(out, res.data)
 		s.cgoMu.RUnlock()
 		_ = s.bufFree(takeID)
+		s.releaseBudget(s.budgetCharge(n))
+		s.maybeAdviseMemoryLimit(-int64(n))
+		return out, nil
+	}
+	return res.data, nil
+}
+
+func (s *handleState) waitInto(ctx context.Context, ticket uint64, dst []byte) ([]byte, error) {
+	res, takeID, err := s.waitInternal(ctx, ticket)
+	if err != nil {
+		return nil, shutdownCause(ctx, err)
+	}
+	n := len(res.data)
+	if takeID != 0 {
+		if !s.enterCgo() {
+			s.releaseBudget(s.budgetCharge(n))
+			s.maybeAdviseMemoryLimit(-int64(n))
+			return nil, ErrClosed
+		}
+		if hook := testHookBeforeTakeView.Load(); hook != nil {
+			(*hook)(s)
+		}
+		var out []byte
+		if n > 0 {
+			if cap(dst) >= n {
+				out = dst[:n]
+			} else {
+				out = make([]byte, n)
+			}
+			copy(out, res.data)
+		} else if dst != nil {
+			out = dst[:0]
+		}
+		s.cgoMu.RUnlock()
+		_ = s.bufFree(takeID)
+		s.releaseBudget(s.budgetCharge(n))
+		s.maybeAdviseMemoryLimit(-int64(n))
+		return out, nil
+	}
+	if n == 0 {
+		if dst != nil {
+			return dst[:0], nil
+		}
+		return nil, nil
+	}
+	if cap(dst) >= n {
+		out := dst[:n]
+		copy(out, res.data)
 		return out, nil
 	}
 	return res.data, nil
@@ -114,15 +185,15 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 
 	if takeID != 0 {
 		// Wrap under cgoMu so Close cannot HandleClose the take buffer between
-		// waitInternal returning the view and newBufferFromRaw installing it.
+		// waitInternal returning the view and newBufferCharged installing it.
 		if !s.enterCgo() {
-			s.discardTake(takeID)
+			s.discardTake(takeID, len(res.data))
 			return nil, ErrClosed
 		}
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
 			(*hook)(s)
 		}
-		buf := newBufferFromRaw(s, takeID, res.data)
+		buf := newBufferCharged(s, takeID, res.data, s.budgetCharge(len(res.data)))
 		s.cgoMu.RUnlock()
 		return buf, nil
 	}
@@ -256,14 +327,14 @@ func (s *handleState) discard(ticket uint64) error {
 		return s.closedErr()
 	}
 	s.mu.Lock()
-	_, takeID, done, err := s.claimLocked(ticket)
+	res, takeID, done, err := s.claimLocked(ticket)
 	if !done && err == nil {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
 		s.abandoned[ticket] = struct{}{}
 	}
 	s.mu.Unlock()
-	s.discardTake(takeID)
+	s.discardTake(takeID, len(res.data))
 	return err
 }
 
@@ -275,7 +346,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 			return callResult{}, 0, err
 		}
 		if res.err != nil {
-			s.discardTake(takeID)
+			s.discardTake(takeID, len(res.data))
 			return callResult{}, 0, res.err
 		}
 		return res, takeID, nil
@@ -313,7 +384,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		takeID := s.collectLocked(ticket)
 		s.mu.Unlock()
 		if res.err != nil {
-			s.discardTake(takeID)
+			s.discardTake(takeID, len(res.data))
 			return callResult{}, 0, res.err
 		}
 		return res, takeID, nil
@@ -352,7 +423,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		s.recycleWaitChanLocked(ticketCh)
 		takeID := s.collectLocked(ticket)
 		s.mu.Unlock()
-		s.discardTake(takeID)
+		s.discardTake(takeID, len(res.data))
 		// A panic that arrived in the race window is reported as the panic,
 		// not as the deadline: the caller asked what happened to its work
 		// and a real answer exists. drainPipe has already latched the
