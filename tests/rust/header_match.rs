@@ -61,6 +61,7 @@ fn rust_type_to_c(t: &str) -> String {
         "u64" => "uint64_t",
         "u8" => "uint8_t",
         "usize" => "size_t",
+        "WakeHandle" => "uintptr_t",
         "()" | "" => "void",
         // The handle is opaque across the boundary and is spelled differently on
         // each side; this correspondence is exactly the kind of hand-maintained

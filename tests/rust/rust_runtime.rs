@@ -31,7 +31,7 @@ fn open_rejects_pool_size_above_maximum() {
     let (r, w) = make_pipe();
 
     let over = (MAX_POOL_SIZE + 1) as u32;
-    match Handle::open(over, w) {
+    match Handle::open(over, w as usize) {
         Ok(_) => panic!("pool size {} must be refused, not spawned", over),
         Err(e) => {
             assert!(
@@ -63,7 +63,7 @@ fn open_rejects_pool_size_above_maximum() {
 fn descriptor_ownership_transfers_only_on_successful_open() {
     // A rejected open leaves the descriptor with the caller.
     let (r1, w1) = make_pipe();
-    assert!(Handle::open((MAX_POOL_SIZE + 1) as u32, w1).is_err());
+    assert!(Handle::open((MAX_POOL_SIZE + 1) as u32, w1 as usize).is_err());
     assert!(
         fd_is_open(w1),
         "a handle that never opened must not close the caller's descriptor"
@@ -75,7 +75,7 @@ fn descriptor_ownership_transfers_only_on_successful_open() {
 
     // A successful open takes ownership, and close releases it exactly once.
     let (r2, w2) = make_pipe();
-    let handle = match Handle::open(2, w2) {
+    let handle = match Handle::open(2, w2 as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -106,7 +106,7 @@ fn descriptor_ownership_transfers_only_on_successful_open() {
 #[test]
 fn submit_rejects_unknown_header_flags() {
     let (r, w) = make_pipe();
-    let handle = match Handle::open(2, w) {
+    let handle = match Handle::open(2, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -316,7 +316,7 @@ fn read_until_eof(fd: i32, deadline: Duration) -> (Vec<u8>, bool) {
 #[test]
 fn a_worker_holding_the_last_reference_closes_the_handle_cleanly() {
     let (r, w) = make_pipe();
-    let h = match Handle::open(3, w) {
+    let h = match Handle::open(3, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };
@@ -372,7 +372,7 @@ fn submit_validates_inline_input_before_building_a_slice() {
     use gusset::ffi::{gusset_buf_alloc, gusset_buf_free, gusset_status_free, gusset_submit};
 
     let (r, w) = make_pipe();
-    let h = match Handle::open(1, w) {
+    let h = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };
@@ -424,7 +424,7 @@ fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
     assert!(page >= 4096, "could not shrink the test pipe");
     let pool = (page as usize / 8) + 8;
     assert!(pool <= MAX_POOL_SIZE);
-    let h = match Handle::open(pool as u32, w) {
+    let h = match Handle::open(pool as u32, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };
@@ -486,7 +486,7 @@ fn read_exact_within(fd: i32, n: usize, deadline: Duration) -> Vec<u8> {
 #[test]
 fn a_stalled_completion_counts_as_in_flight_and_is_delivered_after_recovery() {
     let (r, w) = make_pipe();
-    let h = match Handle::open(1, w) {
+    let h = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };
@@ -647,7 +647,7 @@ fn deadline_alone_cancels_a_multi_unit_job_with_deadline_exceeded() {
 
     const DEADLINE: Duration = Duration::from_millis(60);
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     let header = CallHeader {
         timeout_ns: DEADLINE.as_nanos() as u64,
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
@@ -682,7 +682,7 @@ fn deadline_edges_expire_at_once_or_never_early() {
     use gusset::pool::JobResult;
 
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
 
     let expired = CallHeader {
         timeout_ns: 1,

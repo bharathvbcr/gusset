@@ -11,7 +11,7 @@ import (
 // build on an unsupported target. It has to be a substring of the
 // compile_error! text in crates/gusset/src/lib.rs, or the job goes red on the
 // next target it refuses (or, worse, is edited to match something else).
-const platformRefusalPhrase = "gusset supports Linux and macOS only"
+const platformRefusalPhrase = "gusset supports Linux, macOS, and Windows only"
 
 var compileErrorLiteral = regexp.MustCompile(`(?s)compile_error!\(\s*"((?:[^"\\]|\\.)*)"\s*\)`)
 
@@ -29,7 +29,7 @@ func platformGateProblems(src string) []string {
 	if !strings.Contains(msg, platformRefusalPhrase) {
 		problems = append(problems, "the message does not contain "+`"`+platformRefusalPhrase+`"`+", the phrase the cross job greps for")
 	}
-	for _, name := range []string{"Linux", "macOS"} {
+	for _, name := range []string{"Linux", "macOS", "Windows"} {
 		if !strings.Contains(msg, name) {
 			problems = append(problems, "the message does not name "+name+" as supported")
 		}
@@ -64,11 +64,11 @@ func TestPlatformGateMessageRuleOnFixtures(t *testing.T) {
 		}
 	}
 	const good = "compile_error!(\n" +
-		"    \"gusset supports Linux and macOS only (linux-gnu, linux-musl, macos); other \\\n" +
+		"    \"gusset supports Linux, macOS, and Windows only (linux-gnu, linux-musl, macos, windows); other \\\n" +
 		"     targets are refused.\"\n" +
 		");\n"
 	if got := platformGateProblems(good); len(got) != 0 {
-		t.Fatalf("a message naming Linux and macOS was refused: %v", got)
+		t.Fatalf("a message naming Linux, macOS, and Windows was refused: %v", got)
 	}
 	if got := platformGateProblems("pub mod pool;"); len(got) != 1 {
 		t.Fatalf("a lib.rs with no gate must be reported, got %v", got)

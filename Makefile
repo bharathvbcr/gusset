@@ -296,11 +296,17 @@ bench-alloc-counters:
 # target that cannot be installed is an error, not a skip: a platform that was
 # not compiled must not read as one that was.
 CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin
+CROSS_WINDOWS_TARGETS ?= x86_64-pc-windows-msvc x86_64-pc-windows-gnu
 cross:
 	@for t in $(CROSS_TARGETS); do \
 		echo "== cargo check --target $$t"; \
 		rustup target add $$t || { echo "cross: could not install target $$t"; exit 1; }; \
 		cargo check --locked -p gusset --target $$t --all-targets || exit 1; \
+	done
+	@for t in $(CROSS_WINDOWS_TARGETS); do \
+		echo "== cargo check --target $$t --lib"; \
+		rustup target add $$t || { echo "cross: could not install target $$t"; exit 1; }; \
+		cargo check --locked -p gusset --target $$t --lib || exit 1; \
 	done
 	@echo "cross: all supported targets compile"
 

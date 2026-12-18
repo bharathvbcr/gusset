@@ -42,7 +42,7 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
     .is_ok());
 
     let (r, w) = make_pipe();
-    let handle = match Handle::open(2, w) {
+    let handle = match Handle::open(2, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };

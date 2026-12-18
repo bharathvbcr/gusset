@@ -83,7 +83,7 @@ fn a_deadline_stops_a_multi_unit_job_between_units() {
     let progress = register_counting_engine(OPCODE_COUNTING);
 
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     let header = CallHeader {
         timeout_ns: DEADLINE.as_nanos() as u64,
         reserved: OPCODE_COUNTING,
@@ -136,7 +136,7 @@ fn an_expired_deadline_never_enters_the_engine() {
     let progress = register_counting_engine(OPCODE_ENTERED);
 
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     let header = CallHeader {
         timeout_ns: 1,
         reserved: OPCODE_ENTERED,

@@ -36,7 +36,7 @@ impl Session {
     fn open() -> Self {
         let (read_fd, write_fd) = make_pipe();
         Session {
-            handle: Handle::open(1, write_fd).must("open"),
+            handle: Handle::open(1, write_fd as usize).must("open"),
             read_fd,
         }
     }

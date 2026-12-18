@@ -55,7 +55,7 @@ fn header() -> CallHeader {
 fn concurrent_respawn_does_not_lose_a_failed_worker() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     kill_workers(&handle, r, 1);
 
     FAILING_WORKER_MS.store(300, Ordering::Release);
@@ -106,7 +106,7 @@ fn concurrent_respawn_does_not_lose_a_failed_worker() {
 fn only_the_remover_uncounts_a_failed_worker() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     kill_workers(&handle, r, 1);
 
     let h_a = Arc::clone(&handle);
@@ -146,7 +146,7 @@ fn only_the_remover_uncounts_a_failed_worker() {
 fn a_failed_worker_closed_away_is_not_uncounted() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     kill_workers(&handle, r, 1);
 
     let h_a = Arc::clone(&handle);
@@ -187,7 +187,7 @@ fn a_submit_replaces_a_worker_that_is_still_dying() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
     set(&DELAY_AFTER_EXIT, 1_500);
-    let opened = Handle::open(1, w);
+    let opened = Handle::open(1, w as usize);
     *lock_recover(&DELAY_AFTER_EXIT) = None;
     let handle = opened.must("open");
 

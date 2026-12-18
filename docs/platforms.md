@@ -81,48 +81,36 @@ Two things close that gap:
 A worker that ends up with less stack than requested logs it rather than degrading
 silently, the same way a failed `sigaltstack` does.
 
-## What a Windows port would have to add
+## Windows support (ABI v3, single-engine)
 
-Not a roadmap — a statement of scope, so the cost is visible rather than assumed:
+Windows (`windows/amd64` with cgo) is supported in **single-engine mode** under ABI v3:
 
-```mermaid
-flowchart TD
-    subgraph UnixContract ["Unix Architectural Contract (Supported)"]
-        UPipe["Completion ring + POSIX pipe doorbell\nReader parks on os.Pipe; worker writes a wake token"]
-        USig["sigaltstack (at least 64 KiB per worker)\nGo's handler can run; a stack overflow is still fatal"]
-        UStack["pthread_attr_setstacksize\nExplicit 8 MiB worker stack; pthread_getattr_np check"]
-        UFd["int32 File Descriptor\nPassed directly to gusset_handle_open"]
-    end
+- **Completion signalling (I4).** Steady-state completions flow through the same
+  Rust-owned shared-memory ring that Go polls. Parking uses an overlapped Win32
+  named pipe (`CreateNamedPipeW` with `FILE_FLAG_OVERLAPPED` wrapped via
+  `os.NewFile` for Go's IOCP netpoller, and a `CreateFileW` client write handle
+  configured with `SetNamedPipeHandleState(PIPE_NOWAIT)`). Parked readers wait
+  in IOCP and do not pin OS threads.
+- **Signal / stack protection (I5).** Worker threads reserve 64 KiB of stack
+  overflow guarantee via `SetThreadStackGuarantee` and register a Vectored
+  Exception Handler (`AddVectoredExceptionHandler` /
+  `RemoveVectoredExceptionHandler`), with `block_sigpipe_on_this_thread` as a
+  no-op (broken pipes surface as `ERROR_BROKEN_PIPE` from `WriteFile`).
+- **Stack accounting.** `current_thread_stack_size` queries
+  `GetCurrentThreadStackLimits` on Windows, matching the >= 8 MiB worker stack
+  invariant.
+- **Wake handle ABI (ABI v3).** `gusset_handle_open` takes a pointer-sized
+  `uintptr_t wake_handle` (Unix file descriptor on Linux/macOS, Win32 `HANDLE`
+  on Windows). Invalid or closed handles are refused with `FFI_BAD_ARG` without
+  closing the caller's handle.
+- **LTO section stripping (`GO-2026-6853`).** `internal/ltostrip` and
+  `gussetseal -strip-lto` inspect PE/COFF archive members with `debug/pe` and
+  strip `.llvmbc` and `.llvmcmd` via `llvm-objcopy` / `rust-objcopy.exe` while
+  preserving all defined global symbols.
+- **R14 multi-engine sealing (deferred to Phase 2).** Windows currently supports
+  **one unsealed archive** (single-engine umbrella crate). `gussetseal -prefix`
+  returns an explicit unsupported error on Windows until Phase 2 lands COFF
+  symbol sealing.
 
-    subgraph WindowsGaps ["Windows Gaps & Port Prerequisites (Not Supported)"]
-        WPipe["IOCP / Win32 Event Objects\nRequires non-blocking Go runtime poll integration"]
-        WSig["Vectored Exception Handling (VEH)\nRequires guard-page stack expansion shims"]
-        WStack["GetCurrentThreadStackLimits\nWin32 thread attribute management"]
-        WFd["Pointer-Sized HANDLE\nABI breaking change (requires ABI v3 layout)"]
-    end
-
-    UPipe -. "Requires rewrite" .-> WPipe
-    USig -. "Requires rewrite" .-> WSig
-    UStack -. "Requires rewrite" .-> WStack
-    UFd -. "Requires rewrite" .-> WFd
-```
-
-- **Completion signalling.** Steady-state completions are published into a
-  Rust-owned ring that Go polls. Parking still uses a POSIX pipe: the reader
-  blocks in the netpoller, and a worker writes one wake token. Windows needs an
-  IOCP or event-object equivalent that Go's runtime can wait on without pinning
-  an OS thread, which is the property I4 depends on. The ring does not remove
-  that wait.
-- **Signal protection.** I5 installs a guard-paged `sigaltstack` of at least
-  64 KiB per worker, larger when `AT_MINSIGSTKSZ` requires it, so Go's handler
-  can run on a Rust thread. A stack overflow is still fatal. Windows has no
-  `sigaltstack`; the equivalent is a vectored exception handler plus a guard
-  page, with different semantics.
-- **Stack accounting.** `current_thread_stack_size` uses
-  `pthread_get_stacksize_np` on darwin and `pthread_getattr_np` on glibc/musl.
-  Windows would need `GetCurrentThreadStackLimits`.
-- **Descriptor ownership.** `gusset_handle_open` takes an `int32` fd. Windows
-  handles are pointer-sized, so this would be an ABI break — a new ABI version,
-  not an additive change.
-
-Until those exist, the build failing with a named error is the correct behaviour.
+Unsupported targets (such as FreeBSD, OpenBSD, illumos, or builds with
+`CGO_ENABLED=0`) continue to fail at compile time with a named error.

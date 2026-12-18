@@ -70,7 +70,7 @@ fn an_engine_stopping_on_its_own_deadline_reports_deadline_exceeded() {
     assert!(registered.is_ok());
 
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {e}"),
     };

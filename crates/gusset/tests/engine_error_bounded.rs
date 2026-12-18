@@ -35,7 +35,7 @@ fn a_huge_engine_error_is_capped_on_a_character_boundary() {
 
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
-    let code = unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) };
+    let code = unsafe { gusset_handle_open(1, w as usize, &mut handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
 
     let header = CallHeader::default();

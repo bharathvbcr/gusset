@@ -58,6 +58,7 @@ var gatedBenchmarks = []string{
 // manualOnlyBenchmarks are not in the bench job. The value is why, and it must
 // not be empty.
 var manualOnlyBenchmarks = map[string]string{
+	".:BenchmarkWakeLatency_SerialIdleToWake":     "percentile wake-latency verification benchmark (run manually with -benchtime=10000x -count=5); steady-state completion transport timing is gated via .:BenchmarkCompletionTransport.",
 	"bench:BenchmarkHandleChurn":                  "one Open plus Close is worker-thread start and join, dominated by the kernel and the runner's load, the same reason BenchmarkSupervisorRestart is manual-only; it swings past the gate's 10% between identical runs. Package bench runs whole, so every whole-package run excludes it with -skip (TestWholePackageBenchRunsSkipManualOnlyBenchmarks). Run it by hand with `go test -run '^$' -bench HandleChurn ./bench/`.",
 	"internal/isolate:BenchmarkSupervisorRestart": "one restart is a kill plus a process start and handshake, dominated by the kernel and the runner's load; it swings well past the gate's 10% between identical runs, so gating it would fail on noise. Record it with RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh OUT 1s COUNT BenchmarkSupervisorRestart.",
 

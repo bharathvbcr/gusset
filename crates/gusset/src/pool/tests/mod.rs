@@ -110,7 +110,7 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
     // its Drop exist, which is the only window in which the old code could
     // close a descriptor it did not own.
     arm_spawn_failure(2);
-    let result = Handle::open(4, w);
+    let result = Handle::open(4, w as usize);
     disarm_spawn_failure();
 
     match result {
@@ -145,11 +145,12 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
 #[cfg_attr(miri, ignore)]
 fn the_completion_descriptor_is_closed_by_exactly_one_close() {
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
 
     let mut closes: Vec<i32> = Vec::new();
     for _ in 0..3 {
-        handle.release_pipe_with(|fd| {
+        handle.release_pipe_with(|h| {
+            let fd = i32::try_from(h).unwrap_or(-1);
             sys::close_fd_with(fd, |f| {
                 closes.push(f);
                 // SAFETY: `f` is the descriptor this handle owns.
@@ -190,17 +191,17 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
 #[cfg_attr(miri, ignore)]
 fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
 
     let mut handed_back = Vec::new();
-    handle.release_pipe_with(|fd| handed_back.push(fd));
+    handle.release_pipe_with(|h| handed_back.push(h));
     assert_eq!(
         handed_back,
-        vec![w],
+        vec![w as usize],
         "the first release must hand back the descriptor the handle owned"
     );
 
-    handle.release_pipe_with(sys::close_fd);
+    handle.release_pipe_with(sys::close_handle);
     assert!(
         still_the_same_pipe(w, r),
         "a second release closed the descriptor the first one gave up: the handle \
@@ -257,7 +258,7 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
 fn refused_open_does_not_mutate_the_callers_descriptor() {
     let (r, w) = make_pipe();
 
-    let refused = Handle::open(MAX_POOL_SIZE as u32 + 1, w);
+    let refused = Handle::open(MAX_POOL_SIZE as u32 + 1, w as usize);
     match refused {
         Ok(_) => panic!("a pool above MAX_POOL_SIZE was accepted"),
         Err(e) => assert!(e.contains("exceeds maximum"), "unexpected refusal: {e}"),
@@ -286,7 +287,7 @@ fn worker_stack_is_explicitly_sized_not_inherited() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
     // R3 forbids `expect`, in test code too since clippy gained --all-targets.
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -445,7 +446,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
     // (pool size, workers to kill, spawns allowed before the failure)
     for (pool, kill, allow) in [(1usize, 1usize, 0i64), (3, 2, 1)] {
         let (r, w) = make_pipe();
-        let handle = match Handle::open(pool as u32, w) {
+        let handle = match Handle::open(pool as u32, w as usize) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {e}"),
         };
@@ -567,7 +568,7 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 
     let lifetime = || {
         let (r, w) = make_pipe();
-        let handle = match Handle::open(4, w) {
+        let handle = match Handle::open(4, w as usize) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {e}"),
         };
@@ -598,7 +599,7 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
     let failed_open = || {
         let (r, w) = make_pipe();
         arm_spawn_failure(2);
-        let res = Handle::open(4, w);
+        let res = Handle::open(4, w as usize);
         disarm_spawn_failure();
         assert!(res.is_err(), "injected spawn failure did not fail the open");
         assert!(
@@ -664,7 +665,7 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 #[cfg_attr(miri, ignore)]
 fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
     let (r, w) = make_pipe();
-    let res = Handle::open(1, r);
+    let res = Handle::open(1, r as usize);
     assert!(res.is_err(), "the read end of a pipe was accepted");
     // SAFETY: both ends are still this test's.
     unsafe {
@@ -675,7 +676,7 @@ fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
     // A regular file opened for writing: open, writable, not a pipe.
     let path = std::env::temp_dir().join(format!("gusset-fdkind-{}", std::process::id()));
     let scratch = std::fs::File::create(&path).must("create a scratch file");
-    let res = Handle::open(1, std::os::fd::AsRawFd::as_raw_fd(&scratch));
+    let res = Handle::open(1, std::os::fd::AsRawFd::as_raw_fd(&scratch) as usize);
     drop(scratch);
     let _ = std::fs::remove_file(&path);
     assert!(res.is_err(), "a regular file was accepted");
@@ -687,7 +688,7 @@ fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
         unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
         0
     );
-    let res = Handle::open(1, sv[0]);
+    let res = Handle::open(1, sv[0] as usize);
     // SAFETY: both ends are this test's.
     unsafe {
         libc::close(sv[0]);
@@ -712,7 +713,7 @@ pub(super) const DELIVER_PANIC_TRACE: [u8; 16] = *b"gusset:deliv-pnc";
 #[cfg_attr(miri, ignore)]
 fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     let header = CallHeader {
         trace_id: DELIVER_PANIC_TRACE,
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
@@ -766,7 +767,7 @@ pub(super) fn sigaltstack_should_fail() -> bool {
 #[cfg_attr(miri, ignore)]
 fn a_panic_after_the_engine_still_completes_the_ticket() {
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     let header = CallHeader {
         trace_id: POST_ENGINE_PANIC_TRACE,
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
@@ -807,7 +808,7 @@ fn a_worker_without_sigaltstack_is_refused() {
     let (r, w) = make_pipe();
 
     arm_sigaltstack_failure();
-    let opened = Handle::open(2, w);
+    let opened = Handle::open(2, w as usize);
     disarm_sigaltstack_failure();
     match opened {
         Ok(h) => {
@@ -823,7 +824,7 @@ fn a_worker_without_sigaltstack_is_refused() {
 
     // A respawn: kill the worker, make its replacement fail, and see the
     // submit report it instead of queueing behind a pool with no thread.
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     kill_workers(&handle, r, 1);
     arm_sigaltstack_failure();
     let refused = handle.submit(

@@ -45,7 +45,7 @@ func TestACommentIsNotAnUnsupportedPlatformCheck(t *testing.T) {
 	if len(problems) == 0 {
 		t.Fatal("a comment containing the phrase was treated as the check")
 	}
-	for _, want := range []string{"FreeBSD", "illumos", "CGO_ENABLED=0", "make cross", "Windows"} {
+	for _, want := range []string{"FreeBSD", "illumos", "CGO_ENABLED=0", "make cross"} {
 		found := false
 		for _, p := range problems {
 			if strings.Contains(p, want) {
@@ -79,9 +79,6 @@ func unsupportedPlatformProblems(steps [][]string) []string {
 	if !hasMakeCross(steps) {
 		problems = append(problems, "supported-target step `make cross` is gone")
 	}
-	if !hasRustNamedRefusal(steps, "x86_64-pc-windows-msvc", false) {
-		problems = append(problems, "Windows cargo check no longer fails the job unless the named error is present")
-	}
 	if !hasRustNamedRefusal(steps, "x86_64-unknown-freebsd", true) {
 		problems = append(problems, "FreeBSD cargo check no longer fails the job on success, a missing named error, or E0425/pthread_getattr_np")
 	}
@@ -89,7 +86,7 @@ func unsupportedPlatformProblems(steps [][]string) []string {
 		problems = append(problems, "neither OpenBSD nor illumos cargo check fails the job on success, a missing named error, or E0425/pthread_getattr_np")
 	}
 	if !hasGoNamedRefusal(steps) {
-		problems = append(problems, "CGO_ENABLED=0 or GOOS=windows go build no longer fails the job unless it prints the named cgo error and docs/platforms.md")
+		problems = append(problems, "CGO_ENABLED=0 or GOOS=freebsd go build no longer fails the job unless it prints the named cgo error and docs/platforms.md")
 	}
 	return problems
 }
@@ -124,12 +121,12 @@ func hasRustNamedRefusal(steps [][]string, target string, cascade bool) bool {
 
 func hasGoNamedRefusal(steps [][]string) bool {
 	cgo := "if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then"
-	win := "if GOOS=windows go build ./... >err.txt 2>&1; then"
-	phrase := `grep -q "gusset requires cgo on a unix target"`
+	freebsd := "if GOOS=freebsd go build ./... >err.txt 2>&1; then"
+	phrase := `grep -q "gusset requires cgo on Linux, macOS, or Windows"`
 	doc := `grep -q "docs/platforms.md"`
 	for _, st := range steps {
 		code := stepCode(st)
-		if strings.Contains(code, cgo) && strings.Contains(code, win) && strings.Contains(code, phrase) && strings.Contains(code, doc) && strings.Contains(code, "exit 1") {
+		if strings.Contains(code, cgo) && strings.Contains(code, freebsd) && strings.Contains(code, phrase) && strings.Contains(code, doc) && strings.Contains(code, "exit 1") {
 			return true
 		}
 	}

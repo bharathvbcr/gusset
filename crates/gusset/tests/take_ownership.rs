@@ -41,7 +41,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
     assert_eq!(
-        unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) },
+        unsafe { gusset_handle_open(1, w as usize, &mut handle, ptr::null_mut()) },
         FFI_OK
     );
 

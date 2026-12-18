@@ -208,6 +208,8 @@ func seal(archive, prefix, out string) error {
 		if err := run(ctx, env("OBJCOPY", "objcopy"), append(args, obj)...); err != nil {
 			return err
 		}
+	case "windows":
+		return errors.New("COFF sealing (-prefix) is not yet supported on Windows; Windows supports one unsealed archive until Phase 2 lands COFF sealing (use -strip-lto to strip LTO sections)")
 	default:
 		return fmt.Errorf("no sealing recipe for %s; R14 allows only the single unsealed archive there", runtime.GOOS)
 	}

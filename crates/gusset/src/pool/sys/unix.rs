@@ -1,162 +1,22 @@
-//! Low-level system interfaces: sigaltstack, pipe writing, and buffer allocation (R8, R16).
+//! Unix system interfaces: sigaltstack, SIGPIPE blocking, and POSIX pipe completion writes (R8, I4, I5).
 #![allow(unsafe_code)]
 
-use crate::alloc::BufferAlloc;
-use crate::alloc::{count_buffer_alloc, count_buffer_dealloc, BUFFER_ALIGN};
-use std::alloc::Layout;
-use std::alloc::{GlobalAlloc, System};
+use super::{WakeHandle, INVALID_WAKE_HANDLE, TORN_WRITE_DEADLINE, WRITE_TICKET_MAX_BACKOFF};
 use std::io::{Error, ErrorKind, Result};
 
-/// Hard ceiling on a single Rust-owned buffer.
-///
-/// `NewBuffer` and take-side promotion feed a caller-controlled length into the
-/// allocator. An unbounded length is an unbounded address-space request. 1 GiB
-/// is well above the 200 MiB memlimit assertion and the 64 KiB egress benches;
-/// anything larger belongs in Phase 4 isolation, not in-process.
-pub const MAX_BUFFER_BYTES: usize = 1 << 30;
+/// Returns whether `handle` represents a non-negative Unix file descriptor (`0..=i32::MAX`).
+pub fn is_valid_wake_handle_value(handle: WakeHandle) -> bool {
+    handle != INVALID_WAKE_HANDLE && i32::try_from(handle).is_ok()
+}
 
-/// Refuses a zero or oversized buffer length without touching the allocator.
-pub fn check_buffer_len(len: usize) -> std::result::Result<(), String> {
-    if len == 0 {
-        return Err("buffer length must be greater than zero".to_string());
-    }
-    if len > MAX_BUFFER_BYTES {
-        return Err(format!(
-            "buffer length {} exceeds maximum {} bytes",
-            len, MAX_BUFFER_BYTES
+fn wake_handle_to_fd(handle: WakeHandle) -> Result<i32> {
+    if !is_valid_wake_handle_value(handle) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid file descriptor",
         ));
     }
-    Ok(())
-}
-
-/// Raw buffer allocated in Rust memory with 64-byte alignment (R16).
-///
-/// `len` is what Go sees; `layout.size()` is what was allocated. They differ only
-/// for an adopted `BufferAlloc` vector, whose spare capacity is kept rather
-/// than paid for with a shrinking realloc.
-#[derive(Debug)]
-pub struct RawBuffer {
-    ptr: *mut u8,
-    len: usize,
-    layout: Layout,
-}
-
-unsafe impl Send for RawBuffer {}
-unsafe impl Sync for RawBuffer {}
-
-impl RawBuffer {
-    /// Allocates 64-byte aligned memory.
-    ///
-    /// Zero-filled. `NewBuffer` hands this memory to Go, and an engine may
-    /// return a buffer it allocated without writing every byte; uninitialized
-    /// memory there exposed whatever the process last freed at that address
-    /// (a previous request's payload, a key) to a caller that never wrote it.
-    /// Go's own `make` zeroes, so callers reasonably assumed this did too.
-    pub fn allocate(len: usize) -> std::result::Result<Self, String> {
-        Self::allocate_with(len, true)
-    }
-
-    fn allocate_with(len: usize, zeroed: bool) -> std::result::Result<Self, String> {
-        check_buffer_len(len)?;
-        let layout = Layout::from_size_align(len, BUFFER_ALIGN)
-            .map_err(|e| format!("invalid layout: {}", e))?;
-        // System, not the global allocator: buffer memory is counted by Gusset
-        // alone (see count_buffer_alloc), so it must not also pass through an
-        // installed Counting.
-        let ptr = unsafe {
-            if zeroed {
-                System.alloc_zeroed(layout)
-            } else {
-                System.alloc(layout)
-            }
-        };
-        if ptr.is_null() {
-            return Err("allocation failed".to_string());
-        }
-        count_buffer_alloc(len);
-        Ok(Self { ptr, len, layout })
-    }
-
-    /// Copies `src` into a newly allocated buffer.
-    ///
-    /// Used to promote a large `JobResult::Ok` onto a `Buffer` on the worker
-    /// thread so `gusset_take` is a pointer return rather than a memcpy on the
-    /// cgo thread (R16 egress).
-    pub fn from_bytes(src: &[u8]) -> std::result::Result<Self, String> {
-        // Every byte is overwritten below, so zeroing first would be waste.
-        let buf = Self::allocate_with(src.len(), false)?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len());
-        }
-        Ok(buf)
-    }
-
-    /// Takes ownership of a `Vec<u8, BufferAlloc>` without copying its bytes.
-    ///
-    /// The vector's memory was allocated by `BufferAlloc` as
-    /// `(capacity, BUFFER_ALIGN)` from `System` and counted once — exactly what
-    /// [`RawBuffer::allocate`] does — so `Drop` below frees and uncounts it with
-    /// the same layout and the accounting stays balanced.
-    ///
-    /// Hands the vector back when it cannot be adopted as-is: empty (possibly a
-    /// dangling pointer), over [`MAX_BUFFER_BYTES`], or not 64-byte aligned.
-    /// The last can only happen if unsafe engine code built the vector with
-    /// `Vec::from_raw_parts_in` over foreign memory; refusing it keeps Go's
-    /// alignment guarantee and keeps a mismatched layout away from `dealloc`.
-    pub fn adopt(v: Vec<u8, BufferAlloc>) -> std::result::Result<Self, Vec<u8, BufferAlloc>> {
-        // Capacity is capped as well as length: a 1-byte result in a 4 GiB
-        // allocation would otherwise pin 4 GiB for as long as Go holds it.
-        // Refused here, the caller copies the bytes out and frees the rest.
-        if v.is_empty() || v.len() > MAX_BUFFER_BYTES || v.capacity() > MAX_BUFFER_BYTES {
-            return Err(v);
-        }
-        if !(v.as_ptr() as usize).is_multiple_of(BUFFER_ALIGN) {
-            return Err(v);
-        }
-        let layout = match Layout::from_size_align(v.capacity(), BUFFER_ALIGN) {
-            Ok(l) => l,
-            Err(_) => return Err(v),
-        };
-        // BufferAlloc is a zero-sized Copy type, so forgetting the vector forgets
-        // nothing but the allocation this RawBuffer now owns.
-        let mut v = std::mem::ManuallyDrop::new(v);
-        Ok(Self {
-            ptr: v.as_mut_ptr(),
-            len: v.len(),
-            layout,
-        })
-    }
-
-    /// Returns the raw pointer.
-    pub fn as_mut_ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    /// Returns a slice view of the buffer memory.
-    pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    /// Returns the byte length.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Checks if the buffer is empty.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl Drop for RawBuffer {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                System.dealloc(self.ptr, self.layout);
-            }
-            count_buffer_dealloc(self.layout.size());
-        }
-    }
+    Ok(handle as i32)
 }
 
 /// Blocks SIGPIPE in the calling thread's signal mask. Returns false on failure.
@@ -373,27 +233,6 @@ pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
     }
 }
 
-/// How long a stalled completion write waits before `write_completion`
-/// (pool/completion.rs) logs that the reader is stuck.
-///
-/// It is a log threshold, not a give-up: `write_completion` retries until the
-/// write lands, the handle closes, or the pipe reports a hard error.
-pub(crate) const WRITE_TICKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Upper bound on the backoff sleep between retries on a full pipe.
-pub(crate) const WRITE_TICKET_MAX_BACKOFF: std::time::Duration =
-    std::time::Duration::from_millis(8);
-
-/// How long a short write may stay stuck, with no further byte accepted, before
-/// the record is reported torn. Generous on purpose: it only decides when to
-/// give up on a reader that has stopped, and a slow one must never qualify.
-///
-/// On a real pipe this is unreachable: records are at most 64 bytes, under
-/// `PIPE_BUF`, so the kernel writes them whole or not at all, and `open` now
-/// refuses any descriptor that is not a pipe. It stays for a descriptor that
-/// is not (tests hand in a socketpair) so a stuck one cannot hang a worker.
-pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// One non-blocking attempt to write a whole completion record (a bare ticket,
 /// or an inline-result record of at most 64 bytes). Records are far below
 /// `PIPE_BUF`, so on a pipe the write is all-or-nothing; the short-write
@@ -404,13 +243,8 @@ pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration:
 /// exclusivity lock. A short write is finished inside this call: releasing the
 /// lock between the two halves would let another record interleave and break
 /// framing for every later completion.
-pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
-    if fd < 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "invalid file descriptor",
-        ));
-    }
+pub fn write_record_attempt(handle: WakeHandle, bytes: &[u8]) -> Result<()> {
+    let fd = wake_handle_to_fd(handle)?;
 
     let mut remaining = bytes;
     let mut committed = false;
@@ -479,7 +313,8 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
 /// reader keeps draining during Close. A descriptor that is not a pipe reports EBADF/EINVAL from
 /// F_GETPIPE_SZ and is left alone — tests hand in other descriptor kinds, and
 /// the ownership contract for those is checked elsewhere.
-pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
+pub fn ensure_pipe_capacity(handle: WakeHandle, bytes: usize) -> std::result::Result<(), String> {
+    let fd = wake_handle_to_fd(handle).map_err(|e| e.to_string())?;
     #[cfg(target_os = "linux")]
     unsafe {
         let cur = libc::fcntl(fd, libc::F_GETPIPE_SZ);
@@ -522,13 +357,8 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
 /// or socket is not what the reader polls. Sockets are refused as well: the
 /// contract and every caller is `pipe(2)`/`os.Pipe`, and
 /// `ensure_pipe_capacity` sizes it with `F_SETPIPE_SZ`.
-pub fn check_pipe_write_end(fd: i32) -> Result<()> {
-    if fd < 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "invalid file descriptor",
-        ));
-    }
+pub fn check_pipe_write_end(handle: WakeHandle) -> Result<()> {
+    let fd = wake_handle_to_fd(handle)?;
     // SAFETY: F_GETFL only reads the descriptor's status flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -560,7 +390,8 @@ pub fn check_pipe_write_end(fd: i32) -> Result<()> {
 /// On Apple it then sets `F_SETNOSIGPIPE`. That second `fcntl` is compiled out
 /// elsewhere. A failure of it restores the status flags captured before this
 /// call, so a refused `open` leaves the caller's descriptor as it was handed in.
-pub fn set_nonblocking(fd: i32) -> Result<()> {
+pub fn set_nonblocking(handle: WakeHandle) -> Result<()> {
+    let fd = wake_handle_to_fd(handle)?;
     set_nonblocking_with(fd, libc_fcntl)
 }
 
@@ -619,6 +450,13 @@ pub(crate) fn set_nonblocking_with(
     Ok(())
 }
 
+/// Closes a Unix wake handle once. Ignores `INVALID_WAKE_HANDLE` and out-of-range values.
+pub fn close_handle(handle: WakeHandle) {
+    if let Ok(fd) = wake_handle_to_fd(handle) {
+        close_fd(fd);
+    }
+}
+
 /// Closes a file descriptor.
 ///
 /// Called once, never retried. On Linux the descriptor is released even when
@@ -647,7 +485,9 @@ pub(crate) fn close_fd_with(fd: i32, close: impl FnOnce(i32) -> i32) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{check_buffer_len, RawBuffer, MAX_BUFFER_BYTES};
     use super::*;
+    use crate::alloc::BUFFER_ALIGN;
 
     fn install_or_panic() -> SigAltStackGuard {
         match install_sigaltstack() {
@@ -879,7 +719,7 @@ mod tests {
         let (r, w) = pipe_ends();
         let before = status_flags(w);
         assert_eq!(before & libc::O_NONBLOCK, 0, "a fresh pipe is blocking");
-        match set_nonblocking(w) {
+        match set_nonblocking(w as WakeHandle) {
             Ok(()) => {}
             Err(e) => panic!("set_nonblocking: {e}"),
         }
@@ -1092,7 +932,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn set_nonblocking_on_an_unopened_fd_reports_ebadf() {
-        match set_nonblocking(i32::MAX) {
+        match set_nonblocking(i32::MAX as WakeHandle) {
             Err(e) => assert_eq!(
                 e.raw_os_error(),
                 Some(libc::EBADF),
@@ -1264,9 +1104,9 @@ mod tests {
                 Ok(()) => panic!("negative fd {fd} was accepted"),
             }
         }
-        match set_nonblocking(-1) {
+        match set_nonblocking(INVALID_WAKE_HANDLE) {
             Err(e) => assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}"),
-            Ok(()) => panic!("set_nonblocking(-1) was accepted"),
+            Ok(()) => panic!("set_nonblocking(INVALID_WAKE_HANDLE) was accepted"),
         }
     }
 
@@ -1288,7 +1128,7 @@ mod tests {
             target_os = "tvos"
         ))]
         assert_eq!(nosigpipe(w), 0, "NOSIGPIPE was already set");
-        match set_nonblocking(w) {
+        match set_nonblocking(w as WakeHandle) {
             Ok(()) => {}
             Err(e) => panic!("set_nonblocking: {e}"),
         }
@@ -1359,7 +1199,7 @@ mod tests {
                 );
             }
         }
-        if let Err(e) = set_nonblocking(fds[0]) {
+        if let Err(e) = set_nonblocking(fds[0] as WakeHandle) {
             panic!("writer end non-blocking: {e}");
         }
         (fds[0], fds[1])
@@ -1383,8 +1223,8 @@ mod tests {
                 break;
             }
         }
-        let err =
-            write_record_attempt(w, &[1u8; 16]).expect_err("a full socket cannot take a record");
+        let err = write_record_attempt(w as WakeHandle, &[1u8; 16])
+            .expect_err("a full socket cannot take a record");
         assert_eq!(err.kind(), ErrorKind::WouldBlock, "got {err}");
         close_fd(w);
         close_fd(r);
@@ -1418,7 +1258,7 @@ mod tests {
             got
         });
         let started = std::time::Instant::now();
-        if let Err(e) = write_record_attempt(w, &record) {
+        if let Err(e) = write_record_attempt(w as WakeHandle, &record) {
             panic!("the retry path must finish the record: {e}");
         }
         let waited = started.elapsed();
@@ -1445,7 +1285,7 @@ mod tests {
     fn write_record_attempt_times_out_on_a_torn_write() {
         let (w, r) = tiny_socketpair();
         let record = pattern(1 << 20);
-        let err = write_record_attempt(w, &record)
+        let err = write_record_attempt(w as WakeHandle, &record)
             .expect_err("a stalled reader must not hang the writer");
         assert_eq!(err.kind(), ErrorKind::TimedOut, "got {err}");
         assert!(
@@ -1462,88 +1302,5 @@ mod tests {
         );
         close_fd(w);
         close_fd(r);
-    }
-}
-
-/// Sum of the squares of up to 4096 bytes, which fits in a `u32`
-/// (4096 * 255^2 < 2^32), on the widest vector unit this CPU has.
-///
-/// Function multiversioning. The crate is built for the baseline target
-/// (x86-64 means SSE2, 128-bit vectors), so LLVM vectorizes the plain loop
-/// only that far, while Go's `simd` package picks AVX2 or AVX-512 at run
-/// time. The same loop compiled under `#[target_feature]` and chosen by
-/// `is_x86_feature_detected!` (one cached load per call) ran the diagnostic
-/// kernel's 1 MiB case in 57 us instead of 148 us on an AVX-512 host: the
-/// speed of a `-C target-cpu=native` build without giving up portability.
-/// `docs/adoption.md` shows the pattern for an engine's own kernels.
-pub fn sum_squares_chunk(chunk: &[u8]) -> u32 {
-    debug_assert!(chunk.len() <= 4096);
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx512bw") {
-            // SAFETY: the CPU reports AVX-512BW (and so AVX-512F).
-            return unsafe { sum_squares_avx512(chunk) };
-        }
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU reports AVX2.
-            return unsafe { sum_squares_avx2(chunk) };
-        }
-    }
-    sum_squares_portable(chunk)
-}
-
-#[inline(always)]
-fn sum_squares_portable(chunk: &[u8]) -> u32 {
-    chunk.iter().map(|&b| (b as u32) * (b as u32)).sum()
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn sum_squares_avx2(chunk: &[u8]) -> u32 {
-    sum_squares_portable(chunk)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-fn sum_squares_avx512(chunk: &[u8]) -> u32 {
-    sum_squares_portable(chunk)
-}
-
-#[cfg(test)]
-mod kernel_tests {
-    use super::*;
-
-    #[test]
-    fn every_variant_matches_the_portable_loop() {
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        for len in [0usize, 1, 15, 16, 31, 32, 63, 64, 65, 127, 1000, 4095, 4096] {
-            let data: Vec<u8> = (0..len)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    state as u8
-                })
-                .collect();
-            let want = sum_squares_portable(&data);
-            assert_eq!(sum_squares_chunk(&data), want, "dispatch, len {len}");
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::is_x86_feature_detected!("avx2") {
-                    // SAFETY: guarded by the detection above.
-                    assert_eq!(unsafe { sum_squares_avx2(&data) }, want, "avx2, len {len}");
-                }
-                if std::is_x86_feature_detected!("avx512bw") {
-                    // SAFETY: guarded by the detection above.
-                    assert_eq!(
-                        unsafe { sum_squares_avx512(&data) },
-                        want,
-                        "avx512, len {len}"
-                    );
-                }
-            }
-        }
-        // The u32 bound: 4096 bytes of 255.
-        assert_eq!(sum_squares_chunk(&[255u8; 4096]), 4096 * 255 * 255);
     }
 }
