@@ -1,0 +1,80 @@
+name: Reusable Leading-Edge Report
+
+on:
+  workflow_call:
+    inputs:
+      issue_title:
+        description: 'Exact title of the single tracking issue to open or update'
+        required: true
+        type: string
+      issue_label:
+        description: 'Label applied to the tracking issue'
+        required: false
+        default: 'toolchain'
+        type: string
+      summary:
+        description: 'Context sentence included in the issue or comment body'
+        required: false
+        default: 'A leading-edge compatibility lane failed or timed out.'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  report-issue:
+    name: Open or update leading-edge tracking issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update tracking issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ISSUE_TITLE: ${{ inputs.issue_title }}
+          ISSUE_LABEL: ${{ inputs.issue_label }}
+          ISSUE_SUMMARY: ${{ inputs.summary }}
+        with:
+          script: |
+            const title = process.env.ISSUE_TITLE;
+            const label = process.env.ISSUE_LABEL || 'toolchain';
+            const summary = process.env.ISSUE_SUMMARY || 'A leading-edge compatibility lane failed or timed out.';
+            const body = [
+              summary,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              `Commit: ${context.sha}`,
+            ].join('\n');
+
+            // Reuse one open tracking issue rather than filing a new issue per scheduled run.
+            const MAX_PAGES = 5;
+            let tracking;
+            let pages = 0;
+            for await (const page of github.paginate.iterator(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: label,
+              per_page: 100,
+            })) {
+              tracking = page.data.find((i) => !i.pull_request && i.title === title);
+              pages += 1;
+              if (tracking || pages >= MAX_PAGES) break;
+            }
+            if (tracking) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: tracking.number,
+                body,
+              });
+              return;
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: [label],
+            });

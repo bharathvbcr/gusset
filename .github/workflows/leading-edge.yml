@@ -1,0 +1,29 @@
+name: Gusset Leading-Edge CI
+
+on:
+  schedule:
+    - cron: '0 7 * * 1' # Weekly on Monday
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  leading-edge:
+    uses: ./.github/workflows/reusable-leading-edge.yml
+    with:
+      run_rust_tests: true
+      run_gusset_soak: true
+
+  report:
+    needs: [leading-edge]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    permissions:
+      issues: write
+    uses: ./.github/workflows/reusable-leading-edge-report.yml
+    with:
+      issue_title: 'Leading-edge CI breaks Gusset'
+      issue_label: 'toolchain'
+      summary: 'A scheduled or main leading-edge CI lane failed or timed out in Gusset.'
