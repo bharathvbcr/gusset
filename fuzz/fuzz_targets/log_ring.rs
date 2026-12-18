@@ -6,6 +6,11 @@
 #[path = "../../crates/gusset/tests/props/mod.rs"]
 mod props;
 
-libfuzzer_sys::fuzz_target!(|ops: &[u8]| {
-    props::check_log_ring(ops);
-});
+#[allow(clippy::disallowed_methods)] // libfuzzer_sys::fuzz_target! expands with Result::expect
+mod fuzz_entry {
+    use super::props;
+
+    libfuzzer_sys::fuzz_target!(|ops: &[u8]| {
+        props::check_log_ring(ops);
+    });
+}

@@ -304,3 +304,212 @@ func TestGofmtStillExcludesBenchSeed(t *testing.T) {
 		t.Fatalf("exclusion or the real file is wrong: %v\n%s", err, out)
 	}
 }
+
+// $gobin must be prepended to PATH so a pinned tool installed in GOBIN shadows
+// an older system binary earlier on PATH.
+func TestLintPrependsGoBinToPath(t *testing.T) {
+	staleDir := t.TempDir()
+	gobinDir := t.TempDir()
+	stale := filepath.Join(staleDir, "staticcheck")
+	pinned := filepath.Join(gobinDir, "staticcheck")
+	if err := os.WriteFile(stale, []byte("#!/bin/sh\necho 'staticcheck 2020.1 (0.0.1)'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Read STATICCHECK_VERSION from versions.env so this test never rots on bumps.
+	verBytes, err := os.ReadFile("versions.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantVer string
+	for _, line := range strings.Split(string(verBytes), "\n") {
+		if strings.HasPrefix(line, "STATICCHECK_VERSION=") {
+			wantVer = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(line), "STATICCHECK_VERSION="), "v")
+		}
+	}
+	if wantVer == "" {
+		t.Fatal("could not read STATICCHECK_VERSION from versions.env")
+	}
+	if err := os.WriteFile(pinned, []byte("#!/bin/sh\nif [ \"$1\" = -version ]; then echo \"staticcheck 2026.2.2 ("+wantVer+")\"; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := lint(t, map[string]string{
+		"go.mod": "module example.com/p\n\ngo 1.24\n",
+		"a.go":   "package p\n\nfunc F() {}\n",
+	}, []string{
+		"GOBIN=" + gobinDir,
+		"PATH=" + staleDir + ":" + os.Getenv("PATH"),
+	}, "staticcheck")
+	if err != nil || !strings.Contains(out, "staticcheck PASS") {
+		t.Fatalf("pinned staticcheck in GOBIN did not shadow stale binary on PATH: %v\n%s", err, out)
+	}
+}
+
+// Nested tracked go.mod modules and build-tagged files (darwin, windows, asan,
+// gusset_uniffi_engine, goexperiment.simd) must all be checked by go-vet and
+// gussetvet.
+func TestLintDiscoversNestedGoModulesAndBuildTags(t *testing.T) {
+	// Nested Go module with a go vet printf mismatch must fail go-vet.
+	out, err := lint(t, map[string]string{
+		"go.mod":        "module example.com/root\n\ngo 1.24\n",
+		"ok.go":         "package root\n\nfunc F() {}\n",
+		"nested/go.mod": "module example.com/nested\n\ngo 1.24\n",
+		"nested/bad.go": "package nested\n\nimport \"fmt\"\n\nfunc Bad() { fmt.Printf(\"%d\", \"not-an-int\") }\n",
+	}, nil, "go-vet")
+	if err == nil || !strings.Contains(out, "go-vet FAIL") {
+		t.Fatalf("nested go.mod vet defect passed: %v\n%s", err, out)
+	}
+
+	// Build-tagged files must each be vetted.
+	for _, tag := range []string{"darwin", "windows", "asan", "gusset_uniffi_engine", "goexperiment.simd"} {
+		t.Run("go-vet tag "+tag, func(t *testing.T) {
+			out, err := lint(t, map[string]string{
+				"go.mod":    "module example.com/root\n\ngo 1.24\n",
+				"ok.go":     "package root\n\nfunc F() {}\n",
+				"tagged.go": "//go:build " + tag + "\n\npackage root\n\nimport \"fmt\"\n\nfunc Bad() { fmt.Printf(\"%d\", \"not-an-int\") }\n",
+			}, nil, "go-vet")
+			if err == nil || !strings.Contains(out, "go-vet FAIL") {
+				t.Fatalf("go-vet missed defect under tag %s: %v\n%s", tag, err, out)
+			}
+		})
+	}
+
+	// Nested Go module with a C.free call must fail gussetvet.
+	out, err = lint(t, map[string]string{
+		"go.mod":        "module example.com/root\n\ngo 1.24\n",
+		"ok.go":         "package root\n\nfunc F() {}\n",
+		"nested/go.mod": "module example.com/nested\n\ngo 1.24\n",
+		"nested/bad.go": "package nested\n\nimport \"C\"\nimport \"unsafe\"\n\nfunc Bad(p unsafe.Pointer) { C.free(p) }\n",
+	}, nil, "gussetvet")
+	if err == nil || !strings.Contains(out, "gussetvet FAIL") || !strings.Contains(out, "C.free") {
+		t.Fatalf("gussetvet missed C.free in nested go.mod: %v\n%s", err, out)
+	}
+}
+
+// Standalone Cargo manifests (root + every tracked nested Cargo.toml with
+// [workspace]) must all be checked independently by cargo-clippy, cargo-fmt,
+// and cargo-deny, while workspace members without [workspace] are not
+// duplicated.
+func TestLintDiscoversNestedStandaloneCargoManifests(t *testing.T) {
+	stubDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "cargo.log")
+	verBytes, err := os.ReadFile("versions.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var denyVer string
+	for _, line := range strings.Split(string(verBytes), "\n") {
+		if strings.HasPrefix(line, "CARGO_DENY_VERSION=") {
+			denyVer = strings.TrimPrefix(strings.TrimSpace(line), "CARGO_DENY_VERSION=")
+		}
+	}
+	// Stub cargo logs every invocation and fails on root Cargo.toml to prove
+	// nested manifests still run independently.
+	cargoStub := `#!/bin/sh
+echo "cargo $*" >> "$CARGO_LOG"
+case " $* " in
+*" --manifest-path Cargo.toml "*|*" deny --config deny.toml check "*) exit 1 ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(stubDir, "cargo"), []byte(cargoStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stubDir, "cargo-deny"), []byte("#!/bin/sh\necho 'cargo-deny "+denyVer+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	files := map[string]string{
+		"Cargo.toml":               "[workspace]\nmembers = [\"crates/member\"]\n",
+		"crates/member/Cargo.toml": "[package]\nname = \"member\"\nversion = \"0.1.0\"\n",
+		"sub/Cargo.toml":           "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n[workspace]\n",
+		"deny.toml":                "[advisories]\nversion = 2\n",
+	}
+	out, err := lint(t, files, []string{
+		"CARGO_LOG=" + logFile,
+		"PATH=" + stubDir + ":" + os.Getenv("PATH"),
+	}, "cargo-clippy", "cargo-fmt", "cargo-deny")
+	if err == nil {
+		t.Fatalf("expected failure when root Cargo.toml fails:\n%s", out)
+	}
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := string(logBytes)
+	for _, want := range []string{
+		"cargo clippy --locked --manifest-path Cargo.toml --all-targets -- -D warnings",
+		"cargo clippy --locked --manifest-path sub/Cargo.toml --all-targets -- -D warnings",
+		"cargo fmt --manifest-path Cargo.toml --all -- --check",
+		"cargo fmt --manifest-path sub/Cargo.toml --all -- --check",
+		"cargo deny --config deny.toml check",
+		"cargo deny --manifest-path sub/Cargo.toml --config deny.toml check",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("missing expected invocation %q in cargo log:\n%s", want, logged)
+		}
+	}
+	if strings.Contains(logged, "crates/member/Cargo.toml") {
+		t.Errorf("workspace member crates/member/Cargo.toml should not be invoked as standalone:\n%s", logged)
+	}
+}
+
+// TestRunFilteredTestWrapper verifies that tools/ci/run_filtered_test.sh passes
+// when at least one test passes, fails on zero matches or all-skipped runs, and
+// preserves the underlying exit code on test failure.
+func TestRunFilteredTestWrapper(t *testing.T) {
+	wrapper, err := filepath.Abs("run_filtered_test.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubDir := t.TempDir()
+	writeStub := func(name, body string) string {
+		p := filepath.Join(stubDir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	goPass := writeStub("go-pass.test", `printf '=== RUN   TestOk\n--- PASS: TestOk (0.00s)\nPASS\n'`)
+	goZero := writeStub("go-zero.test", `printf 'testing: warning: no tests to run\nPASS\n'`)
+	goSkip := writeStub("go-skip.test", `printf '=== RUN   TestSkipped\n--- SKIP: TestSkipped (0.00s)\nPASS\n'`)
+	goFail := writeStub("go-fail.test", `printf '--- FAIL: TestBad (0.00s)\nFAIL\n'; exit 7`)
+	cargoPass := writeStub("cargo-pass", `printf 'running 2 tests\ntest a ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'`)
+	cargoZero := writeStub("cargo-zero", `printf 'running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s\n'`)
+	cargoFail := writeStub("cargo-fail", `printf 'test result: FAILED. 0 passed; 1 failed;\n'; exit 101`)
+
+	runCase := func(args ...string) (string, int) {
+		cmd := exec.Command("sh", append([]string{wrapper}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return string(out), 0
+		}
+		if ee, ok := err.(*exec.ExitError); ok {
+			return string(out), ee.ExitCode()
+		}
+		t.Fatalf("unexpected error running wrapper: %v", err)
+		return "", -1
+	}
+
+	if out, code := runCase(goPass); code != 0 {
+		t.Errorf("go pass: exit %d, want 0:\n%s", code, out)
+	}
+	if out, code := runCase(goZero); code == 0 {
+		t.Errorf("go zero matches: exit 0, want non-zero:\n%s", out)
+	}
+	if out, code := runCase(goSkip); code == 0 {
+		t.Errorf("go all skipped: exit 0, want non-zero:\n%s", out)
+	}
+	if out, code := runCase(goFail); code != 7 {
+		t.Errorf("go fail: exit %d, want 7:\n%s", code, out)
+	}
+	if out, code := runCase("--cargo", cargoPass); code != 0 {
+		t.Errorf("cargo pass: exit %d, want 0:\n%s", code, out)
+	}
+	if out, code := runCase("--cargo", cargoZero); code == 0 {
+		t.Errorf("cargo zero matches: exit 0, want non-zero:\n%s", out)
+	}
+	if out, code := runCase("--cargo", cargoFail); code != 101 {
+		t.Errorf("cargo fail: exit %d, want 101:\n%s", code, out)
+	}
+}

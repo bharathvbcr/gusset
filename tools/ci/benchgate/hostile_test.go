@@ -148,3 +148,55 @@ func TestRunMinSamplesFlag(t *testing.T) {
 		t.Errorf("-min-samples 0: exit %d, stderr %q", code, stderr.String())
 	}
 }
+
+func TestHostileNaNAndInfAreRejectedEverywhere(t *testing.T) {
+	// -max bounds must reject NaN, +Inf, -Inf.
+	for _, bad := range []string{"Name=NaN", "Name=nan", "Name=+Inf", "Name=Inf", "Name=-Inf"} {
+		if err := (bounds{}).Set(bad); err == nil {
+			t.Errorf("-max %q was accepted", bad)
+		}
+	}
+
+	// -threshold must reject NaN, +Inf, -Inf, and negative values.
+	path := "testdata/n6_steady.csv"
+	for _, bad := range []string{"NaN", "+Inf", "Inf", "-Inf", "-1"} {
+		var stderr bytes.Buffer
+		if code := run([]string{"regress", "-threshold", bad, path}, &bytes.Buffer{}, &stderr); code == 0 {
+			t.Errorf("-threshold %q exited 0; want non-zero", bad)
+		}
+	}
+
+	// parsePercent must reject NaN, +Inf, -Inf.
+	for _, bad := range []string{"NaN%", "+Inf%", "-Inf%", "Inf%", "NaN", "+Inf"} {
+		if v, ok := parsePercent(bad); ok {
+			t.Errorf("parsePercent(%q) = %v, true; want false", bad, v)
+		}
+	}
+
+	// sec/op rows with NaN / +Inf / -Inf in delta, CI, or sec/op numeric cells must fail closed.
+	rows := map[string]string{
+		"NaN delta":      "A-8,1.0,2%,1.3,3%,NaN%,p=0.000 n=10\n",
+		"+Inf delta":     "A-8,1.0,2%,1.3,3%,+Inf%,p=0.000 n=10\n",
+		"-Inf delta":     "A-8,1.0,2%,1.3,3%,-Inf%,p=0.000 n=10\n",
+		"NaN oldCI":      "A-8,1.0,NaN%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"+Inf oldCI":     "A-8,1.0,+Inf%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"-Inf newCI":     "A-8,1.0,2%,1.3,-Inf%,+30.00%,p=0.000 n=10\n",
+		"NaN oldC":       "A-8,NaN,2%,1.3,3%,+30.00%,p=0.000 n=10\n",
+		"+Inf newC":      "A-8,1.0,2%,+Inf,3%,+30.00%,p=0.000 n=10\n",
+		"NaN oldC on ~":  "A-8,NaN,2%,1.0,2%,~,p=0.500 n=10\n",
+		"+Inf newC on ~": "A-8,1.0,2%,+Inf,2%,~,p=0.500 n=10\n",
+	}
+	for name, row := range rows {
+		if err := checkRegress(strings.NewReader(csvHeader+row), 10, 6, nil, &bytes.Buffer{}); err == nil {
+			t.Errorf("%s: passed the gate; want non-nil error", name)
+		}
+	}
+}
+
+func TestHostileEmptyDeltaCellFailsClosed(t *testing.T) {
+	in := csvHeader + "A-8,1.0,2%,1.5,2%,,p=0.000 n=10\n"
+	err := checkRegress(strings.NewReader(in), 10, 6, nil, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "empty delta") {
+		t.Fatalf("7-field sec/op row with empty delta cell passed or had wrong error: %v", err)
+	}
+}

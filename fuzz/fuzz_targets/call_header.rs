@@ -8,11 +8,16 @@
 #[path = "../../crates/gusset/tests/props/mod.rs"]
 mod props;
 
-libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    if data.len() < 42 {
-        return;
-    }
-    props::check_job_context(props::header_from(&data[..40]));
-    let with_ring = data[41] & 1 == 1;
-    props::check_submit(&data[..41], &data[42..], with_ring);
-});
+#[allow(clippy::disallowed_methods)] // libfuzzer_sys::fuzz_target! expands with Result::expect
+mod fuzz_entry {
+    use super::props;
+
+    libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+        if data.len() < 42 {
+            return;
+        }
+        props::check_job_context(props::header_from(&data[..40]));
+        let with_ring = data[41] & 1 == 1;
+        props::check_submit(&data[..41], &data[42..], with_ring);
+    });
+}
