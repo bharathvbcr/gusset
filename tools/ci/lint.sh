@@ -128,16 +128,21 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() { go vet ./...; }
+step_go_vet() {
+	go vet ./... && (cd tools/gussetvet && go vet ./...)
+}
 
-# R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+# R1/R4/R5 enforcer across the root module, nested modules, and full build-tag matrix.
+step_gussetvet() {
+	root=$(pwd)
+	(cd tools/gussetvet && go run . -tag-matrix "default;gusset_pkgconfig;gusset_uniffi_engine" "$root/internal/ffi")
+}
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
 	# The version in the log is what a future "export data" failure is read against.
 	staticcheck -version
-	staticcheck ./...
+	staticcheck ./... && (cd tools/gussetvet && staticcheck ./...)
 }
 
 step_govulncheck() {
