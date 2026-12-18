@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,8 +153,11 @@ type Proc struct {
 	// stall is the supervisor's liveness bound, 0 when there is none.
 	// stallArmed is true while a judgement timer is pending, so a ticket
 	// that is dropped and re-abandoned cannot stack a second one.
+	// stallTimer holds the active timer so Close, retirement, and reader exit
+	// stop it immediately rather than leaking it until expiry.
 	stall      time.Duration
 	stallArmed bool
+	stallTimer *time.Timer
 
 	// stdinOnce makes the retirement close and poisonStream's close the same
 	// close. A second Close on an *os.File errors and does not close the
@@ -358,6 +363,7 @@ func (p *Proc) read(initial *bufio.Reader) {
 	<-p.procExited
 
 	p.mu.Lock()
+	p.stopStallLocked()
 	waitErr := p.waitErr
 	if !p.closed {
 		p.dead = workerExitError(cause, waitErr)
@@ -626,6 +632,11 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 		<-p.sem
 		return 0, true, err
 	}
+	if p.next >= supervisorIDCeiling-1 {
+		p.mu.Unlock()
+		<-p.sem
+		return 0, true, errTicketSpace
+	}
 	p.next++
 	req.ID = p.next
 	p.tickets[req.ID] = &ticketState{}
@@ -775,6 +786,7 @@ func (p *Proc) poisonStream() {
 // buffer-1 and the send does not block; a second call is a no-op. The caller
 // holds p.mu.
 func (p *Proc) notifyRetireLocked(cause string) {
+	p.stopStallLocked()
 	if p.retire == nil || p.retireSent {
 		return
 	}
@@ -786,6 +798,16 @@ func (p *Proc) notifyRetireLocked(cause string) {
 	case p.retire <- struct{}{}:
 	default:
 	}
+}
+
+// stopStallLocked stops and clears any armed stall timer. The caller holds
+// p.mu. Timer.Stop does not block on I/O or channel sends.
+func (p *Proc) stopStallLocked() {
+	if p.stallTimer != nil {
+		p.stallTimer.Stop()
+		p.stallTimer = nil
+	}
+	p.stallArmed = false
 }
 
 // judgeStallLocked is the liveness rule, beside the reader and not in it. It
@@ -808,11 +830,17 @@ func (p *Proc) judgeStallLocked() {
 // armStallLocked starts one stall window. The caller holds p.mu and has
 // checked that the generation is stalled and not yet signalled.
 func (p *Proc) armStallLocked() {
+	p.stopStallLocked()
 	p.stallArmed = true
 	seen := p.frames.Load()
-	time.AfterFunc(p.stall, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(p.stall, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		if p.stallTimer != timer {
+			return
+		}
+		p.stallTimer = nil
 		p.stallArmed = false
 		if p.closed || p.dead != nil || p.retireSent || !p.stalledLocked() {
 			return
@@ -823,6 +851,7 @@ func (p *Proc) armStallLocked() {
 		}
 		p.notifyRetireLocked("unresponsive")
 	})
+	p.stallTimer = timer
 }
 
 // stalledLocked reports whether cancelled tickets hold every permit.
@@ -1006,6 +1035,7 @@ func (p *Proc) close(budget time.Duration) error {
 		return p.closeErr
 	}
 	p.closed = true
+	p.stopStallLocked()
 	for id, t := range p.tickets {
 		if t.res != nil {
 			// Stored and never collected; a closed Proc returns ErrClosed to
@@ -1067,13 +1097,39 @@ func readContext(ctx context.Context, req *request) error {
 		req.Trace = &trace
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
-		op, ok := v.(uint32)
-		if !ok {
-			return fmt.Errorf("isolate: opcode context value must be uint32 (gusset.ContextWithOpcode), got %T", v)
+		op, err := opcodeFromContext(v)
+		if err != nil {
+			return err
 		}
 		req.Opcode = &op
 	}
 	return nil
+}
+
+// opcodeFromContext mirrors gusset.opcodeFromContext so out-of-process Submit
+// accepts the same integer kinds and named integer types as in-process Handle.
+func opcodeFromContext(opVal any) (uint32, error) {
+	const reject = "gusset: opcode does not fit in uint32"
+	if v, ok := opVal.(uint32); ok { // ContextWithOpcode's type: no reflection
+		return v, nil
+	}
+	rv := reflect.ValueOf(opVal)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n := rv.Int()
+		if n < 0 || n > math.MaxUint32 {
+			return 0, errors.New(reject)
+		}
+		return uint32(n), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		n := rv.Uint()
+		if n > math.MaxUint32 {
+			return 0, errors.New(reject)
+		}
+		return uint32(n), nil
+	default:
+		return 0, fmt.Errorf("gusset: opcode context value must be an integer, got %T", opVal)
+	}
 }
 
 func relativeTimeout(ctx context.Context) uint64 {
