@@ -25,6 +25,7 @@ use common::procfs::{baseline, maps, settled, usage, Usage};
 use common::{make_pipe, read_ticket};
 
 fn close(fd: i32) {
+    // SAFETY: Caller passes an open file descriptor owned by this test.
     unsafe {
         libc::close(fd);
     }
@@ -132,6 +133,7 @@ fn handles_release_descriptors_threads_and_mappings() {
         // It must not change the descriptor it never took, either.
         let (r, w) = make_pipe();
         assert!(Handle::open(MAX_POOL_SIZE as u32 + 1, w).is_err());
+        // SAFETY: `w` is an open pipe write end owned by this test; `F_GETFL` is read-only.
         let flags = unsafe { libc::fcntl(w, libc::F_GETFL) };
         assert_eq!(
             flags & libc::O_NONBLOCK,

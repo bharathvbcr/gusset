@@ -3,6 +3,7 @@
 //! Demonstrates engine handler registration, cooperative cancellation checks,
 //! safe buffer mutations, and deliberate failure modes for testing.
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use gusset::BufferAlloc;
@@ -42,8 +43,12 @@ pub fn init_example_engine() {
                     for chunk in input[1..].chunks(4096) {
                         ctx.check()?;
                         // 4096 * 255^2 < 2^32: a chunk sums exactly in u32, which
-                        // packs twice as many lanes per vector as u64.
-                        let chunk_sum: u32 = chunk.iter().map(|&b| (b as u32) * (b as u32)).sum();
+                        // packs twice as many lanes per vector as u64. Using
+                        // wrapping_add avoids per-element overflow branches that
+                        // block auto-vectorization under release overflow-checks.
+                        let chunk_sum: u32 = chunk
+                            .iter()
+                            .fold(0u32, |sum, &b| sum.wrapping_add((b as u32) * (b as u32)));
                         acc = acc.wrapping_add(chunk_sum as u64);
                     }
                     Ok(acc.to_le_bytes().to_vec().into())

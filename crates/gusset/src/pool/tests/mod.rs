@@ -682,8 +682,8 @@ fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
 
     // A socket: writable, but not the pipe the reader polls.
     let mut sv = [0i32; 2];
-    // SAFETY: sv is a valid two-element array.
     assert_eq!(
+        // SAFETY: sv is a valid two-element array.
         unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
         0
     );

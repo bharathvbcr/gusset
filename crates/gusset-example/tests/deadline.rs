@@ -112,6 +112,7 @@ fn an_engine_stopping_on_its_own_deadline_reports_deadline_exceeded() {
         )
     };
     assert_eq!(rc, FFI_ERR);
+    // SAFETY: `gusset_take` initialized `st.msg` for `st.msg_len` bytes on `FFI_ERR`.
     let msg = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) };
     assert_eq!(msg, b"cancelled: DeadlineExceeded");
     assert!(

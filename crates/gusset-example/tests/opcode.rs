@@ -62,6 +62,7 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
         Ok(res) => res,
         Err(e) => panic!("buf_alloc failed: {}", e),
     };
+    // SAFETY: `buf_ptr` was allocated for 4 bytes and does not overlap the source array.
     unsafe {
         std::ptr::copy_nonoverlapping([10u8, 20, 30, 40].as_ptr(), buf_ptr, 4);
     }
@@ -85,6 +86,7 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
                 Err(e) => panic!("buf_get failed: {}", e),
             };
             assert_eq!(len, 4);
+            // SAFETY: `buf_get` returned a live buffer valid for `len` initialized bytes.
             let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
             assert_eq!(slice, &[10, 20, 30, 40]);
         }
@@ -106,6 +108,7 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
     }
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the read end this test owns.
     unsafe {
         libc::close(r);
     }

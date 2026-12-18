@@ -31,6 +31,9 @@ libc = "0.2"
 # pipes and probe descriptor state.
 libc = "0.2"
 
+[lints]
+workspace = true
+
 [[test]]
 name = "exports_match"
 path = "../../tests/rust/exports_match.rs"

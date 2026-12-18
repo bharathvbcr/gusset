@@ -45,9 +45,11 @@ fn overwriting_an_error_status_releases_its_message() {
     let before = live();
     for _ in 0..ROUNDS {
         let mut st = guard_style_error();
+        // SAFETY: `&mut st` is valid and writable; intentionally overwrites without freeing to test the control arm.
         unsafe {
             std::ptr::write(&mut st, FfiStatus::poisoned("handle is poisoned"));
         }
+        // SAFETY: `st` was just initialized by `FfiStatus::poisoned`.
         unsafe { st.free_msg() };
     }
     let leaked = live().saturating_sub(before);
@@ -62,6 +64,7 @@ fn overwriting_an_error_status_releases_its_message() {
     // Fixed: overwrite frees the guard's message first. One round outside the
     // window first, so anything the path allocates once is not counted.
     let mut warm = guard_style_error();
+    // SAFETY: `&mut warm` is a valid, initialized `FfiStatus` from `FfiStatus::new_err`.
     unsafe {
         FfiStatus::overwrite(&mut warm, FfiStatus::poisoned("handle is poisoned"));
         warm.free_msg();
@@ -69,9 +72,11 @@ fn overwriting_an_error_status_releases_its_message() {
     let before = live();
     for _ in 0..ROUNDS {
         let mut st = guard_style_error();
+        // SAFETY: `&mut st` is a valid, initialized `FfiStatus` from `FfiStatus::new_err`.
         unsafe {
             FfiStatus::overwrite(&mut st, FfiStatus::poisoned("handle is poisoned"));
         }
+        // SAFETY: `st` holds the message written by `FfiStatus::overwrite`.
         unsafe { st.free_msg() };
     }
     let delta = live().saturating_sub(before);
