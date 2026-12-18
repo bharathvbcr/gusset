@@ -10,10 +10,8 @@ import (
 
 // waiterParked reports whether a Wait has registered as the waiter for ticket.
 func waiterParked(s *handleState, ticket uint64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.pending[ticket]
-	return ok
+	_, _, st, ok := s.findSlot(ticket)
+	return ok && (st == slotWaiting || st == slotDelivered)
 }
 
 // TestClose_ReleasesALiveContextWaiterWithErrClosed closes a handle under a Wait

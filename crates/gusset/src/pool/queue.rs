@@ -1,21 +1,20 @@
-//! Bounded work queue with spin-then-park workers.
+//! Bounded lock-free MPMC work queue with spin-then-park workers.
 //!
-//! Replaces `sync_channel` + `Mutex<Receiver>`. With a shared receiver, one
-//! idle worker holds the receiver lock while blocked in `recv`, so the next
-//! unit always goes to a thread asleep in the kernel. Waking it is a futex
-//! wake, and on virtualized hosts a wake into an idle vCPU costs tens of
-//! microseconds — measured at 41 µs of a 56 µs Rust-only round trip.
+//! Replaces `Mutex<VecDeque<T>>` with a bounded Vyukov-style MPMC ring buffer
+//! modeled on [`crate::pool::ring`], paired with atomic spinner/sleeper
+//! counters and a condvar slow path used only when idle workers park or wake.
 //!
-//! Here nobody holds a lock while waiting. A worker that has just finished a
-//! unit polls the queue for [`WORKER_SPIN`] before it sleeps, so a
-//! request/response caller that submits again right away hands the unit to a
-//! thread that is already running. `push` skips the wake-up syscall entirely
-//! while any worker is polling. An idle pool polls once for that window and
-//! then sleeps exactly as before, so it costs no CPU at rest.
+//! In steady state, concurrent `push` and `pop` operations execute without
+//! acquiring any mutex: producers claim slots via CAS on `tail`, consumers
+//! claim slots via CAS on `head`, and each slot's sequence number publishes
+//! availability with Release/Acquire ordering. The top bit of `tail` acts as
+//! the `CLOSED` flag, making `push` vs `close` linearizable without locking.
+#![allow(unsafe_code)]
 
 use super::lock_recover;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,32 +31,61 @@ pub const WORKER_SPIN: Duration = Duration::from_micros(50);
 /// its core to threads that have work.
 pub const WORKER_SPIN_HOT: Duration = Duration::from_micros(5);
 
-struct State<T> {
-    items: VecDeque<T>,
-    closed: bool,
-    sleepers: usize,
+/// Top bit of `tail`: set by [`JobQueue::close`] to refuse all subsequent pushes
+/// while preserving the exact final sequence position so workers drain every
+/// unit accepted before close.
+const CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+
+/// Cache-line padded wrapper to prevent false sharing between hot atomics.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+/// One ring slot: sequence number plus uninitialized storage for `T`.
+///
+/// Aligned to 64 bytes so neighboring slots touched by different producers or
+/// workers do not share a cache line. Not `#[repr(C)]` because this is an
+/// internal Rust type, not part of the C ABI.
+#[repr(align(64))]
+struct QueueSlot<T> {
+    seq: AtomicUsize,
+    val: UnsafeCell<MaybeUninit<T>>,
 }
 
-/// The shared queue. Workers hold an `Arc` and call [`JobQueue::pop`].
+/// Outcome of one non-blocking [`JobQueue::try_pop`] attempt.
+enum TryPop<T> {
+    /// Successfully dequeued an item.
+    Item(T),
+    /// Queue is currently empty (still open).
+    Empty,
+    /// Queue is closed, but a producer that won `tail` before close has not
+    /// finished publishing its slot yet; consumer must retry, not return `None`.
+    InFlight,
+    /// Queue is closed and every accepted item has been drained.
+    Closed,
+}
+
+/// The shared lock-free bounded MPMC queue. Workers hold an `Arc` and call [`JobQueue::pop`].
 pub struct JobQueue<T> {
-    state: Mutex<State<T>>,
-    ready: Condvar,
+    slots: Box<[QueueSlot<T>]>,
+    mask: usize,
+    ring_cap: usize,
     cap: usize,
+    /// Next position a producer claims; top bit [`CLOSED_BIT`] marks closed.
+    tail: CachePadded<AtomicUsize>,
+    /// Next position a consumer claims.
+    head: CachePadded<AtomicUsize>,
+    /// Number of published items currently in the ring (incremented before
+    /// publishing `slot.seq`, decremented after `spinning` on fast take).
+    queued: CachePadded<AtomicUsize>,
     /// Workers currently in their polling phase.
-    spinning: AtomicUsize,
-    /// `items.len()`, readable without the lock.
-    ///
-    /// Pollers read this and take the lock only when it is nonzero
-    /// (test-and-test-and-set). Polling with `try_lock` was a CAS each time,
-    /// which pulls the mutex's cache line exclusive on every poll: the
-    /// submitter's `lock` then fought a spinning worker for that line, and a
-    /// Rust-only submit cost ~750 ns for ~600 instructions. A load keeps the
-    /// line shared until a push actually writes it.
-    queued: AtomicUsize,
-    /// `closed`, readable without the lock, so an empty closed queue ends
-    /// the poll at once instead of spinning out the window.
-    closed: AtomicBool,
-    /// Test-only: how long a polling taker pauses after releasing the lock
+    spinning: CachePadded<AtomicUsize>,
+    /// Workers currently parked (or about to park) in the condvar slow path.
+    sleepers: CachePadded<AtomicUsize>,
+    /// Guards only the condvar wait/notify handshake (never touched on the
+    /// steady-state hot path when `sleepers == 0`).
+    sleep_mu: Mutex<()>,
+    ready: Condvar,
+    /// Test-only: how long a polling taker pauses after releasing the slot
     /// with a unit in hand, and how many times it did. Widens the window
     /// between the take and the return so the wake decision in `push` can be
     /// checked deterministically.
@@ -65,6 +93,32 @@ pub struct JobQueue<T> {
     pause_after_fast_take: Mutex<Option<Duration>>,
     #[cfg(test)]
     fast_take_pauses: AtomicUsize,
+}
+
+// SAFETY: `JobQueue<T>` transfers ownership of `T` from producers to consumers
+// through atomic sequence-number handoffs (Release on write, Acquire on read).
+// Only one thread owns a slot's `UnsafeCell<MaybeUninit<T>>` at any time.
+unsafe impl<T: Send> Send for JobQueue<T> {}
+unsafe impl<T: Send> Sync for JobQueue<T> {}
+
+impl<T> Drop for JobQueue<T> {
+    fn drop(&mut self) {
+        // Exclusive &mut self: drain any remaining initialized slots so `T`
+        // destructors run and Miri sees no leaked allocations.
+        let mut pos = *self.head.0.get_mut();
+        let end = *self.tail.0.get_mut() & !CLOSED_BIT;
+        while pos != end {
+            let slot = &mut self.slots[pos & self.mask];
+            if *slot.seq.get_mut() == pos.wrapping_add(1) {
+                // SAFETY: `seq == pos + 1` guarantees this slot holds an
+                // initialized `T` that was never consumed.
+                unsafe {
+                    slot.val.get_mut().assume_init_drop();
+                }
+            }
+            pos = pos.wrapping_add(1);
+        }
+    }
 }
 
 /// Why a push was refused.
@@ -79,17 +133,28 @@ pub enum PushError<T> {
 impl<T> JobQueue<T> {
     /// A queue holding at most `cap` units, and its sending half.
     pub fn new(cap: usize) -> (QueueSender<T>, Arc<JobQueue<T>>) {
+        let logical_cap = cap.max(1);
+        // Vyukov ring requires power-of-two capacity >= 2 so `pos + ring_cap`
+        // is distinct from `pos + 1`.
+        let ring_cap = logical_cap.max(2).next_power_of_two();
+        let slots: Box<[QueueSlot<T>]> = (0..ring_cap)
+            .map(|i| QueueSlot {
+                seq: AtomicUsize::new(i),
+                val: UnsafeCell::new(MaybeUninit::uninit()),
+            })
+            .collect();
         let q = Arc::new(JobQueue {
-            state: Mutex::new(State {
-                items: VecDeque::with_capacity(cap),
-                closed: false,
-                sleepers: 0,
-            }),
+            slots,
+            mask: ring_cap - 1,
+            ring_cap,
+            cap: logical_cap,
+            tail: CachePadded(AtomicUsize::new(0)),
+            head: CachePadded(AtomicUsize::new(0)),
+            queued: CachePadded(AtomicUsize::new(0)),
+            spinning: CachePadded(AtomicUsize::new(0)),
+            sleepers: CachePadded(AtomicUsize::new(0)),
+            sleep_mu: Mutex::new(()),
             ready: Condvar::new(),
-            cap: cap.max(1),
-            spinning: AtomicUsize::new(0),
-            queued: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
             #[cfg(test)]
             pause_after_fast_take: Mutex::new(None),
             #[cfg(test)]
@@ -99,35 +164,131 @@ impl<T> JobQueue<T> {
     }
 
     fn push(&self, item: T) -> Result<(), PushError<T>> {
-        let wake = {
-            let mut st = lock_recover(&self.state);
-            if st.closed {
+        let mut raw_tail = self.tail.0.load(Ordering::Acquire);
+        loop {
+            if (raw_tail & CLOSED_BIT) != 0 {
                 return Err(PushError::Closed(item));
             }
-            if st.items.len() >= self.cap {
-                return Err(PushError::Full(item));
+            let pos = raw_tail;
+            let slot = &self.slots[pos & self.mask];
+            let seq = slot.seq.load(Ordering::Acquire);
+            match seq.wrapping_sub(pos) as isize {
+                0 => {
+                    // When the requested logical capacity is smaller than the
+                    // rounded power-of-two ring capacity (e.g. cap = 1 or 3),
+                    // enforce the exact logical bound against `head`.
+                    if self.cap < self.ring_cap {
+                        let head = self.head.0.load(Ordering::Acquire);
+                        if (pos.wrapping_sub(head) as isize) >= (self.cap as isize) {
+                            return Err(PushError::Full(item));
+                        }
+                    }
+                    match self.tail.0.compare_exchange_weak(
+                        raw_tail,
+                        pos.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // SAFETY: Winning the CAS on `tail` grants
+                            // exclusive write ownership of `slot.val` until we
+                            // release-store `slot.seq = pos + 1`.
+                            unsafe {
+                                (*slot.val.get()).write(item);
+                            }
+                            // Increment `queued` before publishing `slot.seq`
+                            // so `queued` can never underflow if a consumer
+                            // pops immediately.
+                            let q = self.queued.0.fetch_add(1, Ordering::Relaxed) + 1;
+                            slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                            // Full Dekker fence pairing with the worker's
+                            // `sleepers.fetch_add(1, SeqCst)` before its final
+                            // `try_pop()`, and with a fast-taking worker's
+                            // `spinning.fetch_sub(1, SeqCst)`.
+                            fence(Ordering::SeqCst);
+                            if self.sleepers.0.load(Ordering::Relaxed) > 0
+                                && q > self.spinning.0.load(Ordering::Relaxed)
+                            {
+                                let _g = lock_recover(&self.sleep_mu);
+                                self.ready.notify_one();
+                            }
+                            return Ok(());
+                        }
+                        Err(now) => raw_tail = now,
+                    }
+                }
+                // Either the queue is genuinely full (`pos - head >= cap`),
+                // another producer already advanced `tail`, or `tail` wrapped
+                // around to a slot whose consumer already advanced `head` but
+                // has not yet stored `slot.seq = pos`.
+                d if d < 0 => {
+                    let cur_tail = self.tail.0.load(Ordering::Acquire);
+                    if cur_tail != raw_tail {
+                        raw_tail = cur_tail;
+                        continue;
+                    }
+                    let head = self.head.0.load(Ordering::Acquire);
+                    if (pos.wrapping_sub(head) as isize) >= (self.cap as isize) {
+                        return Err(PushError::Full(item));
+                    }
+                    std::hint::spin_loop();
+                    raw_tail = self.tail.0.load(Ordering::Acquire);
+                }
+                // Another producer claimed `pos`; catch up to current `tail`.
+                _ => raw_tail = self.tail.0.load(Ordering::Acquire),
             }
-            st.items.push_back(item);
-            self.queued.store(st.items.len(), Ordering::Release);
-            // Wake a sleeper only for units the polling workers cannot take
-            // right away: waking one for a unit a poller is about to grab
-            // costs a syscall and a wake that finds nothing, while skipping
-            // it for a second unit would serialize it behind the first. SeqCst
-            // pairs with the decrement in `pop`: a worker that stopped polling
-            // before this read re-checks the queue under the lock before it
-            // sleeps, so no unit is stranded.
-            st.sleepers > 0 && st.items.len() > self.spinning.load(Ordering::SeqCst)
-        };
-        if wake {
-            self.ready.notify_one();
         }
-        Ok(())
     }
 
     fn close(&self) {
-        lock_recover(&self.state).closed = true;
-        self.closed.store(true, Ordering::Release);
+        self.tail.0.fetch_or(CLOSED_BIT, Ordering::SeqCst);
+        // Lock `sleep_mu` briefly so `notify_all` cannot land between a
+        // worker's `try_pop()` check and its `ready.wait(g)`.
+        let _g = lock_recover(&self.sleep_mu);
         self.ready.notify_all();
+    }
+
+    fn try_pop(&self) -> TryPop<T> {
+        let mut pos = self.head.0.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & self.mask];
+            let seq = slot.seq.load(Ordering::Acquire);
+            match seq.wrapping_sub(pos.wrapping_add(1)) as isize {
+                0 => match self.head.0.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: Winning the CAS on `head` grants exclusive
+                        // read ownership of the initialized `slot.val` until we
+                        // release-store `slot.seq = pos + ring_cap`.
+                        let item = unsafe { (*slot.val.get()).assume_init_read() };
+                        slot.seq
+                            .store(pos.wrapping_add(self.ring_cap), Ordering::Release);
+                        return TryPop::Item(item);
+                    }
+                    Err(now) => pos = now,
+                },
+                d if d < 0 => {
+                    // Slot `pos` is not published yet. Check if closed.
+                    let raw_tail = self.tail.0.load(Ordering::Acquire);
+                    if (raw_tail & CLOSED_BIT) != 0 {
+                        let end = raw_tail & !CLOSED_BIT;
+                        if pos == end {
+                            return TryPop::Closed;
+                        }
+                        // A producer claimed `pos` before close and is still
+                        // writing `val`/`seq`.
+                        return TryPop::InFlight;
+                    }
+                    return TryPop::Empty;
+                }
+                // Another consumer claimed `pos`; catch up.
+                _ => pos = self.head.0.load(Ordering::Relaxed),
+            }
+        }
     }
 
     /// The next unit, or `None` once the queue is closed and drained.
@@ -135,35 +296,33 @@ impl<T> JobQueue<T> {
     /// Units queued before close are still handed out, as a disconnected
     /// channel drains its buffer before reporting the disconnect.
     pub fn pop(&self) -> Option<T> {
-        self.spinning.fetch_add(1, Ordering::SeqCst);
+        self.spinning.0.fetch_add(1, Ordering::SeqCst);
         let start = Instant::now();
         let mut hot = true;
         let mut polls = 0u32;
         loop {
-            // Test, then test-and-set: the lock is touched only when a load
-            // says there is something to take (see `queued`). try_lock, since
-            // another worker taking a unit right now is fine: poll again
-            // rather than queue behind it.
-            if self.queued.load(Ordering::Acquire) > 0 {
-                if let Ok(mut st) = self.state.try_lock() {
-                    if let Some(item) = st.items.pop_front() {
-                        self.queued.store(st.items.len(), Ordering::Release);
-                        // Stop counting as a poller before unlocking. `push`
-                        // reads `spinning` under this lock to decide whether a
-                        // sleeper must be woken; decremented after the unlock,
-                        // a push in between counted this worker as free to take
-                        // the new unit, skipped the wake, and the unit waited
-                        // out this worker's whole job beside an idle sleeper.
-                        self.spinning.fetch_sub(1, Ordering::SeqCst);
-                        drop(st);
+            // Fast test-and-test-and-set: only touch `head` CAS when `queued`
+            // is nonzero or the queue is closed.
+            if self.queued.0.load(Ordering::Acquire) > 0 {
+                match self.try_pop() {
+                    TryPop::Item(item) => {
+                        // Decrement `spinning` BEFORE `queued`. While `spinning`
+                        // still counts us, `queued` still counts our item, so a
+                        // concurrent push of a second item sees `q > spinning`
+                        // and wakes a sleeper; after `spinning` drops, `q >= 1`
+                        // also exceeds `spinning` if no other poller remains.
+                        self.spinning.0.fetch_sub(1, Ordering::SeqCst);
+                        self.queued.0.fetch_sub(1, Ordering::SeqCst);
                         #[cfg(test)]
                         self.pause_after_fast_take();
                         return Some(item);
                     }
+                    TryPop::Closed => break,
+                    TryPop::Empty | TryPop::InFlight => {}
                 }
-            } else if self.closed.load(Ordering::Acquire) {
-                // Closed and (as far as the load shows) empty: confirm under
-                // the lock below, which also hands out a unit raced in.
+            } else if (self.tail.0.load(Ordering::Acquire) & CLOSED_BIT) != 0 {
+                // Closed and (as far as the load shows) empty: confirm in the
+                // slow path, which also drains any in-flight producer.
                 break;
             }
             polls = polls.wrapping_add(1);
@@ -176,29 +335,56 @@ impl<T> JobQueue<T> {
             }
             // Past the hot window, yield rather than burn: under load, the
             // core this poll would occupy belongs to a worker with a unit to
-            // run. Pure spinning cost ~6% on 1 ms parallel jobs on 4 vCPUs;
-            // sched_yield returns at once when nothing else is runnable, so
-            // an idle poll stays as fast as a spin.
+            // run.
             if !hot && polls.is_multiple_of(4) {
                 std::thread::yield_now();
             } else {
                 std::hint::spin_loop();
             }
         }
-        self.spinning.fetch_sub(1, Ordering::SeqCst);
+        self.spinning.0.fetch_sub(1, Ordering::SeqCst);
 
-        let mut st = lock_recover(&self.state);
+        let mut g = lock_recover(&self.sleep_mu);
         loop {
-            if let Some(item) = st.items.pop_front() {
-                self.queued.store(st.items.len(), Ordering::Release);
-                return Some(item);
+            match self.try_pop() {
+                TryPop::Item(item) => {
+                    self.queued.0.fetch_sub(1, Ordering::SeqCst);
+                    return Some(item);
+                }
+                TryPop::Closed => return None,
+                TryPop::InFlight => {
+                    drop(g);
+                    std::hint::spin_loop();
+                    g = lock_recover(&self.sleep_mu);
+                    continue;
+                }
+                TryPop::Empty => {}
             }
-            if st.closed {
-                return None;
+            // Announce sleeping with SeqCst before re-checking the ring
+            // (Dekker pair with `push`'s `slot.seq.store(Release); fence(SeqCst);
+            // sleepers.load(Relaxed)`).
+            self.sleepers.0.fetch_add(1, Ordering::SeqCst);
+            match self.try_pop() {
+                TryPop::Item(item) => {
+                    self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
+                    self.queued.0.fetch_sub(1, Ordering::SeqCst);
+                    return Some(item);
+                }
+                TryPop::Closed => {
+                    self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
+                    return None;
+                }
+                TryPop::InFlight => {
+                    self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
+                    drop(g);
+                    std::hint::spin_loop();
+                    g = lock_recover(&self.sleep_mu);
+                    continue;
+                }
+                TryPop::Empty => {}
             }
-            st.sleepers += 1;
-            st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner());
-            st.sleepers -= 1;
+            g = self.ready.wait(g).unwrap_or_else(|e| e.into_inner());
+            self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -225,8 +411,8 @@ impl<T> QueueSender<T> {
         self.0.push(item)
     }
 
-    /// Closes the queue. Idempotent. `push` reads `closed` under the state
-    /// lock, so a send either queued its unit before this or is refused.
+    /// Closes the queue. Idempotent. `push` atomically checks `CLOSED_BIT` on
+    /// `tail`, so a send either queued its unit before this or is refused.
     pub fn close(&self) {
         self.0.close();
     }
@@ -254,18 +440,50 @@ mod tests {
         assert_eq!(q.pop(), None);
     }
 
+    #[test]
+    fn non_power_of_two_and_single_slot_bounds_are_exact() {
+        for cap in [1usize, 3, 5] {
+            let (tx, q) = JobQueue::new(cap);
+            for i in 0..cap {
+                assert!(tx.try_send(i).is_ok(), "cap={cap} push {i}");
+            }
+            assert!(matches!(tx.try_send(999), Err(PushError::Full(999))));
+            assert_eq!(q.pop(), Some(0));
+            assert!(tx.try_send(cap).is_ok());
+            assert!(matches!(tx.try_send(1000), Err(PushError::Full(1000))));
+            drop(tx);
+            let mut got = Vec::new();
+            while let Some(v) = q.pop() {
+                got.push(v);
+            }
+            let expected: Vec<usize> = (1..=cap).collect();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn drop_releases_unconsumed_items() {
+        use std::sync::atomic::AtomicUsize;
+        struct Tracked(Arc<AtomicUsize>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (tx, q) = JobQueue::new(4);
+        for _ in 0..3 {
+            assert!(tx.try_send(Tracked(Arc::clone(&dropped))).is_ok());
+        }
+        assert!(q.pop().is_some());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        drop(tx);
+        drop(q);
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    }
+
     /// A unit pushed while the only polling worker is returning with the
     /// previous unit must wake a sleeping worker (I3, I4).
-    ///
-    /// `push` wakes a sleeper only for units the polling workers cannot take,
-    /// judged by `spinning`, which it reads under the state lock. A poller
-    /// that had already taken its unit and released the lock was still
-    /// counted until it decremented `spinning` afterwards. A push in that gap
-    /// saw one queued unit and one "spinner", skipped the wake, and the unit
-    /// then waited for the spinner's whole job (or for the next push) while
-    /// another worker slept. With a pool of two and two concurrent calls, the
-    /// second call ran after the first instead of beside it, and a deadline
-    /// shorter than the first job expired with a worker idle.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn push_during_a_fast_take_wakes_a_sleeping_worker() {
@@ -286,7 +504,7 @@ mod tests {
                 })
             };
             let start = Instant::now();
-            while lock_recover(&q.state).sleepers != 1 {
+            while q.sleepers.0.load(Ordering::SeqCst) != 1 {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
                     "sleeper never parked"
@@ -302,10 +520,10 @@ mod tests {
             // Seen polling, or already parked (its 50 us window can pass
             // before this thread looks): then retry the arrangement.
             let polling = loop {
-                if q.spinning.load(Ordering::SeqCst) == 1 {
+                if q.spinning.0.load(Ordering::SeqCst) == 1 {
                     break true;
                 }
-                if lock_recover(&q.state).sleepers == 2 {
+                if q.sleepers.0.load(Ordering::SeqCst) == 2 {
                     break false;
                 }
                 std::thread::yield_now();
@@ -327,7 +545,7 @@ mod tests {
                 if q.fast_take_pauses.load(Ordering::SeqCst) == 1 {
                     break true;
                 }
-                if q.queued.load(Ordering::SeqCst) == 0
+                if q.queued.0.load(Ordering::SeqCst) == 0
                     && q.fast_take_pauses.load(Ordering::SeqCst) == 0
                     && start.elapsed() > Duration::from_millis(50)
                 {
@@ -341,7 +559,7 @@ mod tests {
                 let _ = sleeper.join();
                 continue;
             }
-            // The poller holds A and is between its unlock and its return.
+            // The poller holds A and is between its take and its return.
             if tx.try_send(2).is_err() {
                 panic!("push B refused");
             }
@@ -405,5 +623,78 @@ mod tests {
         all.sort_unstable();
         assert_eq!(all.len() as u64, total);
         assert!(all.iter().copied().eq(0..total));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn high_concurrency_mpmc_stress_and_close_race() {
+        for round in 0..20 {
+            let (tx, q) = JobQueue::new(16);
+            let tx = Arc::new(tx);
+            let producers_n = 4u64;
+            let per_producer = 5_000u64;
+            let consumers: Vec<_> = (0..4)
+                .map(|_| {
+                    let q = Arc::clone(&q);
+                    std::thread::spawn(move || {
+                        let mut got = Vec::new();
+                        while let Some(v) = q.pop() {
+                            got.push(v);
+                        }
+                        got
+                    })
+                })
+                .collect();
+            let producers: Vec<_> = (0..producers_n)
+                .map(|p| {
+                    let tx = Arc::clone(&tx);
+                    std::thread::spawn(move || {
+                        let mut sent = Vec::new();
+                        for i in 0..per_producer {
+                            let val = p * per_producer + i;
+                            let mut cur = val;
+                            loop {
+                                match tx.try_send(cur) {
+                                    Ok(()) => {
+                                        sent.push(val);
+                                        break;
+                                    }
+                                    Err(PushError::Full(back)) => {
+                                        cur = back;
+                                        std::thread::yield_now();
+                                    }
+                                    Err(PushError::Closed(_)) => return sent,
+                                }
+                            }
+                            if round % 2 == 1 && i == per_producer / 2 && p == 0 {
+                                tx.close();
+                            }
+                        }
+                        sent
+                    })
+                })
+                .collect();
+            let mut expected: Vec<u64> = producers
+                .into_iter()
+                .flat_map(|p| match p.join() {
+                    Ok(v) => v,
+                    Err(_) => panic!("producer panicked"),
+                })
+                .collect();
+            tx.close();
+            let mut got: Vec<u64> = consumers
+                .into_iter()
+                .flat_map(|c| match c.join() {
+                    Ok(v) => v,
+                    Err(_) => panic!("consumer panicked"),
+                })
+                .collect();
+            expected.sort_unstable();
+            got.sort_unstable();
+            assert_eq!(
+                got, expected,
+                "round {round}: mismatch between accepted and drained items"
+            );
+        }
     }
 }

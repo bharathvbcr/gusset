@@ -42,34 +42,68 @@ pub fn intern_file_string(file: &str) -> &'static str {
     leaked
 }
 
-use std::thread::{self, ThreadId};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
-/// Upper bound on remembered panic locations.
+/// Number of threads currently holding an untaken panic location.
 ///
-/// An entry is added by the hook and removed by `take_panic_location` on the same
-/// thread, immediately after `catch_unwind` returns. Panics that nobody takes —
-/// adopter code, threads Gusset does not own, a worker dying outside its
-/// `catch_unwind` — leave an entry behind, and `ThreadId`s are never reused, so an
-/// unbounded list grew forever and made every panic an O(n) scan of it.
-///
-/// Overflow evicts the oldest entry. Losing a location degrades one error message to
-/// "unknown", never to a wrong location: entries are keyed by thread id, so an
-/// evicted entry can only ever be missing, not mismatched.
-const MAX_PANIC_LOCATIONS: usize = 256;
+/// Maintained by [`TlsPanicLocation`] so [`panic_location_count`] stays accurate
+/// without a global mutex. When a thread exits without anyone calling
+/// [`take_panic_location`], its TLS destructor runs `Drop` and decrements this
+/// counter, so unclaimed panics never leak memory or grow a shared list.
+static LIVE_PANIC_LOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
-static PANIC_LOCATIONS: Mutex<Vec<(ThreadId, PanicLocation)>> = Mutex::new(Vec::new());
+struct TlsPanicLocation(Cell<Option<PanicLocation>>);
+
+impl TlsPanicLocation {
+    const fn new() -> Self {
+        Self(Cell::new(None))
+    }
+
+    fn set(&self, loc: PanicLocation) {
+        if self.0.replace(Some(loc)).is_none() {
+            LIVE_PANIC_LOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&self) -> Option<PanicLocation> {
+        let prev = self.0.take();
+        if prev.is_some() {
+            LIVE_PANIC_LOCATIONS.fetch_sub(1, Ordering::Relaxed);
+        }
+        prev
+    }
+}
+
+impl Drop for TlsPanicLocation {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            LIVE_PANIC_LOCATIONS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+// R7 forbids thread_local! for state that persists across FFI calls because Go
+// goroutines migrate between OS threads. Panic locations are strictly scoped to
+// a single synchronous unwind on one OS thread: written by the panic hook and
+// immediately taken after catch_unwind on that same thread (and cleared before
+// each guarded call).
+std::thread_local! {
+    static PANIC_LOCATION: TlsPanicLocation = const { TlsPanicLocation::new() };
+}
 
 /// Takes the last recorded panic location on the current thread.
 pub fn take_panic_location() -> Option<PanicLocation> {
-    let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let id = thread::current().id();
-    let pos = list.iter().position(|(t, _)| *t == id)?;
-    Some(list.swap_remove(pos).1)
+    PANIC_LOCATION
+        .try_with(TlsPanicLocation::take)
+        .ok()
+        .flatten()
 }
 
 /// Installs the Gusset global panic hook once (R2).
 ///
-/// Records source location keyed by thread id for the firewall to read.
+/// Records source location in thread-local storage for the firewall to read.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
     // second caller (another handle opening, gusset_init) returned while the
@@ -89,16 +123,7 @@ pub fn install_panic_hook() {
                     file: intern_file_string(l.file()),
                     line: l.line(),
                 };
-                let id = thread::current().id();
-                let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = list.iter().position(|(t, _)| *t == id) {
-                    list[pos].1 = loc;
-                } else {
-                    if list.len() >= MAX_PANIC_LOCATIONS {
-                        list.remove(0);
-                    }
-                    list.push((id, loc));
-                }
+                let _ = PANIC_LOCATION.try_with(|cell| cell.set(loc));
             }
             if !thread::current()
                 .name()
@@ -112,10 +137,7 @@ pub fn install_panic_hook() {
 
 /// Number of panic locations currently remembered. Test and diagnostic use.
 pub fn panic_location_count() -> usize {
-    PANIC_LOCATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
+    LIVE_PANIC_LOCATIONS.load(Ordering::Relaxed)
 }
 
 const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;

@@ -153,6 +153,8 @@ fn caught_panic(
 fn deliver(
     weak: &Weak<Handle>,
     ticket: u64,
+    cancel_slot: usize,
+    cancel_gen: u64,
     result: JobResult,
     wants_inline: bool,
     #[cfg(test)] trace: [u8; 16],
@@ -189,7 +191,7 @@ fn deliver(
     if trace == super::tests::DELIVER_PANIC_TRACE {
         panic!("injected deliver panic (test)");
     }
-    lock_recover(&h.cancel_flags).remove(&ticket);
+    h.cancel_table.release(cancel_slot, cancel_gen);
 }
 
 impl Handle {
@@ -406,6 +408,8 @@ impl Handle {
                             None => break,
                         };
                         let ticket = unit.ticket;
+                        let cancel_slot = unit.cancel_slot;
+                        let cancel_gen = unit.cancel_gen;
                         #[cfg(test)]
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
                         #[cfg(test)]
@@ -444,6 +448,8 @@ impl Handle {
                             deliver(
                                 &weak_clone,
                                 ticket,
+                                cancel_slot,
+                                cancel_gen,
                                 result,
                                 wants_inline,
                                 #[cfg(test)]
@@ -460,9 +466,9 @@ impl Handle {
                                     ticket, msg
                                 ));
                             }
-                            // `deliver` may not have reached its own removal.
+                            // `deliver` may not have reached its own release.
                             if let Some(h) = weak_clone.upgrade() {
-                                lock_recover(&h.cancel_flags).remove(&ticket);
+                                h.cancel_table.release(cancel_slot, cancel_gen);
                             }
                         }
                         // Test-only worker death (see tests::KILL_TRACE):

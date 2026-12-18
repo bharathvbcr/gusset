@@ -62,7 +62,11 @@ func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
 }
 
 func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
-	res, takeID, err := s.waitInternal(ctx, ticket)
+	return s.waitSlot(ctx, ticket, -1, false)
+}
+
+func (s *handleState) waitSlot(ctx context.Context, ticket uint64, hintSlot int, alreadyWaiting bool) ([]byte, error) {
+	res, takeID, err := s.waitInternal(ctx, ticket, hintSlot, alreadyWaiting)
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
 	}
@@ -107,7 +111,11 @@ var testHookBeforeResultFill atomic.Pointer[func(*handleState)]
 var testHookBeforeTakeView atomic.Pointer[func(*handleState)]
 
 func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, error) {
-	res, takeID, err := s.waitInternal(ctx, ticket)
+	return s.waitBufferSlot(ctx, ticket, -1, false)
+}
+
+func (s *handleState) waitBufferSlot(ctx context.Context, ticket uint64, hintSlot int, alreadyWaiting bool) (*Buffer, error) {
+	res, takeID, err := s.waitInternal(ctx, ticket, hintSlot, alreadyWaiting)
 	if err != nil {
 		return nil, shutdownCause(ctx, err)
 	}
@@ -173,56 +181,16 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	return adoptHeapBuffer(s, res.data), nil
 }
 
-// claimLocked is the front half of Wait and Discard, the two ways a ticket's
-// result is moved out exactly once.
-//
-// done reports a stored result, moved out of completed with its take buffer id
-// and the ticket ended. err reports a ticket that cannot be claimed. With
-// neither, the ticket is live, still running, and has no waiter: the caller
-// either registers as its waiter or abandons it, still under mu.
-func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64, done bool, err error) {
-	if res, done := s.completed[ticket]; done {
+// claimCompletedLocked checks the cold-path completed map for ticket, removing
+// and returning it if present. Caller holds s.mu.
+func (s *handleState) claimCompletedLocked(ticket uint64) (res callResult, takeID uint64, done bool) {
+	if res, ok := s.completed[ticket]; ok {
 		delete(s.completed, ticket)
+		s.uncollected.Add(-1)
 		s.notifyUncollectedLocked()
-		return res, s.collectLocked(ticket), true, nil
+		return res, s.popTakeIDLocked(ticket), true
 	}
-
-	// An abandoned ticket is spent. Its result is already promised to the bin,
-	// so a second waiter could only park for a completion it will never be
-	// handed — the same forever-park the abandonment exists to remove.
-	if _, gone := s.abandoned[ticket]; gone {
-		return callResult{}, 0, false, ErrUnknownTicket
-	}
-
-	if s.closed.Load() || s.drainExited.Load() {
-		return callResult{}, 0, false, s.closedErr()
-	}
-
-	// Refuse a ticket this handle is not holding.
-	//
-	// Wait used to register any ticket in the pending map and then, on ctx.Done,
-	// block unconditionally for a completion that was never coming. A ticket that
-	// was never submitted here — a typo, a stale id, one from another handle — parked
-	// the caller forever and its context deadline did nothing at all. semTickets is
-	// exactly the set of live tickets this handle issued and has not yet handed back.
-	if _, live := s.semTickets[ticket]; !live {
-		return callResult{}, 0, false, ErrUnknownTicket
-	}
-
-	// Refuse a second waiter rather than displacing the first.
-	//
-	// Assigning s.pending[ticket] unconditionally replaced the first waiter's
-	// channel. The completion was then delivered to the second waiter and the first
-	// blocked forever, because nothing held a reference to its channel any more. A
-	// result can be moved out exactly once, so a ticket can have exactly one waiter.
-	//
-	// The permit still belongs to the owner. A deferred releaseSem on this
-	// return used to consume it, so a third Submit could enter while the job
-	// was still running (I4).
-	if _, busy := s.pending[ticket]; busy {
-		return callResult{}, 0, false, ErrTicketBusy
-	}
-	return callResult{}, 0, false, nil
+	return callResult{}, 0, false
 }
 
 // Discard gives up a submitted ticket's result without waiting for it.
@@ -255,25 +223,171 @@ func (s *handleState) discard(ticket uint64) error {
 	if s.closed.Load() {
 		return s.closedErr()
 	}
+
+	// Lock-free fast path: transition slotSubmitted -> slotAbandoned.
+	if idx, gen, st, ok := s.findSlot(ticket); ok {
+		switch st {
+		case slotWaiting, slotDelivered:
+			return ErrTicketBusy
+		case slotAbandoned:
+			return ErrUnknownTicket
+		case slotSubmitted:
+			if !s.drainExited.Load() {
+				if s.slots[idx].stateGen.CompareAndSwap(
+					makeStateGen(gen, slotSubmitted),
+					makeStateGen(gen, slotAbandoned),
+				) {
+					return nil
+				}
+			}
+		}
+	}
+
+	// Cold path: check completed map or resolve a concurrent slot transition.
 	s.mu.Lock()
-	_, takeID, done, err := s.claimLocked(ticket)
-	if !done && err == nil {
-		// Running, with no waiter: deliver frees the result and returns the
-		// permit when the completion lands.
-		s.abandoned[ticket] = struct{}{}
+	if _, takeID, done := s.claimCompletedLocked(ticket); done {
+		s.mu.Unlock()
+		s.discardTake(takeID)
+		return nil
+	}
+	if s.closed.Load() || s.drainExited.Load() {
+		s.mu.Unlock()
+		return s.closedErr()
+	}
+	if idx, gen, st, ok := s.findSlot(ticket); ok {
+		switch st {
+		case slotWaiting, slotDelivered:
+			s.mu.Unlock()
+			return ErrTicketBusy
+		case slotAbandoned:
+			s.mu.Unlock()
+			return ErrUnknownTicket
+		case slotSubmitted:
+			if s.slots[idx].stateGen.CompareAndSwap(
+				makeStateGen(gen, slotSubmitted),
+				makeStateGen(gen, slotAbandoned),
+			) {
+				s.mu.Unlock()
+				return nil
+			}
+			// Slot transitioned concurrently (e.g. deliver moved to completed
+			// or a waiter claimed it). Re-check completed once.
+			if _, takeID, done := s.claimCompletedLocked(ticket); done {
+				s.mu.Unlock()
+				s.discardTake(takeID)
+				return nil
+			}
+			if _, _, st2, ok2 := s.findSlot(ticket); ok2 && (st2 == slotWaiting || st2 == slotDelivered) {
+				s.mu.Unlock()
+				return ErrTicketBusy
+			}
+		}
 	}
 	s.mu.Unlock()
-	s.discardTake(takeID)
-	return err
+	return ErrUnknownTicket
 }
 
-func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResult, uint64, error) {
-	s.mu.Lock()
-	if res, takeID, done, err := s.claimLocked(ticket); done || err != nil {
-		s.mu.Unlock()
-		if err != nil {
-			return callResult{}, 0, err
+func (s *handleState) waitInternal(ctx context.Context, ticket uint64, hintSlot int, alreadyWaiting bool) (callResult, uint64, error) {
+	var slotIdx int
+	var gen uint64
+	claimed := false
+
+	if alreadyWaiting && hintSlot >= 0 {
+		// Synchronous Call/CallBuffer published this slot directly in slotWaiting.
+		slotIdx = hintSlot
+		gen = genOf(s.slots[hintSlot].stateGen.Load())
+		claimed = true
+	} else {
+		// Lock-free fast path: locate the ticket's callSlot and claim slotWaiting.
+		idx, g, st, ok := s.lookupSlot(ticket, hintSlot)
+		if ok {
+			switch st {
+			case slotSubmitted:
+				if !s.closed.Load() && !s.drainExited.Load() {
+					if s.slots[idx].stateGen.CompareAndSwap(
+						makeStateGen(g, slotSubmitted),
+						makeStateGen(g, slotWaiting),
+					) {
+						slotIdx, gen, claimed = idx, g, true
+					}
+				}
+			case slotWaiting, slotDelivered:
+				return callResult{}, 0, ErrTicketBusy
+			case slotAbandoned:
+				return callResult{}, 0, ErrUnknownTicket
+			}
 		}
+	}
+
+	if !claimed {
+		// Cold path: result may already be in completed, handle may be closed,
+		// or a concurrent transition raced our fast-path CAS.
+		s.mu.Lock()
+		if res, takeID, done := s.claimCompletedLocked(ticket); done {
+			s.mu.Unlock()
+			if res.err != nil {
+				s.discardTake(takeID)
+				return callResult{}, 0, res.err
+			}
+			return res, takeID, nil
+		}
+		if s.closed.Load() || s.drainExited.Load() {
+			s.mu.Unlock()
+			return callResult{}, 0, s.closedErr()
+		}
+		if idx2, g2, st2, ok2 := s.findSlot(ticket); ok2 {
+			switch st2 {
+			case slotWaiting, slotDelivered:
+				s.mu.Unlock()
+				return callResult{}, 0, ErrTicketBusy
+			case slotAbandoned:
+				s.mu.Unlock()
+				return callResult{}, 0, ErrUnknownTicket
+			case slotSubmitted:
+				if s.slots[idx2].stateGen.CompareAndSwap(
+					makeStateGen(g2, slotSubmitted),
+					makeStateGen(g2, slotWaiting),
+				) {
+					slotIdx, gen, claimed = idx2, g2, true
+				}
+			}
+		}
+		if !claimed {
+			// Re-check completed in case deliver moved it right as CAS failed.
+			if res, takeID, done := s.claimCompletedLocked(ticket); done {
+				s.mu.Unlock()
+				if res.err != nil {
+					s.discardTake(takeID)
+					return callResult{}, 0, res.err
+				}
+				return res, takeID, nil
+			}
+			if _, _, st3, ok3 := s.findSlot(ticket); ok3 && (st3 == slotWaiting || st3 == slotDelivered) {
+				s.mu.Unlock()
+				return callResult{}, 0, ErrTicketBusy
+			}
+			s.mu.Unlock()
+			return callResult{}, 0, ErrUnknownTicket
+		}
+		s.mu.Unlock()
+	}
+
+	slot := &s.slots[slotIdx]
+
+	// Dekker check pairing with drainPipe exit: drainPipe sets drainExited
+	// before scanning slots for slotWaiting. If drainExited is already set,
+	// either abandon before parking or collect the error drainPipe sent.
+	if s.drainExited.Load() {
+		if slot.stateGen.CompareAndSwap(
+			makeStateGen(gen, slotWaiting),
+			makeStateGen(gen, slotAbandoned),
+		) {
+			return callResult{}, 0, s.closedErr()
+		}
+		res := <-slot.ch
+		takeID := slot.takeID
+		slot.takeID = 0
+		s.freeSlot(slotIdx, gen)
 		if res.err != nil {
 			s.discardTake(takeID)
 			return callResult{}, 0, res.err
@@ -281,25 +395,16 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		return res, takeID, nil
 	}
 
-	ticketCh := s.waitChanLocked()
-	s.pending[ticket] = ticketCh
-	s.mu.Unlock()
-
-	res, received := s.pollResult(ctx, ticketCh)
+	res, received := s.pollResult(ctx, slot.ch)
 	if !received {
-		// Counted before the receive, read by deliver after its send: see
-		// deliver's readied. Only with at most one call in flight, the one
-		// case the reader reads it in (drainPipe's yieldEachPoll): under
-		// parallel load every caller bumping one shared counter would bounce
-		// its cache line between them. A waiter that parked under load and is
-		// delivered to once the load has drained is not counted, and runs
-		// when another P steals it, a few microseconds later.
-		counted := len(s.sem) <= 1
+		// Counted before the receive, read by deliver after its send, only
+		// while quiet polling is active (so drainPipe knows to yield once).
+		counted := s.canQuietSpin()
 		if counted {
 			s.parkedWaiters.Add(1)
 		}
 		select {
-		case res = <-ticketCh:
+		case res = <-slot.ch:
 			received = true
 		case <-ctx.Done():
 		}
@@ -308,10 +413,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		}
 	}
 	if received {
-		s.mu.Lock()
-		s.recycleWaitChanLocked(ticketCh)
-		takeID := s.collectLocked(ticket)
-		s.mu.Unlock()
+		takeID := slot.takeID
+		slot.takeID = 0
+		s.freeSlot(slotIdx, gen)
 		if res.err != nil {
 			s.discardTake(takeID)
 			return callResult{}, 0, res.err
@@ -319,80 +423,43 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		return res, takeID, nil
 	}
 
-	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
-	// read by an engine that calls JobContext::check, and an engine that
-	// never does — a tokenizer, a regex scan, a proof verifier — runs to
-	// completion regardless.
-	// Never blocks: a close in progress cancels every job itself, and
-	// parking behind its worker join would hold this caller past the
-	// deadline it is returning for.
+	// ctx ended first. Ask Rust to stop cooperatively (I3).
 	if s.enterCgo() {
 		_ = ffi.Cancel(s.ptr, ticket)
 		s.cgoMu.RUnlock()
 	}
 
-	// Detach rather than wait for the completion.
-	//
-	// This receive used to be unconditional, which made the caller's
-	// deadline a statement about the engine rather than about Gusset: an
-	// 80 ms deadline on a 1.5 s non-cooperative job returned after 1.5 s.
-	// Bounding the caller is the whole contract, so the caller leaves now
-	// and drainPipe disposes of the result when it lands.
-	//
-	// The permit stays behind deliberately. The worker is still executing,
-	// and handing the permit back here would let a further submission run
-	// alongside it — in-flight work above the pool size, which is exactly
-	// the OS-thread bound I4 sells. deliver returns the permit at the
-	// moment the work actually stops.
-	s.mu.Lock()
-	select {
-	case res := <-ticketCh:
-		// Raced: the completion landed between ctx firing and this lock, so
-		// there is nothing to abandon and the permit is free now.
-		s.recycleWaitChanLocked(ticketCh)
-		takeID := s.collectLocked(ticket)
-		s.mu.Unlock()
-		s.discardTake(takeID)
-		// A panic that arrived in the race window is reported as the panic,
-		// not as the deadline: the caller asked what happened to its work
-		// and a real answer exists. drainPipe has already latched the
-		// poison.
-		if res.err != nil && errors.Is(res.err, ErrPanic) {
-			return callResult{}, 0, res.err
-		}
+	// Detach rather than wait for completion: transition slotWaiting ->
+	// slotAbandoned atomically without handleState.mu. The slot (and permit)
+	// stays with the running worker until deliver reclaims it (I4).
+	if slot.stateGen.CompareAndSwap(
+		makeStateGen(gen, slotWaiting),
+		makeStateGen(gen, slotAbandoned),
+	) {
 		return callResult{}, 0, ctx.Err()
-	default:
-		// Out of pending under mu with nothing sent: no send can reach it.
-		delete(s.pending, ticket)
-		s.recycleWaitChanLocked(ticketCh)
 	}
-	s.abandoned[ticket] = struct{}{}
-	s.mu.Unlock()
+
+	// CAS failed: deliver (or drainPipe exit) already won slotWaiting ->
+	// slotDelivered and sent (or is sending) into slot.ch. Collect and free.
+	res = <-slot.ch
+	takeID := slot.takeID
+	slot.takeID = 0
+	s.freeSlot(slotIdx, gen)
+	s.discardTake(takeID)
+	if res.err != nil && errors.Is(res.err, ErrPanic) {
+		return callResult{}, 0, res.err
+	}
 	return callResult{}, 0, ctx.Err()
 }
 
-// waiterSpin is how long a lone waiter polls for its result before parking.
+// waiterSpin is how long a waiter polls for its result before parking.
 const waiterSpin = ticketReaderSpin
 
-// pollResult polls a lone in-flight call's result channel for up to
-// waiterSpin, so a result that lands meanwhile is taken without the waiter
-// ever parking.
-//
-// A parked waiter is made runnable by the reader's send, and with a P idle
-// and no thread spinning that costs a system call to wake a thread
-// (pthread_cond_signal on darwin), several microseconds on the reader's
-// critical path; the reader then has to yield its P to run it. A send into
-// the buffered channel of a waiter that is still polling does neither. Only
-// a lone call polls, so a parallel load parks exactly as before and spends no
-// extra core, and only with a P to spare beside this one and the reader's
-// (quietAt): with one P the reader cannot run until this goroutine stops, so a
-// poll would only delay the result it waits for, and with two the pair held
-// both and nothing else ran.
-//
-// ok is false when the window ran out or ctx ended; the caller then waits
-// as before, and its select sees ctx.
+// pollResult polls a call's result channel for up to waiterSpin when enough
+// Ps are available (inFlight <= GOMAXPROCS - 2, leaving one P for drainPipe
+// and at least one spare P for Rust workers and other goroutines).
 func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res callResult, ok bool) {
-	if len(s.sem) != 1 || !s.quietProcs.Load() {
+	if !s.canPollResult() {
 		return callResult{}, false
 	}
 	done := ctx.Done()

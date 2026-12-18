@@ -47,31 +47,28 @@ func TestCallAllocatesOnlyItsResult(t *testing.T) {
 	}
 }
 
-// The free list hands back empty channels, refuses one that still holds a
-// value, and never grows past the number of waiters that can exist.
+// Each callSlot owns a dedicated 1-buffered result channel pre-allocated at
+// Open, so slots never allocate channels or share them across waiters.
 func TestWaitChanFreeListRules(t *testing.T) {
-	s := &handleState{sem: make(chan struct{}, 2)}
-	a := s.waitChanLocked()
-	b := s.waitChanLocked()
-	c := s.waitChanLocked()
-	if cap(a) != 1 || len(a) != 0 {
-		t.Fatal("a result channel must be empty with a buffer of one")
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
 	}
-	s.recycleWaitChanLocked(a)
-	s.recycleWaitChanLocked(b)
-	s.recycleWaitChanLocked(c)
-	if len(s.waitChans) != 2 {
-		t.Fatalf("free list holds %d, want at most cap(sem)=2", len(s.waitChans))
+	defer h.Close()
+	s := h.state
+	if len(s.slots) != 2 || cap(s.freeSlots) != 2 || len(s.freeSlots) != 2 {
+		t.Fatalf("slots=%d freeSlots=%d/%d, want 2/2", len(s.slots), len(s.freeSlots), cap(s.freeSlots))
 	}
-	if got := s.waitChanLocked(); got != b {
-		t.Fatal("the most recently returned channel should be reused first")
-	}
-	full := make(chan callResult, 1)
-	full <- callResult{data: []byte("stale")}
-	s.waitChans = s.waitChans[:0]
-	s.recycleWaitChanLocked(full)
-	if len(s.waitChans) != 0 {
-		t.Fatal("a channel holding a value was recycled; its stale result would reach the next waiter")
+	seen := make(map[chan callResult]bool, len(s.slots))
+	for i := range s.slots {
+		ch := s.slots[i].ch
+		if cap(ch) != 1 || len(ch) != 0 {
+			t.Fatalf("slot %d channel cap=%d len=%d, want cap=1 len=0", i, cap(ch), len(ch))
+		}
+		if seen[ch] {
+			t.Fatalf("slot %d shares its channel with another slot", i)
+		}
+		seen[ch] = true
 	}
 }
 
@@ -153,11 +150,8 @@ func TestReusedWaitChansNeverCrossDeliver(t *testing.T) {
 		t.Fatalf("results %d, deadlines %d: need both", ok.Load(), expired.Load())
 	}
 	t.Logf("results %d, deadlines %d", ok.Load(), expired.Load())
-	h.state.mu.Lock()
-	n := len(h.state.waitChans)
-	h.state.mu.Unlock()
-	if n > cap(h.state.sem) {
-		t.Fatalf("free list grew to %d, past cap(sem)=%d", n, cap(h.state.sem))
+	if err := checkWaitChans(h.state); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -179,25 +173,25 @@ func (c *crossDelivery) Error() string {
 // fakeWaitState is the part of handleState waitInternal touches, with no
 // Rust handle behind it (ptr nil: enterCgo refuses, so no cgo call is made).
 func fakeWaitState(ticket uint64) *handleState {
+	slots := make([]callSlot, 1)
+	slots[0].ch = make(chan callResult, 1)
+	slots[0].ticket.Store(ticket)
+	slots[0].stateGen.Store(makeStateGen(1, slotSubmitted))
 	s := &handleState{
-		sem:        make(chan struct{}, 1),
-		pending:    make(map[uint64]chan callResult),
-		completed:  make(map[uint64]callResult),
-		semTickets: map[uint64]struct{}{ticket: {}},
-		abandoned:  make(map[uint64]struct{}),
-		takeIDs:    make(map[uint64]uint64),
+		slots:     slots,
+		freeSlots: make(chan int, 1), // empty: slot 0 is in flight
+		completed: make(map[uint64]callResult),
+		takeIDs:   make(map[uint64]uint64),
 	}
-	s.sem <- struct{}{} // the ticket's permit
 	return s
 }
 
 // Drives both deadline branches of waitInternal deterministically and checks
-// that each hands its channel back empty.
+// that each leaves its slot channel empty and manages permit ownership cleanly.
 func TestWaitDeadlineBranchesRecycleTheirChannel(t *testing.T) {
 	const ticket = 7
 	const rounds = 50
 	for _, raced := range []bool{true, false} {
-		racedHits := 0
 		for round := 0; round < rounds; round++ {
 			s := fakeWaitState(ticket)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -207,100 +201,67 @@ func TestWaitDeadlineBranchesRecycleTheirChannel(t *testing.T) {
 			}
 			done := make(chan out, 1)
 			go func() {
-				res, _, err := s.waitInternal(ctx, ticket)
+				res, _, err := s.waitInternal(ctx, ticket, 0, false)
 				done <- out{res, err}
 			}()
-			var ch chan callResult
 			eventually(t, "waiter to register", func() bool {
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				ch = s.pending[ticket]
-				return ch != nil
+				return stateOf(s.slots[0].stateGen.Load()) == slotWaiting
 			})
-			// Hold mu across the cancel, so the waiter wakes in the deadline
-			// branch and blocks on mu before anything is delivered.
-			s.mu.Lock()
 			cancel()
-			time.Sleep(2 * time.Millisecond)
 			if raced {
-				// What deliver does: out of pending, then one send.
-				delete(s.pending, ticket)
-				ch <- callResult{data: []byte("late")}
+				// Deliver concurrently with cancel: either deliver wins
+				// slotWaiting -> slotDelivered (raced branch) or waiter wins
+				// slotWaiting -> slotAbandoned (abandon branch).
+				s.deliver(ticket, callResult{data: []byte("late")}, 0)
 			}
-			s.mu.Unlock()
 
 			got := <-done
-			s.mu.Lock()
-			_, isAbandoned := s.abandoned[ticket]
-			free := len(s.waitChans)
-			reused := free == 1 && s.waitChans[0] == ch
-			s.mu.Unlock()
+			sg := s.slots[0].stateGen.Load()
+			st := stateOf(sg)
 			switch {
 			case raced && got.err == nil:
-				// A starved runner woke the waiter only after the send, with
-				// both cases ready, and select took the plain receive. Still
-				// correct: the result is the delivered one.
 				if string(got.res.data) != "late" {
 					t.Fatalf("plain receive returned %q", got.res.data)
 				}
+				if st != slotFree || len(s.slots[0].ch) != 0 || s.inFlightCount() != 0 {
+					t.Fatalf("raced plain receive: state=%d chLen=%d inFlight=%d", st, len(s.slots[0].ch), s.inFlightCount())
+				}
 			case !errors.Is(got.err, context.Canceled):
-				t.Fatalf("raced=%v: err %v, want the deadline", raced, got.err)
-			case raced:
-				racedHits++
+				t.Fatalf("raced=%v: err %v, want context.Canceled", raced, got.err)
+			default:
+				if raced {
+					// Either deliver won (waiter drained & freed slot) or waiter
+					// abandoned first and deliver saw slotAbandoned and freed slot.
+					if st != slotFree || len(s.slots[0].ch) != 0 || s.inFlightCount() != 0 {
+						t.Fatalf("raced cancel: state=%d chLen=%d inFlight=%d", st, len(s.slots[0].ch), s.inFlightCount())
+					}
+				} else {
+					if st != slotAbandoned || len(s.slots[0].ch) != 0 || s.inFlightCount() != 1 {
+						t.Fatalf("abandon branch: state=%d chLen=%d inFlight=%d", st, len(s.slots[0].ch), s.inFlightCount())
+					}
+				}
 			}
-			if raced == isAbandoned {
-				t.Fatalf("raced=%v: abandoned=%v", raced, isAbandoned)
-			}
-			if !reused || len(ch) != 0 {
-				t.Fatalf("raced=%v: channel not recycled empty (free %d, len %d)", raced, free, len(ch))
-			}
-			if raced && len(s.sem) != 0 {
-				t.Fatal("the raced branch must return the permit")
-			}
-			if !raced && len(s.sem) != 1 {
-				t.Fatal("the abandon branch must leave the permit with the running job")
-			}
-		}
-		// The raced branch is the point of the raced half. Holding mu across
-		// the cancel makes it the usual outcome; require most rounds to take it.
-		if raced && racedHits < rounds/2 {
-			t.Fatalf("the raced branch ran %d of %d rounds", racedHits, rounds)
 		}
 	}
 }
 
-// checkWaitChans asserts the result-channel free list invariant: every
-// recycled channel is empty, no pending entry refers to it (so no send can
-// ever reach it), no channel is listed twice, and the list is within cap(sem).
-//
-// mu is taken with a bound: every send happens under mu, so a send that
-// reached a channel already holding a value blocks with mu held, and an
-// unbounded Lock here would turn that failure into a hung test.
+// checkWaitChans asserts the callSlot channel invariant: every free slot's
+// channel is empty and distinct, and freeSlots never exceeds len(slots).
 func checkWaitChans(s *handleState) error {
-	deadline := time.Now().Add(10 * time.Second)
-	for !s.mu.TryLock() {
-		if time.Now().After(deadline) {
-			return errors.New("mu held for 10 s: a send under mu blocked on a full channel")
-		}
-		time.Sleep(100 * time.Microsecond)
+	if len(s.freeSlots) > len(s.slots) {
+		return fmt.Errorf("freeSlots holds %d indices, past len(slots)=%d", len(s.freeSlots), len(s.slots))
 	}
-	defer s.mu.Unlock()
-	if len(s.waitChans) > cap(s.sem) {
-		return fmt.Errorf("free list holds %d channels, past cap(sem)=%d", len(s.waitChans), cap(s.sem))
-	}
-	seen := make(map[chan callResult]bool, len(s.waitChans))
-	for _, ch := range s.waitChans {
-		if n := len(ch); n != 0 {
-			return fmt.Errorf("a recycled channel holds %d value(s): a stale result for the next waiter", n)
-		}
+	seen := make(map[chan callResult]bool, len(s.slots))
+	for i := range s.slots {
+		ch := s.slots[i].ch
 		if seen[ch] {
-			return errors.New("a channel is on the free list twice: two waiters would share it")
+			return fmt.Errorf("slot %d shares its channel with another slot", i)
 		}
 		seen[ch] = true
-	}
-	for tk, ch := range s.pending {
-		if ch != nil && seen[ch] {
-			return fmt.Errorf("ticket %d's pending channel is also on the free list: a send can reach a recycled channel", tk)
+		if stateOf(s.slots[i].stateGen.Load()) == slotFree {
+			if n := len(ch); n != 0 {
+				return fmt.Errorf("free slot %d channel holds %d value(s): a stale result for the next waiter", i, n)
+			}
 		}
 	}
 	return nil
@@ -475,14 +436,13 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 		if err := checkWaitChans(s); err != nil {
 			fail("round %d after close: %v", round, err)
 		}
-		s.mu.Lock()
 		leftover := 0
-		for _, ch := range s.pending {
-			if ch != nil {
+		for i := range s.slots {
+			st := stateOf(s.slots[i].stateGen.Load())
+			if st == slotWaiting || st == slotDelivered {
 				leftover++
 			}
 		}
-		s.mu.Unlock()
 		if leftover != 0 {
 			fail("round %d: %d waiters still registered after every lane returned", round, leftover)
 		}
@@ -500,44 +460,42 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 // it there by playing that waiter themselves: they register the pending
 // channel exactly as waitInternal does and then do not collect.
 
-// registerWaiter puts ch in pending for ticket as waitInternal does.
-func registerWaiter(t *testing.T, s *handleState, ticket uint64) chan callResult {
+// registerWaiter transitions ticket's callSlot to slotWaiting as waitInternal does.
+func registerWaiter(t *testing.T, s *handleState, ticket uint64) (int, uint64, chan callResult) {
 	t.Helper()
-	ch := make(chan callResult, 1)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, live := s.semTickets[ticket]; !live {
+	idx, gen, st, ok := s.findSlot(ticket)
+	if !ok {
 		t.Fatalf("ticket %d is not live", ticket)
 	}
-	if _, busy := s.pending[ticket]; busy {
-		t.Fatalf("ticket %d already has a waiter", ticket)
+	if st != slotSubmitted {
+		t.Fatalf("ticket %d state=%d, want slotSubmitted", ticket, st)
 	}
-	s.pending[ticket] = ch
-	return ch
+	if !s.slots[idx].stateGen.CompareAndSwap(
+		makeStateGen(gen, slotSubmitted),
+		makeStateGen(gen, slotWaiting),
+	) {
+		t.Fatalf("ticket %d CAS to slotWaiting failed", ticket)
+	}
+	return idx, gen, s.slots[idx].ch
 }
 
 // fakeTicket makes ticket live on s the way a successful submit does (a
-// permit plus a semTickets entry) without running anything in Rust, so a test
-// can deliver its completion by hand.
+// claimed callSlot) without running anything in Rust, so a test can deliver
+// its completion by hand.
 func fakeTicket(t *testing.T, s *handleState) uint64 {
 	t.Helper()
 	const ticket = 1 << 62 // far above anything NEXT_TICKET issues in a test run
-	s.sem <- struct{}{}
-	s.mu.Lock()
-	s.semTickets[ticket] = struct{}{}
-	s.mu.Unlock()
+	idx := <-s.freeSlots
+	slot := &s.slots[idx]
+	newGen := genOf(slot.stateGen.Load()) + 1
+	slot.takeID = 0
+	slot.ticket.Store(ticket)
+	slot.stateGen.Store(makeStateGen(newGen, slotSubmitted))
 	return ticket
 }
 
 // A second Wait that arrives while the first waiter is collecting a delivered
 // result must be refused (ErrTicketBusy), not parked.
-//
-// deliver removed the first waiter's pending entry when it sent, while the
-// ticket stayed in semTickets until the first waiter returned its permit. In
-// that window a second Wait saw a live ticket with no waiter, registered its
-// own channel, and parked on a completion that had already been handed out: to
-// its deadline, or forever with a context that has none. The hammer's
-// double-wait lane hit it as a 20 s stall.
 func TestWaiterHandoff_SecondWaitDuringCollectionIsRefusedNotParked(t *testing.T) {
 	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 	if err != nil {
@@ -547,7 +505,7 @@ func TestWaiterHandoff_SecondWaitDuringCollectionIsRefusedNotParked(t *testing.T
 	s := h.state
 	ticket := fakeTicket(t, s)
 
-	ch := registerWaiter(t, s, ticket) // the first waiter
+	idx, gen, ch := registerWaiter(t, s, ticket) // the first waiter
 	s.deliver(ticket, callResult{data: []byte("done")}, 0)
 	if got := <-ch; string(got.data) != "done" {
 		t.Fatalf("first waiter received %q", got.data)
@@ -563,15 +521,9 @@ func TestWaiterHandoff_SecondWaitDuringCollectionIsRefusedNotParked(t *testing.T
 			err, time.Since(start).Round(time.Millisecond))
 	}
 
-	// Let the first waiter finish: its permit comes back exactly once.
-	s.mu.Lock()
-	delete(s.pending, ticket)
-	if _, ok := s.semTickets[ticket]; ok {
-		delete(s.semTickets, ticket)
-		<-s.sem
-	}
-	s.mu.Unlock()
-	if n := len(s.sem); n != 0 {
+	// Let the first waiter finish: its slot/permit comes back exactly once.
+	s.freeSlot(idx, gen)
+	if n := s.inFlightCount(); n != 0 {
 		t.Fatalf("%d permits held after the only ticket was collected", n)
 	}
 }
@@ -629,7 +581,7 @@ func TestWaiterHandoff_DeliveredResultKeepsItsTakeBufferAcrossTeardown(t *testin
 			defer h.Close()
 			s := h.state
 			ticket, want := slowLargeEcho(t, h)
-			ch := registerWaiter(t, s, ticket)
+			idx, gen, ch := registerWaiter(t, s, ticket)
 			// Bounded: a completion that never arrives must fail here with a
 			// reason, not hang until the package's 10-minute timeout.
 			var res callResult
@@ -641,9 +593,7 @@ func TestWaiterHandoff_DeliveredResultKeepsItsTakeBufferAcrossTeardown(t *testin
 			if res.err != nil {
 				t.Fatal(res.err)
 			}
-			s.mu.Lock()
-			id := s.takeIDs[ticket]
-			s.mu.Unlock()
+			id := s.slots[idx].takeID
 			if id == 0 {
 				t.Fatalf("a %d-byte result arrived without a take buffer", len(res.data))
 			}
@@ -651,14 +601,9 @@ func TestWaiterHandoff_DeliveredResultKeepsItsTakeBufferAcrossTeardown(t *testin
 			tc.teardown(h)
 
 			// The waiter collects now, as waitInternal does.
-			s.mu.Lock()
-			got := s.popTakeIDLocked(ticket)
-			delete(s.pending, ticket)
-			if _, ok := s.semTickets[ticket]; ok {
-				delete(s.semTickets, ticket)
-				<-s.sem
-			}
-			s.mu.Unlock()
+			got := s.slots[idx].takeID
+			s.slots[idx].takeID = 0
+			s.freeSlot(idx, gen)
 			if got != id {
 				t.Fatalf("waiter collected take id %d, want %d: wait() would return a view of "+
 					"freed Rust memory as the result", got, id)
@@ -885,11 +830,16 @@ func TestSerialCall_LeavesAPForOtherGoroutines(t *testing.T) {
 // poll would hold a core per caller.
 func TestPollResult_Gates(t *testing.T) {
 	newState := func(procs int, inFlight int) *handleState {
-		s := &handleState{sem: make(chan struct{}, 4)}
-		s.quietProcs.Store(quietAt(procs))
-		for i := 0; i < inFlight; i++ {
-			s.sem <- struct{}{}
+		slots := make([]callSlot, 4)
+		freeSlots := make(chan int, 4)
+		for i := inFlight; i < 4; i++ {
+			freeSlots <- i
 		}
+		s := &handleState{
+			slots:     slots,
+			freeSlots: freeSlots,
+		}
+		s.cachedProcs.Store(int32(procs))
 		return s
 	}
 	ctx := context.Background()
@@ -901,7 +851,8 @@ func TestPollResult_Gates(t *testing.T) {
 	}{
 		{"one P", 1, 1},
 		{"two Ps", 2, 1},
-		{"two in flight", quietMinProcs, 2},
+		{"two in flight on 3 Ps", quietMinProcs, 2},
+		{"three in flight on 4 Ps", 4, 3},
 	} {
 		ch := make(chan callResult, 1)
 		s := newState(tc.procs, tc.inFlight)
@@ -913,6 +864,11 @@ func TestPollResult_Gates(t *testing.T) {
 		if d >= waiterSpin {
 			t.Fatalf("%s: pollResult polled for %v at best of 5; it must not poll at all", tc.name, d)
 		}
+	}
+
+	// Proc-aware adaptive gate: two in-flight callers on 4 Ps both poll.
+	if s := newState(4, 2); !s.canPollResult() {
+		t.Fatal("2 in-flight callers on 4 Ps should be allowed to poll")
 	}
 
 	// Lone, a P to spare: a result sent meanwhile is taken without parking.
@@ -978,7 +934,7 @@ func TestQuietProcs_FollowsGOMAXPROCS(t *testing.T) {
 	}
 	defer h.Close()
 	s := h.state
-	if s.quietProcs.Load() {
+	if quietAt(int(s.cachedProcs.Load())) {
 		t.Fatal("handle opened at GOMAXPROCS=2 runs the quiet handoff")
 	}
 
@@ -986,7 +942,7 @@ func TestQuietProcs_FollowsGOMAXPROCS(t *testing.T) {
 	in := []byte{0}
 	callUntil := func(want bool) {
 		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); s.quietProcs.Load() != want; {
+		for deadline := time.Now().Add(5 * time.Second); quietAt(int(s.cachedProcs.Load())) != want; {
 			if time.Now().After(deadline) {
 				t.Fatalf("quiet handoff still %v at GOMAXPROCS=%d after 5s of Calls",
 					!want, runtime.GOMAXPROCS(0))

@@ -25,11 +25,11 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 }
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
-	ticket, err := s.submitInput(ctx, in, nil)
+	ticket, slotIdx, err := s.submitInput(ctx, in, nil, true)
 	if err != nil {
 		return nil, err
 	}
-	return s.wait(ctx, ticket)
+	return s.waitSlot(ctx, ticket, slotIdx, slotIdx >= 0)
 }
 
 // CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
@@ -60,12 +60,12 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 		return nil, errors.New("gusset: buffer is not initialized")
 	}
 	defer runtime.KeepAlive(in)
-	ticket, err := h.state.submitInput(ctx, nil, in)
+	ticket, slotIdx, err := h.state.submitInput(ctx, nil, in, true)
 	if err != nil {
 		runtime.KeepAlive(h)
 		return nil, err
 	}
-	out, err := h.state.waitBuffer(ctx, ticket)
+	out, err := h.state.waitBufferSlot(ctx, ticket, slotIdx, slotIdx >= 0)
 	if out != nil {
 		out.owner = h
 	}
@@ -119,29 +119,36 @@ func (h *Handle) Submit(ctx context.Context, in any) (uint64, error) {
 func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 	switch v := in.(type) {
 	case []byte:
-		return s.submitInput(ctx, v, nil)
+		ticket, _, err := s.submitInput(ctx, v, nil, false)
+		return ticket, err
 	case *Buffer:
 		if v == nil {
 			return 0, ErrNilBuffer
 		}
-		return s.submitInput(ctx, nil, v)
+		ticket, _, err := s.submitInput(ctx, nil, v, false)
+		return ticket, err
 	case nil:
-		return s.submitInput(ctx, nil, nil)
+		ticket, _, err := s.submitInput(ctx, nil, nil, false)
+		return ticket, err
 	default:
 		return 0, errors.New("gusset: input must be []byte or *Buffer")
 	}
 }
 
-// submitInput submits either inline bytes (buf == nil) or a Buffer.
-func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) (uint64, error) {
+// submitInput submits either inline bytes (buf == nil) or a Buffer, returning
+// the ticket and its assigned callSlot index (-1 if the completion already
+// spilled to the cold-path completed map). When waiting is true (synchronous
+// Call / CallBuffer), the slot is published directly in slotWaiting so deliver
+// never takes the cold-path completed map even if the worker finishes immediately.
+func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, waiting bool) (uint64, int, error) {
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
 	if s.closed.Load() || s.drainExited.Load() {
-		return 0, s.closedErr()
+		return 0, -1, s.closedErr()
 	}
 	if s.poisoned.Load() {
-		return 0, errHandlePoisoned
+		return 0, -1, errHandlePoisoned
 	}
 
 	var rawInput []byte
@@ -149,25 +156,25 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 
 	if buf == nil {
 		if len(raw) > inlineResultBytes {
-			return 0, ErrInputTooLarge
+			return 0, -1, ErrInputTooLarge
 		}
 		rawInput = raw
 	} else {
 		v := buf
 		if v.state == nil {
-			return 0, errors.New("gusset: buffer is not initialized")
+			return 0, -1, errors.New("gusset: buffer is not initialized")
 		}
 		if v.freed.Load() || v.state.closed.Load() {
 			// This handle closed since the check above: that is ErrClosed. A
 			// freed buffer, or one from another closed handle, is not: the
 			// handle being called is still open.
 			if v.state == s && s.closed.Load() {
-				return 0, errBufferClosed
+				return 0, -1, errBufferClosed
 			}
-			return 0, errors.New("gusset: buffer is freed or closed")
+			return 0, -1, errors.New("gusset: buffer is freed or closed")
 		}
 		if v.state != s {
-			return 0, errors.New("gusset: buffer belongs to a different handle")
+			return 0, -1, errors.New("gusset: buffer belongs to a different handle")
 		}
 		bufferID = v.id
 		if bufferID == 0 {
@@ -183,7 +190,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 			// (SubmitWait 2 -> 3 allocs/op).
 			data := v.data
 			if len(data) > inlineResultBytes {
-				return 0, errBufferInputTooLarge
+				return 0, -1, errBufferInputTooLarge
 			}
 			rawInput = data
 		}
@@ -193,41 +200,42 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
 	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
 	if err != nil {
-		return 0, err
+		return 0, -1, err
 	}
 
-	// Acquire semaphore slot. drainDone closes when the reader stops for good;
-	// after that no completion can be delivered, and a submitter parked here
-	// on a full pool used to stay parked until Close — forever, with a
-	// context that has no deadline.
+	// Acquire a free callSlot (enforcing the I4 concurrency bound). drainDone
+	// closes when the reader stops for good; after that no completion can be
+	// delivered, so a submitter parked here unblocks instead of hanging.
+	var slotIdx int
 	select {
-	case s.sem <- struct{}{}:
+	case slotIdx = <-s.freeSlots:
 	case <-ctx.Done():
-		return 0, ctx.Err()
+		return 0, -1, ctx.Err()
 	case <-s.drainDone:
-		return 0, s.closedErr()
+		return 0, -1, s.closedErr()
 	}
 
 	// In Go, select chooses pseudo-randomly when multiple channels are ready.
-	// If the context is already cancelled or expired, fail fast and release permit.
+	// If the context is already cancelled or expired, fail fast and release slot.
 	if err := ctx.Err(); err != nil {
-		<-s.sem
-		return 0, err
+		s.freeSlots <- slotIdx
+		return 0, -1, err
 	}
 
-	// drainExited again: a permit returned by a waiter told "handle closed"
+	// drainExited again: a slot returned by a waiter told "handle closed"
 	// wakes a parked submitter after the reader is gone, and admitting it ran
 	// a job whose completion nobody would ever read.
 	if s.closed.Load() || s.drainExited.Load() {
-		<-s.sem
-		return 0, s.closedErr()
+		s.freeSlots <- slotIdx
+		return 0, -1, s.closedErr()
 	}
 	if s.poisoned.Load() {
-		<-s.sem
-		return 0, errHandlePoisoned
+		s.freeSlots <- slotIdx
+		return 0, -1, errHandlePoisoned
 	}
 
-	if s.maxUncollected > 0 {
+	// Fast path skips handleState.mu when uncollected results are below the ceiling.
+	if s.maxUncollected > 0 && int(s.uncollected.Load()) >= s.maxUncollected {
 		s.mu.Lock()
 		for len(s.completed) >= s.maxUncollected && !s.closed.Load() && !s.drainExited.Load() {
 			s.mu.Unlock()
@@ -235,17 +243,17 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 			case <-s.uncollectedCh:
 				s.mu.Lock()
 			case <-ctx.Done():
-				<-s.sem
-				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
+				s.freeSlots <- slotIdx
+				return 0, -1, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
 			case <-s.drainDone:
-				<-s.sem
-				return 0, s.closedErr()
+				s.freeSlots <- slotIdx
+				return 0, -1, s.closedErr()
 			}
 		}
 		if s.closed.Load() || s.drainExited.Load() {
 			s.mu.Unlock()
-			<-s.sem
-			return 0, s.closedErr()
+			s.freeSlots <- slotIdx
+			return 0, -1, s.closedErr()
 		}
 		if len(s.completed)+1 < s.maxUncollected {
 			s.notifyUncollectedLocked()
@@ -255,41 +263,57 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 
 	stampTimeout(ctx, &header)
 	if !s.enterCgo() {
-		<-s.sem
-		return 0, ErrClosed
+		s.freeSlots <- slotIdx
+		return 0, -1, ErrClosed
 	}
 	if s.poisoned.Load() {
 		s.cgoMu.RUnlock()
-		<-s.sem
-		return 0, errHandlePoisoned
+		s.freeSlots <- slotIdx
+		return 0, -1, errHandlePoisoned
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
 		s.cgoMu.RUnlock()
-		<-s.sem
+		s.freeSlots <- slotIdx
 		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
 			s.poisoned.Store(true)
 		}
-		return 0, err
+		return 0, -1, err
 	}
 
-	s.mu.Lock()
-	s.semTickets[ticket] = struct{}{}
-	// The reader can deliver this ticket before we get here: the worker ran
-	// between gusset_submit returning and this insert. deliver stored the
-	// result and left the permit, because the ticket was not in semTickets
-	// yet. Give the permit back now so a fire-and-forget Submit does not hold
-	// it for the life of the handle.
-	releaseNow := false
-	if _, done := s.completed[ticket]; done {
-		delete(s.semTickets, ticket)
-		releaseNow = true
+	// Publish ticket and generation into our dedicated callSlot without locking.
+	// ticket is stored before stateGen so any reader observing the active state
+	// is guaranteed to read this ticket.
+	initialState := uint32(slotSubmitted)
+	if waiting {
+		initialState = slotWaiting
 	}
-	s.mu.Unlock()
+	slot := &s.slots[slotIdx]
+	newGen := genOf(slot.stateGen.Load()) + 1
+	slot.takeID = 0
+	slot.ticket.Store(ticket)
+	slot.stateGen.Store(makeStateGen(newGen, initialState))
+
+	// Dekker check for an early completion: if the worker finished and drainPipe
+	// ran deliver before stateGen.Store above, deliver stored the result in
+	// s.completed and incremented s.uncollected before re-scanning s.slots.
+	// On the normal hot path s.uncollected is 0 and no mutex is acquired.
+	releaseNow := false
+	if s.uncollected.Load() > 0 {
+		s.mu.Lock()
+		if _, done := s.completed[ticket]; done {
+			if slot.stateGen.CompareAndSwap(makeStateGen(newGen, initialState), makeStateGen(newGen, slotFree)) {
+				slot.ticket.Store(0)
+				releaseNow = true
+			}
+		}
+		s.mu.Unlock()
+	}
 	s.cgoMu.RUnlock()
 	if releaseNow {
-		<-s.sem
+		s.freeSlots <- slotIdx
+		return ticket, -1, nil
 	}
 
-	return ticket, nil
+	return ticket, slotIdx, nil
 }

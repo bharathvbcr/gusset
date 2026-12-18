@@ -240,11 +240,11 @@ func TestDiscard_StoredResultLeavesNothingBehind(t *testing.T) {
 	if _, ok := s.takeIDs[ticket]; ok {
 		t.Error("Discard left the take buffer id behind")
 	}
-	if _, ok := s.semTickets[ticket]; ok {
-		t.Error("Discard left the ticket holding a permit")
+	if _, _, _, ok := s.findSlot(ticket); ok {
+		t.Error("Discard left the ticket holding a slot/permit")
 	}
-	if len(s.sem) != 0 {
-		t.Errorf("%d permits still held after the only ticket was discarded", len(s.sem))
+	if n := s.inFlightCount(); n != 0 {
+		t.Errorf("%d permits still held after the only ticket was discarded", n)
 	}
 }
 
@@ -314,10 +314,8 @@ func TestDiscard_RunningTicketKeepsItsPermitUntilTheWorkStops(t *testing.T) {
 	if err := h.Discard(ticket); err != nil {
 		t.Fatalf("Discard of a running ticket: %v", err)
 	}
-	s.mu.Lock()
-	_, held := s.semTickets[ticket]
-	_, abandoned := s.abandoned[ticket]
-	s.mu.Unlock()
+	_, _, st, held := s.findSlot(ticket)
+	abandoned := held && st == slotAbandoned
 	if !held || !abandoned {
 		t.Fatalf("running ticket after Discard: permit held %v, abandoned %v; want both", held, abandoned)
 	}
@@ -340,10 +338,9 @@ func TestDiscard_RunningTicketKeepsItsPermitUntilTheWorkStops(t *testing.T) {
 	}
 
 	discardTestWait(t, s, "the discarded job to finish and return its permit", func() bool {
-		_, held := s.semTickets[ticket]
-		_, abandoned := s.abandoned[ticket]
+		_, _, _, held := s.findSlot(ticket)
 		_, stored := s.completed[ticket]
-		return !held && !abandoned && !stored
+		return !held && !stored
 	})
 	if _, err := h.Call(ctx, []byte{0}); err != nil {
 		t.Fatalf("Call once the discarded job finished: %v", err)
@@ -372,8 +369,8 @@ func TestDiscard_RefusesATicketWithAWaiter(t *testing.T) {
 		waited <- err
 	}()
 	discardTestWait(t, s, "the waiter to register", func() bool {
-		_, ok := s.pending[ticket]
-		return ok
+		_, _, st, ok := s.findSlot(ticket)
+		return ok && st == slotWaiting
 	})
 
 	if err := h.Discard(ticket); !errors.Is(err, ErrTicketBusy) {
@@ -480,9 +477,8 @@ func TestErrClosed_WaiterAndSubmitterReleasedByDrainExit(t *testing.T) {
 	waited := make(chan error, 1)
 	go func() { _, err := h.Wait(ctx, busy); waited <- err }()
 	eventually(t, "the waiter to register", func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.pending[busy] != nil
+		_, _, st, ok := s.findSlot(busy)
+		return ok && st == slotWaiting
 	})
 	parked := make(chan error, 1)
 	go func() { _, err := h.Submit(ctx, []byte{0}); parked <- err }()
@@ -538,9 +534,8 @@ func TestErrClosed_CompletionReadDuringClose(t *testing.T) {
 	waited := make(chan error, 1)
 	go func() { _, err := h.Wait(ctx, tk); waited <- err }()
 	eventually(t, "the waiter to register", func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.pending[tk] != nil
+		_, _, st, ok := s.findSlot(tk)
+		return ok && st == slotWaiting
 	})
 	s.closed.Store(true)
 	select {
@@ -707,7 +702,7 @@ func TestPoison_GoLayerRefusesWithoutEnteringRust(t *testing.T) {
 			t.Fatalf("%s on a Go-latched handle: want the Go ErrPoisoned text, got %v", name, err)
 		}
 	}
-	if n := len(h.state.sem); n != 0 {
+	if n := h.state.inFlightCount(); n != 0 {
 		t.Fatalf("a refused submit leaked %d pool permit(s)", n)
 	}
 
@@ -791,7 +786,7 @@ func TestTraceCarrier_GoexitDoesNotLeakAPermit(t *testing.T) {
 	}()
 	<-done
 
-	if n := len(h.state.sem); n != 0 {
+	if n := h.state.inFlightCount(); n != 0 {
 		t.Errorf("%d pool permit(s) held after the submitting goroutine exited (I4)", n)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -866,5 +861,60 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 	// A leaked descriptor per Open is 50 or 100 here; 10 absorbs background noise.
 	if after := openFDCount(t); after-before > 10 {
 		t.Fatalf("descriptors grew from %d to %d over %d failed Opens", before, after, rounds)
+	}
+}
+
+// TestHotPathCall_DoesNotAcquireMutex proves that synchronous Call and
+// CallBuffer (submitInput -> deliver -> waitInternal) never acquire
+// handleState.mu on the steady-state hot path: holding s.mu across the entire
+// round trip must not deadlock.
+func TestHotPathCall_DoesNotAcquireMutex(t *testing.T) {
+	h, err := Open(WithPoolSize(4), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Warm up one call so workers and drainPipe are active.
+	if _, err := h.Call(ctx, []byte{0, 1}); err != nil {
+		t.Fatalf("warmup Call: %v", err)
+	}
+
+	buf, err := h.NewBuffer(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Free()
+	buf.Bytes()[0] = 9 // 300ms sleep so worker cannot finish before slot publish
+
+	// Hold handleState.mu for the entire duration of both Call and CallBuffer.
+	h.state.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		if _, err := h.Call(ctx, []byte{9}); err != nil {
+			done <- err
+			return
+		}
+		out, err := h.CallBuffer(ctx, buf)
+		if err != nil {
+			done <- err
+			return
+		}
+		_ = out.Free()
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		h.state.mu.Unlock()
+		if err != nil {
+			t.Fatalf("hot-path Call/CallBuffer failed while s.mu held: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		h.state.mu.Unlock()
+		t.Fatal("hot-path Call/CallBuffer deadlocked on handleState.mu")
 	}
 }

@@ -9,6 +9,7 @@
 // re-exported below, so every `gusset::pool::` path is the one it always was.
 
 mod buffers;
+mod cancel;
 mod completion;
 mod diagnostic;
 mod engine;
@@ -17,6 +18,8 @@ pub mod queue;
 pub mod ring;
 pub mod sys;
 mod worker;
+
+pub(crate) use cancel::CancelTable;
 
 pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
 pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
@@ -136,6 +139,9 @@ struct WorkUnit {
     /// its output. `TaskPayload::Shared` holds an `Arc`, not the id, and the id
     /// is what Go frees.
     input_buffer_id: u64,
+    /// Slot index and generation in `Handle.cancel_table` for lock-free release.
+    cancel_slot: usize,
+    cancel_gen: u64,
 }
 
 /// Output produced by an engine execution.
@@ -229,7 +235,7 @@ pub struct Handle {
     /// parallel load that was most of the time Rust threads waited on a mutex.
     sender: QueueSender<WorkUnit>,
     results: Mutex<IdMap<u64, JobResult>>,
-    cancel_flags: Mutex<IdMap<u64, Arc<AtomicBool>>>,
+    cancel_table: Arc<CancelTable>,
     buffers: Mutex<IdMap<u64, BufferSlot>>,
     next_worker_id: AtomicU64,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
@@ -416,7 +422,7 @@ impl Handle {
             closed: AtomicBool::new(false),
             sender,
             results: Mutex::new(IdMap::default()),
-            cancel_flags: Mutex::new(IdMap::default()),
+            cancel_table: Arc::new(CancelTable::new(pool_size)),
             buffers: Mutex::new(IdMap::default()),
             next_worker_id: AtomicU64::new(0),
             workers: Mutex::new(Vec::with_capacity(pool_size)),
@@ -466,10 +472,10 @@ impl Handle {
 
     /// Work units queued or running on this handle.
     ///
-    /// A cancel flag is registered at submit and removed by the worker once the
-    /// result is stored, so the flag count is exactly the in-flight count.
+    /// A cancel slot is claimed at submit and released by the worker once the
+    /// result is published, so the active slot count is exactly the in-flight count.
     pub fn in_flight(&self) -> usize {
-        lock_recover(&self.cancel_flags).len()
+        self.cancel_table.in_flight()
     }
 
     /// Submits a task to the pool (R16 zero-copy for buffers).
@@ -539,36 +545,39 @@ impl Handle {
         };
 
         let ticket = reserve_id(&NEXT_TICKET)?;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let Some((cancel_slot, cancel_gen)) = self.cancel_table.alloc(ticket) else {
+            return Err("submission queue is full".to_string().into());
+        };
+        // begin_shutdown sets SHUTTING_DOWN (SeqCst) and then runs cancel_all.
+        // CancelTable::alloc activates the slot with SeqCst; checking
+        // is_shutting_down() (SeqCst) here guarantees either cancel_all saw our
+        // active slot or we see SHUTTING_DOWN and cancel it immediately.
+        if is_shutting_down() {
+            self.cancel_table.cancel_slot(cancel_slot, cancel_gen);
+        }
 
-        let ctx = JobContext::new(header, Arc::clone(&cancel_flag));
+        let ctx = JobContext::new_with_slot(
+            header,
+            Arc::clone(&self.cancel_table),
+            cancel_slot,
+            cancel_gen,
+        );
         let unit = WorkUnit {
             ticket,
             ctx,
             payload,
             input_buffer_id: buffer_id,
+            cancel_slot,
+            cancel_gen,
         };
 
-        // The flag goes in before the send, and comes out again if the send is
-        // refused, so a failed submit leaves no flag for `in_flight` to count.
-        // A queued unit's flag is therefore always registered, and `close`,
-        // which closes the queue before `cancel_all`, cancels every unit that
-        // made it in. A full queue is a contract break (the Go semaphore is the
-        // bound): `try_send` refuses it rather than blocking the cgo thread.
-        {
-            let mut flags = lock_recover(&self.cancel_flags);
-            flags.insert(ticket, Arc::clone(&cancel_flag));
-            // begin_shutdown sets SHUTTING_DOWN and then cancels every
-            // flag under this lock. A submit that passed the check above
-            // before the store, but inserts after that cancel_all, would
-            // run uncancelled and eat the whole drain budget. Under the
-            // lock, the store is visible here if cancel_all already ran.
-            if is_shutting_down() {
-                cancel_flag.store(true, Ordering::Release);
-            }
-        }
+        // The cancel slot is claimed before the send and released if the send
+        // is refused, so a failed submit leaves no slot for `in_flight` to
+        // count. A queued unit's cancel slot is therefore always active, and
+        // `close`, which closes the queue before `cancel_all`, cancels every
+        // unit that made it in.
         if let Err(err) = self.sender.try_send(unit) {
-            lock_recover(&self.cancel_flags).remove(&ticket);
+            self.cancel_table.release(cancel_slot, cancel_gen);
             return Err(match err {
                 PushError::Full(_) => "submission queue is full".to_string(),
                 PushError::Closed(_) => "handle is closed".to_string(),
@@ -593,14 +602,7 @@ impl Handle {
     /// unknown or already-completed ticket learns so instead of being told
     /// nothing; the C export `gusset_cancel` does not pass the answer on.
     pub fn cancel(&self, ticket: u64) -> bool {
-        let flags = lock_recover(&self.cancel_flags);
-        match flags.get(&ticket) {
-            Some(flag) => {
-                flag.store(true, Ordering::Release);
-                true
-            }
-            None => false,
-        }
+        self.cancel_table.cancel(ticket)
     }
 
     /// Cancels all currently pending jobs (I3).
@@ -609,11 +611,7 @@ impl Handle {
     /// a silently skipped cancel leaves cooperative jobs running while `close`
     /// waits for them in `join`.
     pub fn cancel_all(&self) -> usize {
-        let flags = lock_recover(&self.cancel_flags);
-        for flag in flags.values() {
-            flag.store(true, Ordering::Release);
-        }
-        flags.len()
+        self.cancel_table.cancel_all()
     }
 
     /// Latches the poison flag: a panic was caught on this handle's behalf (I2).
