@@ -274,10 +274,11 @@ func TestRustupInitIsPinnedAndVerified(t *testing.T) {
 			runs += len(rustupRuns(rustupStepText(st)))
 		}
 	}
-	// The musl jobs in matrix.yml run rustup-init twice. A detector that finds
-	// none would pass every workflow, however it was written.
-	if runs < 2 {
-		t.Errorf("found %d rustup-init runs in the workflows, want the 2 the musl jobs make; the rule is not looking at them", runs)
+	// The musl jobs (r14-musl, musl in matrix.yml; musl-arm64 in nightly.yml)
+	// run rustup-init three times. A detector that finds none would pass every
+	// workflow, however it was written.
+	if runs < 3 {
+		t.Errorf("found %d rustup-init runs in the workflows, want the 3 the musl jobs make; the rule is not looking at them", runs)
 	}
 	for _, p := range buildFiles {
 		for _, v := range rustupScriptViolations(p, readLines(t, p)) {
@@ -298,8 +299,10 @@ func TestRustupPinsAreWellFormed(t *testing.T) {
 	if v := vars["RUSTUP_VERSION"]; !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(v) {
 		t.Errorf("tools/ci/versions.env RUSTUP_VERSION=%q, want an exact x.y.z", v)
 	}
-	if v := vars["RUSTUP_INIT_SHA256_X86_64_MUSL"]; !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(v) {
-		t.Errorf("tools/ci/versions.env RUSTUP_INIT_SHA256_X86_64_MUSL=%q, want 64 lowercase hex", v)
+	for _, k := range rustupChecksumVars {
+		if v := vars[k]; !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(v) {
+			t.Errorf("tools/ci/versions.env %s=%q, want 64 lowercase hex", k, v)
+		}
 	}
 }
 
@@ -380,6 +383,7 @@ func TestPlantedImageViolationsAreCaught(t *testing.T) {
 	// real workflow's shape still passes.
 	for name, body := range map[string]string{
 		"the real shape":                   verified,
+		"the real shape (aarch64 musl)":    strings.ReplaceAll(strings.ReplaceAll(verified, "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"), "RUSTUP_INIT_SHA256_X86_64_MUSL", "RUSTUP_INIT_SHA256_AARCH64_MUSL"),
 		"the run on the line of its check": pinned("", "", okCheck+" && /tmp/rustup-init -q -y"),
 		"a failing handler with false":     pinned(okCheck+" || false", "", "/tmp/rustup-init -y"),
 		"chmod between check and run":      pinned(okCheck, "chmod +x /tmp/rustup-init", "/tmp/rustup-init -q -y"),
