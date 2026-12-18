@@ -3,9 +3,65 @@ package gusset
 import (
 	"math"
 	"runtime/debug"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
+
+const (
+	adviseMemoryLimitFloor     = int64(16 * 1024 * 1024) // 16 MiB floor
+	adviseMemoryLimitDeltaByte = int64(1 << 20)          // 1 MiB change threshold
+)
+
+var (
+	advisedActive   atomic.Bool
+	advisedTotal    atomic.Int64
+	advisedLastLive atomic.Int64
+)
+
+func currentRustLiveBytes() int64 {
+	st := Stats()
+	if st.LiveBytes > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(st.LiveBytes)
+}
+
+func computeMemoryLimitTarget(total, rustLive int64) int64 {
+	target := total - rustLive
+	if target < adviseMemoryLimitFloor {
+		target = adviseMemoryLimitFloor
+	}
+	return target
+}
+
+// maybeAdviseMemoryLimit automatically updates Go's runtime memory limit after
+// Rust buffer lifecycle events (NewBuffer, WaitBuffer, Free) whenever
+// AdviseMemoryLimit has been configured with a finite budget and
+// Stats().LiveBytes has changed by more than 1 MiB since the last adjustment.
+func maybeAdviseMemoryLimit() {
+	if !advisedActive.Load() {
+		return
+	}
+	rustLive := currentRustLiveBytes()
+	for {
+		last := advisedLastLive.Load()
+		diff := rustLive - last
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= adviseMemoryLimitDeltaByte {
+			return
+		}
+		if advisedLastLive.CompareAndSwap(last, rustLive) {
+			total := advisedTotal.Load()
+			if advisedActive.Load() {
+				debug.SetMemoryLimit(computeMemoryLimitTarget(total, rustLive))
+			}
+			return
+		}
+	}
+}
 
 // AllocStats represents memory statistics exported by the Rust allocator.
 type AllocStats struct {
@@ -45,19 +101,14 @@ func AdviseMemoryLimit(total int64) int64 {
 		return debug.SetMemoryLimit(-1)
 	}
 
-	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
-	st := Stats()
-	var rustLive int64
-	if st.LiveBytes > uint64(math.MaxInt64) {
-		rustLive = math.MaxInt64
+	rustLive := currentRustLiveBytes()
+	if total == math.MaxInt64 {
+		advisedActive.Store(false)
 	} else {
-		rustLive = int64(st.LiveBytes)
+		advisedTotal.Store(total)
+		advisedLastLive.Store(rustLive)
+		advisedActive.Store(true)
 	}
 
-	target := total - rustLive
-	if target < floor {
-		target = floor
-	}
-
-	return debug.SetMemoryLimit(target)
+	return debug.SetMemoryLimit(computeMemoryLimitTarget(total, rustLive))
 }

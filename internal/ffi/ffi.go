@@ -123,6 +123,8 @@ func (e *Error) Is(target error) bool {
 		return e.Msg == "cancelled: Shutdown" || e.Msg == "gusset runtime is shutting down"
 	case ErrShutdownIncomplete:
 		return e.Msg == shutdownIncompleteMsg
+	case ErrBufferBudget:
+		return e.Msg == bufferBudgetMsg
 	}
 	return false
 }
@@ -136,6 +138,12 @@ var ErrShutdown = errors.New("gusset: runtime is shutting down")
 var ErrShutdownIncomplete = errors.New("gusset: shutdown drain budget expired with work in flight")
 
 const shutdownIncompleteMsg = "shutdown drain budget expired with work in flight"
+
+// ErrBufferBudget matches a handle whose live Rust buffer bytes would exceed
+// WithBufferBudget (new allocations, adopted outputs, or materialized results).
+var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
+
+const bufferBudgetMsg = "handle buffer budget exhausted; Free buffers before allocating more"
 
 // Sentinel errors for matching with errors.Is.
 var (
@@ -470,10 +478,10 @@ func shutdownError(code int) error {
 }
 
 // HandleOpen opens a new Rust handle.
-func HandleOpen(poolSize uint32, pipeWriteFD int) (unsafe.Pointer, error) {
+func HandleOpen(poolSize uint32, pipeWriteFD int, bufferBudget int64) (unsafe.Pointer, error) {
 	var cHandle *C.GussetHandle
 	var st C.FfiStatus
-	code := C.gusset_handle_open(C.uint32_t(poolSize), C.int32_t(pipeWriteFD), &cHandle, &st)
+	code := C.gusset_handle_open(C.uint32_t(poolSize), C.int32_t(pipeWriteFD), C.size_t(bufferBudget), &cHandle, &st)
 	if code != C.FFI_OK {
 		return nil, statusToError(&st)
 	}

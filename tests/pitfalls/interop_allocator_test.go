@@ -613,15 +613,22 @@ func TestInterop_BufferBudget(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Results are never charged: a large WaitBuffer succeeds at full budget.
+	// Hard budget: an adopted output that exceeds the handle's budget fails
+	// with ErrBufferBudget without poisoning the handle.
 	full, err := h.NewBuffer(64 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer full.Free()
-	out, err := h.Call(context.Background(), allocatedInput(200_000, 1))
-	if err != nil || len(out) != 200_000 {
-		t.Fatalf("a result must not be refused by the buffer budget: %d, %v", len(out), err)
+	if _, err := h.Call(context.Background(), allocatedInput(200_000, 1)); !errors.Is(err, gusset.ErrBufferBudget) {
+		t.Fatalf("adopted output over budget must fail with ErrBufferBudget, got: %v", err)
+	}
+	if err := full.Free(); err != nil {
+		t.Fatal(err)
+	}
+	// Handle is not poisoned: a result within budget succeeds once space is freed.
+	out, err := h.Call(context.Background(), allocatedInput(32<<10, 1))
+	if err != nil || len(out) != 32<<10 {
+		t.Fatalf("handle must remain healthy after ErrBufferBudget: %d, %v", len(out), err)
 	}
 }
 

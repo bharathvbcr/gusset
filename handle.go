@@ -42,10 +42,10 @@ type handleState struct {
 	closed    atomic.Bool
 	pipe      *os.File
 	drainDone chan struct{}
-	// bufBudget caps live NewBuffer bytes (0 = unlimited); bufBytes is the
-	// current charge. See WithBufferBudget.
+	// bufBudget mirrors the per-handle Rust buffer budget passed to
+	// gusset_handle_open (0 = unlimited). Enforced in Rust on every buffer
+	// registration (NewBuffer, adopted outputs, and materialized results).
 	bufBudget int64
-	bufBytes  atomic.Int64
 	// closeDone is closed once close has fully released the handle, so a
 	// second concurrent Close waits for the first rather than returning while
 	// workers are still being joined. closeErr is written before closeDone
@@ -187,7 +187,7 @@ func Open(opts ...Option) (*Handle, error) {
 		return nil, fmt.Errorf("gusset: set completion pipe non-blocking: %w", err)
 	}
 
-	hPtr, err := ffi.HandleOpen(cfg.poolSize, writeFD)
+	hPtr, err := ffi.HandleOpen(cfg.poolSize, writeFD, cfg.bufferBudget)
 	if err != nil {
 		_ = r.Close()
 		_ = syscall.Close(writeFD)

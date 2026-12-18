@@ -534,3 +534,162 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
         libc::close(r);
     }
 }
+
+/// Per-handle hard buffer budget caps `buf_alloc_published`, `adopt_output`,
+/// and `materialize_result` without poisoning the handle.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn hard_buffer_budget_caps_alloc_adopt_and_materialize_without_poisoning() {
+    let _serialise = lock_recover(&INJECT_LOCK);
+    let _reg = lock_recover(&REGISTRY_TEST_LOCK);
+
+    const OP_MAT: u32 = 9101;
+    const OP_ADOPT: u32 = 9102;
+    let _ = register_engine(OP_MAT, |_ctx, input| {
+        let n = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
+        Ok(JobOutput::Bytes(vec![0x5Au8; n]))
+    });
+    let _ = register_engine(OP_ADOPT, |_ctx, input| {
+        let n = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
+        let mut buf = Vec::with_capacity_in(n, crate::alloc::BufferAlloc);
+        buf.resize(n, 0xA5);
+        Ok(JobOutput::Allocated(buf))
+    });
+
+    let (r, w) = make_pipe();
+    let budget = 65536usize;
+    let handle = Handle::open_with_budget(2, w, budget).must("open_with_budget");
+
+    // 1. Caller allocation up to budget succeeds; overflowing fails without poisoning.
+    let (id1, _) = handle.buf_alloc_published(40_000).must("alloc 40KB");
+    assert_eq!(handle.live_buffer_bytes(), 40_000);
+    assert!(handle.buf_alloc_published(30_000).is_err());
+    assert!(!handle.is_poisoned(), "budget overflow must not poison");
+    assert_eq!(handle.live_buffer_bytes(), 40_000);
+
+    // 2. Materialized result (> 48B) exceeding remaining budget fails with budget error.
+    let mat_hdr = CallHeader {
+        reserved: OP_MAT,
+        ..Default::default()
+    };
+    let t = handle
+        .submit(mat_hdr, &30_000u32.to_le_bytes(), 0)
+        .must("submit materialize over budget");
+    assert_eq!(read_ticket(r), t);
+    match handle.take(t).must("take") {
+        JobResult::Err(msg) => assert!(
+            msg.contains("buffer budget exhausted"),
+            "expected budget error, got {msg}"
+        ),
+        other => panic!("expected JobResult::Err for over-budget materialize, got {other:?}"),
+    }
+    assert!(!handle.is_poisoned());
+    assert_eq!(handle.live_buffer_bytes(), 40_000);
+
+    // 3. Adopted output exceeding remaining budget fails with budget error.
+    let adopt_hdr = CallHeader {
+        reserved: OP_ADOPT,
+        ..Default::default()
+    };
+    let t = handle
+        .submit(adopt_hdr, &30_000u32.to_le_bytes(), 0)
+        .must("submit adopt over budget");
+    assert_eq!(read_ticket(r), t);
+    match handle.take(t).must("take") {
+        JobResult::Err(msg) => assert!(
+            msg.contains("buffer budget exhausted"),
+            "expected budget error, got {msg}"
+        ),
+        other => panic!("expected JobResult::Err for over-budget adopt, got {other:?}"),
+    }
+    assert!(!handle.is_poisoned());
+    assert_eq!(handle.live_buffer_bytes(), 40_000);
+
+    // 4. Freeing id1 restores budget; both paths succeed within budget.
+    handle.buf_free(id1).must("buf_free");
+    assert_eq!(handle.live_buffer_bytes(), 0);
+
+    let t = handle
+        .submit(mat_hdr, &30_000u32.to_le_bytes(), 0)
+        .must("submit materialize within budget");
+    assert_eq!(read_ticket(r), t);
+    match handle.take(t).must("take") {
+        JobResult::Buffer(bid) => {
+            assert_eq!(handle.live_buffer_bytes(), 30_000);
+            handle.buf_free(bid).must("buf_free");
+        }
+        other => panic!("expected JobResult::Buffer, got {other:?}"),
+    }
+    assert_eq!(handle.live_buffer_bytes(), 0);
+
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// Repeated 49B..4096B egress jobs reuse pooled slabs, reducing OS allocator
+/// calls while keeping idle bytes capped and freeing everything on close.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn egress_slab_pool_reuses_buffers_and_caps_idle_bytes_without_leaking() {
+    let _serialise = lock_recover(&INJECT_LOCK);
+    let _reg = lock_recover(&REGISTRY_TEST_LOCK);
+
+    const OP_SLAB: u32 = 9103;
+    let _ = register_engine(OP_SLAB, |_ctx, input| {
+        let n = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
+        Ok(JobOutput::Bytes(vec![0x33u8; n]))
+    });
+
+    let (r, w) = make_pipe();
+    // Budget 64 KiB -> slab idle cap is min(65536/10, 256 KiB) = 6553 bytes,
+    // so at most 1 small (4096B) slab is retained idle.
+    let handle = Handle::open_with_budget(1, w, 65536).must("open_with_budget");
+    let hdr = CallHeader {
+        reserved: OP_SLAB,
+        ..Default::default()
+    };
+
+    for &size in &[49usize, 512, 2048, 4096, 1024, 4096, 64, 4096] {
+        let t = handle
+            .submit(hdr, &(size as u32).to_le_bytes(), 0)
+            .must("submit");
+        assert_eq!(read_ticket(r), t);
+        match handle.take(t).must("take") {
+            JobResult::Buffer(bid) => {
+                let (ptr, len) = handle.buf_get(bid).must("buf_get");
+                assert_eq!(len, size);
+                assert_eq!(ptr as usize % 64, 0, "pooled slab must be 64-byte aligned");
+                handle.buf_free(bid).must("buf_free");
+            }
+            other => panic!("expected JobResult::Buffer for {size}B, got {other:?}"),
+        }
+    }
+
+    let (hits, misses, idle_bytes, max_idle_bytes) = handle.slab_stats();
+    assert!(
+        hits >= 7,
+        "expected >= 7 slab hits across 8 sequential jobs, got hits={hits} misses={misses}"
+    );
+    assert!(
+        misses <= 1,
+        "expected <= 1 slab miss across 8 sequential jobs, got hits={hits} misses={misses}"
+    );
+    assert!(
+        idle_bytes <= max_idle_bytes,
+        "idle slab bytes {idle_bytes} exceeded cap {max_idle_bytes}"
+    );
+    assert_eq!(
+        handle.live_buffer_bytes(),
+        0,
+        "idle slabs must not count as live buffer bytes"
+    );
+
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}

@@ -29,7 +29,7 @@ pub use worker::WORKER_STACK_SIZE;
 
 use crate::ffi::guard::install_panic_hook;
 use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
-use buffers::BufferSlot;
+use buffers::{BufferSlabPool, BufferSlot};
 use completion::size_completion_pipe;
 use lifecycle::LIVE_HANDLES;
 use queue::{JobQueue, PushError, QueueSender};
@@ -52,6 +52,8 @@ use sys::RawBuffer;
 pub(crate) enum PoolError {
     /// A caller-supplied argument was refused: `FFI_BAD_ARG`.
     BadArg(String),
+    /// Per-handle live buffer budget was exhausted: `FFI_ERR` (non-poisoning).
+    BufferBudget(String),
     /// Anything else, including a state refusal (poisoned, closed, shutting
     /// down) and an unknown buffer id: `FFI_ERR`.
     Failed(String),
@@ -65,9 +67,9 @@ impl From<String> for PoolError {
 
 impl PoolError {
     /// The message alone, which is all the `String`-returning forms report.
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         match self {
-            Self::BadArg(msg) | Self::Failed(msg) => msg,
+            Self::BadArg(msg) | Self::BufferBudget(msg) | Self::Failed(msg) => msg,
         }
     }
 }
@@ -231,6 +233,12 @@ pub struct Handle {
     results: Mutex<IdMap<u64, JobResult>>,
     cancel_flags: Mutex<IdMap<u64, Arc<AtomicBool>>>,
     buffers: Mutex<IdMap<u64, BufferSlot>>,
+    /// Per-handle ceiling on live registered buffer bytes (0 = unlimited).
+    buffer_budget: usize,
+    /// Current live registered buffer bytes charged against `buffer_budget`.
+    live_buffer_bytes: AtomicUsize,
+    /// Bounded per-handle slab pool for reusing 64-byte aligned egress buffers.
+    buffer_slab: Mutex<BufferSlabPool>,
     next_worker_id: AtomicU64,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     receiver: Arc<JobQueue<WorkUnit>>,
@@ -345,15 +353,27 @@ impl Handle {
     /// failures (`sys::set_nonblocking`). On success Gusset owns it and has made
     /// it non-blocking (and NOSIGPIPE on Darwin).
     pub fn open(pool_size: u32, pipe_write_fd: i32) -> Result<Arc<Self>, String> {
-        Self::open_classified(pool_size, pipe_write_fd).map_err(PoolError::into_message)
+        Self::open_with_budget(pool_size, pipe_write_fd, 0)
     }
 
-    /// [`Handle::open`] with the refusal classified: a pool size over the
-    /// ceiling, a negative descriptor and a descriptor that is not the write
+    /// Opens a new handle with a dedicated worker pool and an optional per-handle
+    /// live buffer byte budget (`0` means unlimited).
+    pub fn open_with_budget(
+        pool_size: u32,
+        pipe_write_fd: i32,
+        buffer_budget: usize,
+    ) -> Result<Arc<Self>, String> {
+        Self::open_classified(pool_size, pipe_write_fd, buffer_budget)
+            .map_err(PoolError::into_message)
+    }
+
+    /// [`Handle::open_with_budget`] with the refusal classified: a pool size over
+    /// the ceiling, a negative descriptor and a descriptor that is not the write
     /// end of a pipe are [`PoolError::BadArg`].
     pub(crate) fn open_classified(
         pool_size: u32,
         pipe_write_fd: i32,
+        buffer_budget: usize,
     ) -> Result<Arc<Self>, PoolError> {
         install_panic_hook();
 
@@ -418,6 +438,9 @@ impl Handle {
             results: Mutex::new(IdMap::default()),
             cancel_flags: Mutex::new(IdMap::default()),
             buffers: Mutex::new(IdMap::default()),
+            buffer_budget,
+            live_buffer_bytes: AtomicUsize::new(0),
+            buffer_slab: Mutex::new(BufferSlabPool::new(buffer_budget)),
             next_worker_id: AtomicU64::new(0),
             workers: Mutex::new(Vec::with_capacity(pool_size)),
             receiver,
@@ -629,6 +652,11 @@ impl Handle {
     /// Returns pool size.
     pub fn pool_size(&self) -> usize {
         self.pool_size
+    }
+
+    /// Returns the currently live registered buffer bytes tracked for this handle.
+    pub fn live_buffer_bytes(&self) -> usize {
+        self.live_buffer_bytes.load(Ordering::Acquire)
     }
 }
 

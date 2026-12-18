@@ -783,9 +783,6 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 				i, len(st.semTickets), len(st.pending), len(st.completed), len(st.abandoned), len(st.takeIDs))
 		}
 		st.mu.Unlock()
-		if n := st.bufBytes.Load(); n != 0 {
-			t.Errorf("handle %d: buffer budget charge %d after every buffer was freed or collected", i, n)
-		}
 	}
 
 	var goroutines int

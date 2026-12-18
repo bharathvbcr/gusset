@@ -575,7 +575,28 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
             match rig.handle.take(ticket) {
                 Ok(JobResult::Ok(out)) => {
                     assert!(diag, "ran without an engine");
+                    assert!(
+                        out.len() <= INLINE_RESULT_MAX,
+                        "results > INLINE_RESULT_MAX must be promoted to JobResult::Buffer"
+                    );
                     assert_eq!(out, input, "stored echo differs");
+                }
+                Ok(JobResult::Buffer(buf_id)) => {
+                    assert!(diag, "ran without an engine");
+                    assert!(
+                        input.len() > INLINE_RESULT_MAX,
+                        "only results > INLINE_RESULT_MAX are promoted to JobResult::Buffer"
+                    );
+                    let (ptr, len) = match rig.handle.buf_get(buf_id) {
+                        Ok(v) => v,
+                        Err(e) => panic!("buf_get: {e}"),
+                    };
+                    // SAFETY: buf_id is live until buf_free below.
+                    let out = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    assert_eq!(out, input.as_slice(), "promoted buffer echo differs");
+                    if let Err(e) = rig.handle.buf_free(buf_id) {
+                        panic!("buf_free: {e}");
+                    }
                 }
                 Ok(JobResult::Err(e)) => {
                     assert!(!diag, "diagnostic echo failed: {e}");

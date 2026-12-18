@@ -242,6 +242,7 @@ impl From<PoolError> for FfiError {
                 file: None,
                 line: 0,
             },
+            PoolError::BufferBudget(msg) => Self::from(msg),
             PoolError::Failed(msg) => Self::from(msg),
         }
     }

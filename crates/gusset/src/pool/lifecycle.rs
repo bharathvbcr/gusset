@@ -276,5 +276,8 @@ impl Drop for Handle {
         // A handle dropped without an explicit close joins on this thread:
         // the strong count is zero, so close_within cannot park a clone.
         let _ = self.close();
+        lock_recover(&self.buffers).clear();
+        lock_recover(&self.buffer_slab).clear();
+        self.live_buffer_bytes.store(0, Ordering::Release);
     }
 }
