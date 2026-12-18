@@ -197,7 +197,6 @@ func NewHandleModel(cfg HandleConfig) *HandleModel {
 
 func (m *HandleModel) workerID() int { return len(m.callers) }
 func (m *HandleModel) drainID() int  { return len(m.callers) + 1 }
-func (m *HandleModel) closeID() int  { return len(m.callers) + 2 }
 
 func (m *HandleModel) NumActors() int {
 	return len(m.callers) + 3 // callers + Worker + DrainPipe + Close

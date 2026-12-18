@@ -85,14 +85,13 @@ const (
 )
 
 type producerState struct {
-	tickets       []uint64
-	idx           int
-	pc            prodPC
-	pos           uint64
-	claimedPos    uint64
-	sawWaiting    bool
-	publishedInSB bool
-	sb            storeBufEntry
+	tickets    []uint64
+	idx        int
+	pc         prodPC
+	pos        uint64
+	claimedPos uint64
+	sawWaiting bool
+	sb         storeBufEntry
 }
 
 type readerPC uint8
@@ -187,7 +186,6 @@ func (m *RingModel) NumActors() int {
 }
 
 func (m *RingModel) readerID() int { return len(m.producers) }
-func (m *RingModel) flushID() int  { return len(m.producers) + 1 }
 
 func (m *RingModel) ActorName(id int) string {
 	if id < len(m.producers) {
