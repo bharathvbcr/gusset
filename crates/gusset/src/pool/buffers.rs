@@ -70,6 +70,33 @@ impl Handle {
         self.buf_alloc_published(len).map_err(PoolError::Failed)
     }
 
+    /// Allocates a published buffer and returns an owning `Arc<RawBuffer>` token
+    /// in a single registry lock acquisition (R16).
+    pub(crate) fn buf_alloc_published_retained_classified(
+        &self,
+        len: usize,
+    ) -> Result<(u64, *mut u8, Arc<RawBuffer>), PoolError> {
+        sys::check_buffer_len(len).map_err(PoolError::BadArg)?;
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(PoolError::Failed("handle is poisoned".to_string()));
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PoolError::Failed("handle is closed".to_string()));
+        }
+        let id = reserve_id(&NEXT_BUFFER_ID).map_err(PoolError::Failed)?;
+        let raw = RawBuffer::allocate(len).map_err(PoolError::Failed)?;
+        let ptr = raw.as_mut_ptr();
+        let buf = Arc::new(raw);
+        let token = Arc::clone(&buf);
+        let slot = BufferSlot {
+            buf,
+            output_claimed: false,
+            caller_held: true,
+        };
+        lock_recover(&self.buffers).insert(id, slot);
+        Ok((id, ptr, token))
+    }
+
     fn allocate_buffer(&self, len: usize, caller_held: bool) -> Result<(u64, *mut u8), String> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err("handle is poisoned".to_string());
@@ -195,6 +222,19 @@ impl Handle {
         let map = lock_recover(&self.buffers);
         if let Some(slot) = map.get(&id) {
             Ok((slot.buf.as_mut_ptr(), slot.buf.len()))
+        } else {
+            Err(format!("buffer id {} not found", id))
+        }
+    }
+
+    /// Retains an owning reference to a live buffer by id (R16).
+    ///
+    /// The returned `Arc<RawBuffer>` keeps the underlying allocation alive past
+    /// [`Handle::close`] and `Drop` of this handle until the caller drops it.
+    pub fn buf_retain(&self, id: u64) -> Result<Arc<RawBuffer>, String> {
+        let map = lock_recover(&self.buffers);
+        if let Some(slot) = map.get(&id) {
+            Ok(Arc::clone(&slot.buf))
         } else {
             Err(format!("buffer id {} not found", id))
         }

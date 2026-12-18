@@ -581,17 +581,15 @@ func TestWaitBuffer_CloseCannotFreeTheResultBeingFilled(t *testing.T) {
 	if buf.ID() != 0 {
 		t.Fatalf("an inline result has Rust buffer id %d: Close frees those, and the fill would race it", buf.ID())
 	}
-	// Bytes is nil once the handle is closed (its documented contract), so the
-	// test reads the Go slice the fill wrote, which is what a write into freed
-	// memory would have corrupted or never landed in.
-	if !bytes.Equal(buf.data, in) {
-		t.Fatalf("result corrupted by the Close that finished during the fill: len %d, want %d", len(buf.data), len(in))
-	}
-	if b := buf.Bytes(); b != nil {
-		t.Fatalf("Bytes after Close = %d bytes, want nil", len(b))
+	// Buffer memory outlives Handle.Close until Free is called.
+	if got := buf.Bytes(); !bytes.Equal(got, in) {
+		t.Fatalf("Bytes after Close = %d bytes, want %d matching result", len(got), len(in))
 	}
 	if err := buf.Free(); err != nil {
 		t.Fatalf("Free of a result carried across Close: %v", err)
+	}
+	if b := buf.Bytes(); b != nil {
+		t.Fatalf("Bytes after Free = %d bytes, want nil", len(b))
 	}
 }
 
@@ -800,11 +798,14 @@ func TestWaitBuffer_InlineResultSurvivesConcurrentClose(t *testing.T) {
 		if buf.ID() != 0 || !bytes.Equal(buf.data, in) {
 			t.Fatalf("trial %d: result buffer id %d, intact=%v", trial, buf.ID(), bytes.Equal(buf.data, in))
 		}
-		if b := buf.Bytes(); b != nil {
-			t.Fatalf("trial %d: Bytes after Close = %d bytes, want nil", trial, len(b))
+		if b := buf.Bytes(); !bytes.Equal(b, in) {
+			t.Fatalf("trial %d: Bytes after Close = %d bytes, want %d matching input", trial, len(b), len(in))
 		}
 		if err := buf.Free(); err != nil {
 			t.Fatalf("trial %d: Free after Close: %v", trial, err)
+		}
+		if b := buf.Bytes(); b != nil {
+			t.Fatalf("trial %d: Bytes after Free = %d bytes, want nil", trial, len(b))
 		}
 		if err := buf.Free(); err != nil {
 			t.Fatalf("trial %d: second Free: %v", trial, err)
@@ -899,20 +900,24 @@ func TestTakeResult_CloseCannotFreeTheViewBeingUsed(t *testing.T) {
 					t.Fatalf("Wait copied a corrupted result: len %d, want %d", len(out), len(want))
 				}
 
-				// The use is over, so Close can finish. The buffer is Rust
-				// memory Close has freed or is about to free, so it is read
-				// only through Bytes, which withdraws it.
+				// The use is over, so Close can finish. For WaitBuffer, the
+				// retained token keeps the Rust buffer alive across Close until
+				// Free is called.
 				select {
 				case <-s.closeDone:
 				case <-time.After(5 * time.Second):
 					t.Fatal("Close did not finish once the take buffer was released")
 				}
 				if viaBuffer {
-					if b := buf.Bytes(); b != nil {
-						t.Fatalf("Bytes after Close = %d bytes, want nil", len(b))
+					b := buf.Bytes()
+					if !bytes.Equal(b, want) {
+						t.Fatalf("Bytes after Close corrupted: got %d bytes, want %d", len(b), len(want))
 					}
 					if err := buf.Free(); err != nil {
 						t.Fatalf("Free after Close: %v", err)
+					}
+					if b := buf.Bytes(); b != nil {
+						t.Fatalf("Bytes after Free = %d bytes, want nil", len(b))
 					}
 				}
 				_ = in.Free()

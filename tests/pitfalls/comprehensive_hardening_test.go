@@ -542,13 +542,16 @@ func TestDisrupt_BufferBoundaryAttacks(t *testing.T) {
 		t.Fatalf("NewBuffer(32) failed: %v", err)
 	}
 	_ = h2.Close()
-	// Bytes() must return nil because handle is closed
-	if slice := buf2.Bytes(); slice != nil {
-		t.Fatalf("expected nil from Bytes() on closed handle, got %v", slice)
+	// Bytes() remains valid across Handle.Close until Free() is called.
+	if slice := buf2.Bytes(); len(slice) != 32 {
+		t.Fatalf("expected 32 bytes from Bytes() after Handle.Close, got %d", len(slice))
 	}
-	// Free() on closed handle must succeed cleanly without UAF
+	// Free() on closed handle must succeed cleanly and invalidate Bytes().
 	if err := buf2.Free(); err != nil {
 		t.Fatalf("buf2.Free() on closed handle failed: %v", err)
+	}
+	if slice := buf2.Bytes(); slice != nil {
+		t.Fatalf("expected nil from Bytes() after Free(), got %v", slice)
 	}
 }
 

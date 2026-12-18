@@ -1104,13 +1104,16 @@ func TestBufferBudget_ViolentClose_ActiveBufferReclamation(t *testing.T) {
 
 	// Free all surviving buffers post-Close
 	for _, b := range surviving {
-		// Calling Bytes() on post-close buffer must return nil safely
-		if b.Bytes() != nil {
-			t.Errorf("post-close buffer returned non-nil Bytes()")
+		// Calling Bytes() on post-close buffer must remain valid until Free()
+		if len(b.Bytes()) != 2048 {
+			t.Errorf("post-close buffer returned unexpected Bytes() len=%d, want 2048", len(b.Bytes()))
 		}
-		// Calling Free() on post-close buffer must succeed safely
+		// Calling Free() on post-close buffer must release the Rust allocation safely
 		if err := b.Free(); err != nil {
 			t.Errorf("post-close Free() returned error: %v", err)
+		}
+		if b.Bytes() != nil {
+			t.Errorf("post-Free buffer returned non-nil Bytes()")
 		}
 	}
 

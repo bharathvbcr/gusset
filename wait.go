@@ -113,8 +113,8 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	}
 
 	if takeID != 0 {
-		// Wrap under cgoMu so Close cannot HandleClose the take buffer between
-		// waitInternal returning the view and newBufferFromRaw installing it.
+		// Retain an independent Arc<RawBuffer> token under cgoMu so Close
+		// cannot free the take buffer before the Buffer owns its own reference.
 		if !s.enterCgo() {
 			s.discardTake(takeID)
 			return nil, ErrClosed
@@ -122,7 +122,16 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
 			(*hook)(s)
 		}
-		buf := newBufferFromRaw(s, takeID, res.data)
+		token, retainErr := ffi.BufRetain(s.ptr, takeID)
+		if retainErr != nil {
+			s.cgoMu.RUnlock()
+			s.discardTake(takeID)
+			if errors.Is(retainErr, ErrPanic) || errors.Is(retainErr, ErrPoisoned) {
+				s.poisoned.Store(true)
+			}
+			return nil, retainErr
+		}
+		buf := newBufferFromRaw(s, takeID, token, res.data)
 		s.cgoMu.RUnlock()
 		return buf, nil
 	}
@@ -142,7 +151,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	}
 	if len(res.data) == 0 {
 		// A job returning an empty output (0 bytes) produces a valid empty Buffer
-		return newBufferFromRaw(s, 0, nil), nil
+		return newBufferFromRaw(s, 0, nil, nil), nil
 	}
 	if hook := testHookBeforeResultFill.Load(); hook != nil {
 		(*hook)(s)

@@ -296,7 +296,10 @@ func (s *handleState) close() error {
 	// Once cgoMu.Lock() is acquired after s.closed is true, no enterCgo() can
 	// succeed: every in-flight submitInput has already inserted into semTickets
 	// and released cgoMu, and drainPipe cannot call ffi.Take to create any new
-	// non-zero takeID.
+	// non-zero takeID. Caller-owned *Buffer values retain independent
+	// Arc<RawBuffer> tokens (gusset_buf_retain), so HandleClose tears down only
+	// the worker pool and unclaimed buffers, leaving live *Buffer memory intact
+	// until Buffer.Free or GC cleanup releases it.
 	s.cgoMu.Lock()
 	s.mu.Lock()
 	toFree := s.takeUnclaimedLocked()
