@@ -23,21 +23,23 @@ func main() {
 	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-const usage = `Usage: gussetvet [-exports file] [-tags list] [dir]
+const usage = `Usage: gussetvet [-exports file] [-tags list] [dir ...]
 
-Checks the cgo shim in dir (default internal/ffi) against the Gusset rules:
-R5 (every referenced export carries #cgo noescape and #cgo nocallback,
-package-wide; no //export), R4 (no C.free on Rust memory) and R1 (every export
-has a Go wrapper). R5's directive check and R1 read the files of dir that
-go build compiles; R4 and the //export scan walk every file of the Go module
-that contains dir, whatever its build constraints.
+Checks Go packages (default internal/ffi; supports multiple directories and
+./... patterns) against the Gusset rules: R5 (every referenced export carries
+#cgo noescape and #cgo nocallback, package-wide; no //export), R4 (no C.free
+on Rust memory), R1 (every export has a Go wrapper), and local Buffer/Submit
+usage (missing Free on NewBuffer/CallBuffer, Bytes() after Free, ignored
+Submit tickets). R5's directive check, R1, and Buffer/Submit checks read the
+files that go build compiles; R4 and the //export scan walk every file of each
+Go module containing a target, whatever its build constraints.
 
   -exports file   list of exported C symbols, one per line, '#' comments allowed
-                  (default dir/exports.txt). An adopter names its own list here.
+                  (optional override; otherwise dir/exports.txt is read if
+                  present, or C function declarations are discovered from
+                  import "C" preambles automatically).
   -tags list      comma-separated build tags, as for go build -tags. Run once per
                   tag set you build with: -tags gusset_pkgconfig for Option A.
-
-An empty or unreadable export list is an error: no export was checked.
 `
 
 // realMain parses args and returns the process exit status: 0 clean (or -h),
@@ -55,10 +57,6 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gussetvet: %v\n\n%s", err, usage)
 		return 2
 	}
-	if fs.NArg() > 1 {
-		fmt.Fprintf(stderr, "gussetvet: want at most one directory, got %d\n\n%s", fs.NArg(), usage)
-		return 2
-	}
 	exportsSet := false
 	fs.Visit(func(f *flag.Flag) { exportsSet = exportsSet || f.Name == "exports" })
 	if exportsSet && *exports == "" {
@@ -70,11 +68,11 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gussetvet: -tags: %v\n\n%s", err, usage)
 		return 2
 	}
-	targetDir := "internal/ffi"
-	if fs.NArg() == 1 {
-		targetDir = fs.Arg(0)
+	targetArgs := []string{"internal/ffi"}
+	if fs.NArg() > 0 {
+		targetArgs = fs.Args()
 	}
-	return runWith(targetDir, *exports, tags, stdout, stderr)
+	return runTargets(targetArgs, *exports, tags, stdout, stderr)
 }
 
 // buildTag is what a //go:build expression accepts as a tag.
@@ -107,57 +105,142 @@ func buildContext(tags []string) *build.Context {
 	return &ctx
 }
 
-// run checks targetDir against its own exports.txt with no build tags and
+// run checks targetDir with no explicit exports file and no build tags and
 // returns the exit status.
 func run(targetDir string, stdout, stderr io.Writer) int {
 	return runWith(targetDir, "", nil, stdout, stderr)
 }
 
-// runWith checks targetDir against exportsFile (targetDir/exports.txt when
-// empty), building with tags, and returns the process exit status.
+// runWith checks targetDir against exportsFile (optional override), building
+// with tags, and returns the process exit status.
 func runWith(targetDir, exportsFile string, tags []string, stdout, stderr io.Writer) int {
-	if exportsFile == "" {
-		exportsFile = filepath.Join(targetDir, "exports.txt")
+	return runTargets([]string{targetDir}, exportsFile, tags, stdout, stderr)
+}
+
+type resolvedTarget struct {
+	dir         string
+	fromPattern bool
+}
+
+// runTargets expands targetArgs (explicit directories and/or ./... patterns)
+// and enforces R5, R4, R1, and local Buffer/Submit rules across all targets.
+func runTargets(targetArgs []string, exportsFile string, tags []string, stdout, stderr io.Writer) int {
+	ctx := buildContext(tags)
+
+	var explicitExports []string
+	if exportsFile != "" {
+		var err error
+		explicitExports, err = readExports(exportsFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+			return 1
+		}
 	}
-	exports, err := readExports(exportsFile)
+
+	targets, err := expandTargets(targetArgs)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: %v\n", err)
 		return 1
 	}
-	ctx := buildContext(tags)
 
-	violations, err := checkDirectives(ctx, targetDir, exports)
-	if err != nil {
-		fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
-		return 1
+	var violations []string
+	var roots []string
+	seenRoots := make(map[string]bool)
+	checkedCgoPkgs := 0
+
+	for _, t := range targets {
+		root, err := moduleRoot(t.dir)
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: %v; R4 and the R5 callback scan were not run\n", err)
+			return 1
+		}
+		if !seenRoots[root] {
+			seenRoots[root] = true
+			roots = append(roots, root)
+		}
+
+		cgoPkg, err := hasCgoImport(ctx, t.dir)
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+			return 1
+		}
+		if t.fromPattern && !cgoPkg {
+			continue
+		}
+
+		var exports []string
+		if exportsFile != "" {
+			exports = explicitExports
+		} else {
+			defaultFile := filepath.Join(t.dir, "exports.txt")
+			if _, statErr := os.Stat(defaultFile); statErr == nil {
+				exports, err = readExports(defaultFile)
+				if err != nil {
+					fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+					return 1
+				}
+			} else if !os.IsNotExist(statErr) {
+				fmt.Fprintf(stderr, "gussetvet: cannot stat %s: %v\n", defaultFile, statErr)
+				return 1
+			} else {
+				exports, err = discoverPreambleExports(ctx, t.dir)
+				if err != nil {
+					fmt.Fprintf(stderr, "gussetvet: %v\n", err)
+					return 1
+				}
+				if len(exports) == 0 {
+					if t.fromPattern {
+						continue
+					}
+					fmt.Fprintf(stderr, "gussetvet: no exports found in %s (no exports.txt and no C function declarations in import \"C\" preamble); nothing was checked\n", t.dir)
+					return 1
+				}
+			}
+		}
+
+		checkedCgoPkgs++
+
+		dirViolations, err := checkDirectives(ctx, t.dir, exports)
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
+			return 1
+		}
+		violations = append(violations, dirViolations...)
+
+		wrappers, err := checkWrappers(ctx, t.dir, exports)
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: R1 wrapper scan failed: %v\n", err)
+			return 1
+		}
+		violations = append(violations, wrappers...)
 	}
 
-	root, err := moduleRoot(targetDir)
-	if err != nil {
-		fmt.Fprintf(stderr, "gussetvet: %v; R4 and the R5 callback scan were not run\n", err)
-		return 1
+	for _, root := range roots {
+		crossFree, err := checkAllocatorSymmetry(root)
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: R4 scan failed: %v\n", err)
+			return 1
+		}
+		violations = append(violations, crossFree...)
+
+		callbacks, err := checkNoCallbacks(root)
+		if err != nil {
+			fmt.Fprintf(stderr, "gussetvet: R5 callback scan failed: %v\n", err)
+			return 1
+		}
+		violations = append(violations, callbacks...)
 	}
 
-	crossFree, err := checkAllocatorSymmetry(root)
+	targetDirs := make([]string, 0, len(targets))
+	for _, t := range targets {
+		targetDirs = append(targetDirs, t.dir)
+	}
+	usageViolations, err := checkBufferAndTicketUsage(ctx, targetDirs)
 	if err != nil {
-		fmt.Fprintf(stderr, "gussetvet: R4 scan failed: %v\n", err)
+		fmt.Fprintf(stderr, "gussetvet: buffer/ticket scan failed: %v\n", err)
 		return 1
 	}
-	violations = append(violations, crossFree...)
-
-	callbacks, err := checkNoCallbacks(root)
-	if err != nil {
-		fmt.Fprintf(stderr, "gussetvet: R5 callback scan failed: %v\n", err)
-		return 1
-	}
-	violations = append(violations, callbacks...)
-
-	wrappers, err := checkWrappers(ctx, targetDir, exports)
-	if err != nil {
-		fmt.Fprintf(stderr, "gussetvet: R1 wrapper scan failed: %v\n", err)
-		return 1
-	}
-	violations = append(violations, wrappers...)
+	violations = append(violations, usageViolations...)
 
 	if len(violations) > 0 {
 		fmt.Fprintln(stderr, "gussetvet: violations found:")
@@ -167,10 +250,17 @@ func runWith(targetDir, exportsFile string, tags []string, stdout, stderr io.Wri
 		return 1
 	}
 
-	fmt.Fprintln(stdout, "gussetvet: R5 checks passed (all exports carry noescape and nocallback)")
-	fmt.Fprintf(stdout, "gussetvet: R4 checks passed (no C.free or preamble free() on Rust-owned memory under %s)\n", root)
-	fmt.Fprintf(stdout, "gussetvet: R5 checks passed (no //export callbacks from C into Go under %s)\n", root)
-	fmt.Fprintln(stdout, "gussetvet: R1 checks passed (every export has a Go wrapper)")
+	if checkedCgoPkgs > 0 {
+		fmt.Fprintln(stdout, "gussetvet: R5 checks passed (all exports carry noescape and nocallback)")
+	}
+	for _, root := range roots {
+		fmt.Fprintf(stdout, "gussetvet: R4 checks passed (no C.free or preamble free() on Rust-owned memory under %s)\n", root)
+		fmt.Fprintf(stdout, "gussetvet: R5 checks passed (no //export callbacks from C into Go under %s)\n", root)
+	}
+	if checkedCgoPkgs > 0 {
+		fmt.Fprintln(stdout, "gussetvet: R1 checks passed (every export has a Go wrapper)")
+	}
+	fmt.Fprintln(stdout, "gussetvet: buffer and ticket checks passed")
 	return 0
 }
 
