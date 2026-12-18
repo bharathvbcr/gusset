@@ -96,6 +96,7 @@ fn assert_bomb_completes(kind: u8) {
     );
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the pipe read end created by `make_pipe()` and owned by this test.
     unsafe {
         libc::close(r);
     }
@@ -124,6 +125,7 @@ fn panicking_payload_destructor_does_not_kill_the_worker() {
         other => panic!("expected echo, got {:?}", other),
     }
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the pipe read end created by `make_pipe()` and owned by this test.
     unsafe {
         libc::close(r);
     }

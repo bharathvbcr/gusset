@@ -62,6 +62,7 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
         Ok(res) => res,
         Err(e) => panic!("buf_alloc failed: {}", e),
     };
+    // SAFETY: `buf_ptr` was allocated with length 4 by `handle.buf_alloc(4)` and does not overlap the stack array.
     unsafe {
         std::ptr::copy_nonoverlapping([10u8, 20, 30, 40].as_ptr(), buf_ptr, 4);
     }
@@ -85,6 +86,7 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
                 Err(e) => panic!("buf_get failed: {}", e),
             };
             assert_eq!(len, 4);
+            // SAFETY: `ptr` and `len` come from `handle.buf_get(id)` for a live buffer of 4 initialized bytes.
             let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
             assert_eq!(slice, &[10, 20, 30, 40]);
         }
@@ -106,6 +108,7 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
     }
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the pipe read end created by `make_pipe()` and owned by this test.
     unsafe {
         libc::close(r);
     }

@@ -20,6 +20,7 @@ use common::{make_pipe, read_ticket_within, Must};
 
 /// Reports whether a descriptor number is currently open in this process.
 fn fd_is_open(fd: i32) -> bool {
+    // SAFETY: `fcntl(F_GETFD)` queries descriptor flags without modifying state and returns -1 on invalid fds.
     unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
 }
 
@@ -46,6 +47,7 @@ fn open_rejects_pool_size_above_maximum() {
     assert!(fd_is_open(w), "refused open must not close the write fd");
     assert!(fd_is_open(r), "refused open must not close the read fd");
 
+    // SAFETY: `r` and `w` are owned pipe fds created by `make_pipe` and not taken by the rejected `open`.
     unsafe {
         libc::close(r);
         libc::close(w);
@@ -68,6 +70,7 @@ fn descriptor_ownership_transfers_only_on_successful_open() {
         fd_is_open(w1),
         "a handle that never opened must not close the caller's descriptor"
     );
+    // SAFETY: `r1` and `w1` are owned pipe fds created by `make_pipe` and not taken by the rejected `open`.
     unsafe {
         libc::close(r1);
         libc::close(w1);
@@ -95,6 +98,7 @@ fn descriptor_ownership_transfers_only_on_successful_open() {
         "descriptor must stay closed, not be closed twice"
     );
 
+    // SAFETY: `r2` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe {
         libc::close(r2);
     }
@@ -136,6 +140,7 @@ fn submit_rejects_unknown_header_flags() {
     }
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe {
         libc::close(r);
     }
@@ -151,6 +156,7 @@ fn log_ring_evicts_oldest_and_stays_bounded() {
     fn drain() -> Vec<u8> {
         let mut out = vec![0u8; 1 << 21];
         let mut n = 0usize;
+        // SAFETY: `out.as_mut_ptr()` is valid for `out.len()` writable bytes and `&mut n` is a valid out-pointer.
         unsafe {
             gusset::ffi::gusset_drain_logs(out.as_mut_ptr(), out.len(), &mut n);
         }
@@ -288,10 +294,12 @@ fn read_until_eof(fd: i32, deadline: Duration) -> (Vec<u8>, bool) {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `&mut pfd` points to a single initialized `pollfd` struct for the duration of `poll`.
         if unsafe { libc::poll(&mut pfd, 1, 200) } <= 0 {
             continue;
         }
         let mut buf = [0u8; 4096];
+        // SAFETY: `buf` is a valid writable stack buffer of `buf.len()` bytes.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n == 0 {
             return (bytes, true);
@@ -324,6 +332,7 @@ fn a_worker_holding_the_last_reference_closes_the_handle_cleanly() {
     let junk = [0xEEu8; 4096];
     let mut filled = 0usize;
     loop {
+        // SAFETY: `junk` is a valid readable buffer of `junk.len()` bytes and `w` is an open non-blocking pipe fd.
         let n = unsafe { libc::write(w, junk.as_ptr() as *const libc::c_void, junk.len()) };
         if n <= 0 {
             break;
@@ -344,6 +353,7 @@ fn a_worker_holding_the_last_reference_closes_the_handle_cleanly() {
     std::thread::sleep(Duration::from_millis(1500));
     drop(h);
     let (bytes, eof) = read_until_eof(r, Duration::from_secs(8));
+    // SAFETY: `r` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe { libc::close(r) };
     assert!(
         eof,
@@ -390,26 +400,34 @@ fn submit_validates_inline_input_before_building_a_slice() {
         (bogus as *const u8, usize::MAX, "length past isize::MAX"),
         (bogus as *const u8, 4097, "length past the inline limit"),
     ] {
+        // SAFETY: `raw` is a live `Handle`, `&header`, `&mut ticket`, and `&mut st` are valid pointers; invalid `(ptr, len)` pairs are rejected before forming a slice.
         let rc = unsafe { gusset_submit(raw, &header, ptr, len, 0, &mut ticket, &mut st) };
         assert_eq!(rc, FFI_BAD_ARG, "{what} must be refused");
+        // SAFETY: `st` was initialized by `gusset_submit` and is freed once per iteration.
         unsafe { gusset_status_free(&mut st) };
     }
 
     // A buffer submission never reads the inline pair, however bogus it is.
     let mut id = 0u64;
     let mut p = std::ptr::null_mut();
+    // SAFETY: `raw` is a live `Handle` and `&mut id`, `&mut p`, `&mut st` are valid out-pointers.
     let rc = unsafe { gusset_buf_alloc(raw, 8, &mut id, &mut p, &mut st) };
     assert_eq!(rc, FFI_OK);
+    // SAFETY: `gusset_buf_alloc` returned `FFI_OK`, so `p` points to 8 writable bytes owned by the registered buffer.
     unsafe { std::ptr::write_bytes(p, 0, 8) };
+    // SAFETY: `raw` is a live `Handle`, `id` is a valid registered buffer, and `&header`, `&mut ticket`, `&mut st` are valid; inline `(bogus, usize::MAX)` is ignored when `buf_id != 0`.
     let rc = unsafe { gusset_submit(raw, &header, bogus, usize::MAX, id, &mut ticket, &mut st) };
     assert_eq!(rc, FFI_OK, "buffer submission must ignore the inline pair");
     let mut b = [0u8; 8];
+    // SAFETY: `b` is a valid writable 8-byte buffer and `r` is the open completion pipe read fd.
     let n = unsafe { libc::read(r, b.as_mut_ptr() as *mut libc::c_void, 8) };
     assert_eq!(n, 8);
     let _ = h.take(ticket);
+    // SAFETY: `raw` is a live `Handle`, `id` is a registered buffer no longer in flight, and `&mut st` is a valid out-pointer.
     let rc = unsafe { gusset_buf_free(raw, id, &mut st) };
     assert_eq!(rc, FFI_OK);
     assert!(h.close().is_ok());
+    // SAFETY: `r` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -420,6 +438,7 @@ fn submit_validates_inline_input_before_building_a_slice() {
 #[test]
 fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
     let (r, w) = make_pipe();
+    // SAFETY: `w` is a valid open pipe fd and `F_SETPIPE_SZ` accepts a single integer size argument on Linux.
     let page = unsafe { libc::fcntl(w, libc::F_SETPIPE_SZ, 4096) };
     assert!(page >= 4096, "could not shrink the test pipe");
     let pool = (page as usize / 8) + 8;
@@ -428,6 +447,7 @@ fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };
+    // SAFETY: `r` is a valid open pipe fd and `F_GETPIPE_SZ` queries its capacity without extra arguments.
     let now = unsafe { libc::fcntl(r, libc::F_GETPIPE_SZ) };
     assert!(
         now as usize >= pool * 8,
@@ -435,6 +455,7 @@ fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
         pool * 8
     );
     assert!(h.close().is_ok());
+    // SAFETY: `r` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -443,6 +464,7 @@ fn fill_pipe(w: i32) -> usize {
     let junk = [0xEEu8; 4096];
     let mut filled = 0usize;
     loop {
+        // SAFETY: `junk` is a valid readable buffer of `junk.len()` bytes and `w` is an open non-blocking pipe fd.
         let n = unsafe { libc::write(w, junk.as_ptr() as *const libc::c_void, junk.len()) };
         if n <= 0 {
             return filled;
@@ -461,10 +483,12 @@ fn read_exact_within(fd: i32, n: usize, deadline: Duration) -> Vec<u8> {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `&mut pfd` points to a single initialized `pollfd` struct for the duration of `poll`.
         if unsafe { libc::poll(&mut pfd, 1, 100) } <= 0 {
             continue;
         }
         let mut buf = vec![0u8; n - out.len()];
+        // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
         let got = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if got > 0 {
             out.extend_from_slice(&buf[..got as usize]);
@@ -539,6 +563,7 @@ fn a_stalled_completion_counts_as_in_flight_and_is_delivered_after_recovery() {
     );
     assert_eq!(h.in_flight(), 0);
     assert!(h.close().is_ok());
+    // SAFETY: `r` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -551,7 +576,9 @@ fn workers_get_a_guard_paged_sigaltstack_of_at_least_the_floor() {
     let res = std::thread::spawn(|| {
         let guard = install_sigaltstack();
         assert!(guard.is_some(), "install_sigaltstack failed");
+        // SAFETY: `libc::stack_t` is a C POD struct for which an all-zero bit pattern is valid.
         let mut cur: libc::stack_t = unsafe { std::mem::zeroed() };
+        // SAFETY: Passing null for the new stack and `&mut cur` for the old stack queries the current thread's sigaltstack.
         let rc = unsafe { libc::sigaltstack(std::ptr::null(), &mut cur) };
         assert_eq!(rc, 0);
         assert!(cur.ss_size >= SIGALTSTACK_MIN, "ss_size {}", cur.ss_size);
@@ -594,6 +621,7 @@ fn shared_ticket_reader_gives_up_at_its_deadline() {
         "a silent pipe held the reader for {:?}",
         start.elapsed()
     );
+    // SAFETY: `r` and `w` are owned pipe fds created by `make_pipe` and closed once here.
     unsafe {
         libc::close(r);
         libc::close(w);
@@ -609,18 +637,22 @@ fn shared_ticket_reader_reassembles_a_split_ticket_and_refuses_a_torn_one() {
     let (r, w) = make_pipe();
     let writer = std::thread::spawn(move || {
         for half in bytes.chunks(4) {
+            // SAFETY: `half` is a valid 4-byte slice and `w` is an open pipe write fd owned by this thread.
             let n = unsafe { libc::write(w, half.as_ptr() as *const libc::c_void, half.len()) };
             assert_eq!(n, 4, "write of a ticket half failed");
             std::thread::sleep(Duration::from_millis(20));
         }
         // Half a ticket, then end-of-file.
+        // SAFETY: `bytes` has length 8 >= 4 and `w` is an open pipe write fd owned by this thread.
         let n = unsafe { libc::write(w, bytes.as_ptr() as *const libc::c_void, 4) };
         assert_eq!(n, 4, "write of the torn half failed");
+        // SAFETY: `w` is an owned pipe write fd closed once here to signal EOF.
         unsafe { libc::close(w) };
     });
     assert_eq!(read_ticket_within(r, Duration::from_secs(5)), Some(ticket));
     assert!(writer.join().is_ok());
     assert_eq!(read_ticket_within(r, Duration::from_secs(5)), None);
+    // SAFETY: `r` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -670,6 +702,7 @@ fn deadline_alone_cancels_a_multi_unit_job_with_deadline_exceeded() {
         "stopped after {elapsed:?}, before the {DEADLINE:?} deadline"
     );
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -712,5 +745,6 @@ fn deadline_edges_expire_at_once_or_never_early() {
         other => panic!("a u64::MAX timeout must not expire a 30 ms job, got {other:?}"),
     }
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is an owned pipe read fd created by `make_pipe` and closed once here.
     unsafe { libc::close(r) };
 }
