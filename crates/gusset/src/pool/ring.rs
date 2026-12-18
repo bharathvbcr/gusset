@@ -27,7 +27,7 @@
 //! The layout is part of the C ABI and is spelled out in `gusset.h`
 //! (`GUSSET_RING_*`); `tests/rust/constants_match.rs` checks the offsets.
 
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use super::sync::{fence, AtomicU32, AtomicU64, Ordering};
 
 use super::INLINE_RECORD_MAX;
 
@@ -193,10 +193,12 @@ pub const RING_OFF_OVERFLOW: usize = std::mem::offset_of!(RingShared, overflow);
 /// Offset of the record inside a slot (the sequence word comes first).
 pub const RING_SLOT_OFF_RECORD: usize = std::mem::offset_of!(Slot, words);
 
+#[cfg(not(loom))]
 const _: () = assert!(std::mem::size_of::<Slot>() == RING_SLOT_BYTES);
+#[cfg(not(loom))]
 const _: () = assert!(RING_SLOT_OFF_RECORD == 8);
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -308,5 +310,174 @@ mod tests {
         }
         seen.sort_unstable();
         assert!(seen.iter().copied().eq(1..=4 * per));
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::super::sync::{fence, Arc, AtomicBool, AtomicUsize, Ordering};
+    use super::*;
+
+    fn rec(t: u64) -> [u8; 8] {
+        t.to_ne_bytes()
+    }
+
+    /// Deterministic model check of the Dekker park handshake between Rust's
+    /// `try_publish` + `take_waiter` and Go's `waitRing` (`ticket_reader.go`).
+    ///
+    /// Go's `atomic.SwapUint32(waiting, 1)` emits `SWPALW` on ARM64 (RCsc
+    /// sequentially consistent swap), modeled here as `swap(1, AcqRel)` plus
+    /// `fence(SeqCst)` before reading the slot sequence (`ringReady`).
+    /// Weakening `fence(Ordering::SeqCst)` in `Ring::take_waiter` allows
+    /// StoreLoad reordering and fails this test deterministically.
+    #[test]
+    fn dekker_park_handshake_never_loses_a_wake() {
+        loom::model(|| {
+            let r = Arc::new(Ring::new(2));
+            let token = Arc::new(AtomicBool::new(false));
+            let producer = {
+                let r = Arc::clone(&r);
+                let token = Arc::clone(&token);
+                loom::thread::spawn(move || {
+                    assert!(r.try_publish(&rec(7)));
+                    if r.take_waiter() {
+                        token.store(true, Ordering::Release);
+                    }
+                })
+            };
+
+            // Reader (Go's waitRing): announce waiting with an AcqRel swap
+            // and sequential-consistency barrier, then re-check the ring.
+            r.shared().waiting.swap(1, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            let parks = r.slots[0].seq.load(Ordering::Acquire) != 1;
+            let took = if parks {
+                // Reader parks on the pipe while `waiting` remains 1, and
+                // clears `waiting` only after waking (once the producer ran).
+                if producer.join().is_err() {
+                    panic!("producer panicked");
+                }
+                r.shared().waiting.swap(0, Ordering::AcqRel) == 0
+            } else {
+                // Reader observed the completion and skips parking, clearing
+                // `waiting` concurrently with the producer's `take_waiter`.
+                let took = r.shared().waiting.swap(0, Ordering::AcqRel) == 0;
+                if producer.join().is_err() {
+                    panic!("producer panicked");
+                }
+                took
+            };
+
+            let woke = token.load(Ordering::Acquire);
+            assert!(
+                !parks || woke,
+                "reader parked on an unpublished slot and no wake token was written"
+            );
+            assert_eq!(
+                took, woke,
+                "reader's tokensOwed accounting disagreed with producer's wake token"
+            );
+        });
+    }
+
+    /// Multi-producer `try_publish` with slot wrap-around (2 producers across
+    /// two rounds on a 2-slot ring, plus full-ring refusal) loses, duplicates,
+    /// and tears nothing.
+    #[test]
+    fn mpsc_try_publish_wrap_around_loses_and_duplicates_nothing() {
+        loom::model(|| {
+            let r = Arc::new(Ring::new(2));
+            let mut head = 0u64;
+            let mut seen = Vec::with_capacity(4);
+
+            for round in 0..2u64 {
+                let producers: Vec<_> = (0..2u64)
+                    .map(|p| {
+                        let r = Arc::clone(&r);
+                        loom::thread::spawn(move || {
+                            let t = round * 2 + p + 1;
+                            let mut record = [0u8; 16];
+                            record[..8].copy_from_slice(&t.to_ne_bytes());
+                            record[8..16].copy_from_slice(&(!t).to_ne_bytes());
+                            assert!(
+                                r.try_publish(&record),
+                                "ring of capacity 2 must accept 2 concurrent publishes"
+                            );
+                        })
+                    })
+                    .collect();
+
+                for p in producers {
+                    if p.join().is_err() {
+                        panic!("producer panicked");
+                    }
+                }
+
+                // Ring is now full; a third publish must be refused.
+                assert!(
+                    !r.try_publish(&rec(99)),
+                    "full ring must refuse rather than overwrite"
+                );
+
+                // Drain both slots so the next round wraps around onto them.
+                for _ in 0..2 {
+                    let w = match r.pop_for_test(&mut head) {
+                        Some(w) => w,
+                        None => panic!("expected published record in round {round}"),
+                    };
+                    assert_eq!(w[1], !w[0], "a record was torn");
+                    seen.push(w[0]);
+                }
+            }
+
+            seen.sort_unstable();
+            assert_eq!(seen, vec![1, 2, 3, 4]);
+        });
+    }
+
+    /// Concurrent `note_overflow` increments never lose updates and remain
+    /// ordered after the pipe write observed by `waitRing`'s `overflowPending`.
+    #[test]
+    fn concurrent_note_overflow_races() {
+        loom::model(|| {
+            let r = Arc::new(Ring::new(2));
+            let pipe_records = Arc::new(AtomicUsize::new(0));
+
+            let p1 = {
+                let r = Arc::clone(&r);
+                let pipe_records = Arc::clone(&pipe_records);
+                loom::thread::spawn(move || {
+                    pipe_records.fetch_add(1, Ordering::Release);
+                    r.note_overflow();
+                })
+            };
+            let p2 = {
+                let r = Arc::clone(&r);
+                let pipe_records = Arc::clone(&pipe_records);
+                loom::thread::spawn(move || {
+                    pipe_records.fetch_add(1, Ordering::Release);
+                    r.note_overflow();
+                })
+            };
+
+            // Reader checks overflowPending() after announcing waiting, as in
+            // Go's waitRing.
+            r.shared().waiting.swap(1, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            let ov = r.shared().overflow.load(Ordering::Acquire);
+            if ov > 0 {
+                assert!(
+                    pipe_records.load(Ordering::Acquire) >= ov as usize,
+                    "overflow counter advanced ahead of the pipe write"
+                );
+            }
+
+            if p1.join().is_err() || p2.join().is_err() {
+                panic!("producer panicked");
+            }
+
+            assert_eq!(r.shared().overflow.load(Ordering::SeqCst), 2);
+            assert_eq!(pipe_records.load(Ordering::SeqCst), 2);
+        });
     }
 }

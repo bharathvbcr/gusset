@@ -12,5 +12,7 @@ fn main() {
         }
     }
 
+    println!("cargo::rustc-check-cfg=cfg(loom)");
+
     probe_allocator_api();
 }
