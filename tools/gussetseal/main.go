@@ -48,6 +48,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
@@ -143,6 +144,118 @@ func checkPrefix(prefix string) error {
 	return nil
 }
 
+// canonicalToolPath resolves path to an absolute path and rejects values that
+// contain NUL bytes or could be parsed by external toolchain binaries as CLI
+// options or @file response files.
+func canonicalToolPath(path string) (string, error) {
+	if strings.ContainsRune(path, '\x00') {
+		return "", fmt.Errorf("path %q contains NUL byte", path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve path %q: %w", path, err)
+	}
+	if abs == "" || strings.ContainsRune(abs, '\x00') {
+		return "", fmt.Errorf("resolved path %q is invalid", abs)
+	}
+	if strings.HasPrefix(abs, "-") || strings.HasPrefix(abs, "@") {
+		return "", fmt.Errorf("resolved path %q starts with an unsafe prefix", abs)
+	}
+	return abs, nil
+}
+
+// validateELFSymbol rejects ELF COMDAT group signatures and common symbol names
+// that could inject options, response files, or malformed --redefine-sym pairs
+// into objcopy.
+func validateELFSymbol(name string) error {
+	if name == "" {
+		return errors.New("empty ELF symbol name")
+	}
+	if strings.HasPrefix(name, "@") || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("ELF symbol name %q starts with an unsafe character", name)
+	}
+	for _, r := range name {
+		if r == '\x00' || r == '=' || unicode.IsSpace(r) {
+			return fmt.Errorf("ELF symbol name %q contains disallowed character %q", name, r)
+		}
+	}
+	return nil
+}
+
+// darwinLinkArgs builds the compiler driver arguments for partially linking an
+// archive on darwin. It uses -Xlinker pairs instead of -Wl,... so commas in
+// archive or export-list paths are never split into extra linker flags.
+func darwinLinkArgs(arch, obj, archive, list string) ([]string, error) {
+	if arch == "" || strings.HasPrefix(arch, "-") || strings.HasPrefix(arch, "@") {
+		return nil, fmt.Errorf("invalid darwin architecture %q", arch)
+	}
+	for _, r := range arch {
+		if r == '\x00' || unicode.IsSpace(r) {
+			return nil, fmt.Errorf("invalid darwin architecture %q", arch)
+		}
+	}
+	absObj, err := canonicalToolPath(obj)
+	if err != nil {
+		return nil, err
+	}
+	absArchive, err := canonicalToolPath(archive)
+	if err != nil {
+		return nil, err
+	}
+	absList, err := canonicalToolPath(list)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"-arch", arch, "-r", "-nostdlib", "-o", absObj,
+		"-Xlinker", "-force_load", "-Xlinker", absArchive,
+		"-Xlinker", "-exported_symbols_list", "-Xlinker", absList,
+	}, nil
+}
+
+// linuxObjcopyArgs builds the objcopy arguments for localizing symbols and
+// renaming COMDAT groups and common symbols on Linux.
+func linuxObjcopyArgs(prefix string, groups, commons []string, obj string) ([]string, error) {
+	absObj, err := canonicalToolPath(obj)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{
+		"--wildcard",
+		"--keep-global-symbol=" + prefix + "*",
+		// A fat-LTO staticlib inherits .llvmbc/.llvmcmd from the prebuilt std
+		// rlibs. ld -r concatenates them into one invalid bitcode blob, which
+		// binutils' ar aborts on when the LLVMgold plugin is installed.
+		"--remove-section=.llvmbc",
+		"--remove-section=.llvmcmd",
+	}
+	for _, g := range groups {
+		if err := validateELFSymbol(g); err != nil {
+			return nil, fmt.Errorf("invalid COMDAT group signature: %w", err)
+		}
+		if !engineOwned(g, prefix) {
+			args = append(args, "--redefine-sym="+g+"="+g+"."+prefix)
+		}
+	}
+	// A common has no section, so objcopy cannot localize it, and the final
+	// link merges same-named commons across engines. Each one is renamed to
+	// a name only this engine has, and kept global so it still has storage;
+	// the image-wide protocol commons are left to merge on purpose.
+	for _, c := range commons {
+		if err := validateELFSymbol(c); err != nil {
+			return nil, fmt.Errorf("invalid common symbol name: %w", err)
+		}
+		switch {
+		case isImageShared(c):
+			args = append(args, "--keep-global-symbol="+c)
+		case !engineOwned(c, prefix):
+			args = append(args, "--redefine-sym="+c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
+		}
+	}
+	args = append(args, "--", absObj)
+	return args, nil
+}
+
 func seal(archive, prefix, out string) error {
 	if err := checkPrefix(prefix); err != nil {
 		return err
@@ -150,82 +263,75 @@ func seal(archive, prefix, out string) error {
 	if !strings.HasSuffix(out, ".a") {
 		return fmt.Errorf("output %q must end in .a", out)
 	}
-	if _, err := os.Stat(archive); err != nil {
+	absArchive, err := canonicalToolPath(archive)
+	if err != nil {
 		return err
 	}
-	obj := strings.TrimSuffix(out, ".a") + ".o"
+	absOut, err := canonicalToolPath(out)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(absArchive); err != nil {
+		return err
+	}
+	absObj := strings.TrimSuffix(absOut, ".a") + ".o"
 
 	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
 	defer cancel()
 
 	switch runtime.GOOS {
 	case "darwin":
-		list := strings.TrimSuffix(out, ".a") + ".exports"
-		if err := os.WriteFile(list, []byte("_"+prefix+"*\n"), 0o644); err != nil {
+		absList := strings.TrimSuffix(absOut, ".a") + ".exports"
+		if err := os.WriteFile(absList, []byte("_"+prefix+"*\n"), 0o644); err != nil {
 			return err
 		}
-		arch, err := archiveArch(ctx, archive)
+		arch, err := archiveArch(ctx, absArchive)
 		if err != nil {
 			return err
 		}
 		// The compiler driver rather than bare ld, so ld64 gets -platform_version,
 		// and -arch from the archive itself: left to default, the driver assumes
 		// the host's, and an x86_64 archive sealed on arm64 comes out empty.
-		if err := run(ctx, env("CC", "cc"), "-arch", arch, "-r", "-nostdlib", "-o", obj,
-			"-Wl,-force_load,"+archive, "-Wl,-exported_symbols_list,"+list); err != nil {
-			return err
-		}
-	case "linux":
-		if err := run(ctx, env("LD", "ld"), "-r", "--whole-archive", archive, "-o", obj); err != nil {
-			return err
-		}
-		groups, commons, err := elfSharedNames(obj)
+		args, err := darwinLinkArgs(arch, absObj, absArchive, absList)
 		if err != nil {
 			return err
 		}
-		args := []string{"--wildcard", "--keep-global-symbol=" + prefix + "*",
-			// A fat-LTO staticlib inherits .llvmbc/.llvmcmd from the prebuilt std
-			// rlibs. ld -r concatenates them into one invalid bitcode blob, which
-			// binutils' ar aborts on when the LLVMgold plugin is installed.
-			"--remove-section=.llvmbc", "--remove-section=.llvmcmd"}
-		for _, g := range groups {
-			if !engineOwned(g, prefix) {
-				args = append(args, "--redefine-sym", g+"="+g+"."+prefix)
-			}
+		if err := run(ctx, env("CC", "cc"), args...); err != nil {
+			return err
 		}
-		// A common has no section, so objcopy cannot localize it, and the final
-		// link merges same-named commons across engines. Each one is renamed to
-		// a name only this engine has, and kept global so it still has storage;
-		// the image-wide protocol commons are left to merge on purpose.
-		for _, c := range commons {
-			switch {
-			case isImageShared(c):
-				args = append(args, "--keep-global-symbol="+c)
-			case !engineOwned(c, prefix):
-				args = append(args, "--redefine-sym", c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
-			}
+	case "linux":
+		if err := run(ctx, env("LD", "ld"), "-r", "--whole-archive", absArchive, "-o", absObj); err != nil {
+			return err
 		}
-		if err := run(ctx, env("OBJCOPY", "objcopy"), append(args, obj)...); err != nil {
+		groups, commons, err := elfSharedNames(absObj)
+		if err != nil {
+			return err
+		}
+		args, err := linuxObjcopyArgs(prefix, groups, commons, absObj)
+		if err != nil {
+			return err
+		}
+		if err := run(ctx, env("OBJCOPY", "objcopy"), args...); err != nil {
 			return err
 		}
 	default:
 		return fmt.Errorf("no sealing recipe for %s; R14 allows only the single unsealed archive there", runtime.GOOS)
 	}
 
-	if err := verifyObject(obj, prefix); err != nil {
+	if err := verifyObject(absObj, prefix); err != nil {
 		return fmt.Errorf("sealed object failed verification, %s not written: %w", out, err)
 	}
-	if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(absOut); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := run(ctx, env("AR", "ar"), "rcs", out, obj); err != nil {
+	if err := run(ctx, env("AR", "ar"), "rcs", absOut, absObj); err != nil {
 		return err
 	}
 	// Verify what ships, not only what was verified: the archive must hold
 	// exactly the object that passed, byte for byte, plus only the padding
 	// Apple's ar writes.
-	if err := archiveHoldsExactly(out, obj); err != nil {
-		os.Remove(out)
+	if err := archiveHoldsExactly(absOut, absObj); err != nil {
+		os.Remove(absOut)
 		return fmt.Errorf("%s does not hold the verified object, removed: %w", out, err)
 	}
 	return nil
@@ -283,14 +389,21 @@ func archiveMembers(archive string) ([]arMember, error) {
 // archive is refused: each slice needs its own seal (lipo -thin, seal, lipo
 // -create), and sealing only the host's slice would silently drop the rest.
 func archiveArch(ctx context.Context, archive string) (string, error) {
-	cmd := exec.CommandContext(ctx, env("LIPO", "lipo"), "-archs", archive)
+	absArchive, err := canonicalToolPath(archive)
+	if err != nil {
+		return "", err
+	}
+	// Apple's cctools lipo does not recognize "--" as an option terminator
+	// ("unknown flag: --"), so rely on canonicalToolPath guaranteeing absArchive
+	// starts with "/" on darwin and cannot be parsed as a flag or @file.
+	cmd := exec.CommandContext(ctx, env("LIPO", "lipo"), "-archs", absArchive)
 	output, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("lipo -archs %s: %w", archive, err)
+		return "", fmt.Errorf("lipo -archs %s: %w", absArchive, err)
 	}
 	archs := strings.Fields(string(output))
 	if len(archs) != 1 {
-		return "", fmt.Errorf("%s holds %d architectures %v; seal each slice separately (lipo -thin) and recombine with lipo -create", archive, len(archs), archs)
+		return "", fmt.Errorf("%s holds %d architectures %v; seal each slice separately (lipo -thin) and recombine with lipo -create", absArchive, len(archs), archs)
 	}
 	return archs[0], nil
 }

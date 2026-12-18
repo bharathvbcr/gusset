@@ -326,3 +326,53 @@ func TestReadArchive_ResolvesGNULongNames(t *testing.T) {
 		t.Error("a non-numeric long-name reference was accepted")
 	}
 }
+
+func TestStrip_AllowsDashAndAtPrefixedRelativePaths(t *testing.T) {
+	dir := t.TempDir()
+	in := archive(t, dir, "input_lto.a", object(t, dir, "a", "a_sym", true))
+	t.Chdir(dir)
+
+	// Adjacent response file that objcopy would expand if an @-prefixed path were
+	// passed uncanonicalized.
+	if err := os.WriteFile("inert_rsp_dir", []byte("--inert-marker-flag\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, relOut := range []string{
+		"--inert-opt-dir/out.a",
+		"@inert_rsp_dir/out.a",
+		"--out.a",
+		"@inert_rsp_out.a",
+	} {
+		t.Run(relOut, func(t *testing.T) {
+			if d := filepath.Dir(relOut); d != "." {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := Strip(context.Background(), filepath.Base(in), relOut)
+			if err != nil {
+				t.Fatalf("Strip(..., %q): %v", relOut, err)
+			}
+			if res.Stripped != 1 {
+				t.Fatalf("Stripped = %d, want 1", res.Stripped)
+			}
+			if f, err := Scan(relOut); err != nil || len(f) != 0 {
+				t.Fatalf("Scan(%q) = %v, %v; want clean", relOut, f, err)
+			}
+		})
+	}
+}
+
+func TestCanonicalToolPath_RejectsNUL(t *testing.T) {
+	if _, err := canonicalToolPath("bad\x00path.a"); err == nil {
+		t.Fatal("canonicalToolPath accepted a path containing a NUL byte")
+	}
+	abs, err := canonicalToolPath("--relative.a")
+	if err != nil {
+		t.Fatalf("canonicalToolPath(--relative.a): %v", err)
+	}
+	if !filepath.IsAbs(abs) || strings.HasPrefix(abs, "-") || strings.HasPrefix(abs, "@") {
+		t.Fatalf("canonicalToolPath(--relative.a) = %q, want absolute safe path", abs)
+	}
+}
