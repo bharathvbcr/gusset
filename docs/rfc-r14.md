@@ -192,10 +192,11 @@ Rules that follow, all extensions of rules that already exist:
    object or panic payload made by one copy is meaningless to another: different
    allocator, and possibly a different layout under toolchain skew. Memory goes
    back to the copy that allocated it, through that engine's own `*_free`.
-2. **N heaps, one limit.** `gusset.Stats()` and `AdviseMemoryLimit` see only the
-   allocator in `libgusset.a`. A sealed engine's heap is invisible to them, as
-   Rust's is to `GOMEMLIMIT` ("Two heaps, one limit" in the pitfall catalogue).
-   The adopter exports the engine's own counter and adds it in.
+2. **N heaps, one limit.** `gusset.Stats()` sees only the allocator in
+   `libgusset.a`. To include a sealed engine's live heap in
+   `gusset.AdviseMemoryLimit`, export the engine's live-byte counter and
+   register it via `gusset.RegisterHeapObserver(fn)` so `AdviseMemoryLimit`
+   sums `libgusset.a` and all registered sealed-engine heaps automatically.
 3. **A sealed engine has no Gusset firewall** unless its work is submitted
    through Gusset by an umbrella engine. It must catch its own panics at its C
    ABI.

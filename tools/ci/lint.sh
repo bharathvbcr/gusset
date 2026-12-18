@@ -130,8 +130,20 @@ step_gofmt() {
 
 step_go_vet() { go vet ./...; }
 
-# R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+# R5, R4, R1, and Buffer/Submit lifetime enforcer.
+step_gussetvet() {
+	vetbin=$(mktemp) || {
+		echo "gussetvet: cannot create a temp file" >&2
+		return 1
+	}
+	rc=0
+	(cd tools/gussetvet && go build -o "$vetbin" .) || rc=$?
+	if [ "$rc" -eq 0 ]; then
+		go vet -vettool="$vetbin" ./... || rc=$?
+	fi
+	rm -f "$vetbin"
+	return "$rc"
+}
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1

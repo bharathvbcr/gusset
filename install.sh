@@ -153,7 +153,7 @@ make -C "$SRC" install \
 
 # 5. Verification: the installed linter checks the source it was built from.
 info "Running installation verification..."
-"$DESTDIR$BINDIR/gussetvet" "$SRC/internal/ffi" >/dev/null
+(cd "$SRC" && go vet -vettool="$DESTDIR$BINDIR/gussetvet" ./internal/ffi) >/dev/null
 
 success "Gusset installed successfully!"
 
