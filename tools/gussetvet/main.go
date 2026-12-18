@@ -14,13 +14,78 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"golang.org/x/tools/go/analysis/multichecker"
 )
 
 // R5 enforcer:
 // Every #cgo import of a Rust export carries #cgo noescape and #cgo nocallback;
 // no export calls back into Go.
 func main() {
-	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "-gate" {
+		runGate(args[1:])
+		return
+	}
+	if isVetToolMode(args) {
+		multichecker.Main(allAnalyzers...)
+		return
+	}
+	os.Exit(realMain(args, os.Stdout, os.Stderr))
+}
+
+// isVetToolMode reports whether gussetvet is being driven by `go vet -vettool`:
+// either a metadata query (-flags, -V, -V=...) or unitchecker .cfg mode.
+func isVetToolMode(args []string) bool {
+	if unitcheckerMode(args) {
+		return true
+	}
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") {
+			break
+		}
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+		if trimmed == "flags" || trimmed == "V" || strings.HasPrefix(trimmed, "V=") {
+			return true
+		}
+	}
+	return false
+}
+
+// unitcheckerMode reports whether go vet is driving: it runs the tool once per
+// package with flags and the path of one .cfg file as the only positional
+// argument. A directory named x.cfg is not a unitchecker config file.
+func unitcheckerMode(args []string) bool {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		// Skip value for known value-taking flags if passed as `-flag val`.
+		if !strings.Contains(a, "=") && i+1 < len(args) {
+			name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+			switch name {
+			case "c", "cpuprofile", "debug", "memprofile", "tags", "trace":
+				i += 2
+				continue
+			}
+		}
+		i++
+	}
+	rest := args[i:]
+	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") {
+		return false
+	}
+	fi, err := os.Stat(rest[0])
+	return err != nil || fi.Mode().IsRegular()
 }
 
 const usage = `Usage: gussetvet [-exports file] [-tags list] [dir]

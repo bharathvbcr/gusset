@@ -128,10 +128,43 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() { go vet ./...; }
+build_gussetvet() {
+	out=$1
+	(cd tools/gussetvet && go build -o "$out" .)
+}
 
-# R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+step_go_vet() {
+	vetbin=$(mktemp) || {
+		echo "go-vet: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	rc=0
+	if ! build_gussetvet "$vetbin"; then
+		rm -f "$vetbin"
+		return 1
+	fi
+	go vet ./... || rc=1
+	go vet -vettool="$vetbin" ./... || rc=1
+	(cd tools/gussetvet && go vet ./...) || rc=1
+	rm -f "$vetbin"
+	return $rc
+}
+
+# R1/R4/R5 enforcer (standalone module walk).
+step_gussetvet() {
+	vetbin=$(mktemp) || {
+		echo "gussetvet: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	rc=0
+	if build_gussetvet "$vetbin"; then
+		"$vetbin" || rc=1
+	else
+		rc=1
+	fi
+	rm -f "$vetbin"
+	return $rc
+}
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
@@ -142,7 +175,10 @@ step_staticcheck() {
 
 step_govulncheck() {
 	need govulncheck "govulncheck@$GOVULNCHECK_VERSION" "go install golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" -version || return 1
-	govulncheck ./...
+	vuln_rc=0
+	govulncheck ./... || vuln_rc=1
+	(cd tools/gussetvet && govulncheck ./...) || vuln_rc=1
+	return $vuln_rc
 }
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
