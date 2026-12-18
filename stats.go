@@ -2,6 +2,7 @@ package gusset
 
 import (
 	"math"
+	"runtime"
 	"runtime/debug"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
@@ -12,6 +13,63 @@ type AllocStats struct {
 	LiveBytes  uint64
 	PeakBytes  uint64
 	AllocCount uint64
+}
+
+// HandleStats is a point-in-time snapshot of a [Handle]'s operational gauges
+// and counters.
+type HandleStats struct {
+	// InFlight is the number of pool permits currently held by active calls.
+	InFlight int
+	// PoolSize is the configured worker pool size (maximum concurrent in-flight calls).
+	PoolSize int
+	// Uncollected is the number of completed results waiting in memory for
+	// Wait, WaitBuffer, or Discard.
+	Uncollected int
+	// Abandoned is the number of cancelled, timed-out, or discarded in-flight
+	// tickets whose workers have not yet delivered their completion.
+	Abandoned int
+	// BufBytes is the live bytes of caller-allocated buffers from NewBuffer on
+	// this handle.
+	BufBytes int64
+	// Poisoned reports whether a caught panic has poisoned this handle.
+	Poisoned bool
+	// Closed reports whether Close has been called on this handle.
+	Closed bool
+	// Completed is the total number of completed jobs delivered on this handle.
+	Completed uint64
+	// Errors is the total number of completed jobs that ended with a non-nil error.
+	Errors uint64
+}
+
+// Stats returns a point-in-time snapshot of this handle's operational gauges
+// and counters. Calling Stats on a nil *Handle returns the zero value.
+func (h *Handle) Stats() HandleStats {
+	if h == nil || h.state == nil {
+		return HandleStats{}
+	}
+	st := h.state.stats()
+	runtime.KeepAlive(h)
+	return st
+}
+
+func (s *handleState) stats() HandleStats {
+	s.mu.Lock()
+	uncollected := len(s.completed)
+	abandoned := len(s.abandoned)
+	completed := s.completedTotal
+	errTotal := s.errorTotal
+	s.mu.Unlock()
+	return HandleStats{
+		InFlight:    len(s.sem),
+		PoolSize:    cap(s.sem),
+		Uncollected: uncollected,
+		Abandoned:   abandoned,
+		BufBytes:    s.bufBytes.Load(),
+		Poisoned:    s.poisoned.Load(),
+		Closed:      s.closed.Load(),
+		Completed:   completed,
+		Errors:      errTotal,
+	}
 }
 
 // Stats returns the current memory allocation statistics from Rust.

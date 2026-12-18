@@ -96,6 +96,15 @@ type handleState struct {
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// observer receives per-call Go lifecycle timings when non-nil.
+	observer CallObserver
+	// callTimings stores per-ticket Go timestamps (guarded by mu). Allocated
+	// only when observer != nil so unobserved calls never touch it, and kept
+	// off callResult so CallParallel pays 0% extra B/op.
+	callTimings map[uint64]callTiming
+	// completedTotal and errorTotal count delivered completions (guarded by mu).
+	completedTotal uint64
+	errorTotal     uint64
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -230,6 +239,10 @@ func Open(opts ...Option) (*Handle, error) {
 			return DefaultMaxUncollected
 		}(),
 		uncollectedCh: make(chan struct{}, 1),
+		observer:      cfg.observer,
+	}
+	if cfg.observer != nil {
+		state.callTimings = make(map[uint64]callTiming)
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -328,6 +341,9 @@ func (s *handleState) close() error {
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
+	if s.callTimings != nil {
+		clear(s.callTimings)
+	}
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem

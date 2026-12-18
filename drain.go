@@ -53,9 +53,18 @@ func drainPipe(s *handleState) {
 				s.drainErr.Store(exit)
 				waiterErr = &drainExitError{prefix: errDrainClosed.Error(), cause: err}
 			}
+			var exitAt time.Time
+			if s.observer != nil {
+				exitAt = time.Now()
+			}
 			s.mu.Lock()
 			for t, ch := range s.pending {
 				if ch != nil { // nil: already delivered, its waiter is collecting
+					if s.callTimings != nil {
+						tm := s.callTimings[t]
+						tm.deliveredAt = exitAt
+						s.callTimings[t] = tm
+					}
 					s.pending[t] = nil
 					ch <- callResult{err: waiterErr}
 				}
@@ -185,9 +194,20 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // waiter parked on its channel while at most one call was in flight (see
 // waitInternal), or a submitter parked on the permit returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
+	var deliveredAt time.Time
+	if s.observer != nil {
+		deliveredAt = time.Now()
+	}
 	s.mu.Lock()
+	s.completedTotal++
+	if res.err != nil {
+		s.errorTotal++
+	}
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
+		if s.callTimings != nil {
+			delete(s.callTimings, ticket)
+		}
 		heldPermit := false
 		if _, held := s.semTickets[ticket]; held {
 			delete(s.semTickets, ticket)
@@ -208,6 +228,11 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		return heldPermit
 	}
 
+	if s.callTimings != nil {
+		tm := s.callTimings[ticket]
+		tm.deliveredAt = deliveredAt
+		s.callTimings[ticket] = tm
+	}
 	if takeID != 0 {
 		s.takeIDs[ticket] = takeID
 	}

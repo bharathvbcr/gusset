@@ -20,6 +20,7 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) Close() error
 func (h *Handle) Discard(ticket uint64) error
 func (h *Handle) NewBuffer(n int) (*Buffer, error)
+func (h *Handle) Stats() HandleStats
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
 func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
@@ -31,6 +32,7 @@ func Shutdown(drain time.Duration) error
 func Stats() AllocStats
 func Threads() int64
 func WithBufferBudget(bytes int64) Option
+func WithCallObserver(obs CallObserver) Option
 func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
@@ -43,9 +45,29 @@ type AllocStats struct {
 type Buffer struct {
 	// contains filtered or unexported fields
 }
+type CallEvent struct {
+	Ticket uint64
+	SemWait time.Duration
+	RoundTrip time.Duration
+	CollectWait time.Duration
+	Err error
+	ErrClass string
+}
+type CallObserver func(CallEvent)
 type Error = ffi.Error
 type Handle struct {
 	// contains filtered or unexported fields
+}
+type HandleStats struct {
+	InFlight int
+	PoolSize int
+	Uncollected int
+	Abandoned int
+	BufBytes int64
+	Poisoned bool
+	Closed bool
+	Completed uint64
+	Errors uint64
 }
 type Option func(*handleConfig)
 type TraceCarrier interface {
