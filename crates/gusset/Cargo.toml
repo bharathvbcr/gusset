@@ -24,6 +24,9 @@ crate-type = ["staticlib", "rlib"]
 static_assertions = "1.1"
 libc = "0.2"
 
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
 [build-dependencies]
 
 [dev-dependencies]
