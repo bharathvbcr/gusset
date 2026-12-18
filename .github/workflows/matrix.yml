@@ -146,6 +146,18 @@ jobs:
         if: success() || failure()
         run: sh bench/record_test.sh
 
+      # R5 allocation bounds on macOS without noisy 10-round latency regression
+      # gating (shared macOS runner variance makes latency comparisons flaky).
+      # Reuses the release archive and staged target/gusset/libgusset.a built
+      # above so we do not pay for an extra macOS VM + Rust release build.
+      - name: Allocation gate (macOS)
+        if: (success() || failure()) && runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          go test -run '^$' -bench . -skip '^(BenchmarkHandleChurn)$' -benchtime=100ms -benchmem ./bench/... > new.txt
+          go test -run '^$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$' -benchtime=100ms -benchmem . >> new.txt
+          make alloc-gate ALLOC_FILE=new.txt
+
   # go.mod declares Go 1.27 (owner override of latest-minus-one, 2026-11-16,
   # DECISIONS). Every other lane floats on the newest 1.27.x patch; this one
   # pins the floor patch, 1.27.0, so behaviour that changed in a later patch
@@ -366,9 +378,13 @@ jobs:
         run: tools/ci/lint.sh cargo-deny
 
   cgocheck2:
-    name: cgocheck2 (R6, R16)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: cgocheck2 (R6, R16, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -376,6 +392,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
+          # llvm-tools: the staging step removes the archive's LTO sections with
+          # its llvm-objcopy, and darwin has no other objcopy.
+          components: llvm-tools
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
@@ -391,9 +410,13 @@ jobs:
         run: GOEXPERIMENT=cgocheck2 go test -timeout 15m ./...
 
   memlimit:
-    name: Memory Limit Bridge
-    runs-on: ubuntu-latest
+    name: Memory Limit Bridge (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -401,6 +424,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
+          # llvm-tools: required on darwin for Mach-O __LLVM LTO stripping.
+          components: llvm-tools
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
@@ -457,9 +482,13 @@ jobs:
         run: go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
 
   race:
-    name: Race & Aggressive GC
-    runs-on: ubuntu-latest
+    name: Race & Aggressive GC (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -469,6 +498,8 @@ jobs:
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
+          # llvm-tools: required on darwin for Mach-O __LLVM LTO stripping.
+          components: llvm-tools
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -605,12 +636,12 @@ jobs:
   # toolchain setup as the musl job below.
   #
   # The image is pinned by the digest of the multi-arch index that
-  # golang:1.27-alpine resolved to on 2026-10-24 (Go 1.27.3 on Alpine 3.24.3,
-  # built 2026-10-21; its linux/amd64 manifest is sha256:bff16a94...). A tag
-  # can be moved under a required check; a digest cannot. The cost is that this
-  # job no longer floats with the Go 1.27.x patch the other jobs get from
-  # setup-go: it tests Go 1.27.3 until the digest is bumped. Bump both musl jobs
-  # together (tests/ci fails if they differ):
+  # golang:1.27-alpine resolved to on 2026-12-18 (Go 1.27.5 on Alpine 3.25.1,
+  # built 2026-12-16; includes linux/amd64 sha256:bb0124fd... and linux/arm64
+  # sha256:03a6877a...). A tag can be moved under a required check; a digest
+  # cannot. Go 1.27.5 includes the GO-2026-6853 LTO-section rejection gate
+  # introduced in 1.27.4. Bump both musl jobs together (tests/ci fails if they
+  # differ):
   #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
   #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
   #     https://registry-1.docker.io/v2/library/golang/manifests/1.27-alpine
@@ -627,7 +658,7 @@ jobs:
     name: R14 sealed staticlibs (musl)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -683,54 +714,72 @@ jobs:
           if-no-files-found: ignore
 
   musl:
-    name: musl (I5, R8)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    name: musl (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # R8's only real enforcer. musl's default thread stack is 128 KiB against
-      # 8 MiB on glibc and darwin, so a deep-recursion test anywhere else passes
-      # whether or not Gusset set the stack size — it proves the platform, not the
-      # runtime. This job is the one place the difference is in play.
-      # Alpine's packaged rust is 1.96.1, below rust-version = "1.100", so
-      # cargo refused to build (exit 101) on every run. rustup installs the
-      # develop channel instead of lowering the floor. The image digest and the
-      # pinned, checksummed rustup-init are explained at the r14-musl job.
+      # R8's only real enforcer, plus full Rust (debug + release) and Go suite
+      # verification on both x86_64 and ARM64 Alpine. musl's default thread
+      # stack is 128 KiB against 8 MiB on glibc and darwin, so a deep-recursion
+      # test anywhere else passes whether or not Gusset set the stack size.
+      # The multi-arch Go 1.27.5 image also enforces GO-2026-6853 LTO-section
+      # rejection on both architectures. The image digest and pinned, checksummed
+      # rustup-init are explained at the r14-musl job.
       - name: Install toolchain
+        env:
+          MUSL_TARGET: ${{ matrix.target }}
         run: |
           . tools/ci/versions.env
-          apk add --no-cache build-base musl-dev
+          apk add --no-cache build-base musl-dev binutils git bash
           apk info -v | sort
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$MUSL_TARGET/rustup-init"
+          case "$MUSL_TARGET" in
+            x86_64-unknown-linux-musl)
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64-unknown-linux-musl)
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              echo "::error::unsupported musl target: $MUSL_TARGET" >&2
+              exit 1
+              ;;
+          esac
           chmod +x /tmp/rustup-init
-          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal --component llvm-tools
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build Rust release
         run: cargo build --locked --release
 
-      # build-base brings binutils, whose objcopy removes the archive's LTO
-      # sections. The image's Go is older than 1.27.4 today; this keeps the job
-      # working the day the pinned image moves.
+      # binutils objcopy / llvm-tools removes the archive's LTO sections so
+      # Go 1.27.5 (GO-2026-6853) accepts the staged target/gusset/libgusset.a.
       - name: Stage the archive cgo links
         run: go generate ./internal/ffi
 
-      - name: Deep recursion and worker stack sizing
-        run: |
-          go test -v -timeout 20m \
-            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
-            ./tests/pitfalls/
+      - name: Run Rust tests
+        run: cargo test --locked --workspace
 
-      # Reads the stack size back off the worker that ran the job. On musl this
-      # fails loudly if the explicit 8 MiB request were ever dropped, instead of
-      # waiting for a deep engine to overflow 128 KiB in production.
-      - name: Worker stack is explicitly sized
-        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+      - name: Run Rust tests (release)
+        run: cargo test --locked --workspace --release
+
+      - name: Run Go test suite
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: go test -v -timeout 15m ./...
 
   cross:
     name: Cross-compile (supported platform set)
@@ -747,6 +796,7 @@ jobs:
             x86_64-unknown-linux-gnu,
             aarch64-unknown-linux-gnu,
             x86_64-unknown-linux-musl,
+            aarch64-unknown-linux-musl,
             x86_64-apple-darwin,
             aarch64-apple-darwin
 

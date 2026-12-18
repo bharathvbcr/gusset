@@ -298,8 +298,10 @@ func TestRustupPinsAreWellFormed(t *testing.T) {
 	if v := vars["RUSTUP_VERSION"]; !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(v) {
 		t.Errorf("tools/ci/versions.env RUSTUP_VERSION=%q, want an exact x.y.z", v)
 	}
-	if v := vars["RUSTUP_INIT_SHA256_X86_64_MUSL"]; !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(v) {
-		t.Errorf("tools/ci/versions.env RUSTUP_INIT_SHA256_X86_64_MUSL=%q, want 64 lowercase hex", v)
+	for _, k := range []string{"RUSTUP_INIT_SHA256_X86_64_MUSL", "RUSTUP_INIT_SHA256_AARCH64_MUSL"} {
+		if v := vars[k]; !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(v) {
+			t.Errorf("tools/ci/versions.env %s=%q, want 64 lowercase hex", k, v)
+		}
 	}
 }
 
@@ -387,6 +389,7 @@ func TestPlantedImageViolationsAreCaught(t *testing.T) {
 		"a redirect onto a longer name":    pinned(okCheck, "cat /tmp/x > /tmp/rustup-init.new", "/tmp/rustup-init -y"),
 		"a download of something else":     pinned(okCheck, `wget -q -O /tmp/other "https://example.invalid/other"`, "/tmp/rustup-init -y"),
 		"long options after -y":            pinned(okCheck, "", "/tmp/rustup-init -y --default-toolchain stable"),
+		"aarch64 musl checksum":            strings.ReplaceAll(verified, "RUSTUP_INIT_SHA256_X86_64_MUSL", "RUSTUP_INIT_SHA256_AARCH64_MUSL"),
 	} {
 		if v := rustupInitViolations("x", step(body)); len(v) != 0 {
 			t.Errorf("%s: the compliant form was flagged: %v", name, v)
