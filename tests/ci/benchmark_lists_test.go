@@ -79,6 +79,12 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip": "seed study; see BenchmarkBatch16.",
 	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
+
+	"bench/adversarial:BenchmarkAdversarialTailLatency":   "Tier 1 adversarial stress benchmark (oversubscribed tail latency up to 2048 callers); excluded from PR CI to bound latency and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialDeadlineStorm": "Tier 1 adversarial stress benchmark (concurrent cooperative and non-cooperative deadline storms); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialPanicFirewall": "Tier 1 adversarial stress benchmark (concurrent Rust panic containment, poisoning, and fresh handle recovery); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialLargePayload":  "Tier 1 adversarial stress benchmark (1 MiB to 64 MiB round-trip, mode 16, and chunked streaming transfers); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialMemLimitGC":    "Tier 1 adversarial stress benchmark (GOMEMLIMIT and AdviseMemoryLimit pacing under concurrent Go+Rust churn); excluded from PR CI and recorded via `make bench-adversarial`.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a
