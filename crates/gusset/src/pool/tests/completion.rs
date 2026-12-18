@@ -1,6 +1,6 @@
 use super::{make_pipe, Must, FORCE_TICKET_ONLY};
 use crate::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
-use crate::pool::completion::{size_completion_pipe, write_completion, WriteEnd};
+use crate::pool::completion::{size_completion_pipe, write_completion, MemorySink, WriteEnd};
 use crate::pool::{
     lock_recover, sys, Handle, IdMap, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX,
     INLINE_RESULT_MAX,
@@ -91,7 +91,11 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(sock >= 0, "socket: {}", std::io::Error::last_os_error());
     sys::set_nonblocking(sock).must("set_nonblocking");
-    let pipe_end = handle.pipe_write_fd.swap(sock, Ordering::AcqRel);
+    let pipe = match handle.completion.as_pipe() {
+        Some(p) => p,
+        None => panic!("expected pipe completion target"),
+    };
+    let pipe_end = pipe.swap_fd(sock);
     assert_eq!(pipe_end, w);
     assert!(!handle.is_poisoned());
 
@@ -122,7 +126,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
         "no log line for the failed write: {text:?}"
     );
 
-    handle.pipe_write_fd.store(pipe_end, Ordering::Release);
+    pipe.store_fd(pipe_end);
     handle.close().must("close");
     // SAFETY: the read end and the socket are owned by this test.
     unsafe {
@@ -199,58 +203,24 @@ fn completion_pipe_sizing_falls_back_to_tickets_then_refuses() {
 /// With the pipe sized for tickets only, a caller that asks for inline
 /// records still gets bare tickets, and every result is taken as before.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn ticket_only_pipe_ignores_the_inline_flag() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
-    let (r, w) = make_pipe();
+    let sink = MemorySink::new();
     *lock_recover(&FORCE_TICKET_ONLY) = Some(std::thread::current().id());
-    let opened = Handle::open(1, w);
+    let opened = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>);
     *lock_recover(&FORCE_TICKET_ONLY) = None;
-    let handle = match opened {
-        Ok(h) => h,
-        Err(e) => panic!("open failed: {}", e),
-    };
+    let handle = opened.must("open");
     assert!(!handle.inline_ok);
     let header = CallHeader {
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
         ..Default::default()
     };
     for input in [&[0u8][..], &[0, 1, 2, 3, 4, 5, 6, 7, 8]] {
-        let ticket = match handle.submit(header, input, 0) {
-            Ok(t) => t,
-            Err(e) => panic!("submit failed: {}", e),
-        };
-        assert_eq!(word(&read_exact_fd(r, 8)), ticket, "expected a bare ticket");
+        let ticket = handle.submit(header, input, 0).must("submit");
+        assert_eq!(sink.read_ticket(), ticket, "expected a bare ticket");
         assert!(matches!(handle.take(ticket), Ok(JobResult::Ok(ref v)) if v == input));
     }
     handle.close().must("close");
-    // SAFETY: the read end is still owned by this test.
-    unsafe {
-        libc::close(r);
-    }
-}
-
-/// Reads exactly `n` bytes from the pipe's read end.
-fn read_exact_fd(r: i32, n: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; n];
-    let mut got = 0usize;
-    let start = std::time::Instant::now();
-    while got < n {
-        // SAFETY: reading into the unfilled tail of a valid buffer.
-        let m = unsafe { libc::read(r, buf.as_mut_ptr().add(got) as *mut libc::c_void, n - got) };
-        if m < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
-            // A non-blocking read end: the write is on its way.
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(10),
-                "timed out"
-            );
-            std::thread::yield_now();
-            continue;
-        }
-        assert!(m > 0, "completion pipe read failed");
-        got += m as usize;
-    }
-    buf
 }
 
 fn word(b: &[u8]) -> u64 {
@@ -263,14 +233,10 @@ fn word(b: &[u8]) -> u64 {
 /// bytes arrives in the record and is never stored; one byte more, an
 /// error, or a caller without the flag gets a bare ticket and a take.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn inline_completion_records_carry_small_results_only_when_asked() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
-    let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
-        Ok(h) => h,
-        Err(e) => panic!("open failed: {}", e),
-    };
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
     assert!(
         handle.inline_ok,
         "a 1-worker pool always fits inline records"
@@ -283,20 +249,17 @@ fn inline_completion_records_carry_small_results_only_when_asked() {
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
         ..Default::default()
     };
-    let submit = |h: CallHeader, input: &[u8]| match handle.submit(h, input, 0) {
-        Ok(t) => t,
-        Err(e) => panic!("submit failed: {}", e),
-    };
+    let submit = |h: CallHeader, input: &[u8]| handle.submit(h, input, 0).must("submit");
 
     // Mode 0 echoes its input, mode byte included.
     for len in [1usize, 7, 8, 9, INLINE_RESULT_MAX - 1, INLINE_RESULT_MAX] {
         let mut input: Vec<u8> = (0..len as u8).collect();
         input[0] = 0;
         let ticket = submit(inline, &input);
-        let head = read_exact_fd(r, 16);
+        let head = sink.read_exact(16);
         assert_eq!(word(&head), ticket | INLINE_RECORD_FLAG, "len {len}");
         assert_eq!(word(&head[8..]), len as u64);
-        let body = read_exact_fd(r, len.div_ceil(8) * 8);
+        let body = sink.read_exact(len.div_ceil(8) * 8);
         assert_eq!(&body[..len], &input[..], "len {len}");
         assert!(body[len..].iter().all(|&b| b == 0), "padding is zeroed");
         assert!(
@@ -306,8 +269,7 @@ fn inline_completion_records_carry_small_results_only_when_asked() {
     }
 
     let bare = |ticket: u64| {
-        let rec = read_exact_fd(r, 8);
-        assert_eq!(word(&rec), ticket, "expected a bare ticket");
+        assert_eq!(sink.read_ticket(), ticket, "expected a bare ticket");
     };
     // One byte over the limit: stored, bare ticket.
     let big = vec![0u8; INLINE_RESULT_MAX + 1];
@@ -324,42 +286,23 @@ fn inline_completion_records_carry_small_results_only_when_asked() {
     assert!(matches!(handle.take(t), Ok(JobResult::Panic { .. })));
 
     handle.close().must("close");
-    // SAFETY: the read end is still owned by this test.
-    unsafe {
-        libc::close(r);
-    }
 }
 
 /// With a ring attached, completions land in its slots and the pipe stays
 /// silent; a full ring spills into the pipe and counts the overflow; a
 /// reader that announced it is parking gets exactly one wake token.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     use std::sync::atomic::Ordering::SeqCst;
-    let (r, w) = make_pipe();
-    // SAFETY: fcntl on a descriptor this test owns.
-    unsafe { libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK) };
-    let handle = match Handle::open(1, w) {
-        Ok(h) => h,
-        Err(e) => panic!("open failed: {}", e),
-    };
-    let ring = match handle.attach_ring() {
-        Ok(r) => r,
-        Err(e) => panic!("attach failed: {}", e),
-    };
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
+    let ring = handle.attach_ring().must("attach");
     assert!(handle.attach_ring().is_err(), "one reader, one ring");
     assert_eq!(ring.shared().capacity, 2, "pool 1 rounds up to 2 slots");
     let header = CallHeader {
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
         ..Default::default()
-    };
-    let pipe_empty = || {
-        let mut b = [0u8; 8];
-        // SAFETY: non-blocking read into a valid stack buffer.
-        let n = unsafe { libc::read(r, b.as_mut_ptr() as *mut libc::c_void, 8) };
-        n < 0
     };
     let settle = |pred: &dyn Fn() -> bool| {
         let start = std::time::Instant::now();
@@ -373,21 +316,18 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
     };
 
     // Three completions, none consumed: two fill the ring, the third
-    // spills into the pipe.
+    // spills into the sink.
     // One at a time: the worker's queue holds only two units. A unit's
     // cancel flag is removed once its completion is published.
     let t: Vec<u64> = (0..3u8)
         .map(|i| {
-            let t = match handle.submit(header, &[0, i], 0) {
-                Ok(t) => t,
-                Err(e) => panic!("submit failed: {}", e),
-            };
+            let t = handle.submit(header, &[0, i], 0).must("submit");
             settle(&|| lock_recover(&handle.cancel_flags).is_empty());
             t
         })
         .collect();
     assert_eq!(ring.shared().overflow.load(SeqCst), 1);
-    let spilled = read_exact_fd(r, 24);
+    let spilled = sink.read_exact(24);
     assert_eq!(word(&spilled) & !INLINE_RECORD_FLAG, t[2]);
     let mut head = 0u64;
     for (i, &ticket) in t[..2].iter().enumerate() {
@@ -399,28 +339,22 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
         assert_eq!(words[1], 2, "two-byte echo");
         assert_eq!(words[2].to_ne_bytes()[..2], [0, i as u8]);
     }
-    assert!(pipe_empty(), "ring completions must not touch the pipe");
+    assert!(sink.is_empty(), "ring completions must not touch the sink");
 
     // A reader that is about to park gets one token for the next publish.
     ring.shared().waiting.store(1, SeqCst);
-    let t4 = match handle.submit(header, &[0], 0) {
-        Ok(t) => t,
-        Err(e) => panic!("submit failed: {}", e),
-    };
-    assert_eq!(word(&read_exact_fd(r, 8)), 0, "wake token is ticket 0");
+    let t4 = handle.submit(header, &[0], 0).must("submit");
+    assert_eq!(sink.read_ticket(), 0, "wake token is ticket 0");
     assert_eq!(ring.shared().waiting.load(SeqCst), 0);
     let words = match ring.pop_for_test(&mut head) {
         Some(w) => w,
         None => panic!("woken reader found the ring empty"),
     };
     assert_eq!(words[0], t4 | INLINE_RECORD_FLAG);
-    assert!(pipe_empty(), "one park, one token");
+    assert!(sink.is_empty(), "one park, one token");
 
     // Bare tickets (a panic) use the ring too; the result is stored.
-    let t5 = match handle.submit(header, &[1], 0) {
-        Ok(t) => t,
-        Err(e) => panic!("submit failed: {}", e),
-    };
+    let t5 = handle.submit(header, &[1], 0).must("submit");
     settle(&|| lock_recover(&handle.cancel_flags).is_empty());
     let words = match ring.pop_for_test(&mut head) {
         Some(w) => w,
@@ -432,41 +366,34 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
     handle.close().must("close");
     // The ring outlives the handle for as long as the reader holds it.
     assert_eq!(ring.shared().capacity, 2);
-    // SAFETY: the read end is still owned by this test.
-    unsafe {
-        libc::close(r);
-    }
 }
 
 /// Stress: the whole completion path — queue, workers, ring, waiting flag
 /// and wake tokens — against a reader that follows Go's `ticketReader`
 /// (`next` / `waitRing` in handle.go): poll the ring, announce `waiting`,
-/// re-check, park on the pipe, count owed tokens. Submitters hold one of
+/// re-check, park on the sink, count owed tokens. Submitters hold one of
 /// `pool_size` permits per job, returned when the reader delivers it, as
 /// Go's semaphore does (I4). Every completion must arrive, and none may
 /// sit unread behind a parked reader or wait in the queue beside idle
 /// workers: the reader parks with a timeout, and a timeout with work
 /// outstanding fails the test with the state it found.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Condvar;
     use std::time::{Duration, Instant};
 
-    for &(pool, jobs, submitters) in &[(1usize, 3000u64, 2usize), (2, 6000, 4), (4, 8000, 8)] {
-        let (r, w) = make_pipe();
-        // SAFETY: fcntl on a descriptor this test owns.
-        unsafe { libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK) };
-        let handle = match Handle::open(pool as u32, w) {
-            Ok(h) => h,
-            Err(e) => panic!("open failed: {}", e),
-        };
-        let ring = match handle.attach_ring() {
-            Ok(r) => r,
-            Err(e) => panic!("attach failed: {}", e),
-        };
+    let cases: &[(usize, u64, usize)] = if cfg!(miri) {
+        &[(1, 20, 2), (2, 30, 2)]
+    } else {
+        &[(1, 3000, 2), (2, 6000, 4), (4, 8000, 8)]
+    };
+
+    for &(pool, jobs, submitters) in cases {
+        let sink = MemorySink::new();
+        let handle = Handle::open_with_sink(pool as u32, Arc::clone(&sink) as Arc<_>).must("open");
+        let ring = handle.attach_ring().must("attach");
         let permits = Arc::new((Mutex::new(pool), Condvar::new()));
         let outstanding: Arc<Mutex<IdMap<u64, Instant>>> = Arc::new(Mutex::new(IdMap::default()));
         let submitted = Arc::new(AtomicU64::new(0));
@@ -533,14 +460,6 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
         let shared = ring.shared();
         let overflow_pending =
             |seen: u64| (shared.overflow.load(SeqCst).wrapping_sub(seen) as i64) > 0;
-        let read_now = |buf: &mut Vec<u8>| {
-            let mut tmp = [0u8; 512];
-            // SAFETY: non-blocking read into a valid stack buffer.
-            let n = unsafe { libc::read(r, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
-            if n > 0 {
-                buf.extend_from_slice(&tmp[..n as usize]);
-            }
-        };
         let deliver = |ticket: u64, delivered: &mut u64| {
             if lock_recover(&outstanding).remove(&ticket).is_none() {
                 // Taken results are stored; inline ones are not.
@@ -557,7 +476,7 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
                 deliver(words[0] & !INLINE_RECORD_FLAG, &mut delivered);
                 continue;
             }
-            // Whole records already read from the pipe.
+            // Whole records already read from the sink.
             if buf.len() >= 8 {
                 let w0 = word(&buf);
                 let size = if w0 & INLINE_RECORD_FLAG == 0 {
@@ -580,7 +499,7 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
             }
             if overflow_pending(overflow_seen) || tokens_owed > 0 {
                 let before = buf.len();
-                read_now(&mut buf);
+                sink.drain_into(&mut buf);
                 if buf.len() != before {
                     continue;
                 }
@@ -591,18 +510,11 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
             if let Some(words) = ring.pop_for_test(&mut head) {
                 popped = Some(words);
             } else if !overflow_pending(overflow_seen) {
-                let mut pfd = libc::pollfd {
-                    fd: r,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: one valid pollfd.
-                let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
-                if rc == 0 {
+                if !sink.wait_ready(Duration::from_secs(10)) {
                     let out = lock_recover(&outstanding);
                     let oldest = out.values().map(|t| t.elapsed()).max();
                     panic!(
-                        "pool {pool}: reader parked 5 s with {} job(s) outstanding (oldest {:?}); \
+                        "pool {pool}: reader parked 10 s with {} job(s) outstanding (oldest {:?}); \
                              ring head ready: {}, waiting={}, overflow={} seen={}, in_flight={}",
                         out.len(),
                         oldest,
@@ -613,7 +525,7 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
                         handle.in_flight(),
                     );
                 }
-                read_now(&mut buf);
+                sink.drain_into(&mut buf);
             }
             if shared.waiting.swap(0, SeqCst) == 0 {
                 tokens_owed += 1;
@@ -628,7 +540,7 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
                 .max()
             {
                 assert!(
-                    age < Duration::from_secs(5),
+                    age < Duration::from_secs(10),
                     "pool {pool}: a job has been outstanding for {age:?}"
                 );
             }
@@ -640,10 +552,6 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
         }
         assert!(lock_recover(&outstanding).is_empty());
         handle.close().must("close");
-        // SAFETY: the read end is still owned by this test.
-        unsafe {
-            libc::close(r);
-        }
     }
 }
 
@@ -658,19 +566,12 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
 /// finally closed the descriptor after joining every worker (unbounded
 /// for an engine that never checks its cancel flag).
 #[test]
-#[cfg_attr(miri, ignore)]
 fn overflow_counts_only_spills_that_reached_the_pipe() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     use std::sync::atomic::Ordering::SeqCst;
-    let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
-        Ok(h) => h,
-        Err(e) => panic!("open failed: {}", e),
-    };
-    let ring = match handle.attach_ring() {
-        Ok(r) => r,
-        Err(e) => panic!("attach failed: {}", e),
-    };
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
+    let ring = handle.attach_ring().must("attach");
     let header = CallHeader {
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
         ..Default::default()
@@ -687,31 +588,16 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
     };
     // Fill the ring (two slots for a pool of one); nobody consumes it.
     for i in 0..2u8 {
-        if let Err(e) = handle.submit(header, &[0, i], 0) {
-            panic!("submit failed: {}", e);
-        }
+        handle.submit(header, &[0, i], 0).must("submit");
         settle(&handle);
     }
     assert_eq!(ring.shared().overflow.load(SeqCst), 0);
 
-    // Fill the pipe so a spilled record cannot be written. The write end
-    // is non-blocking (open set it), so this stops at EAGAIN.
-    let junk = [0u8; 4096];
-    for chunk in [4096usize, 1] {
-        loop {
-            // SAFETY: writing from a valid buffer to a descriptor this
-            // test created; the handle has not closed it yet.
-            let n = unsafe { libc::write(w, junk.as_ptr() as *const libc::c_void, chunk) };
-            if n < 0 {
-                break;
-            }
-        }
-    }
+    // Mark the sink full so a spilled record cannot be written until close.
+    sink.set_full(true);
 
-    // The third completion finds the ring and the pipe full, and retries.
-    if let Err(e) = handle.submit(header, &[0, 2], 0) {
-        panic!("submit failed: {}", e);
-    }
+    // The third completion finds the ring and the sink full, and blocks.
+    handle.submit(header, &[0, 2], 0).must("submit");
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(
         lock_recover(&handle.cancel_flags).len(),
@@ -719,7 +605,7 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
         "the worker should still be retrying the spill"
     );
 
-    // Closing abandons the spill: nothing reached the pipe.
+    // Closing abandons the spill: nothing reached the sink.
     handle.close().must("close");
     assert_eq!(
         ring.shared().overflow.load(SeqCst),
@@ -727,8 +613,4 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
         "an abandoned spill was counted as a record in the pipe; the reader \
              would poll for it instead of parking"
     );
-    // SAFETY: the read end is still owned by this test; close() took the write end.
-    unsafe {
-        libc::close(r);
-    }
 }

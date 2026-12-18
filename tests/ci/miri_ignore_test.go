@@ -11,15 +11,13 @@ import (
 	"unicode/utf8"
 )
 
-// The nightly Miri job runs `cargo miri test -p gusset --lib`, and Miri cannot
-// run pipe(2), the worker threads or the pipe fcntls a real Handle needs. Every
-// lib test that opens a pipe or a Handle therefore carries
-// #[cfg_attr(miri, ignore)] (nightly.yml says so beside the command). A test
-// added without it fails only in Miri, and only once every earlier Miri step
-// passes: open_refuses_a_descriptor_that_is_not_a_pipe_write_end and three
-// respawn tests waited behind a cancelled job for days and then failed with
-// "unsupported operation: fcntl" (run 40065501109). This makes that a per-push
-// failure instead.
+// The Miri jobs (PR matrix.yml and nightly.yml) run `cargo miri test -p gusset
+// --lib`, and Miri cannot run pipe(2) or the pipe fcntls a real OS-backed
+// Handle needs. Every lib test that opens a real pipe, socketpair, or OS-backed
+// Handle therefore carries #[cfg_attr(miri, ignore)], while pure-Rust tests and
+// Handle::open_with_sink tests must NOT carry #[cfg_attr(miri, ignore)] so
+// tests do not silently stay skipped under Miri after migrating to
+// CompletionSink. This guard enforces both directions on every push.
 //
 // The scan covers every .rs file under crates/gusset/src, the whole --lib
 // target. A test usually reaches the OS through a helper, not by naming libc
@@ -46,7 +44,21 @@ import (
 // wanted under Miri, narrow this one line.
 
 // needsOS names the calls that reach pipe(2), a socket or a real Handle directly.
+// Every #[test] reaching one of these MUST carry #[cfg_attr(miri, ignore)].
 var needsOS = regexp.MustCompile(`\bmake_pipe\(|\bHandle::open\(|\bHandle::open_classified\(|\bgusset_handle_open\(|\blibc::pipe2?\(|\blibc::socketpair\(|\bUnixStream::pair\(`)
+
+// mayNeedOS names additional host syscalls (sigaltstack, mmap, fcntl) that
+// justify #[cfg_attr(miri, ignore)] on low-level sys tests without forcing
+// pure error-path tests (like set_nonblocking(-1)) to be ignored.
+var mayNeedOS = regexp.MustCompile(`\blibc::sigaltstack\(|\blibc::mmap\(|\blibc::fcntl\(`)
+
+// sinkMiriExempt lists pool internals that call mayNeedOS on real OS handles
+// but skip those syscalls under #[cfg(all(test, miri))] for sink-backed
+// handles, so they must not propagate mayNeedOS into Handle::open_with_sink.
+var sinkMiriExempt = map[string]bool{
+	"worker_loop":          true,
+	"spawn_workers_locked": true,
+}
 
 // rsFnDecl matches a function declaration, with any visibility and qualifier a
 // test module is likely to use.
@@ -306,14 +318,31 @@ func callsAny(body string, names, types map[string]bool) bool {
 // osFunctions is the set of non-test function names whose bodies reach the OS
 // directly or through another such function, to a fixed point.
 func osFunctions(fns []rsFn, types map[string]bool) map[string]bool {
+	return reachingFunctions(fns, types, needsOS, nil)
+}
+
+// justifyIgnoreFunctions is the set of non-test function names whose bodies
+// reach either needsOS or mayNeedOS (excluding sinkMiriExempt helpers), to a
+// fixed point. A #[test] carrying #[cfg_attr(miri, ignore)] must reach this
+// set directly or transitively.
+func justifyIgnoreFunctions(fns []rsFn, types map[string]bool) map[string]bool {
+	found := osFunctions(fns, types)
+	extra := reachingFunctions(fns, types, mayNeedOS, sinkMiriExempt)
+	for name := range extra {
+		found[name] = true
+	}
+	return found
+}
+
+func reachingFunctions(fns []rsFn, types map[string]bool, direct *regexp.Regexp, exempt map[string]bool) map[string]bool {
 	found := map[string]bool{}
 	for changed := true; changed; {
 		changed = false
 		for _, f := range fns {
-			if f.test || found[f.name] {
+			if f.test || found[f.name] || exempt[f.name] {
 				continue
 			}
-			if needsOS.MatchString(f.body) || callsAny(f.body, found, types) {
+			if direct.MatchString(f.body) || callsAny(f.body, found, types) {
 				found[f.name] = true
 				changed = true
 			}
@@ -328,6 +357,19 @@ func unignoredOSTests(fns []rsFn, osFns, types map[string]bool) []string {
 	var bad []string
 	for _, f := range fns {
 		if f.test && !f.ignored && (needsOS.MatchString(f.body) || callsAny(f.body, osFns, types)) {
+			bad = append(bad, f.name)
+		}
+	}
+	return bad
+}
+
+// unnecessarilyIgnoredTests returns the names of #[test] functions that carry
+// #[cfg_attr(miri, ignore)] (or #[ignore]) even though they do not reach any
+// OS call in needsOS/mayNeedOS (directly or through justifyFns).
+func unnecessarilyIgnoredTests(fns []rsFn, justifyFns, types map[string]bool) []string {
+	var bad []string
+	for _, f := range fns {
+		if f.test && f.ignored && !needsOS.MatchString(f.body) && !mayNeedOS.MatchString(f.body) && !callsAny(f.body, justifyFns, types) {
 			bad = append(bad, f.name)
 		}
 	}
@@ -411,6 +453,7 @@ func TestLibTestsThatNeedTheOSAreIgnoredUnderMiri(t *testing.T) {
 	if !osFns["make_pipe"] && !osFns["pipe"] {
 		t.Fatalf("no pipe helper recognised as an OS function (%d found); the call-through rule scans nothing", len(osFns))
 	}
+	justifyFns := justifyIgnoreFunctions(all, types)
 	var paths []string
 	for p := range perFile {
 		paths = append(paths, p)
@@ -418,7 +461,10 @@ func TestLibTestsThatNeedTheOSAreIgnoredUnderMiri(t *testing.T) {
 	sort.Strings(paths)
 	for _, path := range paths {
 		for _, name := range unignoredOSTests(perFile[path], osFns, types) {
-			t.Errorf("%s: test %s opens a pipe or a Handle (directly or through a helper) but has no #[cfg_attr(miri, ignore)]; the nightly Miri job fails on it", path, name)
+			t.Errorf("%s: test %s opens a pipe or a Handle (directly or through a helper) but has no #[cfg_attr(miri, ignore)]; the Miri job fails on it", path, name)
+		}
+		for _, name := range unnecessarilyIgnoredTests(perFile[path], justifyFns, types) {
+			t.Errorf("%s: test %s carries #[cfg_attr(miri, ignore)] but does not reach any OS-only call; remove the ignore so Miri executes it", path, name)
 		}
 	}
 }
@@ -431,6 +477,15 @@ func flagged(src string) (bad string, attrs, parsed int) {
 	crateNames(code, types)
 	attrs, parsed = checkTestsParsed(code, fns)
 	return strings.Join(unignoredOSTests(fns, osFunctions(fns, types), types), ","), attrs, parsed
+}
+
+// flaggedUnnecessary runs the reverse guard over one source text.
+func flaggedUnnecessary(src string) string {
+	code := rustCode(src)
+	fns := parseRsFns(code)
+	types := map[string]bool{}
+	crateNames(code, types)
+	return strings.Join(unnecessarilyIgnoredTests(fns, justifyIgnoreFunctions(fns, types), types), ",")
 }
 
 func TestMiriIgnoreRuleOnFixtures(t *testing.T) {
@@ -641,5 +696,56 @@ fn via_socketpair_helper() { let (w, r) = tiny(); }
 	// A one-line `#[test] fn` is not read; the count must say so.
 	if _, a, p := flagged("#[test] fn one_liner() { make_pipe(); }\n"); a == p {
 		t.Errorf("a one-line #[test] fn was parsed (attrs %d, parsed %d); the parse check cannot see a test the parser lost", a, p)
+	}
+
+	// Bidirectional check: tests that do not reach any OS call must not carry
+	// #[cfg_attr(miri, ignore)], including Handle::open_with_sink tests.
+	const reverseFixture = `
+fn install_sigaltstack() {
+    unsafe { libc::sigaltstack(std::ptr::null(), std::ptr::null_mut()); }
+}
+
+fn worker_loop() {
+    install_sigaltstack();
+}
+
+struct Handle;
+impl Handle {
+    fn open_with_sink() {
+        worker_loop();
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn stale_pure_ignore() {
+    assert_eq!(1 + 1, 2);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn stale_sink_ignore() {
+    Handle::open_with_sink();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn valid_sigaltstack_ignore() {
+    install_sigaltstack();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn valid_pipe_ignore() {
+    let _ = make_pipe();
+}
+
+#[test]
+fn active_sink_test() {
+    Handle::open_with_sink();
+}
+`
+	if got := flaggedUnnecessary(reverseFixture); got != "stale_pure_ignore,stale_sink_ignore" {
+		t.Errorf("flaggedUnnecessary = %q; want %q", got, "stale_pure_ignore,stale_sink_ignore")
 	}
 }

@@ -1,5 +1,6 @@
-use super::{make_pipe, read_ticket, Must, REGISTRY_TEST_LOCK};
+use super::{Must, REGISTRY_TEST_LOCK};
 use crate::header::CallHeader;
+use crate::pool::completion::MemorySink;
 use crate::pool::{
     clear_engine_handlers, has_engine_handler, lock_recover, register_engine, Handle, JobResult,
 };
@@ -10,7 +11,6 @@ use std::thread;
 /// Opcode 0 never reaches the registry. Registering it must fail, and the
 /// handler must not become the one opcode 0 actually runs.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn register_engine_rejects_opcode_zero() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     let marker = Arc::new(AtomicBool::new(false));
@@ -27,11 +27,11 @@ fn register_engine_rejects_opcode_zero() {
         "refusal must name opcode 0, got: {err}"
     );
 
-    let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
     let header = CallHeader::default();
     let ticket = handle.submit(header, b"nope", 0).must("submit");
-    assert_eq!(read_ticket(r), ticket);
+    assert_eq!(sink.read_ticket(), ticket);
     match handle.take(ticket).must("take") {
         JobResult::Err(msg) => assert!(
             msg.contains("no engine handler registered"),
@@ -44,14 +44,10 @@ fn register_engine_rejects_opcode_zero() {
         "the refused opcode-0 handler ran"
     );
     handle.close().must("close");
-    unsafe {
-        libc::close(r);
-    }
 }
 
 /// A second `register_engine` for the same opcode must not replace the first.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn register_engine_does_not_overwrite_an_opcode() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9301;
@@ -66,22 +62,19 @@ fn register_engine_does_not_overwrite_an_opcode() {
         Err(e) => assert!(e.contains("already registered"), "got: {e}"),
     }
 
-    let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
     let header = CallHeader {
         reserved: OPCODE,
         ..Default::default()
     };
     let ticket = handle.submit(header, b"x", 0).must("submit");
-    assert_eq!(read_ticket(r), ticket);
+    assert_eq!(sink.read_ticket(), ticket);
     match handle.take(ticket).must("take") {
         JobResult::Ok(bytes) => assert_eq!(bytes, vec![1], "the first handler must still run"),
         other => panic!("unexpected result: {other:?}"),
     }
     handle.close().must("close");
-    unsafe {
-        libc::close(r);
-    }
 }
 
 /// Poison is per handle. The engine hook is process-global and stays
@@ -89,7 +82,6 @@ fn register_engine_does_not_overwrite_an_opcode() {
 /// existing API) drops that state, and the next handle does not work
 /// until the adopter registers again. The poisoned handle stays poisoned.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9303;
@@ -102,8 +94,8 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     })
     .must("register");
 
-    let (r1, w1) = make_pipe();
-    let poisoned = Handle::open(1, w1).must("open poisoned");
+    let sink1 = MemorySink::new();
+    let poisoned = Handle::open_with_sink(1, Arc::clone(&sink1) as Arc<_>).must("open poisoned");
     let header = CallHeader {
         reserved: OPCODE,
         ..Default::default()
@@ -111,7 +103,7 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     let ticket = poisoned
         .submit(header, b"poison-this-handle", 0)
         .must("submit");
-    assert_eq!(read_ticket(r1), ticket);
+    assert_eq!(sink1.read_ticket(), ticket);
     assert!(
         matches!(poisoned.take(ticket).must("take"), JobResult::Panic { .. }),
         "the engine panic must come back as a panic result"
@@ -125,10 +117,10 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
         "the process-global engine must still be installed after a handle is poisoned"
     );
 
-    let (r2, w2) = make_pipe();
-    let live = Handle::open(1, w2).must("open live");
+    let sink2 = MemorySink::new();
+    let live = Handle::open_with_sink(1, Arc::clone(&sink2) as Arc<_>).must("open live");
     let ticket = live.submit(header, b"still-here", 0).must("submit live");
-    assert_eq!(read_ticket(r2), ticket);
+    assert_eq!(sink2.read_ticket(), ticket);
     match live.take(ticket).must("take live") {
         JobResult::Ok(bytes) => assert_eq!(bytes, b"still-here"),
         other => {
@@ -142,7 +134,7 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
         "clear_engine_handlers must drop the hook the adopter installed"
     );
     let ticket = live.submit(header, b"again", 0).must("submit after clear");
-    assert_eq!(read_ticket(r2), ticket);
+    assert_eq!(sink2.read_ticket(), ticket);
     match live.take(ticket).must("take after clear") {
         JobResult::Err(msg) => assert!(
             msg.contains("no engine handler registered"),
@@ -153,7 +145,7 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
 
     register_engine(OPCODE, |_ctx, input: &[u8]| Ok(input.to_vec())).must("reinstall");
     let ticket = live.submit(header, b"back", 0).must("submit reinstalled");
-    assert_eq!(read_ticket(r2), ticket);
+    assert_eq!(sink2.read_ticket(), ticket);
     match live.take(ticket).must("take reinstalled") {
         JobResult::Ok(bytes) => assert_eq!(bytes, b"back"),
         other => panic!("reinstalled engine did not run: {other:?}"),
@@ -165,16 +157,11 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
 
     poisoned.close().must("close poisoned");
     live.close().must("close live");
-    unsafe {
-        libc::close(r1);
-        libc::close(r2);
-    }
 }
 
 /// `close` must return while a worker is still inside an engine that
 /// ignores cancellation, and must not report that the join succeeded.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn close_returns_while_a_worker_ignores_cancel() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9302;
@@ -192,8 +179,8 @@ fn close_returns_while_a_worker_ignores_cancel() {
     })
     .must("register");
 
-    let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let sink = MemorySink::new();
+    let handle = Handle::open_with_sink(1, Arc::clone(&sink) as Arc<_>).must("open");
     let header = CallHeader {
         reserved: OPCODE,
         ..Default::default()
@@ -202,7 +189,7 @@ fn close_returns_while_a_worker_ignores_cancel() {
     let started = std::time::Instant::now();
     while !entered.load(Ordering::Acquire) {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < std::time::Duration::from_secs(10),
             "the engine never started"
         );
         thread::sleep(std::time::Duration::from_millis(5));
@@ -213,7 +200,7 @@ fn close_returns_while_a_worker_ignores_cancel() {
     thread::spawn(move || {
         let _ = tx.send(closing.close_within(std::time::Duration::from_millis(200)));
     });
-    let outcome = rx.recv_timeout(std::time::Duration::from_secs(2));
+    let outcome = rx.recv_timeout(std::time::Duration::from_secs(10));
     // Unblock the worker even when close failed to return, so this test
     // cannot leave a thread behind for the rest of the binary.
     release.store(true, Ordering::Release);
@@ -223,15 +210,12 @@ fn close_returns_while_a_worker_ignores_cancel() {
             "close must report the expired budget, got: {msg}"
         ),
         Ok(Ok(())) => panic!("close joined a worker that was still inside the engine"),
-        Err(_) => panic!("close did not return within 2s; the join is unbounded"),
+        Err(_) => panic!("close did not return within 10s; the join is unbounded"),
     }
 
     let settle = std::time::Instant::now();
-    while handle.in_flight() != 0 && settle.elapsed() < std::time::Duration::from_secs(2) {
+    while handle.in_flight() != 0 && settle.elapsed() < std::time::Duration::from_secs(10) {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
-    unsafe {
-        libc::close(r);
-    }
 }

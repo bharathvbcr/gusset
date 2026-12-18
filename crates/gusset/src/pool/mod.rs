@@ -30,12 +30,12 @@ pub use worker::WORKER_STACK_SIZE;
 use crate::ffi::guard::install_panic_hook;
 use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
 use buffers::BufferSlot;
-use completion::size_completion_pipe;
+use completion::{size_completion_pipe, CompletionTarget, PipeWriter};
 use lifecycle::LIVE_HANDLES;
 use queue::{JobQueue, PushError, QueueSender};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use sys::RawBuffer;
@@ -212,15 +212,16 @@ fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Represents an active Gusset runtime handle (I4).
 pub struct Handle {
     pool_size: usize,
-    /// Completion-pipe write descriptor, or -1 when this handle does not own one.
+    /// Completion destination (OS pipe in production; optional in-memory sink
+    /// under `cfg(test)`).
     ///
-    /// Held as an atomic so ownership transfers at a single point: `open` publishes
-    /// the descriptor only after the handle is fully constructed, and `close` takes
-    /// it back with a swap. A handle that fails to open therefore never closes a
-    /// descriptor the caller is still responsible for, and no descriptor is closed
-    /// twice — which would otherwise shut an unrelated file that reused the number.
-    pipe_write_fd: AtomicI32,
-    pipe_write_lock: Mutex<()>,
+    /// For OS pipes, ownership transfers at a single point: `open` publishes
+    /// the descriptor only after the handle is fully constructed, and `close`
+    /// takes it back with a swap. A handle that fails to open therefore never
+    /// closes a descriptor the caller is still responsible for, and no
+    /// descriptor is closed twice — which would otherwise shut an unrelated
+    /// file that reused the number.
+    completion: CompletionTarget,
     poisoned: AtomicBool,
     closed: AtomicBool,
     /// No mutex of its own: `close` closes the queue, whose push refuses a
@@ -410,8 +411,7 @@ impl Handle {
         let handle = Arc::new(Self {
             pool_size,
             // Not owned yet: published below, only once the pool is fully up.
-            pipe_write_fd: AtomicI32::new(-1),
-            pipe_write_lock: Mutex::new(()),
+            completion: CompletionTarget::Pipe(PipeWriter::new()),
             poisoned: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             sender,
@@ -450,11 +450,73 @@ impl Handle {
         // Take ownership of the completion pipe only now that opening has
         // succeeded. On any error path above, the descriptor stays the caller's and
         // Drop closes nothing.
-        handle.pipe_write_fd.store(pipe_write_fd, Ordering::Release);
+        handle.completion.publish_fd(pipe_write_fd);
 
         // Register for gusset_shutdown. Registered last so a handle that failed to
         // open never appears, and pruned here so the list cannot grow without bound
         // across many open/close cycles.
+        {
+            let mut registry = lock_recover(&LIVE_HANDLES);
+            registry.retain(|w| w.strong_count() > 0);
+            registry.push(Arc::downgrade(&handle));
+        }
+
+        Ok(handle)
+    }
+
+    /// Test-only constructor backed by an in-memory [`completion::CompletionSink`].
+    ///
+    /// Skips OS pipe validation, pipe capacity sizing, and `O_NONBLOCK` setup so
+    /// core `Handle` lifecycle, completion, cancellation, buffer, and panic-firewall
+    /// unit tests execute under Miri without OS pipe descriptors.
+    #[cfg(test)]
+    fn open_with_sink(
+        pool_size: u32,
+        sink: Arc<dyn completion::CompletionSink>,
+    ) -> Result<Arc<Self>, String> {
+        install_panic_hook();
+
+        let pool_size = if pool_size == 0 {
+            DEFAULT_POOL_SIZE
+        } else {
+            pool_size as usize
+        };
+
+        if pool_size > MAX_POOL_SIZE {
+            return Err(format!(
+                "pool_size {} exceeds maximum {} (each worker is an OS thread with an 8 MiB stack)",
+                pool_size, MAX_POOL_SIZE
+            ));
+        }
+
+        let inline_ok = !tests::force_ticket_only();
+        let (sender, receiver) = JobQueue::new(pool_size * 2);
+
+        let handle = Arc::new(Self {
+            pool_size,
+            completion: CompletionTarget::Sink(sink),
+            poisoned: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            sender,
+            results: Mutex::new(IdMap::default()),
+            cancel_flags: Mutex::new(IdMap::default()),
+            buffers: Mutex::new(IdMap::default()),
+            next_worker_id: AtomicU64::new(0),
+            workers: Mutex::new(Vec::with_capacity(pool_size)),
+            receiver,
+            self_weak: Mutex::new(Weak::new()),
+            exited: Arc::new(AtomicUsize::new(0)),
+            respawn_pending: AtomicBool::new(false),
+            respawn_lock: Mutex::new(()),
+            inline_ok,
+            ring: std::sync::OnceLock::new(),
+        });
+
+        *lock_recover(&handle.self_weak) = Arc::downgrade(&handle);
+
+        let pool: &Handle = &handle;
+        pool.spawn_workers(pool_size)?;
+
         {
             let mut registry = lock_recover(&LIVE_HANDLES);
             registry.retain(|w| w.strong_count() > 0);
