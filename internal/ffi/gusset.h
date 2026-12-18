@@ -163,7 +163,10 @@ int32_t gusset_init(void);
 /* FFI_OK: drained. FFI_ERR: drain budget expired with work in flight.
  * FFI_PANIC: shutdown itself panicked; drain state unknown. */
 int32_t gusset_shutdown(uint32_t drain_ms);
-int32_t gusset_handle_open(uint32_t pool_size, int32_t pipe_write_fd, GussetHandle** out_handle, FfiStatus* status);
+/* Opens a handle with a worker pool. wake_handle is a POSIX pipe write fd cast
+ * to uintptr_t on Unix, or a Winsock SOCKET on Windows (ABI v3). On FFI_OK
+ * Gusset takes ownership of wake_handle; on failure it is left untouched. */
+int32_t gusset_handle_open(uint32_t pool_size, uintptr_t wake_handle, GussetHandle** out_handle, FfiStatus* status);
 int32_t gusset_handle_close(GussetHandle* handle, FfiStatus* status);
 int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint8_t* input_ptr, size_t input_len, uint64_t buffer_id, uint64_t* out_ticket, FfiStatus* status);
 /* Takes the result of a completed ticket. On FFI_OK, *out_buf_id is 0 or the id

@@ -23,6 +23,9 @@
 pub mod procfs;
 
 use std::path::PathBuf;
+#[cfg(not(unix))]
+use std::time::Duration;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// How long [`read_ticket`] waits for a completion before failing the test.
@@ -60,6 +63,7 @@ impl<T> Must<T> for Option<T> {
 /// The write end is handed to `Handle::open`, which takes ownership of it and
 /// closes it in `close()`. The read end stays with the caller, which must close
 /// it itself.
+#[cfg(unix)]
 pub fn make_pipe() -> (i32, i32) {
     let mut fds = [0i32; 2];
     // SAFETY: `fds` is a valid two-element array for pipe(2) to fill.
@@ -70,6 +74,7 @@ pub fn make_pipe() -> (i32, i32) {
 
 /// Reads one completion ticket, failing the test if none arrives within
 /// [`TICKET_WAIT`] or the pipe closes first.
+#[cfg(unix)]
 pub fn read_ticket(fd: i32) -> u64 {
     match read_ticket_within(fd, TICKET_WAIT) {
         Some(t) => t,
@@ -84,6 +89,7 @@ pub fn read_ticket(fd: i32) -> u64 {
 /// `PIPE_BUF`, but a short read is still permitted by the interface and a test
 /// that assumed otherwise would fail rarely and confusingly. A failed or
 /// interrupted `poll` retries until the deadline rather than failing at once.
+#[cfg(unix)]
 pub fn read_ticket_within(fd: i32, limit: Duration) -> Option<u64> {
     let deadline = Instant::now() + limit;
     let mut buf = [0u8; 8];

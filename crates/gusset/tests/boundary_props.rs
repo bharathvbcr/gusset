@@ -11,7 +11,9 @@
 
 mod props;
 
-use props::{check_job_context, check_ring, check_submit, check_truncate, header_from, iters, Rng};
+#[cfg(unix)]
+use props::check_submit;
+use props::{check_job_context, check_ring, check_truncate, header_from, iters, Rng};
 
 #[test]
 fn truncate_payload_is_a_bounded_char_boundary_prefix() {
@@ -55,6 +57,7 @@ fn any_header_bytes_make_a_sound_job_context() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn submitted_headers_complete_once_with_exact_records_pipe() {
     let mut rng = Rng(0xE703_7ED1_A0B4_28DB);
@@ -66,6 +69,7 @@ fn submitted_headers_complete_once_with_exact_records_pipe() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn submitted_headers_complete_once_with_exact_records_ring() {
     let mut rng = Rng(0x8EBC_6AF0_9C88_C6E3);

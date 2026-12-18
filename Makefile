@@ -287,15 +287,14 @@ bench-alloc-counters:
 	RECORD_DIR=. bench/record.sh bench/results/alloc-counters/$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		cargo:gusset/alloc_counters
 
-# Supported platform set, compile-verified. Gusset is unix-only by construction
-# (POSIX pipe, sigaltstack, pthread stack accounting); lib.rs fails the build on a
-# non-unix target rather than letting it fail deep inside pool::sys.
+# Supported platform set, compile-verified. Linux (glibc and musl), macOS, and
+# Windows (GNU and MSVC) are supported; lib.rs fails the build with a named error
+# on any other target (FreeBSD, OpenBSD, illumos, ...) rather than letting it fail
+# deep inside pool::sys.
 #
-# x86_64-apple-darwin is in the set because docs/platforms.md and CONTRIBUTING.md
-# call it supported; it was the one claim `make cross` never compiled. Adding a
-# target that cannot be installed is an error, not a skip: a platform that was
-# not compiled must not read as one that was.
-CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin
+# Adding a target that cannot be installed is an error, not a skip: a platform
+# that was not compiled must not read as one that was.
+CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnu x86_64-pc-windows-msvc
 cross:
 	@for t in $(CROSS_TARGETS); do \
 		echo "== cargo check --target $$t"; \

@@ -5,7 +5,7 @@ use crate::pool::{
     lock_recover, sys, Handle, IdMap, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX,
     INLINE_RESULT_MAX,
 };
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ fn full_pipe() -> (i32, i32) {
 fn write_completion_gives_up_on_a_full_pipe_once_the_handle_closes() {
     let (r, w) = full_pipe();
     let lock = Mutex::new(());
-    let fd = AtomicI32::new(w);
+    let fd = AtomicUsize::new(w as usize);
     let closed = Arc::new(AtomicBool::new(false));
 
     // Before the spawn: the closer's 200 ms starts when it runs, which can be
@@ -91,8 +91,8 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(sock >= 0, "socket: {}", std::io::Error::last_os_error());
     sys::set_nonblocking(sock).must("set_nonblocking");
-    let pipe_end = handle.pipe_write_fd.swap(sock, Ordering::AcqRel);
-    assert_eq!(pipe_end, w);
+    let pipe_end = handle.wake_handle.swap(sock as usize, Ordering::AcqRel);
+    assert_eq!(pipe_end, w as usize);
     assert!(!handle.is_poisoned());
 
     // A ticket no other test in this binary issues, to find its log line.
@@ -122,7 +122,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
         "no log line for the failed write: {text:?}"
     );
 
-    handle.pipe_write_fd.store(pipe_end, Ordering::Release);
+    handle.wake_handle.store(pipe_end, Ordering::Release);
     handle.close().must("close");
     // SAFETY: the read end and the socket are owned by this test.
     unsafe {
@@ -140,7 +140,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
 fn write_completion_succeeds_once_a_stalled_reader_drains() {
     let (r, w) = full_pipe();
     let lock = Mutex::new(());
-    let fd = AtomicI32::new(w);
+    let fd = AtomicUsize::new(w as usize);
     let closed = AtomicBool::new(false);
 
     let reader = thread::spawn(move || {

@@ -3,6 +3,8 @@ package ltostrip
 import (
 	"bytes"
 	"context"
+	"debug/pe"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -324,5 +326,172 @@ func TestReadArchive_ResolvesGNULongNames(t *testing.T) {
 	write(build("/abc"))
 	if _, err := ReadArchive(path); err == nil {
 		t.Error("a non-numeric long-name reference was accepted")
+	}
+}
+
+// coffObject builds a minimal valid x86_64 COFF relocatable object containing
+// a .text section, one defined external global symbol, one undefined external
+// symbol, one static local symbol, and optionally .llvmbc and .llvmcmd
+// sections.
+func coffObject(t *testing.T, globalSym string, withLTO bool) []byte {
+	t.Helper()
+	if len(globalSym) > 8 {
+		t.Fatalf("coffObject helper expects short <=8-byte symbol name, got %q", globalSym)
+	}
+	type secSpec struct {
+		name string
+		data []byte
+		char uint32
+	}
+	secs := []secSpec{
+		{name: ".text", data: []byte{0xc3, 0x90, 0x90, 0x90}, char: 0x60000020},
+	}
+	if withLTO {
+		secs = append(secs,
+			secSpec{name: ".llvmbc", data: []byte{1, 2, 3, 4}, char: 0x00000800},
+			secSpec{name: ".llvmcmd", data: []byte{5, 6, 7, 8}, char: 0x00000800},
+		)
+	}
+
+	const (
+		fileHeaderSize    = 20
+		sectionHeaderSize = 40
+		symbolSize        = 18
+	)
+	dataStart := uint32(fileHeaderSize + len(secs)*sectionHeaderSize)
+	offsets := make([]uint32, len(secs))
+	cur := dataStart
+	for i, s := range secs {
+		offsets[i] = cur
+		cur += uint32(len(s.data))
+	}
+	symTableOff := cur
+
+	type coffSym struct {
+		name         string
+		value        uint32
+		sectionNum   int16
+		storageClass uint8
+	}
+	syms := []coffSym{
+		{name: globalSym, value: 0, sectionNum: 1, storageClass: 2},  // defined external
+		{name: "ext_ref", value: 0, sectionNum: 0, storageClass: 2},  // undefined external
+		{name: "local_s", value: 0, sectionNum: 1, storageClass: 3},  // static local
+		{name: "comm_sy", value: 16, sectionNum: 0, storageClass: 2}, // COFF common
+	}
+
+	var buf bytes.Buffer
+	// IMAGE_FILE_HEADER
+	_ = binary.Write(&buf, binary.LittleEndian, pe.FileHeader{
+		Machine:              pe.IMAGE_FILE_MACHINE_AMD64,
+		NumberOfSections:     uint16(len(secs)),
+		PointerToSymbolTable: symTableOff,
+		NumberOfSymbols:      uint32(len(syms)),
+	})
+	// IMAGE_SECTION_HEADER entries
+	for i, s := range secs {
+		var hdr [sectionHeaderSize]byte
+		copy(hdr[0:8], s.name)
+		binary.LittleEndian.PutUint32(hdr[16:20], uint32(len(s.data)))
+		binary.LittleEndian.PutUint32(hdr[20:24], offsets[i])
+		binary.LittleEndian.PutUint32(hdr[36:40], s.char)
+		buf.Write(hdr[:])
+	}
+	// Section raw data
+	for _, s := range secs {
+		buf.Write(s.data)
+	}
+	// COFF symbol table
+	for _, sym := range syms {
+		var rec [symbolSize]byte
+		copy(rec[0:8], sym.name)
+		binary.LittleEndian.PutUint32(rec[8:12], sym.value)
+		binary.LittleEndian.PutUint16(rec[12:14], uint16(sym.sectionNum))
+		rec[16] = sym.storageClass
+		buf.Write(rec[:])
+	}
+	// COFF string table (4-byte size field = 4, no long strings)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(4))
+	return buf.Bytes()
+}
+
+func TestPECOFF_ObjectSectionsGlobalsAndStrip(t *testing.T) {
+	dirty := coffObject(t, "gus_fn1", true)
+	clean := coffObject(t, "gus_fn2", false)
+
+	secs, err := ObjectSections(dirty)
+	if err != nil {
+		t.Fatalf("ObjectSections(dirty PE/COFF): %v", err)
+	}
+	if !slices.Equal(secs, []string{".llvmbc", ".llvmcmd"}) {
+		t.Fatalf("ObjectSections(dirty PE/COFF) = %v, want [.llvmbc .llvmcmd]", secs)
+	}
+
+	cleanSecs, err := ObjectSections(clean)
+	if err != nil || len(cleanSecs) != 0 {
+		t.Fatalf("ObjectSections(clean PE/COFF) = %v, %v; want empty", cleanSecs, err)
+	}
+
+	globals, err := definedGlobals(dirty)
+	if err != nil {
+		t.Fatalf("definedGlobals(dirty PE/COFF): %v", err)
+	}
+	if want := []string{"comm_sy", "gus_fn1"}; !slices.Equal(globals, want) {
+		t.Fatalf("definedGlobals(dirty PE/COFF) = %v, want %v", globals, want)
+	}
+
+	dir := t.TempDir()
+	in := filepath.Join(dir, "win.a")
+	rawArchive(t, in,
+		Member{Name: "a.obj", Data: dirty},
+		Member{Name: "b.obj", Data: clean},
+	)
+	findings, err := Scan(in)
+	if err != nil {
+		t.Fatalf("Scan(PE/COFF archive): %v", err)
+	}
+	if len(findings) != 2 {
+		t.Fatalf("Scan(PE/COFF archive) = %v; want 2 findings", findings)
+	}
+
+	// Verify NUL-terminated COFF long names in "//" table also parse.
+	var coffLong bytes.Buffer
+	coffLong.WriteString("!<arch>\n")
+	table := "very_long_coff_member_name.obj\x00"
+	fmt.Fprintf(&coffLong, "%-16s%-12d%-6d%-6d%-8s%-10d`\n", "//", 0, 0, 0, "644", len(table))
+	coffLong.WriteString(table)
+	if len(table)%2 == 1 {
+		coffLong.WriteByte('\n')
+	}
+	fmt.Fprintf(&coffLong, "%-16s%-12d%-6d%-6d%-8s%-10d`\n", "/0", 0, 0, 0, "644", len(clean))
+	coffLong.Write(clean)
+	if len(clean)%2 == 1 {
+		coffLong.WriteByte('\n')
+	}
+	longPath := filepath.Join(dir, "long.lib")
+	if err := os.WriteFile(longPath, coffLong.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	longMembers, err := ReadArchive(longPath)
+	if err != nil || len(longMembers) != 1 || longMembers[0].Name != "very_long_coff_member_name.obj" {
+		t.Fatalf("ReadArchive(COFF long names) = %+v, %v", longMembers, err)
+	}
+
+	// Strip the PE/COFF archive end-to-end when the host objcopy supports PE/COFF.
+	out := filepath.Join(dir, "win_stripped.a")
+	res, err := Strip(context.Background(), in, out)
+	if err != nil {
+		// GNU binutils on some non-Windows hosts may be built without PE/COFF BFD support;
+		// llvm-objcopy / rust-objcopy always supports PE/COFF.
+		if strings.Contains(err.Error(), "file format not recognized") {
+			t.Skipf("host objcopy lacks PE/COFF target support: %v", err)
+		}
+		t.Fatalf("Strip(PE/COFF archive): %v", err)
+	}
+	if res.Members != 2 || res.Stripped != 1 || !slices.Equal(res.Removed, []string{".llvmbc", ".llvmcmd"}) {
+		t.Fatalf("Strip(PE/COFF) Result = %+v; want Members=2, Stripped=1, Removed=[.llvmbc .llvmcmd]", res)
+	}
+	if after, err := Scan(out); err != nil || len(after) != 0 {
+		t.Fatalf("Scan(stripped PE/COFF) = %v, %v; want clean", after, err)
 	}
 }

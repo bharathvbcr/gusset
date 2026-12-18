@@ -624,7 +624,11 @@ func ringStallState(tr *ticketReader, want map[uint64][]byte) string {
 	}
 	slices.Sort(owed)
 	fmt.Fprintf(&b, "buffered bytes: %s\n", bufferedHex)
-	fmt.Fprintf(&b, "pipe: %s\n", pipeQueued(tr.f))
+	if f, ok := tr.f.(*os.File); ok {
+		fmt.Fprintf(&b, "pipe: %s\n", pipeQueued(f))
+	} else {
+		fmt.Fprintf(&b, "pipe: non-file wakeConn (%T)\n", tr.f)
+	}
 	fmt.Fprintf(&b, "outstanding tickets: %v", owed)
 	return b.String()
 }

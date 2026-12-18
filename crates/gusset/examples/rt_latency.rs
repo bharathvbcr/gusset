@@ -7,10 +7,19 @@
 //! does, so the numbers isolate the Rust side: submit, queue handoff, worker,
 //! completion write. `SPIN=0` blocks in `read`, which adds a thread wake-up to
 //! every call. Results travel as inline completion records.
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("rt_latency example requires a POSIX pipe (Unix only)");
+}
+
+#[cfg(unix)]
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
+#[cfg(unix)]
 use gusset::pool::{Handle, INLINE_RECORD_FLAG, INLINE_RECORD_MAX};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
         .ok()
@@ -18,11 +27,13 @@ fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+#[cfg(unix)]
 fn pct(v: &mut [Duration], p: usize) -> Duration {
     v.sort_unstable();
     v[(v.len() * p / 100).min(v.len() - 1)]
 }
 
+#[cfg(unix)]
 fn main() {
     let n: usize = env("N", 20000);
     let pool: u32 = env("POOL", 4);
