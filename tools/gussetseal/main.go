@@ -40,6 +40,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +50,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/gusset/internal/atomicfile"
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
@@ -215,18 +217,33 @@ func seal(archive, prefix, out string) error {
 	if err := verifyObject(obj, prefix); err != nil {
 		return fmt.Errorf("sealed object failed verification, %s not written: %w", out, err)
 	}
-	if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
+	mode := fs.FileMode(0o644)
+	if info, err := os.Stat(out); err == nil {
+		mode = info.Mode().Perm()
+	}
+	staged, err := atomicfile.Stage(out, mode)
+	if err != nil {
 		return err
 	}
-	if err := run(ctx, env("AR", "ar"), "rcs", out, obj); err != nil {
+	defer staged.Close()
+	if err := staged.Commit(func(tmp string) error {
+		// ar rcs rejects an existing 0-byte file; remove the placeholder so ar
+		// creates a fresh archive at tmp before atomic rename onto out.
+		if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := run(ctx, env("AR", "ar"), "rcs", tmp, obj); err != nil {
+			return err
+		}
+		// Verify what ships, not only what was verified: the archive must hold
+		// exactly the object that passed, byte for byte, plus only the padding
+		// Apple's ar writes.
+		if err := archiveHoldsExactly(tmp, obj); err != nil {
+			return fmt.Errorf("%s does not hold the verified object, not written: %w", out, err)
+		}
+		return nil
+	}); err != nil {
 		return err
-	}
-	// Verify what ships, not only what was verified: the archive must hold
-	// exactly the object that passed, byte for byte, plus only the padding
-	// Apple's ar writes.
-	if err := archiveHoldsExactly(out, obj); err != nil {
-		os.Remove(out)
-		return fmt.Errorf("%s does not hold the verified object, removed: %w", out, err)
 	}
 	return nil
 }

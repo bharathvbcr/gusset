@@ -372,3 +372,34 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 		t.Error("a non-numeric BSD name length was accepted")
 	}
 }
+
+func TestSealPreservesExistingOutputOnArFailure(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	in := archive(t, dir, engineC)
+	out := filepath.Join(dir, "sealed.a")
+	prior := []byte("previous-sealed-archive")
+	if err := os.WriteFile(out, prior, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	failAr := filepath.Join(dir, "fail-ar")
+	if err := os.WriteFile(failAr, []byte("#!/bin/sh\necho 'simulated ar failure' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AR", failAr)
+
+	if err := seal(in, "ea_", out); err == nil {
+		t.Fatal("seal succeeded with failing AR")
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("existing output disappeared after failed seal: %v", err)
+	}
+	if !bytes.Equal(got, prior) {
+		t.Errorf("existing output was modified after failed seal: got %q, want %q", got, prior)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.tmp")); len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}

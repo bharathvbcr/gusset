@@ -35,6 +35,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bharathvbcr/gusset/internal/atomicfile"
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
@@ -96,7 +97,7 @@ const ArchiveHash = %q
 	if old, err := os.ReadFile(output); err == nil && bytes.Equal(old, []byte(content)) {
 		return nil
 	}
-	return writeAtomic(output, []byte(content))
+	return atomicfile.WriteFile(output, []byte(content), 0o644)
 }
 
 // builtArchive returns the first archive cargo may have left, release before
@@ -134,30 +135,4 @@ func absolute(p string) string {
 		return a
 	}
 	return p
-}
-
-// writeAtomic replaces name in one rename, so a failed or interrupted write
-// leaves the previous file whole. The temporary name starts with a dot, which
-// the go command ignores, so a concurrent build never compiles it.
-func writeAtomic(name string, data []byte) error {
-	tmp, err := os.CreateTemp(".", "."+name+".*")
-	if err != nil {
-		return fmt.Errorf("cannot create a temporary file for %s: %w", name, err)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return fmt.Errorf("cannot write %s: %w", tmp.Name(), err)
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return fmt.Errorf("cannot chmod %s: %w", tmp.Name(), err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("cannot close %s: %w", tmp.Name(), err)
-	}
-	if err := os.Rename(tmp.Name(), name); err != nil {
-		return fmt.Errorf("cannot replace %s: %w", name, err)
-	}
-	return nil
 }
