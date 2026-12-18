@@ -1,6 +1,6 @@
 //! Completion records: building, writing and publishing them (I4).
 
-use super::{lock_recover, ring, sys, Handle, JobResult};
+use super::{lock_recover, ring, sys, Handle, JobError, JobResult};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -78,8 +78,17 @@ pub(super) fn write_completion(
 pub const INLINE_RESULT_MAX: usize = 48;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
-/// below 2^63 (`ID_CEILING`), so the bit never collides with a ticket.
+/// below `2^62` (`ID_CEILING`), so the bit never collides with a ticket.
 pub const INLINE_RECORD_FLAG: u64 = 1 << 63;
+
+/// Set on a record's first word when an inline error follows (`GUSSET_FLAG_INLINE_ERROR`).
+/// Tickets stay below `2^62` (`ID_CEILING`), so the bit never collides with a ticket
+/// or with [`INLINE_RECORD_FLAG`].
+pub const INLINE_ERROR_FLAG: u64 = 1 << 62;
+
+/// Bit 31 of word 1 in an inline error record: `0` means UTF-8 message (`FFI_ERR`),
+/// `1` means raw binary payload (`FFI_ERR_PAYLOAD`).
+pub const INLINE_ERROR_PAYLOAD_BIT: u64 = 1 << 31;
 
 /// Largest completion record: ticket word, length word, payload padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
@@ -91,6 +100,26 @@ pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
 fn inline_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, data: &[u8]) -> usize {
     buf[..8].copy_from_slice(&(ticket | INLINE_RECORD_FLAG).to_ne_bytes());
     buf[8..16].copy_from_slice(&(data.len() as u64).to_ne_bytes());
+    let padded = data.len().div_ceil(8) * 8;
+    buf[16..16 + data.len()].copy_from_slice(data);
+    buf[16 + data.len()..16 + padded].fill(0);
+    16 + padded
+}
+
+/// Builds an inline error completion record into `buf`, returning its length.
+///
+/// Layout, native-endian u64 words:
+/// - word 0: `ticket | INLINE_ERROR_FLAG`
+/// - word 1: `(domain_code as u64) << 32 | (is_payload << 31) | (len as u64)`
+/// - bytes `16..16+len`: UTF-8 message or raw binary payload, zero-padded to a multiple of 8.
+fn inline_error_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, err: &JobError) -> usize {
+    let data = err.as_bytes();
+    let mut meta = ((err.domain_code() as u64) << 32) | (data.len() as u64);
+    if err.is_payload() {
+        meta |= INLINE_ERROR_PAYLOAD_BIT;
+    }
+    buf[..8].copy_from_slice(&(ticket | INLINE_ERROR_FLAG).to_ne_bytes());
+    buf[8..16].copy_from_slice(&meta.to_ne_bytes());
     let padded = data.len().div_ceil(8) * 8;
     buf[16..16 + data.len()].copy_from_slice(data);
     buf[16 + data.len()..16 + padded].fill(0);
@@ -136,11 +165,17 @@ impl Handle {
     }
 
     /// Hands a finished job's outcome to the reader: in the ring if one is
-    /// attached and has room, else through the pipe. A success small enough,
-    /// for a caller that asked for inline records, travels in the record and
-    /// is never stored; anything else is stored for `take` and announced by
-    /// a bare ticket.
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    /// attached and has room, else through the pipe. A success or error small
+    /// enough, for a caller that opted in, travels in the record and is never
+    /// stored; anything else is stored for `take` and announced by a bare
+    /// ticket.
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        wants_inline_error: bool,
+    ) {
         let ring = self.ring.get();
         let mut record = [0u8; INLINE_RECORD_MAX];
         let (len, stored) = match result {
@@ -152,6 +187,13 @@ impl Handle {
                     && data.len() <= INLINE_RESULT_MAX =>
             {
                 (inline_record(&mut record, ticket, data), Some(result))
+            }
+            JobResult::Err(ref err)
+                if wants_inline_error
+                    && (self.inline_ok || ring.is_some())
+                    && err.as_bytes().len() <= INLINE_RESULT_MAX =>
+            {
+                (inline_error_record(&mut record, ticket, err), Some(result))
             }
             other => {
                 lock_recover(&self.results).insert(ticket, other);

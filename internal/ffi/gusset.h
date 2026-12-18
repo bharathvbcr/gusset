@@ -42,6 +42,7 @@ extern "C" {
 #define FFI_PANIC 2
 #define FFI_POISONED 3
 #define FFI_BAD_ARG 4
+#define FFI_ERR_PAYLOAD 5
 
 /* CallHeader.flags bits. Bit 0 opts a submission into the built-in diagnostic
  * engine, which selects behaviour from the first input byte. Production callers
@@ -60,7 +61,17 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: the caller also reads inline error records. With it set, an engine
+ * error (UTF-8 message or raw binary payload) of at most GUSSET_INLINE_RESULT_MAX
+ * bytes arrives inline instead of being stored for gusset_take:
+ *   word 0: ticket | GUSSET_INLINE_ERROR_FLAG
+ *   word 1: (domain_code << 32) | (is_payload ? GUSSET_INLINE_ERROR_PAYLOAD_BIT : 0) | len
+ *   then len bytes, zero-padded to a multiple of 8
+ * Panics, cancellations, and larger errors stay bare tickets. */
+#define GUSSET_FLAG_INLINE_ERROR 4u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
+#define GUSSET_INLINE_ERROR_FLAG (1ull << 62)
+#define GUSSET_INLINE_ERROR_PAYLOAD_BIT (1ull << 31)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
 
@@ -96,8 +107,10 @@ typedef struct {
 /* Every FfiStatus* parameter may be NULL; the function returns the same code
  * either way. A non-NULL status is overwritten on every call without freeing
  * what it held, so pass each failed status to gusset_status_free before
- * reusing it. msg is UTF-8, at most about 32 KiB, and may contain NUL bytes;
- * file is static and never freed. */
+ * reusing it. msg is UTF-8 (for FFI_ERR/FFI_PANIC/etc.) or raw binary bytes
+ * (for FFI_ERR_PAYLOAD), at most 64 KiB, and may contain NUL bytes; file is
+ * static and never freed. domain_code carries an adopter-defined error code
+ * (0 when unset). */
 typedef struct {
     int32_t code;
     uint8_t* msg;
@@ -105,6 +118,7 @@ typedef struct {
     const uint8_t* file;
     size_t file_len;
     uint32_t line;
+    uint32_t domain_code;
 } FfiStatus;
 
 /* Sizes and aligns are ordered: CallHeader, FfiStatus, AbiLayout, AllocStats. */

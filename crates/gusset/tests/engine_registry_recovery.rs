@@ -166,9 +166,9 @@ fn a_recovered_handle_runs_the_torn_engine_until_the_adopter_clears_and_reinstal
     let cleared = Session::open();
     for opcode in [0, OPCODE] {
         match cleared.run(opcode, b"fine") {
-            JobResult::Err(msg) => assert!(
-                msg.contains("no engine handler registered"),
-                "opcode {opcode} after clear, got: {msg}"
+            JobResult::Err(err) => assert!(
+                err.to_string().contains("no engine handler registered"),
+                "opcode {opcode} after clear, got: {err}"
             ),
             other => panic!("opcode {opcode} ran after clear: {other:?}"),
         }
@@ -229,7 +229,7 @@ fn a_nonzero_opcode_with_only_a_global_handler_is_refused() {
 
     let expected = format!("no engine handler registered for opcode {OPCODE}");
     match session.run(OPCODE, b"x") {
-        JobResult::Err(msg) => assert!(msg.contains(&expected), "got: {msg}"),
+        JobResult::Err(err) => assert!(err.to_string().contains(&expected), "got: {err}"),
         JobResult::Ok(bytes) => panic!(
             "a nonzero opcode ran the global handler: {:?}",
             String::from_utf8_lossy(&bytes)
@@ -243,7 +243,7 @@ fn a_nonzero_opcode_with_only_a_global_handler_is_refused() {
         ..Default::default()
     };
     match session.run_with(diagnostic, &[0, 7]) {
-        JobResult::Err(msg) => assert!(msg.contains(&expected), "got: {msg}"),
+        JobResult::Err(err) => assert!(err.to_string().contains(&expected), "got: {err}"),
         other => panic!("the diagnostic flag reached the engine for a nonzero opcode: {other:?}"),
     }
     assert!(!session.handle.is_poisoned());

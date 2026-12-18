@@ -50,11 +50,21 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
+/// The caller reads inline error records from the completion ring or pipe.
+///
+/// With this bit set, a `JobResult::Err` whose UTF-8 message or raw binary
+/// payload is at most [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX)
+/// bytes is written inline with its ticket (`INLINE_ERROR_FLAG`) and never
+/// stored for `gusset_take`. Larger errors, panics, and cancellations stay bare
+/// tickets. The record format is in `gusset.h`.
+pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 2;
+
 /// Mask of every `flags` bit this ABI version understands.
 ///
 /// A submission carrying an unknown bit is rejected rather than silently ignored,
 /// so a newer caller cannot believe a flag took effect against an older library.
-pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION;
+pub const GUSSET_FLAGS_KNOWN: u32 =
+    GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_INLINE_ERROR;
 
 /// Cancellation or timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,9 +281,12 @@ mod tests {
     fn known_flags_are_exactly_the_documented_bits() {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
+        assert_eq!(GUSSET_FLAG_INLINE_ERROR, 4);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
-            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION
+            GUSSET_FLAG_DIAGNOSTIC_ENGINE
+                | GUSSET_FLAG_INLINE_COMPLETION
+                | GUSSET_FLAG_INLINE_ERROR
         );
         // Anything outside the known mask must be detectable as unknown.
         assert_ne!((1u32 << 31) & !GUSSET_FLAGS_KNOWN, 0);

@@ -44,10 +44,9 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// Bumped to 3 when `FfiStatus.domain_code` (offset 44..48, filling tail padding)
+/// and `FFI_ERR_PAYLOAD` were added, growing the named-field table from 17 to 18.
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -607,10 +606,12 @@ pub unsafe extern "C" fn gusset_take(
                 }
                 // No location: an engine error has none the runtime knows, and
                 // this export's own line is not where it came from.
-                JobResult::Err(msg) => Err(FfiError::from(msg)),
+                JobResult::Err(err) => Err(FfiError::from(err)),
                 JobResult::Panic { msg, file, line } => Err(FfiError {
                     code: FFI_PANIC,
                     msg: format!("PANIC: {}", msg),
+                    payload: None,
+                    domain_code: 0,
                     file,
                     line,
                 }),

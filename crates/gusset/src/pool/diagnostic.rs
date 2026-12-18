@@ -1,6 +1,6 @@
 //! The built-in diagnostic engine behind the panic zoo and pitfall suite.
 
-use super::{sys, JobOutput, MAX_BUFFER_BYTES};
+use super::{sys, JobError, JobOutput, MAX_BUFFER_BYTES};
 use crate::header::JobContext;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -18,6 +18,30 @@ static IN_ENGINE_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// bytes come back as a plain vector, so the Go suite asserts identical results
 /// on both.
 pub const DIAG_MODE_ALLOCATED: u8 = 16;
+
+/// Diagnostic mode 19: returns `JobError::Message` with `input[1..5]` as u32 LE
+/// `domain_code` and `input[5..]` as UTF-8 message bytes.
+pub const DIAG_MODE_ERR_MESSAGE: u8 = 19;
+
+/// Diagnostic mode 20: returns `JobError::Payload` with `input[1..5]` as u32 LE
+/// `domain_code` and `input[5..]` as raw binary payload bytes.
+pub const DIAG_MODE_ERR_PAYLOAD: u8 = 20;
+
+pub(super) fn diagnostic_typed_error(input: &[u8]) -> Result<JobOutput, JobError> {
+    let domain_code = match input.get(1..5) {
+        Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        None => 0,
+    };
+    let tail = input.get(5..).unwrap_or(&[]);
+    if input.first() == Some(&DIAG_MODE_ERR_PAYLOAD) {
+        Err(JobError::payload(domain_code, tail.to_vec()))
+    } else {
+        Err(JobError::message(
+            domain_code,
+            String::from_utf8_lossy(tail).into_owned(),
+        ))
+    }
+}
 
 pub(super) fn diagnostic_allocated(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
     let len = match input.get(1..5) {

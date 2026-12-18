@@ -61,6 +61,7 @@ var ErrNilBuffer
 var ErrNilContext
 var ErrNilHandle
 var ErrPanic
+var ErrPayload
 var ErrPoisoned
 var ErrShutdown
 var ErrShutdownIncomplete
