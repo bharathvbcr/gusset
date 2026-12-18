@@ -49,6 +49,35 @@ assert_eq_align!(AbiLayout, u32);
 /// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
 pub const GUSSET_ABI_VERSION: u32 = 2;
 
+/// Reserved prefix for structured runtime-originated `FFI_ERR` wire messages.
+///
+/// Runtime cancellations and shutdown refusals cross `FfiStatus.msg` prefixed
+/// with `gusset_rt:<tag>: <human_msg>`, while engine `JobResult::Err` strings
+/// that happen to begin with `gusset_rt:` are escaped as `gusset_rt:engine: <msg>`.
+/// Go strips or unescapes the prefix only on `FFI_ERR` so arbitrary engine text
+/// or non-`FFI_ERR` statuses can never forge a runtime sentinel.
+pub const RUNTIME_WIRE_PREFIX: &str = "gusset_rt:";
+pub(crate) const WIRE_TAG_ENGINE: &str = "engine";
+pub(crate) const WIRE_TAG_CANCELLED_EXPLICIT: &str = "cancelled_explicit";
+pub(crate) const WIRE_TAG_CANCELLED_DEADLINE: &str = "cancelled_deadline";
+pub(crate) const WIRE_TAG_CANCELLED_SHUTDOWN: &str = "cancelled_shutdown";
+pub(crate) const WIRE_TAG_SHUTDOWN: &str = "shutdown";
+
+/// Encodes a runtime-originated `FFI_ERR` message with a structured wire tag.
+pub(crate) fn encode_runtime_tag(tag: &str, human_msg: &str) -> String {
+    format!("{}{}: {}", RUNTIME_WIRE_PREFIX, tag, human_msg)
+}
+
+/// Escapes an engine-originated `JobResult::Err` message if it starts with the
+/// reserved runtime wire prefix so engine text can never forge a runtime tag.
+pub(crate) fn encode_engine_error(msg: String) -> String {
+    if msg.starts_with(RUNTIME_WIRE_PREFIX) {
+        encode_runtime_tag(WIRE_TAG_ENGINE, &msg)
+    } else {
+        msg
+    }
+}
+
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
 
@@ -607,7 +636,7 @@ pub unsafe extern "C" fn gusset_take(
                 }
                 // No location: an engine error has none the runtime knows, and
                 // this export's own line is not where it came from.
-                JobResult::Err(msg) => Err(FfiError::from(msg)),
+                JobResult::Err(msg) => Err(FfiError::from(encode_engine_error(msg))),
                 JobResult::Panic { msg, file, line } => Err(FfiError {
                     code: FFI_PANIC,
                     msg: format!("PANIC: {}", msg),
@@ -618,15 +647,22 @@ pub unsafe extern "C" fn gusset_take(
                 // engine. Reported that way, Go mapped it to context.Canceled
                 // although the caller's context was live; "Shutdown" lets it
                 // surface as ErrShutdown instead.
-                JobResult::Cancelled(reason) => Err(FfiError::from(
-                    if reason == crate::header::CancelReason::Explicit
-                        && crate::pool::is_shutting_down()
-                    {
-                        "cancelled: Shutdown".to_string()
-                    } else {
-                        String::from(reason)
-                    },
-                )),
+                JobResult::Cancelled(reason) => {
+                    let (tag, human) = match reason {
+                        crate::header::CancelReason::Explicit
+                            if crate::pool::is_shutting_down() =>
+                        {
+                            (WIRE_TAG_CANCELLED_SHUTDOWN, "cancelled: Shutdown")
+                        }
+                        crate::header::CancelReason::Explicit => {
+                            (WIRE_TAG_CANCELLED_EXPLICIT, "cancelled: Explicit")
+                        }
+                        crate::header::CancelReason::DeadlineExceeded => {
+                            (WIRE_TAG_CANCELLED_DEADLINE, "cancelled: DeadlineExceeded")
+                        }
+                    };
+                    Err(FfiError::from(encode_runtime_tag(tag, human)))
+                }
             }
         })
     };
@@ -1740,6 +1776,44 @@ mod lifecycle_panic_tests {
         assert!(
             text.lines().any(|l| l.contains("gusset: init panicked: ")),
             "the init panic text never reached the log ring: {text:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wire_tag_tests {
+    use super::*;
+    use crate::pool::PoolError;
+
+    #[test]
+    fn engine_errors_starting_with_runtime_prefix_are_escaped() {
+        assert_eq!(
+            encode_engine_error("plain engine failure".to_string()),
+            "plain engine failure"
+        );
+        assert_eq!(
+            encode_engine_error("cancelled: Explicit".to_string()),
+            "cancelled: Explicit"
+        );
+        assert_eq!(
+            encode_engine_error("gusset_rt:cancelled_explicit: cancelled: Explicit".to_string()),
+            "gusset_rt:engine: gusset_rt:cancelled_explicit: cancelled: Explicit"
+        );
+        assert_eq!(
+            encode_engine_error("gusset_rt:engine: nested".to_string()),
+            "gusset_rt:engine: gusset_rt:engine: nested"
+        );
+    }
+
+    #[test]
+    fn pool_shutdown_refusal_encodes_structured_shutdown_tag() {
+        let err = FfiError::from(PoolError::Shutdown(
+            "gusset runtime is shutting down".to_string(),
+        ));
+        assert_eq!(err.code, FFI_ERR);
+        assert_eq!(
+            err.msg,
+            "gusset_rt:shutdown: gusset runtime is shutting down"
         );
     }
 }

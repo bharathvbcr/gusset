@@ -288,6 +288,10 @@ pub fn diagnostic_dispatch(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, St
             let peak = IN_ENGINE_PEAK.swap(current, Ordering::AcqRel);
             Ok((peak as u64).to_le_bytes().to_vec())
         }
+        // Mode 19: return an engine error carrying the remaining payload bytes
+        // as UTF-8 (lossy for arbitrary fuzz inputs), so end-to-end tests can
+        // prove that arbitrary engine error text cannot spoof runtime sentinels.
+        19 => Err(String::from_utf8_lossy(&input[1..]).into_owned()),
         // Default: echo
         _ => Ok(input.to_vec()),
     }

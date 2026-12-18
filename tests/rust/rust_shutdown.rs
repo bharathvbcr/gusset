@@ -304,7 +304,10 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     assert_eq!(read_ticket(r), ticket);
     assert_eq!(
         take_failure(&handle, ticket),
-        (FFI_ERR, "cancelled: Explicit".to_string()),
+        (
+            FFI_ERR,
+            "gusset_rt:cancelled_explicit: cancelled: Explicit".to_string()
+        ),
         "an explicit cancel"
     );
 
@@ -317,7 +320,10 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     assert_eq!(read_ticket(r), ticket);
     assert_eq!(
         take_failure(&handle, ticket),
-        (FFI_ERR, "cancelled: Shutdown".to_string()),
+        (
+            FFI_ERR,
+            "gusset_rt:cancelled_shutdown: cancelled: Shutdown".to_string()
+        ),
         "work cancelled by shutdown"
     );
 

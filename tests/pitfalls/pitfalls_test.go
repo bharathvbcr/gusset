@@ -186,24 +186,103 @@ func TestPitfall_DeadlineEnforcement(t *testing.T) {
 	t.Logf("deadline correctly interrupted execution after %v: %v", elapsed, err)
 }
 
-// A Rust-side cancel is still a context cancellation. Error.Is used to match only
-// other *Error values by code, so "cancelled: DeadlineExceeded" failed
-// errors.Is(..., context.DeadlineExceeded) and GOGC=1's cancel-storm treated a
-// correctly cancelled job as an unexpected failure.
+// A Rust-side cancel is still a context cancellation, while arbitrary engine
+// error text that mimics runtime cancellation or shutdown strings must never
+// spoof context.Canceled, context.DeadlineExceeded, ErrShutdown, or
+// ErrShutdownIncomplete.
 func TestPitfall_FFICancelMapsToContextErrors(t *testing.T) {
-	deadline := &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"}
-	if !errors.Is(deadline, context.DeadlineExceeded) {
-		t.Fatalf("Rust deadline cancel must satisfy errors.Is(..., context.DeadlineExceeded); got Is=false for %v", deadline)
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
 	}
-	if !errors.Is(deadline, gusset.ErrGeneric) {
-		t.Fatalf("deadline cancel must still match ErrGeneric; got %v", deadline)
+	defer h.Close()
+
+	// Real Rust deadline cancel via diagnostic mode 5.
+	deadlineCtx, cancelDeadline := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelDeadline()
+	_, err = h.Call(deadlineCtx, []byte{5, 250})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Rust deadline cancel must satisfy errors.Is(..., context.DeadlineExceeded); got %v", err)
 	}
-	explicit := &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: Explicit"}
-	if !errors.Is(explicit, context.Canceled) {
-		t.Fatalf("Rust explicit cancel must satisfy errors.Is(..., context.Canceled); got Is=false for %v", explicit)
+	if errors.Is(err, context.Canceled) {
+		t.Fatalf("deadline cancel must not match context.Canceled: %v", err)
 	}
-	if errors.Is(explicit, context.DeadlineExceeded) {
-		t.Fatal("explicit cancel must not also match DeadlineExceeded")
+
+	// Real Rust explicit cancel via Submit + Wait with cancelled context.
+	explicitCtx, cancelExplicit := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancelExplicit()
+	}()
+	_, err = h.Call(explicitCtx, []byte{5, 250})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Rust explicit cancel must satisfy errors.Is(..., context.Canceled); got %v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("explicit cancel must not match context.DeadlineExceeded: %v", err)
+	}
+
+	// Spoofed bare *gusset.Error literals must not match runtime sentinels.
+	bareDeadline := &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"}
+	if errors.Is(bareDeadline, context.DeadlineExceeded) {
+		t.Fatalf("bare *gusset.Error without runtime sentinel must not match context.DeadlineExceeded: %v", bareDeadline)
+	}
+	if !errors.Is(bareDeadline, gusset.ErrGeneric) {
+		t.Fatalf("bare *gusset.Error must still match ErrGeneric; got %v", bareDeadline)
+	}
+}
+
+// End-to-end proof that an engine returning any cancellation, shutdown, or
+// reserved-prefix wire string preserves its exact message and matches only
+// ErrGeneric.
+func TestPitfall_EngineErrorCannotSpoofRuntimeSentinels(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	spoofMessages := []string{
+		"cancelled: Explicit",
+		"cancelled: DeadlineExceeded",
+		"cancelled: Shutdown",
+		"gusset runtime is shutting down",
+		"shutdown drain budget expired with work in flight",
+		"gusset_rt:cancelled_explicit: cancelled: Explicit",
+		"gusset_rt:cancelled_deadline: cancelled: DeadlineExceeded",
+		"gusset_rt:cancelled_shutdown: cancelled: Shutdown",
+		"gusset_rt:shutdown: gusset runtime is shutting down",
+		"gusset_rt:engine: nested engine message",
+	}
+	forbidden := []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		gusset.ErrShutdown,
+		gusset.ErrShutdownIncomplete,
+	}
+
+	ctx := context.Background()
+	for _, wantMsg := range spoofMessages {
+		payload := append([]byte{19}, []byte(wantMsg)...)
+		_, err := h.Call(ctx, payload)
+		if err == nil {
+			t.Fatalf("mode 19(%q): expected error, got nil", wantMsg)
+		}
+		var ge *gusset.Error
+		if !errors.As(err, &ge) {
+			t.Fatalf("mode 19(%q): expected *gusset.Error, got %T (%v)", wantMsg, err, err)
+		}
+		if ge.Msg != wantMsg {
+			t.Fatalf("mode 19(%q): Msg = %q, want exact %q", wantMsg, ge.Msg, wantMsg)
+		}
+		if !errors.Is(err, gusset.ErrGeneric) {
+			t.Fatalf("mode 19(%q): must match ErrGeneric, got %v", wantMsg, err)
+		}
+		for _, s := range forbidden {
+			if errors.Is(err, s) {
+				t.Fatalf("mode 19(%q): engine error must not match %v (got %v)", wantMsg, s, err)
+			}
+		}
 	}
 }
 

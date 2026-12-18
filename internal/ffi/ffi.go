@@ -90,10 +90,11 @@ const (
 
 // Error represents an error returned across the FFI boundary.
 type Error struct {
-	Code int
-	Msg  string
-	File string
-	Line int
+	Code     int
+	Msg      string
+	File     string
+	Line     int
+	sentinel error
 }
 
 func (e *Error) Error() string {
@@ -110,21 +111,72 @@ func (e *Error) Is(target error) bool {
 	if t, ok := target.(*Error); ok {
 		return e.Code == t.Code
 	}
-	// Rust reports cooperative cancel as FFI_ERR with "cancelled: {reason}".
-	// Callers already use errors.Is(..., context.DeadlineExceeded / Canceled);
-	// matching only *Error by code made a correctly cancelled job look unexpected.
+	if e.Code != FFI_ERR || e.sentinel == nil {
+		return false
+	}
 	switch target {
-	case context.DeadlineExceeded:
-		return e.Msg == "cancelled: DeadlineExceeded"
-	case context.Canceled:
-		return e.Msg == "cancelled: Explicit"
-	case ErrShutdown:
-		// Work cancelled by, or refused because of, gusset_shutdown.
-		return e.Msg == "cancelled: Shutdown" || e.Msg == "gusset runtime is shutting down"
-	case ErrShutdownIncomplete:
-		return e.Msg == shutdownIncompleteMsg
+	case context.DeadlineExceeded, context.Canceled, ErrShutdown, ErrShutdownIncomplete:
+		return e.sentinel == target
 	}
 	return false
+}
+
+// NewError builds an *Error with an optional runtime sentinel. Only FFI_ERR
+// may carry one of the recognized runtime sentinels; any other code or target
+// is clamped to nil so internal callers cannot forge a sentinel match on a
+// non-FFI_ERR error.
+func NewError(code int, msg, file string, line int, sentinel error) *Error {
+	if code != FFI_ERR || !isRuntimeSentinel(sentinel) {
+		sentinel = nil
+	}
+	return &Error{
+		Code:     code,
+		Msg:      msg,
+		File:     file,
+		Line:     line,
+		sentinel: sentinel,
+	}
+}
+
+func isRuntimeSentinel(target error) bool {
+	switch target {
+	case context.DeadlineExceeded, context.Canceled, ErrShutdown, ErrShutdownIncomplete:
+		return true
+	}
+	return false
+}
+
+const (
+	runtimeWirePrefix = "gusset_rt:"
+	wireTagEngine     = "engine"
+)
+
+// runtimeWireSentinels maps structured runtime wire tags (emitted by Rust on
+// FFI_ERR) to the Go sentinel error they represent. Unknown or untagged
+// messages never match a sentinel.
+var runtimeWireSentinels = map[string]error{
+	"cancelled_explicit": context.Canceled,
+	"cancelled_deadline": context.DeadlineExceeded,
+	"cancelled_shutdown": ErrShutdown,
+	"shutdown":           ErrShutdown,
+}
+
+func decodeWireMessage(code int, raw string) (string, error) {
+	if code != FFI_ERR || !strings.HasPrefix(raw, runtimeWirePrefix) {
+		return raw, nil
+	}
+	rest := raw[len(runtimeWirePrefix):]
+	tag, text, ok := strings.Cut(rest, ": ")
+	if !ok {
+		return raw, nil
+	}
+	if tag == wireTagEngine {
+		return text, nil
+	}
+	if sentinel, known := runtimeWireSentinels[tag]; known {
+		return text, sentinel
+	}
+	return raw, nil
 }
 
 // ErrShutdown matches work cancelled by Shutdown, or refused after it. It is
@@ -211,11 +263,14 @@ func statusToError(st *C.FfiStatus) error {
 
 	C.gusset_status_free(st)
 
+	msg, sentinel := decodeWireMessage(code, msg)
+
 	return &Error{
-		Code: code,
-		Msg:  msg,
-		File: file,
-		Line: line,
+		Code:     code,
+		Msg:      msg,
+		File:     file,
+		Line:     line,
+		sentinel: sentinel,
 	}
 }
 
@@ -461,7 +516,7 @@ func shutdownError(code int) error {
 	case FFI_OK:
 		return nil
 	case FFI_ERR:
-		return &Error{Code: code, Msg: shutdownIncompleteMsg}
+		return &Error{Code: code, Msg: shutdownIncompleteMsg, sentinel: ErrShutdownIncomplete}
 	case FFI_PANIC:
 		return &Error{Code: code, Msg: shutdownPanicMsg}
 	default:

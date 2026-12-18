@@ -113,7 +113,10 @@ fn an_engine_stopping_on_its_own_deadline_reports_deadline_exceeded() {
     };
     assert_eq!(rc, FFI_ERR);
     let msg = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) };
-    assert_eq!(msg, b"cancelled: DeadlineExceeded");
+    assert_eq!(
+        msg,
+        b"gusset_rt:cancelled_deadline: cancelled: DeadlineExceeded"
+    );
     assert!(
         st.file.is_null() && st.line == 0,
         "a cancel has no source location"
