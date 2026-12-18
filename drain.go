@@ -13,6 +13,7 @@ import (
 func drainPipe(s *handleState) {
 	defer close(s.drainDone)
 	tr := newTicketReader(s.pipe)
+	tr.readTelemetry = s.observer != nil
 	if s.ring.Owner != nil {
 		tr.attachRing(s.ring)
 		// Runs before drainDone closes: close waits on drainDone, so by the
@@ -31,7 +32,11 @@ func drainPipe(s *handleState) {
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
 	handOff := func(ticket uint64, res callResult, takeID uint64) {
-		if s.deliver(ticket, res, takeID) && !tr.yieldsEachPoll() {
+		var tel slotTelemetry
+		if s.observer != nil {
+			tel = tr.lastTelemetry
+		}
+		if s.deliver(ticket, res, takeID, tel) && !tr.yieldsEachPoll() {
 			runtime.Gosched()
 		}
 	}
@@ -70,6 +75,12 @@ func drainPipe(s *handleState) {
 			// a late completion from being treated as abandoned after the drain
 			// reader has already given up on the pipe.
 			s.abandoned = make(map[uint64]struct{})
+			if s.callTimings != nil {
+				clear(s.callTimings)
+			}
+			if s.pendingObserve != nil {
+				clear(s.pendingObserve)
+			}
 			s.mu.Unlock()
 
 			if exit != nil {
@@ -184,7 +195,7 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // readied reports that the delivery may have made a goroutine runnable: a
 // waiter parked on its channel while at most one call was in flight (see
 // waitInternal), or a submitter parked on the permit returned here.
-func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
+func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel slotTelemetry) (readied bool) {
 	s.mu.Lock()
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
@@ -192,6 +203,11 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		if _, held := s.semTickets[ticket]; held {
 			delete(s.semTickets, ticket)
 			heldPermit = true
+		}
+		var stats CallStats
+		var shouldObserve bool
+		if s.observer != nil {
+			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
 		}
 		s.mu.Unlock()
 
@@ -204,6 +220,9 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		if heldPermit {
 			// Never blocks: the permit for this ticket is held by definition.
 			<-s.sem
+		}
+		if shouldObserve {
+			s.invokeObserver(stats)
 		}
 		return heldPermit
 	}
@@ -218,7 +237,15 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		// and parked on a completion that had already been handed out.
 		s.pending[ticket] = nil
 		ch <- res
+		var stats CallStats
+		var shouldObserve bool
+		if s.observer != nil {
+			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
+		}
 		s.mu.Unlock()
+		if shouldObserve {
+			s.invokeObserver(stats)
+		}
 		// Read after the send: a waiter that registers as parked later finds
 		// the result already buffered and never parks (waitInternal).
 		return s.parkedWaiters.Load() > 0
@@ -236,9 +263,73 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		delete(s.semTickets, ticket)
 		heldPermit = true
 	}
+	var stats CallStats
+	var shouldObserve bool
+	if s.observer != nil {
+		stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
+	}
 	s.mu.Unlock()
 	if heldPermit {
 		<-s.sem
 	}
+	if shouldObserve {
+		s.invokeObserver(stats)
+	}
 	return heldPermit
+}
+
+// prepareObservationLocked builds CallStats with live handle gauges while mu
+// is held. If submitInput has not yet registered this ticket in callTimings,
+// it stashes the observation in pendingObserve for submitInput to invoke.
+func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel slotTelemetry, releasingPermit bool) (CallStats, bool) {
+	now := time.Now()
+	inFlight := len(s.sem)
+	if releasingPermit && inFlight > 0 {
+		inFlight--
+	}
+	stats := CallStats{
+		Ticket:             ticket,
+		Err:                callErr,
+		TelemetryAvailable: tel.available,
+		InFlight:           inFlight,
+		Uncollected:        len(s.completed),
+		Abandoned:          len(s.abandoned),
+		BufBytes:           s.bufBytes.Load(),
+		Poisoned:           s.poisoned.Load(),
+	}
+	if tel.available {
+		stats.QueueDelay = nsToDuration(tel.queueDelayNS)
+		stats.ExecDuration = nsToDuration(tel.execNS)
+		stats.WorkerID = tel.workerID
+		stats.OutcomeFlags = tel.outcomeFlags
+	}
+	if timing, ok := s.callTimings[ticket]; ok {
+		delete(s.callTimings, ticket)
+		stats.SemWait = timing.semWait
+		if d := now.Sub(timing.start); d > 0 {
+			stats.TotalDuration = d
+		}
+		return stats, true
+	}
+	// Fast-worker race: worker completed before submitInput acquired mu.
+	s.pendingObserve[ticket] = pendingObservation{
+		stats:       stats,
+		completedAt: now,
+	}
+	return CallStats{}, false
+}
+
+// invokeObserver calls the configured WithCallObserver callback with internal
+// locks released, recovering any panic so an observer bug cannot kill drainPipe.
+func (s *handleState) invokeObserver(stats CallStats) {
+	fn := s.observer
+	if fn == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Warn("gusset: call observer panicked", "ticket", stats.Ticket, "panic", r)
+		}
+	}()
+	fn(stats)
 }

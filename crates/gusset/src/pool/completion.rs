@@ -140,7 +140,13 @@ impl Handle {
     /// for a caller that asked for inline records, travels in the record and
     /// is never stored; anything else is stored for `take` and announced by
     /// a bare ticket.
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        mut telemetry: Option<ring::SlotTelemetry>,
+    ) {
         let ring = self.ring.get();
         let mut record = [0u8; INLINE_RECORD_MAX];
         let (len, stored) = match result {
@@ -151,6 +157,9 @@ impl Handle {
                     && (self.inline_ok || ring.is_some())
                     && data.len() <= INLINE_RESULT_MAX =>
             {
+                if let Some(ref mut t) = telemetry {
+                    t.outcome_flags |= ring::TELEMETRY_OUTCOME_INLINE;
+                }
                 (inline_record(&mut record, ticket, data), Some(result))
             }
             other => {
@@ -163,7 +172,7 @@ impl Handle {
             self.publish_completion(ticket, &record[..len]);
             return;
         };
-        if r.try_publish(&record[..len]) {
+        if r.try_publish(&record[..len], telemetry) {
             if r.take_waiter() {
                 // Ticket 0 is never issued: the reader drops it as a wake.
                 self.publish_completion(ticket, &0u64.to_ne_bytes());
@@ -172,6 +181,9 @@ impl Handle {
         }
         // Full, which the Go side's permits rule out: fall back to the pipe.
         // An inline record the pipe was not sized for becomes a stored result.
+        // Pipe overflow completions carry no ring slot telemetry; Go marks
+        // TelemetryAvailable = false while still delivering Go-side timings
+        // and handle gauges to any configured observer.
         let landed = if len > 8 && !self.inline_ok {
             if let Some(res) = stored {
                 lock_recover(&self.results).insert(ticket, res);

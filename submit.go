@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -200,12 +201,20 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// after that no completion can be delivered, and a submitter parked here
 	// on a full pool used to stay parked until Close — forever, with a
 	// context that has no deadline.
+	var submitStart time.Time
+	var semWait time.Duration
+	if s.observer != nil {
+		submitStart = time.Now()
+	}
 	select {
 	case s.sem <- struct{}{}:
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	case <-s.drainDone:
 		return 0, s.closedErr()
+	}
+	if s.observer != nil {
+		semWait = time.Since(submitStart)
 	}
 
 	// In Go, select chooses pseudo-randomly when multiple channels are ready.
@@ -285,10 +294,28 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		delete(s.semTickets, ticket)
 		releaseNow = true
 	}
+	var hasDeferredObs bool
+	var deferredObs pendingObservation
+	if s.observer != nil {
+		if obs, ok := s.pendingObserve[ticket]; ok {
+			delete(s.pendingObserve, ticket)
+			deferredObs = obs
+			hasDeferredObs = true
+		} else {
+			s.callTimings[ticket] = callTiming{start: submitStart, semWait: semWait}
+		}
+	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()
 	if releaseNow {
 		<-s.sem
+	}
+	if hasDeferredObs {
+		deferredObs.stats.SemWait = semWait
+		if d := deferredObs.completedAt.Sub(submitStart); d > 0 {
+			deferredObs.stats.TotalDuration = d
+		}
+		s.invokeObserver(deferredObs.stats)
 	}
 
 	return ticket, nil
