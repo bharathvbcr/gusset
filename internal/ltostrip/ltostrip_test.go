@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ltoSection is the section a Rust staticlib's std members carry, as this
@@ -325,4 +326,200 @@ func TestReadArchive_ResolvesGNULongNames(t *testing.T) {
 	if _, err := ReadArchive(path); err == nil {
 		t.Error("a non-numeric long-name reference was accepted")
 	}
+}
+
+func TestStrip_HyphenPrefixedPathUsesOptionTerminator(t *testing.T) {
+	base := t.TempDir()
+	in := archive(t, base, "in.a", object(t, base, "a", "a_sym", true))
+
+	// Relative directory starting with '-' would be parsed as a flag by objcopy
+	// without '--' before the temporary path.
+	hyphenDir := filepath.Join(base, "-out-dir")
+	if err := os.MkdirAll(hyphenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(base)
+	relOut := filepath.Join("-out-dir", "out.a")
+	res, err := Strip(context.Background(), in, relOut)
+	if err != nil {
+		t.Fatalf("Strip to hyphen-prefixed relative path: %v", err)
+	}
+	if res.Stripped != 1 {
+		t.Fatalf("Stripped = %d, want 1", res.Stripped)
+	}
+	if f, err := Scan(relOut); err != nil || len(f) != 0 {
+		t.Fatalf("Scan(%s) = %v, %v; want clean", relOut, f, err)
+	}
+
+	// Also verify via a wrapper script that "--" immediately precedes the temp path.
+	realTool, err := FindTool(context.Background())
+	if err != nil {
+		t.Fatalf("FindTool: %v", err)
+	}
+	argsLog := filepath.Join(base, "args.log")
+	wrapper := filepath.Join(base, "wrap-objcopy")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exec %q \"$@\"; fi\nprintf '%%s\\n' \"$@\" > %q\nexec %q \"$@\"\n", realTool, argsLog, realTool)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OBJCOPY", wrapper)
+
+	relOut2 := filepath.Join("-out-dir", "out2.a")
+	if _, err := Strip(context.Background(), in, relOut2); err != nil {
+		t.Fatalf("Strip via wrapper: %v", err)
+	}
+	logged := strings.Split(strings.TrimSpace(string(read(t, argsLog))), "\n")
+	if len(logged) < 2 || logged[len(logged)-2] != "--" {
+		t.Fatalf("objcopy args = %q; want '--' immediately before the temporary path", logged)
+	}
+	if !strings.HasPrefix(logged[len(logged)-1], "-out-dir/") {
+		t.Fatalf("last arg = %q; want hyphen-prefixed relative path", logged[len(logged)-1])
+	}
+}
+
+func TestStrip_PreservesPermissions(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		lto  bool
+		mode os.FileMode
+	}{
+		{"stripped 0640", true, 0o640},
+		{"stripped 0600", true, 0o600},
+		{"clean copy 0640", false, 0o640},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := t.TempDir()
+			in := archive(t, sub, "in.a", object(t, sub, "a", "a_sym", tc.lto))
+			if err := os.Chmod(in, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".a")
+			if _, err := Strip(context.Background(), in, out); err != nil {
+				t.Fatalf("Strip: %v", err)
+			}
+			info, err := os.Stat(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != tc.mode {
+				t.Errorf("output mode = %o, want %o", got, tc.mode)
+			}
+		})
+	}
+}
+
+func TestStrip_SkipsNoOpInPlaceRewrite(t *testing.T) {
+	dir := t.TempDir()
+	clean := archive(t, dir, "clean.a", object(t, dir, "b", "b_sym", false))
+	oldTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(clean, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(clean)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Strip(context.Background(), clean, clean)
+	if err != nil {
+		t.Fatalf("Strip clean in-place: %v", err)
+	}
+	if res.Stripped != 0 || res.Tool != "" {
+		t.Fatalf("Result = %+v; want no-op", res)
+	}
+	afterInfo, err := os.Stat(clean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) {
+		t.Error("clean in-place archive was replaced with a new inode")
+	}
+	if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Errorf("clean in-place archive mtime changed: %v -> %v", beforeInfo.ModTime(), afterInfo.ModTime())
+	}
+}
+
+func TestWalkArchiveReader_EnforcesCeilingsAndOverflowBounds(t *testing.T) {
+	makeHeader := func(name string, size int64) []byte {
+		return []byte(fmt.Sprintf("%-16s%-12d%-6d%-6d%-8s%-10d`\n", name, 0, 0, 0, "644", size))
+	}
+
+	t.Run("member size exceeds default ceiling without allocating", func(t *testing.T) {
+		// Forged header claiming 9,999,999,999 bytes (~10 GB) in a 68-byte file.
+		var b bytes.Buffer
+		b.WriteString(archiveMagic)
+		b.Write(makeHeader("huge.o/", 9999999999))
+		path := filepath.Join(t.TempDir(), "forged.a")
+		if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadArchive(path); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+			t.Fatalf("ReadArchive err = %v, want exceeds maximum", err)
+		}
+		if _, err := Scan(path); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+			t.Fatalf("Scan err = %v, want exceeds maximum", err)
+		}
+		if _, err := Strip(context.Background(), path, filepath.Join(t.TempDir(), "out.a")); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+			t.Fatalf("Strip err = %v, want exceeds maximum", err)
+		}
+	})
+
+	t.Run("member count ceiling", func(t *testing.T) {
+		var b bytes.Buffer
+		b.WriteString(archiveMagic)
+		for i := range 5 {
+			b.Write(makeHeader(fmt.Sprintf("m%d.o/", i), 2))
+			b.WriteString("ok")
+		}
+		limits := archiveLimits{maxArchiveBytes: 4096, maxMemberBytes: 1024, maxMembers: 3}
+		err := walkArchiveReader("count.a", bytes.NewReader(b.Bytes()), limits, func(Member) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "maximum member count") {
+			t.Fatalf("err = %v, want maximum member count error", err)
+		}
+	})
+
+	t.Run("total archive size ceiling", func(t *testing.T) {
+		var b bytes.Buffer
+		b.WriteString(archiveMagic)
+		b.Write(makeHeader("a.o/", 10))
+		b.Write(bytes.Repeat([]byte{'x'}, 10))
+		b.Write(makeHeader("b.o/", 10))
+		b.Write(bytes.Repeat([]byte{'y'}, 10))
+		// Exact size of 1 member is 8 + 60 + 10 = 78 bytes; 2 members is 148 bytes.
+		limits := archiveLimits{maxArchiveBytes: 100, maxMemberBytes: 100, maxMembers: 10}
+		err := walkArchiveReader("big.a", bytes.NewReader(b.Bytes()), limits, func(Member) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "archive exceeds maximum size") {
+			t.Fatalf("err = %v, want archive exceeds maximum size", err)
+		}
+	})
+
+	t.Run("single member size ceiling", func(t *testing.T) {
+		var b bytes.Buffer
+		b.WriteString(archiveMagic)
+		b.Write(makeHeader("a.o/", 64))
+		b.Write(bytes.Repeat([]byte{'x'}, 64))
+		limits := archiveLimits{maxArchiveBytes: 1024, maxMemberBytes: 32, maxMembers: 10}
+		err := walkArchiveReader("mem.a", bytes.NewReader(b.Bytes()), limits, func(Member) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+			t.Fatalf("err = %v, want member exceeds maximum", err)
+		}
+	})
+
+	t.Run("streaming Scan multi-member archive", func(t *testing.T) {
+		dir := t.TempDir()
+		a := archive(t, dir, "multi.a",
+			object(t, dir, "m1", "sym_1", true),
+			object(t, dir, "m2", "sym_2", false),
+			object(t, dir, "m3", "sym_3", true),
+			object(t, dir, "m4", "sym_4", false),
+		)
+		found, err := Scan(a)
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if len(found) != 2 {
+			t.Fatalf("Scan found %d findings (%v), want 2", len(found), found)
+		}
+	})
 }

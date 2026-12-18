@@ -19,12 +19,14 @@
 package ltostrip
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"debug/elf"
 	"debug/macho"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -34,6 +36,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/gusset/internal/atomicfile"
 )
 
 // toolTimeout bounds one objcopy run over a whole archive; ten minutes is a
@@ -176,55 +180,198 @@ type Member struct {
 	BSD  bool
 }
 
+const (
+	archiveMagic           = "!<arch>\n"
+	archiveHdrSize         = 60
+	maxArchiveBytes  int64 = 1 << 30   // 1 GiB
+	maxMemberBytes   int64 = 256 << 20 // 256 MiB
+	maxArchiveMember       = 65536
+)
+
+type archiveLimits struct {
+	maxArchiveBytes int64
+	maxMemberBytes  int64
+	maxMembers      int
+}
+
+var defaultLimits = archiveLimits{
+	maxArchiveBytes: maxArchiveBytes,
+	maxMemberBytes:  maxMemberBytes,
+	maxMembers:      maxArchiveMember,
+}
+
 // ReadArchive returns every member of an ar archive (GNU/SysV and BSD formats).
 func ReadArchive(path string) ([]Member, error) {
-	data, err := os.ReadFile(path)
+	var members []Member
+	err := walkArchiveFile(path, defaultLimits, func(m Member) error {
+		members = append(members, m)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return parseArchive(path, data)
+	return members, nil
 }
 
-func parseArchive(path string, data []byte) ([]Member, error) {
-	const magic, header = "!<arch>\n", 60
-	if !bytes.HasPrefix(data, []byte(magic)) {
-		return nil, fmt.Errorf("%s is not an ar archive", path)
+func walkArchiveFile(path string, limits archiveLimits, fn func(Member) error) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
 	}
-	var members []Member
+	defer f.Close()
+	return walkArchiveReader(path, bufio.NewReader(f), limits, fn)
+}
+
+func walkArchiveReader(path string, r io.Reader, limits archiveLimits, fn func(Member) error) error {
+	if limits.maxArchiveBytes < int64(len(archiveMagic)) {
+		return fmt.Errorf("%s: archive exceeds maximum size of %d bytes", path, limits.maxArchiveBytes)
+	}
+	lr := io.LimitReader(r, limits.maxArchiveBytes+1)
+	var magic [len(archiveMagic)]byte
+	if _, err := io.ReadFull(lr, magic[:]); err != nil || string(magic[:]) != archiveMagic {
+		return fmt.Errorf("%s is not an ar archive", path)
+	}
+	offset := int64(len(archiveMagic))
 	var longNames []byte // the GNU "//" table, which precedes the members that name into it
-	for off := len(magic); off < len(data); {
-		if off+header > len(data) || string(data[off+58:off+60]) != "`\n" {
-			return nil, fmt.Errorf("%s: malformed member header at offset %d", path, off)
+	var seenMembers int
+	for {
+		var hdr [archiveHdrSize]byte
+		n, err := io.ReadFull(lr, hdr[:])
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
-		name := strings.TrimSpace(string(data[off : off+16]))
-		size, err := strconv.Atoi(strings.TrimSpace(string(data[off+48 : off+58])))
-		if err != nil || size < 0 || off+header+size > len(data) {
-			return nil, fmt.Errorf("%s: bad member size at offset %d", path, off)
-		}
-		body := data[off+header : off+header+size]
-		n, bsd := strings.CutPrefix(name, "#1/")
-		if bsd { // BSD: name precedes the data
-			nlen, err := strconv.Atoi(n)
-			if err != nil || nlen < 0 || nlen > len(body) {
-				return nil, fmt.Errorf("%s: bad BSD name length at offset %d", path, off)
+		if err != nil {
+			if n > 0 && int64(archiveHdrSize) > limits.maxArchiveBytes-offset {
+				return fmt.Errorf("%s: archive exceeds maximum size of %d bytes", path, limits.maxArchiveBytes)
 			}
-			name, body = strings.TrimRight(string(body[:nlen]), "\x00"), body[nlen:]
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("%s: malformed member header at offset %d", path, offset)
+			}
+			return err
 		}
-		switch name {
-		case "//":
-			longNames = body
-		case "/", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED":
-		default:
-			if !bsd {
-				if name, err = gnuName(name, longNames); err != nil {
-					return nil, fmt.Errorf("%s: member at offset %d: %w", path, off, err)
+		if int64(archiveHdrSize) > limits.maxArchiveBytes-offset {
+			return fmt.Errorf("%s: archive exceeds maximum size of %d bytes", path, limits.maxArchiveBytes)
+		}
+		seenMembers++
+		if seenMembers > limits.maxMembers {
+			return fmt.Errorf("%s: archive exceeds maximum member count of %d", path, limits.maxMembers)
+		}
+		if hdr[58] != '`' || hdr[59] != '\n' {
+			return fmt.Errorf("%s: malformed member header at offset %d", path, offset)
+		}
+		name := strings.TrimSpace(string(hdr[0:16]))
+		size, err := strconv.ParseInt(strings.TrimSpace(string(hdr[48:58])), 10, 64)
+		if err != nil || size < 0 {
+			return fmt.Errorf("%s: bad member size at offset %d", path, offset)
+		}
+		if size > limits.maxMemberBytes {
+			return fmt.Errorf("%s: member at offset %d size %d exceeds maximum of %d bytes", path, offset, size, limits.maxMemberBytes)
+		}
+		bodyStart := offset + archiveHdrSize
+		if size > limits.maxArchiveBytes-bodyStart {
+			return fmt.Errorf("%s: archive exceeds maximum size of %d bytes", path, limits.maxArchiveBytes)
+		}
+		pad := size % 2
+		if pad > limits.maxArchiveBytes-bodyStart-size {
+			return fmt.Errorf("%s: archive exceeds maximum size of %d bytes", path, limits.maxArchiveBytes)
+		}
+
+		nStr, bsd := strings.CutPrefix(name, "#1/")
+		if bsd { // BSD: name precedes the data
+			nlen, err := strconv.ParseInt(nStr, 10, 64)
+			if err != nil || nlen < 0 || nlen > size {
+				return fmt.Errorf("%s: bad BSD name length at offset %d", path, offset)
+			}
+			nameBuf, err := readExact(lr, nlen)
+			if err != nil {
+				return fmt.Errorf("%s: bad member size at offset %d", path, offset)
+			}
+			name = strings.TrimRight(string(nameBuf), "\x00")
+			dataSize := size - nlen
+			if isSymbolTable(name) {
+				if err := discardExact(lr, dataSize); err != nil {
+					return fmt.Errorf("%s: bad member size at offset %d", path, offset)
+				}
+			} else {
+				body, err := readExact(lr, dataSize)
+				if err != nil {
+					return fmt.Errorf("%s: bad member size at offset %d", path, offset)
+				}
+				if err := fn(Member{Name: name, Data: body, BSD: true}); err != nil {
+					return err
 				}
 			}
-			members = append(members, Member{Name: name, Data: body, BSD: bsd})
+		} else {
+			switch {
+			case name == "//":
+				body, err := readExact(lr, size)
+				if err != nil {
+					return fmt.Errorf("%s: bad member size at offset %d", path, offset)
+				}
+				longNames = body
+			case isSymbolTable(name):
+				if err := discardExact(lr, size); err != nil {
+					return fmt.Errorf("%s: bad member size at offset %d", path, offset)
+				}
+			default:
+				resolved, err := gnuName(name, longNames)
+				if err != nil {
+					return fmt.Errorf("%s: member at offset %d: %w", path, offset, err)
+				}
+				body, err := readExact(lr, size)
+				if err != nil {
+					return fmt.Errorf("%s: bad member size at offset %d", path, offset)
+				}
+				if err := fn(Member{Name: resolved, Data: body, BSD: false}); err != nil {
+					return err
+				}
+			}
 		}
-		off += header + size + size%2
+
+		if pad == 1 {
+			var p [1]byte
+			if _, err := io.ReadFull(lr, p[:]); err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+		}
+		offset = bodyStart + size + pad
 	}
-	return members, nil
+}
+
+func isSymbolTable(name string) bool {
+	switch name {
+	case "/", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED":
+		return true
+	}
+	return false
+}
+
+func readExact(r io.Reader, n int64) ([]byte, error) {
+	if n == 0 {
+		return []byte{}, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r, n))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != n {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return data, nil
+}
+
+func discardExact(r io.Reader, n int64) error {
+	if n == 0 {
+		return nil
+	}
+	copied, err := io.CopyN(io.Discard, r, n)
+	if err != nil {
+		return err
+	}
+	if copied != n {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 // gnuName returns a GNU/SysV member's real name: "/123" is an offset into the
@@ -249,30 +396,43 @@ func gnuName(field string, table []byte) (string, error) {
 // Scan returns every disallowed section in an archive or a single object file.
 // A member it cannot read is an error.
 func Scan(path string) ([]Finding, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.HasPrefix(data, []byte("!<arch>\n")) {
-		secs, err := ObjectSections(data)
+	defer f.Close()
+	br := bufio.NewReader(f)
+	magic, err := br.Peek(len(archiveMagic))
+	if err == nil && string(magic) == archiveMagic {
+		var out []Finding
+		err := walkArchiveReader(path, br, defaultLimits, func(m Member) error {
+			secs, err := ObjectSections(m.Data)
+			if err != nil {
+				return fmt.Errorf("%s(%s): %w", path, m.Name, err)
+			}
+			out = append(out, findings(m.Name, secs)...)
+			return nil
+		})
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, err
 		}
-		return findings(filepath.Base(path), secs), nil
+		return out, nil
 	}
-	members, err := parseArchive(path, data)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(br, defaultLimits.maxMemberBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	var out []Finding
-	for _, m := range members {
-		secs, err := ObjectSections(m.Data)
-		if err != nil {
-			return nil, fmt.Errorf("%s(%s): %w", path, m.Name, err)
-		}
-		out = append(out, findings(m.Name, secs)...)
+	if int64(len(data)) > defaultLimits.maxMemberBytes {
+		return nil, fmt.Errorf("%s: object exceeds maximum size of %d bytes", path, defaultLimits.maxMemberBytes)
 	}
-	return out, nil
+	secs, err := ObjectSections(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return findings(filepath.Base(path), secs), nil
 }
 
 func findings(member string, sections []string) []Finding {
@@ -291,97 +451,118 @@ type Result struct {
 	Tool     string   // the objcopy used; empty when nothing needed removing
 }
 
+type memberSpec struct {
+	name    string
+	globals []string
+}
+
 // Strip writes out as in without its LTO IR sections. out may equal in. It
 // writes out only when the stripped archive re-reads clean with every defined
 // global symbol intact, and on any error leaves out as it was. An archive with
-// nothing to remove is copied unchanged and needs no objcopy.
+// nothing to remove needs no objcopy, skips rewriting when out is the same
+// file as in, and otherwise copies unchanged.
 func Strip(ctx context.Context, in, out string) (Result, error) {
-	data, err := os.ReadFile(in)
+	srcInfo, err := os.Stat(in)
 	if err != nil {
 		return Result{}, err
 	}
-	members, err := parseArchive(in, data)
-	if err != nil {
-		return Result{}, err
-	}
-	res := Result{Members: len(members)}
-	before := make([][]string, len(members))
+	var res Result
+	var expected []memberSpec
 	removed := map[string]bool{}
-	for i, m := range members {
+	if err := walkArchiveFile(in, defaultLimits, func(m Member) error {
+		res.Members++
 		secs, err := ObjectSections(m.Data)
 		if err != nil {
-			return res, fmt.Errorf("%s(%s): %w", in, m.Name, err)
+			return fmt.Errorf("%s(%s): %w", in, m.Name, err)
 		}
-		if before[i], err = definedGlobals(m.Data); err != nil {
-			return res, fmt.Errorf("%s(%s): %w", in, m.Name, err)
+		globals, err := definedGlobals(m.Data)
+		if err != nil {
+			return fmt.Errorf("%s(%s): %w", in, m.Name, err)
 		}
+		expected = append(expected, memberSpec{name: m.Name, globals: globals})
 		if len(secs) > 0 {
 			res.Stripped++
 		}
 		for _, s := range secs {
 			removed[s] = true
 		}
+		return nil
+	}); err != nil {
+		return res, err
 	}
 	for s := range removed {
 		res.Removed = append(res.Removed, s)
 	}
 	sort.Strings(res.Removed)
 
-	tmp, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".*.tmp")
-	if err != nil {
-		return res, fmt.Errorf("cannot create a temporary file next to %s: %w", out, err)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return res, fmt.Errorf("cannot write %s: %w", tmp.Name(), err)
-	}
-	if err := tmp.Close(); err != nil {
-		return res, fmt.Errorf("cannot close %s: %w", tmp.Name(), err)
+	if len(removed) == 0 {
+		if outInfo, err := os.Stat(out); err == nil && os.SameFile(srcInfo, outInfo) {
+			return res, nil
+		}
 	}
 
+	staged, err := atomicfile.Stage(out, srcInfo.Mode().Perm())
+	if err != nil {
+		return res, err
+	}
+	defer staged.Close()
+
+	srcFile, err := os.Open(in)
+	if err != nil {
+		return res, err
+	}
+	_, copyErr := staged.ReadFrom(srcFile)
+	closeErr := srcFile.Close()
+	if copyErr != nil {
+		return res, fmt.Errorf("cannot write %s: %w", staged.Name(), copyErr)
+	}
+	if closeErr != nil {
+		return res, closeErr
+	}
+
+	var mutate func(string) error
 	if len(removed) > 0 {
 		tool, err := FindTool(ctx)
 		if err != nil {
 			return res, err
 		}
 		res.Tool = tool
-		args := make([]string, 0, len(res.Removed)+1)
-		for _, s := range res.Removed {
-			args = append(args, "--remove-section="+s)
-		}
-		args = append(args, tmp.Name())
-		rctx, cancel := context.WithTimeout(ctx, toolTimeout)
-		defer cancel()
-		if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
-			return res, fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
-		}
-		if err := verifyStripped(tmp.Name(), members, before); err != nil {
-			return res, fmt.Errorf("%s did not produce a clean archive, %s not written: %w", filepath.Base(tool), out, err)
+		mutate = func(tmpPath string) error {
+			args := make([]string, 0, len(res.Removed)+2)
+			for _, s := range res.Removed {
+				args = append(args, "--remove-section="+s)
+			}
+			args = append(args, "--", tmpPath)
+			rctx, cancel := context.WithTimeout(ctx, toolTimeout)
+			defer cancel()
+			if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
+				return fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
+			}
+			if err := verifyStripped(tmpPath, expected); err != nil {
+				return fmt.Errorf("%s did not produce a clean archive, %s not written: %w", filepath.Base(tool), out, err)
+			}
+			return nil
 		}
 	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
-		return res, fmt.Errorf("cannot chmod %s: %w", tmp.Name(), err)
-	}
-	if err := os.Rename(tmp.Name(), out); err != nil {
-		return res, fmt.Errorf("cannot replace %s: %w", out, err)
+	if err := staged.Commit(mutate); err != nil {
+		return res, err
 	}
 	return res, nil
 }
 
 // verifyStripped re-reads the archive objcopy wrote: the same members in the
 // same order, none with a disallowed section, each defining the same globals.
-func verifyStripped(path string, was []Member, globals [][]string) error {
-	now, err := ReadArchive(path)
-	if err != nil {
-		return err
-	}
-	if len(now) != len(was) {
-		return fmt.Errorf("%d members, want %d", len(now), len(was))
-	}
-	for i, m := range now {
-		if m.Name != was[i].Name {
-			return fmt.Errorf("member %d is %q, want %q", i, m.Name, was[i].Name)
+func verifyStripped(path string, expected []memberSpec) error {
+	var idx int
+	err := walkArchiveFile(path, defaultLimits, func(m Member) error {
+		if idx >= len(expected) {
+			idx++
+			return nil
+		}
+		want := expected[idx]
+		idx++
+		if m.Name != want.name {
+			return fmt.Errorf("member %d is %q, want %q", idx-1, m.Name, want.name)
 		}
 		secs, err := ObjectSections(m.Data)
 		if err != nil {
@@ -394,9 +575,16 @@ func verifyStripped(path string, was []Member, globals [][]string) error {
 		if err != nil {
 			return fmt.Errorf("member %s: %w", m.Name, err)
 		}
-		if strings.Join(got, "\x00") != strings.Join(globals[i], "\x00") {
-			return fmt.Errorf("member %s changed the globals it defines (%d before, %d after)", m.Name, len(globals[i]), len(got))
+		if strings.Join(got, "\x00") != strings.Join(want.globals, "\x00") {
+			return fmt.Errorf("member %s changed the globals it defines (%d before, %d after)", m.Name, len(want.globals), len(got))
 		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if idx != len(expected) {
+		return fmt.Errorf("%d members, want %d", idx, len(expected))
 	}
 	return nil
 }

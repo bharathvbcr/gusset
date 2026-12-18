@@ -44,13 +44,25 @@ func genTree(t *testing.T) (root, pkg string) {
 		}
 		writeFile(t, filepath.Join(pkg, name), data)
 	}
-	// gen.go imports internal/ltostrip, so the tree carries the real package
-	// (not a test double) under the repository's own module path.
-	strip, err := os.ReadFile(filepath.Join("..", "ltostrip", "ltostrip.go"))
-	if err != nil {
-		t.Fatal(err)
+	// gen.go imports internal/ltostrip and internal/atomicfile, so the tree
+	// carries the real packages (not test doubles) under the repository's own
+	// module path.
+	for _, internalPkg := range []string{"ltostrip", "atomicfile"} {
+		entries, err := os.ReadDir(filepath.Join("..", internalPkg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
+			src, err := os.ReadFile(filepath.Join("..", internalPkg, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(root, "internal", internalPkg, e.Name()), src)
+		}
 	}
-	writeFile(t, filepath.Join(root, "internal", "ltostrip", "ltostrip.go"), strip)
 	writeFile(t, filepath.Join(root, "go.mod"), []byte("module github.com/bharathvbcr/gusset\n\ngo 1.27\n"))
 	return root, pkg
 }
