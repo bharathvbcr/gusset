@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -324,5 +326,170 @@ func TestReadArchive_ResolvesGNULongNames(t *testing.T) {
 	write(build("/abc"))
 	if _, err := ReadArchive(path); err == nil {
 		t.Error("a non-numeric long-name reference was accepted")
+	}
+}
+
+func TestOpenArchive_StreamsMembers(t *testing.T) {
+	dir := t.TempDir()
+	o1 := object(t, dir, "first", "first_sym", true)
+	o2 := object(t, dir, "second", "second_sym", false)
+	aPath := archive(t, dir, "libstream.a", o1, o2)
+
+	a, err := OpenArchive(aPath)
+	if err != nil {
+		t.Fatalf("OpenArchive: %v", err)
+	}
+	defer a.Close()
+	if len(a.Members) != 2 {
+		t.Fatalf("got %d members, want 2", len(a.Members))
+	}
+	wantFiles := []string{o1, o2}
+	for i, m := range a.Members {
+		want := read(t, wantFiles[i])
+		if m.Size != int64(len(want)) && !(m.BSD && m.Size == (int64(len(want))+7)&^7) {
+			t.Fatalf("member %d size = %d, want %d", i, m.Size, len(want))
+		}
+		got, err := io.ReadAll(io.NewSectionReader(m.Reader, 0, int64(len(want))))
+		if err != nil {
+			t.Fatalf("reading member %d: %v", i, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("member %d bytes differ from %s", i, wantFiles[i])
+		}
+	}
+}
+
+func TestOpenArchive_RejectsNonRegularAndOversized(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe.a")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	for name, p := range map[string]string{
+		"directory": dir,
+		"fifo":      fifo,
+	} {
+		if _, err := OpenArchive(p); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("OpenArchive(%s): err = %v, want non-regular refusal", name, err)
+		}
+		if _, err := ReadArchive(p); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("ReadArchive(%s): err = %v, want non-regular refusal", name, err)
+		}
+		if _, err := Scan(p); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("Scan(%s): err = %v, want non-regular refusal", name, err)
+		}
+		if _, err := Strip(context.Background(), p, filepath.Join(dir, "out.a")); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("Strip(%s): err = %v, want non-regular refusal", name, err)
+		}
+	}
+
+	in := archive(t, dir, "sized.a", object(t, dir, "s", "sized_sym", false))
+
+	prevArch := MaxArchiveBytes
+	MaxArchiveBytes = 16
+	if _, err := OpenArchive(in); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Errorf("OpenArchive over MaxArchiveBytes: err = %v, want limit refusal", err)
+	}
+	if _, err := Scan(in); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Errorf("Scan over MaxArchiveBytes: err = %v, want limit refusal", err)
+	}
+	MaxArchiveBytes = prevArch
+
+	prevMem := MaxMemberBytes
+	MaxMemberBytes = 16
+	defer func() { MaxMemberBytes = prevMem }()
+	if _, err := OpenArchive(in); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Errorf("OpenArchive over MaxMemberBytes: err = %v, want member limit refusal", err)
+	}
+}
+
+func TestStrip_HandlesTrickyPaths(t *testing.T) {
+	base := t.TempDir()
+	src := archive(t, base, "src.a", object(t, base, "a", "a_sym", true))
+	srcBytes := read(t, src)
+
+	for _, tc := range []struct {
+		name    string
+		dirName string
+		inName  string
+		outName string
+	}{
+		{"leading-dash", "-dash", "-in.a", "-out.a"},
+		{"comma", "dir,comma", "in,1.a", "out,1.a"},
+		{"leading-at", "@at", "@in.a", "@out.a"},
+		{"spaces", "with spaces", "in file.a", "out file.a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inDir := filepath.Join(base, "in_"+tc.dirName)
+			outDir := filepath.Join(base, "out_"+tc.dirName)
+			if err := os.MkdirAll(inDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(outDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			inPath := filepath.Join(inDir, tc.inName)
+			outPath := filepath.Join(outDir, tc.outName)
+			if err := os.WriteFile(inPath, srcBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			res, err := Strip(context.Background(), inPath, outPath)
+			if err != nil {
+				t.Fatalf("Strip(%q -> %q): %v", inPath, outPath, err)
+			}
+			if res.Stripped != 1 {
+				t.Fatalf("Stripped = %d, want 1", res.Stripped)
+			}
+			if found, err := Scan(outPath); err != nil || len(found) != 0 {
+				t.Fatalf("Scan(%q) = %v, %v; want clean", outPath, found, err)
+			}
+			entries, err := os.ReadDir(outDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != tc.outName {
+				t.Fatalf("stray files left in %s: %v", outDir, entries)
+			}
+		})
+	}
+}
+
+func TestStripObject_StripsAndPreservesPriorOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	obj := object(t, dir, "one", "one_sym", true)
+	before := read(t, obj)
+
+	// A tool that exits 0 without stripping must fail and leave obj untouched.
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatalf("no true(1): %v", err)
+	}
+	t.Run("failure preserves original", func(t *testing.T) {
+		t.Setenv("OBJCOPY", truePath)
+		if _, err := StripObject(context.Background(), obj); err == nil || !strings.Contains(err.Error(), "still has") {
+			t.Fatalf("StripObject with no-op tool: err = %v, want 'still has' refusal", err)
+		}
+		if !bytes.Equal(read(t, obj), before) {
+			t.Fatal("failed StripObject modified the object file")
+		}
+	})
+
+	// Real strip removes LTO section and keeps defined globals.
+	res, err := StripObject(context.Background(), obj)
+	if err != nil {
+		t.Fatalf("StripObject: %v", err)
+	}
+	if res.Stripped != 1 || res.Tool == "" {
+		t.Fatalf("Result = %+v, want Stripped=1 with tool named", res)
+	}
+	if secs, err := ObjectSectionsFile(obj); err != nil || len(secs) != 0 {
+		t.Fatalf("ObjectSectionsFile after StripObject = %v, %v; want clean", secs, err)
+	}
+
+	// Second call is a no-op and requires no objcopy.
+	t.Setenv("OBJCOPY", filepath.Join(dir, "no-such-objcopy"))
+	res2, err := StripObject(context.Background(), obj)
+	if err != nil || res2.Stripped != 0 || res2.Tool != "" {
+		t.Fatalf("second StripObject = %+v, %v; want no-op", res2, err)
 	}
 }

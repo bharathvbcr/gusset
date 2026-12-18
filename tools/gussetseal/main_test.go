@@ -5,13 +5,17 @@ import (
 	"context"
 	"debug/elf"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
 // engineC exports one prefixed function and leaks one helper, the shape of a
@@ -63,12 +67,39 @@ func sealable(t *testing.T) {
 	}
 }
 
+func extractSingleMember(t *testing.T, archivePath string) string {
+	t.Helper()
+	a, err := ltostrip.OpenArchive(archivePath)
+	if err != nil {
+		t.Fatalf("OpenArchive(%s): %v", archivePath, err)
+	}
+	defer a.Close()
+	if len(a.Members) != 1 {
+		t.Fatalf("%s has %d members, want 1", archivePath, len(a.Members))
+	}
+	m := a.Members[0]
+	dst := filepath.Join(t.TempDir(), "member.o")
+	f, err := os.Create(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(f, io.NewSectionReader(m.Reader, 0, m.Size)); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
 func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	sealable(t)
 	dir := t.TempDir()
 	in := archive(t, dir, engineC)
-	out := filepath.Join(dir, "sealed", "libengine.a")
-	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+	outDir := filepath.Join(dir, "sealed")
+	out := filepath.Join(outDir, "libengine.a")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := seal(in, "ea_", out); err != nil {
@@ -77,7 +108,27 @@ func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("no archive written: %v", err)
 	}
-	if err := verifyObject(strings.TrimSuffix(out, ".a")+".o", "ea_"); err != nil {
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "libengine.a" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("output directory contains stray files: %v, want only [libengine.a]", names)
+	}
+	a, err := ltostrip.OpenArchive(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Members) != 1 || a.Members[0].Name != "sealed.o" {
+		a.Close()
+		t.Fatalf("archive members = %+v, want single member named sealed.o", a.Members)
+	}
+	a.Close()
+	if err := verifyObject(extractSingleMember(t, out), "ea_"); err != nil {
 		t.Fatalf("sealed object does not verify: %v", err)
 	}
 }
@@ -145,7 +196,15 @@ func TestCommonSymbolsDoNotCrossTheSeal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seal: %v", err)
 		}
-		f, ferr := elf.Open(filepath.Join(dir, "sealed.o"))
+		a, aerr := ltostrip.OpenArchive(out)
+		if aerr != nil {
+			t.Fatal(aerr)
+		}
+		defer a.Close()
+		if len(a.Members) != 1 {
+			t.Fatalf("sealed archive has %d members, want 1", len(a.Members))
+		}
+		f, ferr := elf.NewFile(a.Members[0].Reader)
 		if ferr != nil {
 			t.Fatal(ferr)
 		}
@@ -214,7 +273,7 @@ func TestArchiveOfAnUnalignedObjectIsAccepted(t *testing.T) {
 			sub := t.TempDir()
 			o := filepath.Join(sub, "odd.o")
 			a := filepath.Join(sub, "odd.a")
-			odd := append(append([]byte(nil), obj...), make([]byte, roundup8(len(obj))+extra-len(obj))...)
+			odd := append(append([]byte(nil), obj...), make([]byte, int(roundup8(int64(len(obj))))+extra-len(obj))...)
 			if err := os.WriteFile(o, odd, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -370,5 +429,147 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 	}
 	if _, err := archiveMembers(arFile(t, "#1/zz", []byte("abcdefgh"))); err == nil {
 		t.Error("a non-numeric BSD name length was accepted")
+	}
+}
+
+func TestSealPreservesPriorOutputAndLeavesNoStrayFilesOnFailure(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	in := archive(t, dir, engineC)
+	outDir := mkdirAll(t, dir, "out")
+	out := filepath.Join(outDir, "libengine.a")
+	prior := []byte("prior-valid-archive-bytes")
+	if err := os.WriteFile(out, prior, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Failure during verification (wrong prefix -> no exports).
+	if err := seal(in, "other_", out); err == nil {
+		t.Fatal("seal with non-matching prefix succeeded, want failure")
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("prior output archive was removed on verify failure: %v", err)
+	}
+	if !bytes.Equal(got, prior) {
+		t.Fatalf("prior output archive was modified on verify failure: got %q, want %q", got, prior)
+	}
+	assertOnlyDirEntry(t, outDir, "libengine.a")
+
+	// Failure during ar invocation.
+	t.Setenv("AR", filepath.Join(dir, "no-such-ar"))
+	if err := seal(in, "ea_", out); err == nil {
+		t.Fatal("seal with broken AR succeeded, want failure")
+	}
+	got, err = os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("prior output archive was removed on ar failure: %v", err)
+	}
+	if !bytes.Equal(got, prior) {
+		t.Fatalf("prior output archive was modified on ar failure: got %q, want %q", got, prior)
+	}
+	assertOnlyDirEntry(t, outDir, "libengine.a")
+}
+
+func assertOnlyDirEntry(t *testing.T, dir, want string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != want {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("directory %s has entries %v, want only [%s]", dir, names, want)
+	}
+}
+
+func TestSealHandlesTrickyPaths(t *testing.T) {
+	sealable(t)
+	base := t.TempDir()
+	srcArchive := archive(t, base, engineC)
+	srcBytes, err := os.ReadFile(srcArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		dirName string
+		inName  string
+		outName string
+	}{
+		{"leading-dash", "-dashdir", "-in.a", "-out.a"},
+		{"comma", "dir,comma", "in,bad.a", "out,bad.a"},
+		{"leading-at", "@atdir", "@in.a", "@out.a"},
+		{"spaces", "dir with spaces", "in file.a", "out file.a"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inDir := mkdirAll(t, base, "in_"+tc.dirName)
+			outDir := mkdirAll(t, base, "out_"+tc.dirName)
+			inPath := filepath.Join(inDir, tc.inName)
+			outPath := filepath.Join(outDir, tc.outName)
+			if err := os.WriteFile(inPath, srcBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := seal(inPath, "ea_", outPath); err != nil {
+				t.Fatalf("seal(%q -> %q): %v", inPath, outPath, err)
+			}
+			assertOnlyDirEntry(t, outDir, tc.outName)
+			if err := verifyObject(extractSingleMember(t, outPath), "ea_"); err != nil {
+				t.Fatalf("sealed object from %s does not verify: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestVerifyRejectsDisallowedLTOSectionsAndRawBitcode(t *testing.T) {
+	need(t, "cc")
+	dir := t.TempDir()
+	// Object exporting only ea_call (clean symbols) but carrying a disallowed LTO section.
+	src := "int ea_call(int x) { return x + 1; }\n" + ltoSource("ea_lto_sym")
+	archive(t, dir, src)
+	obj := filepath.Join(dir, "engine_member.o")
+	if err := verifyObject(obj, "ea_"); err == nil || !strings.Contains(err.Error(), "disallowed LTO section") {
+		t.Fatalf("verifyObject on object with LTO section: err = %v, want disallowed LTO section refusal", err)
+	}
+
+	bc := filepath.Join(dir, "raw.o")
+	if err := os.WriteFile(bc, []byte("BC\xc0\xde raw bitcode payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyObject(bc, "ea_"); err == nil || !strings.Contains(err.Error(), "bitcode") {
+		t.Fatalf("verifyObject on raw bitcode: err = %v, want bitcode refusal", err)
+	}
+}
+
+func TestArchiveHoldsExactlyRejectsNonRegularAndOversized(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe.o")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	obj := bytes.Repeat([]byte{0xab}, 64)
+	o := filepath.Join(dir, "ok.o")
+	if err := os.WriteFile(o, obj, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := arFile(t, "ok.o/", obj)
+
+	if err := archiveHoldsExactly(a, fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("archiveHoldsExactly with FIFO obj: err = %v, want non-regular refusal", err)
+	}
+	if err := archiveHoldsExactly(fifo, o); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("archiveHoldsExactly with FIFO archive: err = %v, want non-regular refusal", err)
+	}
+
+	prev := ltostrip.MaxMemberBytes
+	ltostrip.MaxMemberBytes = 32
+	defer func() { ltostrip.MaxMemberBytes = prev }()
+	if err := archiveHoldsExactly(a, o); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("archiveHoldsExactly over MaxMemberBytes: err = %v, want size limit refusal", err)
 	}
 }

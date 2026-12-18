@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
 // COMDAT groups are ELF-only, so this file is too: on darwin the test does not
@@ -49,7 +51,15 @@ func TestPersonalityComdatIsRenamedPerEngine(t *testing.T) {
 	if err := seal(in, "ea_", out); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
-	f, err := elf.Open(filepath.Join(dir, "sealed.o"))
+	a, err := ltostrip.OpenArchive(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if len(a.Members) != 1 {
+		t.Fatalf("sealed archive has %d members, want 1", len(a.Members))
+	}
+	f, err := elf.NewFile(a.Members[0].Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,6 +70,54 @@ func TestPersonalityComdatIsRenamedPerEngine(t *testing.T) {
 	}
 	if len(sigs) != 1 || sigs[0] != "DW.ref.rust_eh_personality.ea_" {
 		t.Fatalf("group signatures after seal = %v, want [DW.ref.rust_eh_personality.ea_]", sigs)
+	}
+}
+
+// allELFLTOsC carries every disallowed ELF LTO section form that GO-2026-6853
+// rejects: .llvmbc, .llvmcmd, .gnu.lto_*, .gnu.debuglto_*, .llvm.lto*, and a
+// section with type SHT_LLVM_LTO (0x6fff4c0c).
+const allELFLTOsC = engineC + `
+__asm__(
+	".section .llvmbc,\"\",%progbits\n.byte 1,2,3,4\n"
+	".section .llvmcmd,\"\",%progbits\n.byte 1,2,3,4\n"
+	".section .gnu.lto_.inline.1,\"\",%progbits\n.byte 1,2,3,4\n"
+	".section .gnu.debuglto_.inline.1,\"\",%progbits\n.byte 1,2,3,4\n"
+	".section .llvm.lto.1,\"\",%progbits\n.byte 1,2,3,4\n"
+	".section .custom_sht_lto,\"\",%0x6fff4c0c\n.byte 1,2,3,4\n"
+	".text\n"
+);
+`
+
+func TestSealStripsAllELFDisallowedLTOSections(t *testing.T) {
+	need(t, "cc", "ld", "objcopy", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, allELFLTOsC)
+
+	// Confirm the input object carries all 6 disallowed sections and verifyObject rejects it.
+	unstrippedObj := filepath.Join(dir, "engine_member.o")
+	secs, err := ltostrip.ObjectSectionsFile(unstrippedObj)
+	if err != nil {
+		t.Fatalf("ObjectSectionsFile: %v", err)
+	}
+	if len(secs) != 6 {
+		t.Fatalf("setup: expected 6 disallowed LTO sections, got %v", secs)
+	}
+	if err := verifyObject(unstrippedObj, "ea_"); err == nil || !strings.Contains(err.Error(), "disallowed LTO section") {
+		t.Fatalf("verifyObject on object with LTO sections: err = %v, want disallowed LTO section refusal", err)
+	}
+
+	outDir := mkdirAll(t, dir, "out")
+	out := filepath.Join(outDir, "libsealed.a")
+	if err := seal(in, "ea_", out); err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	found, err := ltostrip.Scan(out)
+	if err != nil || len(found) != 0 {
+		t.Fatalf("Scan(%s) = %v, %v; want zero LTO sections", out, found, err)
+	}
+	extracted := extractSingleMember(t, out)
+	if err := verifyObject(extracted, "ea_"); err != nil {
+		t.Fatalf("verifyObject on sealed member: %v", err)
 	}
 }
 
