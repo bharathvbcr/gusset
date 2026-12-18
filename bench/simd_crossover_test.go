@@ -211,5 +211,40 @@ func BenchmarkSumSquares(b *testing.B) {
 				}
 			}
 		})
+		b.Run(fmt.Sprintf("%dB/GussetCopyIn", n), func(b *testing.B) {
+			b.SetBytes(int64(n))
+			if n+1 <= 4096 {
+				for i := 0; i < b.N; i++ {
+					payload := make([]byte, n+1)
+					payload[0] = 10
+					copy(payload[1:], in)
+					if _, err := h.Call(ctx, payload); err != nil {
+						b.Fatal(err)
+					}
+				}
+				return
+			}
+			// Per-call copy-in: allocates a Rust Buffer, copies the Go input
+			// slice into it, submits, waits, and frees the buffer on every call.
+			for i := 0; i < b.N; i++ {
+				buf, err := h.NewBuffer(n + 1)
+				if err != nil {
+					b.Fatal(err)
+				}
+				bb := buf.Bytes()
+				bb[0] = 10
+				copy(bb[1:], in)
+				t, err := h.Submit(ctx, buf)
+				if err != nil {
+					buf.Free()
+					b.Fatal(err)
+				}
+				_, err = h.Wait(ctx, t)
+				buf.Free()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

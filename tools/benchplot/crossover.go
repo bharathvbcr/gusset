@@ -43,21 +43,32 @@ func parallelGoroutines(f *benchfile.File) (string, error) {
 }
 
 // renderCostTable is the cost-per-call table: every work size, serial and
-// parallel, with the ratio of each pair. parallel names the parallel columns'
-// goroutine count.
+// parallel, with median (min–max) spread and the ratio of each pair. parallel
+// names the parallel columns' goroutine count.
 func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parallel string) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("| work per call | cgo, serial | Gusset, serial | ratio | cgo, %s | Gusset, %s | ratio |\n",
 		parallel, parallel))
 	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	var flagged []highSpreadNote
+	record := func(name string, st sampleStats) string {
+		if st.isHighSpread() {
+			flagged = append(flagged, highSpreadNote{name: name, stats: st})
+		}
+		return fmtDurSpread(st)
+	}
 	for _, w := range works {
-		sr := medianByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
-		sg := medianByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
-		pr := medianByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
-		pg := medianByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
+		srName, sr := statsByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
+		sgName, sg := statsByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
+		prName, pr := statsByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
+		pgName, pg := statsByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
 		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s |\n",
-			w.label, fmtDur(sr), fmtDur(sg), tableRatio(sg/sr),
-			fmtDur(pr), fmtDur(pg), tableRatio(pg/pr)))
+			w.label,
+			record(srName, sr), record(sgName, sg), tableRatio(sg.med/sr.med),
+			record(prName, pr), record(pgName, pg), tableRatio(pg.med/pr.med)))
+	}
+	if len(flagged) > 0 {
+		b.WriteString(renderHighSpreadNote(flagged))
 	}
 	return b.String()
 }
