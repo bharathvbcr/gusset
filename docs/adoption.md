@@ -437,6 +437,61 @@ cargo build --release --manifest-path ./engine/Cargo.toml
 CGO_LDFLAGS="-L$PWD/engine/target/release" go build ./...
 ```
 
+#### Cache invalidation for static `.a` rebuilds
+
+Go's build cache does not hash `.a` archives referenced by `#cgo LDFLAGS`. If
+you rebuild the umbrella Rust crate without changing any Go source file, `go
+build` and `go test` can serve a cached package linked against stale Rust code.
+
+When staging a stripped archive into a local `-L` directory inside your module,
+pass `-emit-hash-go` and `-pkg` to `gussetseal -strip-lto` to combine LTO
+stripping and cache invalidation in one step:
+
+```bash
+go run github.com/bharathvbcr/gusset/tools/gussetseal -strip-lto \
+  -o internal/native/libgusset.a \
+  -emit-hash-go internal/native/zz_archive_hash.go \
+  -pkg native \
+  engine/target/release/libgusset.a
+```
+
+After stripping and verifying `libgusset.a`, `gussetseal` hashes the output
+archive and atomically writes a generated Go file containing a package-scoped
+`const ArchiveHash = "<sha256>"`. When the archive bytes are unchanged, it skips
+rewriting the file so its mtime stays untouched and Go's build cache stays warm;
+when Rust code changes, the updated constant forces Go to recompile and relink
+the package automatically. Put `zz_archive_hash.go` in `.gitignore` (matching
+Gusset's own `internal/ffi/gen.go`).
+
+#### Guarding against Go–Rust commit skew in CI
+
+Gusset's runtime ABI check (`gusset_abi_layout` and `gusset_abi_fields`)
+verifies ABI v2 layout compatibility, not commit equality. A Go `go.mod` entry
+and a vendored or submodule Rust checkout can share ABI v2 while sitting on
+different commits with subtle behavior drift. Add a CI step that compares the
+pinned Go module version against your Rust checkout:
+
+```bash
+go_ver=$(go list -m -f '{{.Version}}' github.com/bharathvbcr/gusset)
+# For pseudo-versions (v0.0.0-YYYYMMDDHHMMSS-<12-hex-commit>):
+go_sha=${go_ver##*-}
+rs_sha=$(git -C third_party/gusset rev-parse --short=12 HEAD)
+if [ "$go_sha" != "$rs_sha" ]; then
+  echo "gusset commit skew: go.mod=$go_ver ($go_sha) != third_party/gusset=$rs_sha" >&2
+  exit 1
+fi
+```
+
+If `go.mod` pins a release tag (such as `v0.0.3`), compare
+`git -C third_party/gusset describe --tags --exact-match` against `$go_ver`
+instead.
+
+> **Local sibling checkouts:** if your `Cargo.toml` uses a local `path =
+> "../gusset/crates/gusset"` dependency during development, verify the sibling
+> tree is clean (`git -C ../gusset status --porcelain` is empty) before trusting
+> a pinned build or benchmark—uncommitted edits in the sibling checkout silently
+> bypass the commit recorded in `go.mod`.
+
 Both options are exercised by `tests/adopter/walkthrough.sh`, which extracts the
 code blocks from this page, builds a toy adopter against a read-only copy of the
 module that has no `target/` (the module-cache layout), and runs it. CI runs it
@@ -583,8 +638,90 @@ Things worth knowing before you hit them:
   4 KiB, or one the engine returned in a Rust buffer of its own
   (`JobOutput::Buffer` or `JobOutput::Allocated`) at any size, is Rust memory
   (`ID() != 0`) and counts.
+- **Choose `Call` vs `CallBuffer` using `gusset.MaxInlineBytes`.** Inline
+  inputs (`Call` and `Submit([]byte)`) are capped at `gusset.MaxInlineBytes`
+  (4096 bytes, R16); larger inputs return `gusset.ErrInputTooLarge`. Compare
+  `len(payload) <= gusset.MaxInlineBytes` directly instead of hardcoding `4096`
+  to route small payloads through `Call` and larger payloads through `NewBuffer`
+  and `CallBuffer`.
 - **Trace propagation is explicit.** Attach a value implementing
   `TraceID() [16]byte` / `SpanID() [8]byte` under `gusset.SpanContextKey`.
+
+### Production integration recipes
+
+#### Structured FFI error classification over `Result<R, String>`
+
+`set_engine_handler` and `register_engine` accept closures returning
+`Result<R, String>`, keeping Gusset's 17-symbol C ABI small and stable. Every
+engine `Err(msg)` arrives in Go as `*gusset.Error` with `Code ==
+gusset.ErrGeneric.Code` and `Msg == msg`. To classify domain refusals in Go
+without changing the C ABI, adopt a short machine-readable prefix convention:
+
+```rust
+// In your umbrella engine closure:
+fn validate_frame(input: &[u8]) -> Result<(), String> {
+    if input.is_empty() {
+        return Err("E_EMPTY_INPUT: frame must not be empty".to_string());
+    }
+    Ok(())
+}
+```
+
+```go
+var fe *gusset.Error
+if errors.As(err, &fe) {
+	if code, detail, ok := strings.Cut(fe.Msg, ": "); ok && strings.HasPrefix(code, "E_") {
+		// Map structured engine refusal code (e.g. "E_EMPTY_INPUT") to a typed Go error.
+		return classifyEngineRefusal(code, detail)
+	}
+}
+```
+
+#### Non-cgo (`!cgo` or `!unix`) wire-parity fallback
+
+Gusset requires cgo on a supported Unix target. If your Go package also builds
+with `CGO_ENABLED=0` or on non-Unix platforms (using a pure-Go fallback behind
+`//go:build !cgo || !unix`), run the same wire encoding, frame-size checks, and
+decoding in the fallback path rather than passing raw Go structs directly. That
+keeps payload limits, UTF-8 checks, and refusal errors identical between cgo and
+`!cgo` builds.
+
+#### Dedicated-opcode `SelfTest` panic containment probe
+
+To verify in production or staging that your linked binary was built with
+`panic = "unwind"` (R2) and that Gusset's panic firewall is active end to end,
+register a dedicated nonzero opcode that panics on demand and run it once
+against a **disposable probe handle** (never a live serving handle, because a
+caught panic permanently poisons that handle):
+
+```rust
+const OP_SELFTEST: u32 = 9001;
+
+fn register_selftest() -> Result<(), String> {
+    gusset_core::register_engine(OP_SELFTEST, |_ctx, _input| -> Result<Vec<u8>, String> {
+        panic!("gusset selftest panic probe");
+    })
+}
+```
+
+```go
+func selfTestPanicFirewall(ctx context.Context) error {
+	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithOpcode(9001))
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+
+	_, err = h.Call(ctx, []byte("probe"))
+	if !errors.Is(err, gusset.ErrPanic) {
+		return fmt.Errorf("selftest: got %v, want gusset.ErrPanic", err)
+	}
+	if _, err := h.Call(ctx, []byte("after-panic")); !errors.Is(err, gusset.ErrPoisoned) {
+		return fmt.Errorf("selftest: post-panic call got %v, want gusset.ErrPoisoned", err)
+	}
+	return nil
+}
+```
 
 ## 5. Zero-copy output with the stable `Allocator` trait (Rust 1.100+)
 
