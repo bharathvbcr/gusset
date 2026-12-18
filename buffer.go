@@ -182,6 +182,7 @@ const heapBufferAlign = 64
 func newHeapBuffer(s *handleState, data []byte) *Buffer {
 	backing := make([]byte, len(data)+heapBufferAlign-1)
 	off := 0
+	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
 	if rem := int(uintptr(unsafe.Pointer(unsafe.SliceData(backing))) % heapBufferAlign); rem != 0 {
 		off = heapBufferAlign - rem
 	}
@@ -206,6 +207,7 @@ func newHeapBuffer(s *handleState, data []byte) *Buffer {
 // reallocates rather than writing past the result.
 func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 	n := len(data)
+	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
 	if n > 0 && uintptr(unsafe.Pointer(unsafe.SliceData(data)))%heapBufferAlign == 0 {
 		return &Buffer{state: s, data: data[:n:n]}
 	}
