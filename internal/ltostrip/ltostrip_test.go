@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -324,5 +325,135 @@ func TestReadArchive_ResolvesGNULongNames(t *testing.T) {
 	write(build("/abc"))
 	if _, err := ReadArchive(path); err == nil {
 		t.Error("a non-numeric long-name reference was accepted")
+	}
+}
+
+func TestStripObject_RemovesLTOAndPreservesGlobals(t *testing.T) {
+	dir := t.TempDir()
+	wantSec, _ := ltoSection()
+	obj := object(t, dir, "one", "one_sym", true)
+	beforeGlobals, err := definedGlobals(read(t, obj))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := StripObject(context.Background(), obj)
+	if err != nil {
+		t.Fatalf("StripObject: %v", err)
+	}
+	if !slices.Equal(removed, []string{wantSec}) {
+		t.Fatalf("removed = %v, want [%s]", removed, wantSec)
+	}
+	secs, err := ObjectSections(read(t, obj))
+	if err != nil || len(secs) != 0 {
+		t.Fatalf("ObjectSections after StripObject = %v, %v; want clean", secs, err)
+	}
+	afterGlobals, err := definedGlobals(read(t, obj))
+	if err != nil || !slices.Equal(afterGlobals, beforeGlobals) {
+		t.Fatalf("globals after = %v (%v), want %v", afterGlobals, err, beforeGlobals)
+	}
+
+	// Clean object is a no-op and does not require OBJCOPY.
+	t.Setenv("OBJCOPY", filepath.Join(dir, "no-such-objcopy"))
+	removed, err = StripObject(context.Background(), obj)
+	if err != nil || len(removed) != 0 {
+		t.Fatalf("second StripObject = %v, %v; want nil, nil", removed, err)
+	}
+
+	// A tool that exits 0 without removing the section must fail and leave the object intact.
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatalf("no true(1): %v", err)
+	}
+	dirty := object(t, dir, "dirty", "dirty_sym", true)
+	origBytes := read(t, dirty)
+	t.Setenv("OBJCOPY", truePath)
+	if _, err := StripObject(context.Background(), dirty); err == nil || !strings.Contains(err.Error(), "still has") {
+		t.Fatalf("StripObject with no-op tool: err = %v, want 'still has'", err)
+	}
+	if !bytes.Equal(read(t, dirty), origBytes) {
+		t.Error("failed StripObject modified the original object")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.tmp")); len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}
+
+func TestStrip_HandlesDashAndCommaPaths(t *testing.T) {
+	t.Run("leading_dash", func(t *testing.T) {
+		dir := t.TempDir()
+		a := archive(t, dir, "-dash-in.a", object(t, dir, "a", "a_sym", true))
+		_ = a
+		t.Chdir(dir)
+		if _, err := Strip(context.Background(), "-dash-in.a", "-dash-out.a"); err != nil {
+			t.Fatalf("Strip with dash-prefixed paths: %v", err)
+		}
+		if f, err := Scan("-dash-out.a"); err != nil || len(f) != 0 {
+			t.Fatalf("Scan(-dash-out.a) = %v, %v; want clean", f, err)
+		}
+	})
+
+	t.Run("comma_in_path", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "dir,comma")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		in := archive(t, dir, "in,comma.a", object(t, dir, "a", "a_sym", true))
+		out := filepath.Join(dir, "out,comma.a")
+		if _, err := Strip(context.Background(), in, out); err != nil {
+			t.Fatalf("Strip with comma paths: %v", err)
+		}
+		if f, err := Scan(out); err != nil || len(f) != 0 {
+			t.Fatalf("Scan(%s) = %v, %v; want clean", out, f, err)
+		}
+	})
+}
+
+func TestReadFile_RejectsNonRegularAndOversized(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe.a")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	subDir := filepath.Join(dir, "subdir.a")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out.a")
+
+	for name, bad := range map[string]string{"fifo": fifo, "directory": subDir} {
+		if _, err := ReadArchive(bad); err == nil {
+			t.Errorf("ReadArchive accepted %s", name)
+		}
+		if _, err := Scan(bad); err == nil {
+			t.Errorf("Scan accepted %s", name)
+		}
+		if _, err := Strip(context.Background(), bad, out); err == nil {
+			t.Errorf("Strip accepted %s", name)
+		}
+		if _, err := StripObject(context.Background(), bad); err == nil {
+			t.Errorf("StripObject accepted %s", name)
+		}
+	}
+
+	big := filepath.Join(dir, "big.a")
+	if err := os.WriteFile(big, bytes.Repeat([]byte{'x'}, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origCap := MaxFileBytes
+	MaxFileBytes = 128
+	defer func() { MaxFileBytes = origCap }()
+
+	if _, err := ReadArchive(big); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("ReadArchive on oversized file: err = %v, want size limit error", err)
+	}
+	if _, err := Scan(big); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("Scan on oversized file: err = %v, want size limit error", err)
+	}
+	if _, err := Strip(context.Background(), big, out); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("Strip on oversized file: err = %v, want size limit error", err)
+	}
+	if _, err := StripObject(context.Background(), big); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("StripObject on oversized file: err = %v, want size limit error", err)
 	}
 }

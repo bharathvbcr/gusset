@@ -9,9 +9,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
 // engineC exports one prefixed function and leaks one helper, the shape of a
@@ -63,12 +67,25 @@ func sealable(t *testing.T) {
 	}
 }
 
+func singleArchiveMember(t *testing.T, archivePath string) []byte {
+	t.Helper()
+	members, err := ltostrip.ReadArchive(archivePath)
+	if err != nil {
+		t.Fatalf("ReadArchive(%s): %v", archivePath, err)
+	}
+	if len(members) != 1 {
+		t.Fatalf("%s has %d members, want 1", archivePath, len(members))
+	}
+	return members[0].Data
+}
+
 func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	sealable(t)
 	dir := t.TempDir()
 	in := archive(t, dir, engineC)
-	out := filepath.Join(dir, "sealed", "libengine.a")
-	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+	outDir := filepath.Join(dir, "sealed")
+	out := filepath.Join(outDir, "libengine.a")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := seal(in, "ea_", out); err != nil {
@@ -77,7 +94,22 @@ func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("no archive written: %v", err)
 	}
-	if err := verifyObject(strings.TrimSuffix(out, ".a")+".o", "ea_"); err != nil {
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "libengine.a" {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("sealed output dir contains stray files %v, want only [libengine.a]", names)
+	}
+	memberObj := filepath.Join(t.TempDir(), "member.o")
+	if err := os.WriteFile(memberObj, singleArchiveMember(t, out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyObject(memberObj, "ea_"); err != nil {
 		t.Fatalf("sealed object does not verify: %v", err)
 	}
 }
@@ -145,7 +177,7 @@ func TestCommonSymbolsDoNotCrossTheSeal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seal: %v", err)
 		}
-		f, ferr := elf.Open(filepath.Join(dir, "sealed.o"))
+		f, ferr := elf.NewFile(bytes.NewReader(singleArchiveMember(t, out)))
 		if ferr != nil {
 			t.Fatal(ferr)
 		}
@@ -370,5 +402,203 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 	}
 	if _, err := archiveMembers(arFile(t, "#1/zz", []byte("abcdefgh"))); err == nil {
 		t.Error("a non-numeric BSD name length was accepted")
+	}
+}
+
+func TestSealPreservesPriorArchiveAndLeavesNoStrayFilesOnFailure(t *testing.T) {
+	sealable(t)
+	failScript := filepath.Join(t.TempDir(), "fail.sh")
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sentinel := []byte("prior-valid-archive-bytes")
+	cases := []struct {
+		name string
+		src  string
+		envK string
+		envV string
+	}{
+		{name: "verify_failure", src: `static int helper(int x) { return x; } int (*keep)(int) = 0;`},
+		{name: "ar_failure", src: engineC, envK: "AR", envV: failScript},
+		{name: "tool_failure", src: engineC, envK: func() string {
+			if runtime.GOOS == "darwin" {
+				return "CC"
+			}
+			return "OBJCOPY"
+		}(), envV: failScript},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inDir := t.TempDir()
+			in := archive(t, inDir, tc.src)
+			outDir := t.TempDir()
+			out := filepath.Join(outDir, "libengine.a")
+			if err := os.WriteFile(out, sentinel, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.envK != "" {
+				t.Setenv(tc.envK, tc.envV)
+			}
+			if err := seal(in, "ea_", out); err == nil {
+				t.Fatalf("seal unexpectedly succeeded in %s", tc.name)
+			}
+			got, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatalf("prior archive was removed on %s: %v", tc.name, err)
+			}
+			if !bytes.Equal(got, sentinel) {
+				t.Fatalf("prior archive was modified on %s: got %q, want %q", tc.name, got, sentinel)
+			}
+			entries, err := os.ReadDir(outDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != "libengine.a" {
+				var names []string
+				for _, e := range entries {
+					names = append(names, e.Name())
+				}
+				t.Fatalf("stray files left in output dir on %s: %v", tc.name, names)
+			}
+		})
+	}
+}
+
+func TestVerifyObjectRejectsDisallowedLTOSectionsAndBitcode(t *testing.T) {
+	need(t, "cc")
+	dir := t.TempDir()
+	wantSec := ".llvmbc"
+	if runtime.GOOS == "darwin" {
+		wantSec = "__LLVM,__bitcode"
+	}
+	c := filepath.Join(dir, "lto.c")
+	o := filepath.Join(dir, "lto.o")
+	if err := os.WriteFile(c, []byte(ltoSource("ea_lto")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(context.Background(), "cc", "-c", "-fPIC", "-o", o, c); err != nil {
+		t.Fatal(err)
+	}
+	err := verifyObject(o, "ea_")
+	if err == nil || !strings.Contains(err.Error(), wantSec) {
+		t.Fatalf("verifyObject on object with LTO section: err = %v, want error naming %s", err, wantSec)
+	}
+
+	bc := filepath.Join(dir, "raw.o")
+	if err := os.WriteFile(bc, []byte("BC\xc0\xde0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyObject(bc, "ea_"); err == nil || !strings.Contains(err.Error(), "bitcode") {
+		t.Fatalf("verifyObject on raw LLVM bitcode: err = %v, want bitcode error", err)
+	}
+}
+
+func TestDarwinLinkArgsUseXlinkerNotWl(t *testing.T) {
+	arch := "arm64"
+	in := "/tmp/dir,comma/-dash.a"
+	exports := "/tmp/dir,comma/.gussetseal/exports"
+	obj := "/tmp/dir,comma/.gussetseal/-out.o"
+	got := darwinLinkArgs(arch, in, exports, obj)
+	for _, arg := range got {
+		if strings.HasPrefix(arg, "-Wl,") {
+			t.Fatalf("darwinLinkArgs must not use -Wl, (got %q in %v)", arg, got)
+		}
+	}
+	want := []string{
+		"-arch", arch,
+		"-r",
+		"-nostdlib",
+		"-o", obj,
+		"-Xlinker", "-force_load",
+		"-Xlinker", in,
+		"-Xlinker", "-exported_symbols_list",
+		"-Xlinker", exports,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("darwinLinkArgs = %q, want %q", got, want)
+	}
+}
+
+func TestSealHandlesDashAndCommaPaths(t *testing.T) {
+	sealable(t)
+	t.Run("leading_dash", func(t *testing.T) {
+		dir := t.TempDir()
+		src := archive(t, dir, engineC)
+		dashIn := filepath.Join(dir, "-dash-in.a")
+		if err := os.Rename(src, dashIn); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		if err := seal("-dash-in.a", "ea_", "-dash-out.a"); err != nil {
+			t.Fatalf("seal with dash-prefixed relative paths: %v", err)
+		}
+		if found, err := ltostrip.Scan("-dash-out.a"); err != nil || len(found) != 0 {
+			t.Fatalf("Scan(-dash-out.a) = %v, %v; want clean", found, err)
+		}
+	})
+
+	t.Run("comma_in_path", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "dir,comma")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		in := archive(t, dir, engineC)
+		out := filepath.Join(dir, "out,sealed.a")
+		if err := seal(in, "ea_", out); err != nil {
+			t.Fatalf("seal with comma paths: %v", err)
+		}
+		if found, err := ltostrip.Scan(out); err != nil || len(found) != 0 {
+			t.Fatalf("Scan(%s) = %v, %v; want clean", out, found, err)
+		}
+	})
+}
+
+func TestBoundedReadsRejectNonRegularAndOversizedFiles(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe.o")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	subDir := filepath.Join(dir, "subdir.a")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dummy := filepath.Join(dir, "small.o")
+	if err := os.WriteFile(dummy, []byte("small"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-regular files must fail immediately without blocking on the FIFO.
+	for name, bad := range map[string]string{"fifo": fifo, "directory": subDir} {
+		if err := archiveHoldsExactly(bad, dummy); err == nil {
+			t.Errorf("archiveHoldsExactly accepted %s as archive", name)
+		}
+		if err := archiveHoldsExactly(dummy, bad); err == nil {
+			t.Errorf("archiveHoldsExactly accepted %s as object", name)
+		}
+		if err := verifyObject(bad, "ea_"); err == nil {
+			t.Errorf("verifyObject accepted %s", name)
+		}
+	}
+
+	// Oversized file must fail before reading into memory.
+	big := filepath.Join(dir, "big.o")
+	if err := os.WriteFile(big, bytes.Repeat([]byte{'a'}, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origCap := ltostrip.MaxFileBytes
+	ltostrip.MaxFileBytes = 128
+	defer func() { ltostrip.MaxFileBytes = origCap }()
+
+	if err := archiveHoldsExactly(dummy, big); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("archiveHoldsExactly on oversized object: err = %v, want size limit error", err)
+	}
+	if err := archiveHoldsExactly(big, dummy); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("archiveHoldsExactly on oversized archive: err = %v, want size limit error", err)
+	}
+	if err := verifyObject(big, "ea_"); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("verifyObject on oversized object: err = %v, want size limit error", err)
 	}
 }
