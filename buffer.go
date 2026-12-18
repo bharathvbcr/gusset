@@ -21,10 +21,13 @@ const MaxBufferBytes = 1 << 30
 // non-zero), or, for a WaitBuffer or CallBuffer result of 4 KiB or less that
 // the engine returned as bytes, Go memory (ID is 0).
 type Buffer struct {
-	// mu covers freed and data together. Free writes both; Bytes reads both.
-	// An atomic on freed alone still races the slice header: Bytes can load
+	// mu covers freed and data together. Free takes a write lock and writes
+	// both; Bytes, WithBytes, CopyFrom, and CopyTo take a read lock so multiple
+	// readers can proceed concurrently while Free waits for active scoped
+	// accesses to finish before clearing data and calling bufFree.
+	// An atomic on freed alone still races the slice header: a reader can load
 	// freed==false and then read data while Free nils it.
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	id      uint64
 	state   *handleState
 	data    []byte
@@ -249,11 +252,17 @@ func (s *handleState) bufFree(id uint64) error {
 // Bytes returns the slice view of the Rust-owned buffer memory.
 //
 // Returns nil once the buffer has been freed or its handle closed, so the API can
-// never hand out a window onto released Rust memory. A slice obtained from an
-// earlier call is not retracted by this check: the Go garbage collector does not
-// trace Rust memory, and holding the slice does not keep the Buffer alive. Callers
-// must not use a previously obtained slice after Free or Handle.Close, and should
-// keep the *Buffer reachable (runtime.KeepAlive) for as long as they use its bytes.
+// never hand out a window onto released Rust memory. However, Bytes releases its
+// internal locks before returning the slice: a concurrent [Handle.Close] or
+// [Buffer.Free] can still free the backing Rust memory while the caller reads or
+// writes the returned slice. Prefer [Buffer.WithBytes], [Buffer.CopyFrom], or
+// [Buffer.CopyTo] whenever a handle or buffer may be closed or freed concurrently.
+//
+// A slice obtained from an earlier call is not retracted by this check: the Go
+// garbage collector does not trace Rust memory, and holding the slice does not
+// keep the Buffer alive. Callers must not use a previously obtained slice after
+// Free or Handle.Close, and should keep the *Buffer reachable (runtime.KeepAlive)
+// for as long as they use its bytes.
 //
 // Do not write to a Buffer while a job submitted with it as input is still
 // running: from Submit until that ticket's Wait/WaitBuffer returns (for an
@@ -270,8 +279,8 @@ func (b *Buffer) Bytes() []byte {
 	// free begins, or it sees the handle closed and returns nil.
 	if b.id == 0 {
 		// Go memory (an empty or heap-carried result): nothing Close frees.
-		b.mu.Lock()
-		defer b.mu.Unlock()
+		b.mu.RLock()
+		defer b.mu.RUnlock()
 		if b.freed.Load() || b.state.closed.Load() {
 			return nil
 		}
@@ -281,12 +290,124 @@ func (b *Buffer) Bytes() []byte {
 		return nil
 	}
 	defer b.state.cgoMu.RUnlock()
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	if b.freed.Load() || b.state.closed.Load() {
 		return nil
 	}
 	return b.data
+}
+
+// WithBytes invokes fn with the buffer's backing byte slice while holding
+// Gusset's read locks for the full duration of the callback, preventing a
+// concurrent [Handle.Close] or [Buffer.Free] from releasing the underlying
+// memory while fn runs. This is the safe default for accessing buffer memory on
+// concurrent handles.
+//
+// Returns an error matching [ErrClosed] if the buffer is nil, uninitialized,
+// freed, or belongs to a closed handle. If fn is nil on an open buffer, returns
+// an error matching [ErrBadArg]. Any error returned by fn is propagated
+// unchanged. Both locks are released even if fn panics.
+//
+// Callers must not retain the []byte slice passed to fn after fn returns, as
+// the backing Rust memory may be freed as soon as the locks are released.
+//
+// Callbacks must not call [Handle.Close] or [Buffer.Free] on the same handle or
+// buffer, because acquiring the write lock re-entrantly while holding the read
+// lock deadlocks.
+//
+// Do not write to a Buffer while a job submitted with it as input is still
+// running: from Submit until that ticket's Wait/WaitBuffer returns (for an
+// abandoned ticket, until Close). Reading is always fine.
+func (b *Buffer) WithBytes(fn func([]byte) error) error {
+	if b == nil || b.state == nil {
+		return errBufferClosed
+	}
+	if b.id == 0 {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		if b.freed.Load() || b.state.closed.Load() {
+			return errBufferClosed
+		}
+		if fn == nil {
+			return &Error{Code: ErrBadArg.Code, Msg: "WithBytes callback must not be nil"}
+		}
+		return fn(b.data)
+	}
+	if !b.state.enterCgo() {
+		return errBufferClosed
+	}
+	defer b.state.cgoMu.RUnlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.freed.Load() || b.state.closed.Load() {
+		return errBufferClosed
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "WithBytes callback must not be nil"}
+	}
+	return fn(b.data)
+}
+
+// CopyFrom copies bytes from src into the buffer while holding Gusset's read
+// locks so a concurrent [Handle.Close] or [Buffer.Free] cannot release the
+// backing memory mid-copy. Returns the number of bytes copied (the minimum of
+// len(src) and the buffer length) or an error matching [ErrClosed] if the buffer
+// is nil, uninitialized, freed, or belongs to a closed handle.
+//
+// Do not call CopyFrom on a Buffer while a job submitted with it as input is
+// still running.
+func (b *Buffer) CopyFrom(src []byte) (int, error) {
+	if b == nil || b.state == nil {
+		return 0, errBufferClosed
+	}
+	if b.id == 0 {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		if b.freed.Load() || b.state.closed.Load() {
+			return 0, errBufferClosed
+		}
+		return copy(b.data, src), nil
+	}
+	if !b.state.enterCgo() {
+		return 0, errBufferClosed
+	}
+	defer b.state.cgoMu.RUnlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.freed.Load() || b.state.closed.Load() {
+		return 0, errBufferClosed
+	}
+	return copy(b.data, src), nil
+}
+
+// CopyTo copies bytes from the buffer into dst while holding Gusset's read
+// locks so a concurrent [Handle.Close] or [Buffer.Free] cannot release the
+// backing memory mid-copy. Returns the number of bytes copied (the minimum of
+// len(dst) and the buffer length) or an error matching [ErrClosed] if the buffer
+// is nil, uninitialized, freed, or belongs to a closed handle.
+func (b *Buffer) CopyTo(dst []byte) (int, error) {
+	if b == nil || b.state == nil {
+		return 0, errBufferClosed
+	}
+	if b.id == 0 {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		if b.freed.Load() || b.state.closed.Load() {
+			return 0, errBufferClosed
+		}
+		return copy(dst, b.data), nil
+	}
+	if !b.state.enterCgo() {
+		return 0, errBufferClosed
+	}
+	defer b.state.cgoMu.RUnlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.freed.Load() || b.state.closed.Load() {
+		return 0, errBufferClosed
+	}
+	return copy(dst, b.data), nil
 }
 
 // ID returns the Rust buffer id, or 0 for a buffer that owns no Rust memory: an
@@ -326,8 +447,9 @@ func (b *Buffer) Free() error {
 	}
 	b.mu.Unlock()
 
-	// bufFree takes cgoMu. Do not hold b.mu across that: Bytes acquires cgoMu
-	// and then b.mu, and the opposite order deadlocks.
+	// bufFree takes cgoMu. Do not hold b.mu across that: Bytes, WithBytes,
+	// CopyFrom, and CopyTo acquire cgoMu and then b.mu, and the opposite order
+	// deadlocks.
 	var err error
 	if state != nil {
 		err = state.bufFree(id)
