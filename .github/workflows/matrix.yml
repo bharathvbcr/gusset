@@ -482,6 +482,11 @@ jobs:
       - name: Stage the archive cgo links
         run: go generate ./internal/ffi
 
+      # Fail-closed tiered E2E acceptance gate: verifies every tier 1-5 runs at
+      # least one top-level test and emits structured JSON.
+      - name: Tiered E2E Acceptance Gate
+        run: go run ./tools/ci/acceptance -tier all -json
+
       # The root package is included: the chaos hammer and the waiter-handoff
       # and drain-exit tests live there, and race plus GOGC=1 is what found the
       # use-after-free and double-Wait park they guard (183b007).
