@@ -12,26 +12,38 @@ const ExpectedStatusSize
 const MaxBufferBytes
 const MaxDrain
 const MaxPoolSize
+func (JSONCodec) Marshal(v any) ([]byte, error)
+func (JSONCodec) Unmarshal(data []byte, v any) error
 func (b *Buffer) Bytes() []byte
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
+func (c *TypedClient[Req, Resp]) Call(ctx context.Context, req Req) (Resp, error)
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) Close() error
 func (h *Handle) Discard(ticket uint64) error
 func (h *Handle) NewBuffer(n int) (*Buffer, error)
+func (h *Handle) OpenSession(ctx context.Context, req []byte, opts ...SessionOption) (*Session, error)
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
 func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
+func (s *Session) Close() error
+func (s *Session) ID() uint64
+func (s *Session) Next(ctx context.Context) ([]byte, error)
 func AdviseMemoryLimit(total int64) int64
+func ContextWithEngineName(ctx context.Context, name string) context.Context
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
+func EngineOpcode(name string) uint32
+func NewTypedClient[Req, Resp any](h *Handle, codec Codec) *TypedClient[Req, Resp]
 func Open(opts ...Option) (*Handle, error)
 func Shutdown(drain time.Duration) error
 func Stats() AllocStats
 func Threads() int64
 func WithBufferBudget(bytes int64) Option
 func WithDiagnosticEngine() Option
+func WithEngineName(name string) Option
+func WithHostHandler(fn HostHandler) SessionOption
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
@@ -43,14 +55,27 @@ type AllocStats struct {
 type Buffer struct {
 	// contains filtered or unexported fields
 }
+type Codec interface {
+	Marshal(v any) ([]byte, error)
+	Unmarshal(data []byte, v any) error
+}
 type Error = ffi.Error
 type Handle struct {
 	// contains filtered or unexported fields
 }
+type HostHandler func(ctx context.Context, req []byte) ([]byte, error)
+type JSONCodec struct{}
 type Option func(*handleConfig)
+type Session struct {
+	// contains filtered or unexported fields
+}
+type SessionOption func(*sessionConfig)
 type TraceCarrier interface {
 	TraceID() [16]byte
 	SpanID() [8]byte
+}
+type TypedClient[Req, Resp any] struct {
+	// contains filtered or unexported fields
 }
 var ErrBadArg
 var ErrBufferBudget

@@ -98,6 +98,7 @@ pub struct JobContext {
     deadline: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
     dequeued_at: Option<Instant>,
+    handle_id: u64,
 }
 
 impl JobContext {
@@ -111,7 +112,19 @@ impl JobContext {
             deadline,
             cancel_flag,
             dequeued_at: None,
+            handle_id: 0,
         }
+    }
+
+    /// Associates this job context with the owning handle's internal id.
+    pub(crate) fn with_handle_id(mut self, handle_id: u64) -> Self {
+        self.handle_id = handle_id;
+        self
+    }
+
+    /// Returns the owning handle's internal id (0 when constructed outside a handle).
+    pub(crate) fn handle_id(&self) -> u64 {
+        self.handle_id
     }
 
     /// Returns a reference to the call header.

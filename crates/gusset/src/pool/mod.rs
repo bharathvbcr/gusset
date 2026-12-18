@@ -15,16 +15,23 @@ mod engine;
 mod lifecycle;
 pub mod queue;
 pub mod ring;
+mod stream;
 pub mod sys;
 mod worker;
 
 pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
 pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
 pub use engine::{
-    clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    set_engine_handler, EngineFn,
+    clear_engine_handlers, default_dispatch, engine_opcode, has_engine_handler, register_engine,
+    register_engine_named, register_exported_engine, set_engine_handler, EngineFn,
 };
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
+pub use stream::{
+    register_stream_engine, register_stream_engine_named, stream_engine_handler, StreamBuffer,
+    StreamEngine, StreamSession, StreamStep, MAX_SESSIONS_PER_HANDLE, SESSION_HEADER_LEN,
+    TURN_CHUNK, TURN_CLOSE, TURN_DONE, TURN_HOST_CALL, TURN_HOST_RESP, TURN_NEXT, TURN_OPEN,
+    TURN_OPEN_ACK,
+};
 pub use worker::WORKER_STACK_SIZE;
 
 use crate::ffi::guard::install_panic_hook;
@@ -211,6 +218,7 @@ fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Represents an active Gusset runtime handle (I4).
 pub struct Handle {
+    handle_id: u64,
     pool_size: usize,
     /// Completion-pipe write descriptor, or -1 when this handle does not own one.
     ///
@@ -315,6 +323,9 @@ static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 /// on every handle but the one that minted it, so `claim_output` refuses it.
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonically increasing handle id for scoping streaming sessions per handle.
+static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Reserves the next id, or refuses without advancing once the space is exhausted.
 fn reserve_id(counter: &AtomicU64) -> Result<u64, String> {
     loop {
@@ -408,6 +419,7 @@ impl Handle {
         let (sender, receiver) = JobQueue::new(pool_size * 2);
 
         let handle = Arc::new(Self {
+            handle_id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
             pool_size,
             // Not owned yet: published below, only once the pool is fully up.
             pipe_write_fd: AtomicI32::new(-1),
@@ -541,7 +553,7 @@ impl Handle {
         let ticket = reserve_id(&NEXT_TICKET)?;
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        let ctx = JobContext::new(header, Arc::clone(&cancel_flag));
+        let ctx = JobContext::new(header, Arc::clone(&cancel_flag)).with_handle_id(self.handle_id);
         let unit = WorkUnit {
             ticket,
             ctx,
@@ -617,8 +629,12 @@ impl Handle {
     }
 
     /// Latches the poison flag: a panic was caught on this handle's behalf (I2).
+    ///
+    /// Also releases any active streaming sessions owned by this handle so
+    /// abandoned session state cannot leak after `ErrPanic`.
     pub(crate) fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
+        stream::drop_handle_sessions(self.handle_id);
     }
 
     /// Checks whether the handle is currently poisoned.

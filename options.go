@@ -25,6 +25,7 @@ type handleConfig struct {
 	// crosses the pipe. Unexported: it exists for tests and A/B benchmarks.
 	pipeOnly          bool
 	defaultOpcode     uint32
+	engineNameErr     error
 	bufferBudget      int64
 	maxUncollected    int
 	maxUncollectedSet bool
@@ -114,7 +115,48 @@ func WithBufferBudget(bytes int64) Option {
 // opcode. docs/adoption.md covers re-registering engines after a poisoned handle.
 func WithOpcode(opcode uint32) Option {
 	return func(c *handleConfig) {
+		c.engineNameErr = nil
 		c.defaultOpcode = opcode
+	}
+}
+
+// EngineOpcode computes the deterministic nonzero uint32 opcode for an engine
+// name using 32-bit FNV-1a (mapping a 0 hash to 1 so a named engine never
+// collides with opcode 0).
+//
+// It produces the exact same value as Rust's `gusset::engine_opcode(name)` and
+// `gusset::export_engines!`, allowing Go handles to address named Rust engines
+// without manual opcode constants or adopter-written cgo init shims.
+func EngineOpcode(name string) uint32 {
+	const (
+		fnvOffsetBasis uint32 = 0x811c9dc5
+		fnvPrime       uint32 = 0x01000193
+	)
+	hash := fnvOffsetBasis
+	for i := 0; i < len(name); i++ {
+		hash ^= uint32(name[i])
+		hash *= fnvPrime
+	}
+	if hash == 0 {
+		return 1
+	}
+	return hash
+}
+
+// WithEngineName sets the default engine dispatch opcode for this handle by
+// resolving name to its deterministic nonzero opcode via [EngineOpcode].
+//
+// Pair this with Rust's `gusset::export_engines!` (or `register_engine_named`)
+// to link and open named Rust engines without writing any manual cgo init shims.
+// An empty name is refused by [Open] with an error matching [ErrBadArg].
+func WithEngineName(name string) Option {
+	return func(c *handleConfig) {
+		if name == "" {
+			c.engineNameErr = &Error{Code: ErrBadArg.Code, Msg: "engine name must not be empty"}
+			return
+		}
+		c.engineNameErr = nil
+		c.defaultOpcode = EngineOpcode(name)
 	}
 }
 

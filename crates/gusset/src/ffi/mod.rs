@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 pub mod alloc;
+mod auto_register;
 mod fields;
 pub mod guard;
 pub mod status;
@@ -345,7 +346,15 @@ pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, c
     }
 }
 
+#[cfg(not(miri))]
+extern "C" {
+    static __gusset_exported_engines_init: Option<extern "C" fn() -> usize>;
+}
+
 /// 2. Initializes the Gusset runtime and installs panic hook.
+///
+/// Also installs any named engines declared via [`crate::export_engines!`]
+/// in the linked umbrella staticlib.
 ///
 /// # Safety
 ///
@@ -357,6 +366,10 @@ pub unsafe extern "C" fn gusset_init() -> i32 {
         fault::trip();
         install_panic_hook();
         crate::pool::rearm();
+        #[cfg(not(miri))]
+        if let Some(init_fn) = unsafe { __gusset_exported_engines_init } {
+            let _ = init_fn();
+        }
     })) {
         Ok(()) => FFI_OK,
         // FFI_PANIC, as every other export reports a caught panic. The payload

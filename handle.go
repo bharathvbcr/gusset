@@ -152,6 +152,9 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.maxUncollectedErr != nil {
 		return nil, cfg.maxUncollectedErr
 	}
+	if cfg.engineNameErr != nil {
+		return nil, cfg.engineNameErr
+	}
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}

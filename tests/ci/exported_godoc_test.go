@@ -77,6 +77,8 @@ func exportedReceiver(e ast.Expr) bool {
 			e = x.X
 		case *ast.IndexExpr:
 			e = x.X
+		case *ast.IndexListExpr:
+			e = x.X
 		case *ast.Ident:
 			return x.IsExported()
 		default:
