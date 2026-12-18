@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -176,7 +176,7 @@ BENCH_RESULTS ?= bench/results/$(shell go env GOOS)-$(shell go env GOARCH)-go$(s
 bench: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
-	RECORD_DIR=. RECORD_PKG=./bench/... bench/record.sh $(BENCH_RESULTS) 1s $(BENCH_COUNT) .
+	RECORD_DIR=. RECORD_PKG=./bench bench/record.sh $(BENCH_RESULTS) 1s $(BENCH_COUNT) .
 
 # Raw blocking cgo versus Gusset on byte-identical work.
 #
@@ -287,6 +287,35 @@ bench-alloc-counters:
 	RECORD_DIR=. bench/record.sh bench/results/alloc-counters/$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		cargo:gusset/alloc_counters
 
+# Tier 1 adversarial benchmarks: oversubscribed tail latency, concurrent
+# deadline storms, panic-firewall overhead under contention, 1-64 MiB payload
+# transfers, and GOMEMLIMIT/GC pacing. Each arm runs in its own process via
+# bench/record.sh and writes into bench/results/adversarial/ so tools/benchdoc
+# never sees extra top-level .txt files. ADVERSARIAL_COUNT defaults to 6 so
+# benchstat quotes confidence intervals.
+ADVERSARIAL_COUNT ?= 6
+ADVERSARIAL_BENCHTIME ?= 500ms
+bench-adversarial: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	RECORD_DIR=. RECORD_PKG=./bench/adversarial bench/record.sh \
+		bench/results/adversarial/adversarial-$(CROSS_SUFFIX) \
+		$(ADVERSARIAL_BENCHTIME) $(ADVERSARIAL_COUNT) \
+		BenchmarkAdversarialTailLatency \
+		BenchmarkAdversarialDeadlineStorm \
+		BenchmarkAdversarialPanicFirewall \
+		BenchmarkAdversarialLargePayload \
+		BenchmarkAdversarialMemLimitGC
+
+# Tier 2 standalone soak harness: sustained mixed-workload traffic checking RSS
+# growth, open FD leaks, Rust LiveBytes growth, ring stalls, and rolling p99
+# latency drift.
+SOAK_DURATION ?= 30s
+soak: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	go run ./tools/soak -duration $(SOAK_DURATION)
+
 # Supported platform set, compile-verified. Gusset is unix-only by construction
 # (POSIX pipe, sigaltstack, pthread stack accounting); lib.rs fails the build on a
 # non-unix target rather than letting it fail deep inside pool::sys.
@@ -355,7 +384,7 @@ check-specs:
 	devcouncil spec validate --all --strict
 
 ci-local: build test test-uniffi-link lint docs-check check-specs
-	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench/... > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
+	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	go test -run '^$$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$$' -benchtime=100ms -benchmem . >> $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	@cat $(ALLOC_FILE)
 	$(MAKE) alloc-gate
