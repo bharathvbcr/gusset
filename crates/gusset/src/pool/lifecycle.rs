@@ -147,7 +147,11 @@ impl Handle {
             let mut workers = lock_recover(&self.workers);
             workers.drain(..).collect()
         };
-        self.join_workers(handles, budget)
+        let res = self.join_workers(handles, budget);
+        // Release any streaming sessions owned by this handle after workers
+        // have finished (or immediately if close timed out).
+        super::stream::drop_handle_sessions(self.handle_id);
+        res
     }
 
     /// Joins `handles`, skipping this thread, within `budget` when a strong

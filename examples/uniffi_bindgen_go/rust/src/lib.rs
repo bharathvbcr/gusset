@@ -1,11 +1,14 @@
 //! Reference Rust engine implementing UniFFI-compatible serialization and
-//! execution on top of the Gusset runtime contract (`gusset::JobContext`, `register_engine`).
+//! execution on top of the Gusset runtime contract (`gusset::JobContext`, `export_engines!`).
 //!
 //! This crate is also the umbrella staticlib (docs/adoption.md step 1): its
-//! `libgusset.a` holds Gusset and this engine, and Go registers the engine
-//! through the one C export below, [`init_uniffi_engine`].
+//! `libgusset.a` holds Gusset and this engine, and `gusset_core::export_engines!`
+//! installs the named engines automatically inside `gusset_init` with zero
+//! manual `extern "C"` init exports or Go cgo shims.
 
-use gusset_core::{register_engine, JobContext, JobOutput};
+use gusset_core::{
+    BufferAlloc, JobContext, JobOutput, StreamBuffer, StreamEngine, StreamSession, StreamStep,
+};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,22 +38,118 @@ const MATH_ERR_NEGATIVE_ROOT: i32 = 3;
 
 static OPERATIONS_COUNTER: AtomicI64 = AtomicI64::new(0);
 
-/// Registers the UniFFI engine with Gusset under `opcode`, for Go to call once
-/// at startup before the first submission. A Go handle reaches it with
-/// `gusset.WithOpcode(opcode)`.
-///
-/// Returns 0 when the engine is registered, and -1 when `register_engine`
-/// refused: `opcode` is 0, or an engine already holds it. A nonzero opcode
-/// rather than `set_engine_handler`'s global slot, so registering this engine
-/// never displaces another one, nor the diagnostic engine Gusset's own tests
-/// use on opcode 0, in the same process.
-#[no_mangle]
-pub extern "C" fn init_uniffi_engine(opcode: u32) -> i32 {
-    match register_engine(opcode, uniffi_dispatch_handler) {
-        Ok(()) => 0,
-        Err(_) => -1,
+struct DemoStreamSession {
+    remaining: usize,
+    page_size: usize,
+    offset: usize,
+    host_turns_left: usize,
+    host_acc: u64,
+    panic_on_turn: u32,
+    turns_run: u32,
+    /// Owned `BufferAlloc` allocation held for the lifetime of the session so
+    /// Go tests can observe `gusset.Stats().LiveBytes` dropping back to
+    /// baseline on `Handle.Close`, context cancellation, or `ErrPanic`.
+    _held: Vec<u8, BufferAlloc>,
+}
+
+impl StreamSession for DemoStreamSession {
+    fn next(&mut self, ctx: &JobContext) -> Result<StreamStep, String> {
+        ctx.check()?;
+        self.turns_run += 1;
+        if self.panic_on_turn != 0 && self.turns_run == self.panic_on_turn {
+            panic!("stream_demo: deliberate panic on turn {}", self.turns_run);
+        }
+        if self.host_turns_left > 0 {
+            self.host_turns_left -= 1;
+            return Ok(StreamStep::HostCall(self.host_acc.to_le_bytes().to_vec()));
+        }
+        if self.remaining == 0 {
+            return Ok(StreamStep::Done(self.host_acc.to_le_bytes().to_vec()));
+        }
+        let n = self.remaining.min(self.page_size);
+        let mut buf = StreamBuffer::with_capacity(n)?;
+        // Fill directly in small stack chunks to avoid allocating a second 64 KiB Vec.
+        let mut chunk = [0u8; 4096];
+        let mut written = 0usize;
+        while written < n {
+            let take = (n - written).min(chunk.len());
+            for (i, b) in chunk[..take].iter_mut().enumerate() {
+                *b = ((self.offset + written + i) & 0xff) as u8;
+            }
+            buf.try_extend_from_slice(&chunk[..take])?;
+            written += take;
+        }
+        self.offset += n;
+        self.remaining -= n;
+        Ok(StreamStep::ChunkBuf(buf))
+    }
+
+    fn on_host_response(
+        &mut self,
+        ctx: &JobContext,
+        response: &[u8],
+    ) -> Result<StreamStep, String> {
+        ctx.check()?;
+        if response.len() == 8 {
+            let v = u64::from_le_bytes([
+                response[0],
+                response[1],
+                response[2],
+                response[3],
+                response[4],
+                response[5],
+                response[6],
+                response[7],
+            ]);
+            self.host_acc = self.host_acc.wrapping_add(v);
+        }
+        self.next(ctx)
     }
 }
+
+struct DemoStreamEngine;
+
+impl StreamEngine for DemoStreamEngine {
+    type Session = DemoStreamSession;
+
+    fn open(&self, _ctx: &JobContext, input: &[u8]) -> Result<Self::Session, String> {
+        if input.len() < 20 {
+            return Err(
+                "stream_demo: need 20-byte config (total_bytes, page_size, host_turns, hold_bytes, panic_on_turn)"
+                    .to_string(),
+            );
+        }
+        let remaining = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
+        let page_size = u32::from_le_bytes([input[4], input[5], input[6], input[7]]) as usize;
+        let host_turns_left =
+            u32::from_le_bytes([input[8], input[9], input[10], input[11]]) as usize;
+        let hold_bytes = u32::from_le_bytes([input[12], input[13], input[14], input[15]]) as usize;
+        let panic_on_turn = u32::from_le_bytes([input[16], input[17], input[18], input[19]]);
+
+        let mut held: Vec<u8, BufferAlloc> = Vec::new_in(BufferAlloc);
+        if hold_bytes > 0 {
+            held.try_reserve_exact(hold_bytes)
+                .map_err(|e| e.to_string())?;
+            held.resize(hold_bytes, 0xA5);
+        }
+
+        Ok(DemoStreamSession {
+            remaining,
+            page_size: page_size.max(1),
+            offset: 0,
+            host_turns_left,
+            host_acc: 0,
+            panic_on_turn,
+            turns_run: 0,
+            _held: held,
+        })
+    }
+}
+
+gusset_core::export_engines!(
+    ("uniffi", uniffi_dispatch_handler),
+    stream("stream_demo", DemoStreamEngine),
+);
 
 /// Dispatch handler registered with Gusset's worker pool.
 pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
@@ -376,15 +475,21 @@ mod tests {
         assert_eq!(err, "cancelled: Explicit");
     }
 
-    /// The C export reports `register_engine`'s answer: 0 for a registration,
-    /// -1 for opcode 0 and for an opcode already held. The only test in this
-    /// binary that touches the process-global registry; it clears it after.
+    /// `gusset_init` installs the engines declared via `export_engines!`
+    /// idempotently, and `clear_engine_handlers` + `gusset_init` reinstalls them.
     #[test]
-    fn init_registers_once_per_opcode_and_refuses_opcode_zero() {
-        assert_eq!(init_uniffi_engine(0), -1, "opcode 0 must be refused");
-        assert_eq!(init_uniffi_engine(0x55), 0, "first registration");
-        assert_eq!(init_uniffi_engine(0x55), -1, "duplicate must be refused");
-        assert_eq!(init_uniffi_engine(0x56), 0, "another opcode is free");
+    fn export_engines_installs_idempotently_via_gusset_init() {
+        clear_engine_handlers();
+        assert_eq!(
+            unsafe { gusset_core::ffi::gusset_init() },
+            gusset_core::FFI_OK
+        );
+        assert_eq!(
+            unsafe { gusset_core::ffi::gusset_init() },
+            gusset_core::FFI_OK
+        );
+        let op = gusset_core::engine_opcode("uniffi");
+        assert_ne!(op, 0);
         clear_engine_handlers();
     }
 

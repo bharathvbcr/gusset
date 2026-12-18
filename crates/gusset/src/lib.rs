@@ -54,4 +54,8 @@ pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use header::{CallHeader, CancelReason, JobContext};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use pool::{clear_engine_handlers, register_engine, set_engine_handler, Handle, JobOutput};
+pub use pool::{
+    clear_engine_handlers, engine_opcode, register_engine, register_engine_named,
+    register_stream_engine, register_stream_engine_named, set_engine_handler, Handle, JobOutput,
+    StreamBuffer, StreamEngine, StreamSession, StreamStep, MAX_SESSIONS_PER_HANDLE,
+};

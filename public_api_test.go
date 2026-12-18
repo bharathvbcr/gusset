@@ -101,6 +101,9 @@ func exportedReceiver(recv *ast.FieldList) bool {
 	if idx, ok := typ.(*ast.IndexExpr); ok {
 		typ = idx.X
 	}
+	if idx, ok := typ.(*ast.IndexListExpr); ok {
+		typ = idx.X
+	}
 	id, ok := typ.(*ast.Ident)
 	return ok && id.IsExported()
 }

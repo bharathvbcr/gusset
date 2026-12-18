@@ -88,6 +88,147 @@ where
     Ok(())
 }
 
+/// Computes the deterministic nonzero `u32` opcode for an engine `name`.
+///
+/// Uses 32-bit FNV-1a over `name.as_bytes()`, mapping a 0 hash to 1 so a named
+/// engine can never collide with opcode 0 (the global / diagnostic slot).
+/// Go's `gusset.EngineOpcode` and `gusset.WithEngineName` compute the exact
+/// same value.
+pub const fn engine_opcode(name: &str) -> u32 {
+    const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
+    const FNV_PRIME: u32 = 0x0100_0193;
+    let bytes = name.as_bytes();
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u32;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+/// Registers an engine handler under the deterministic nonzero opcode derived
+/// from `name` via [`engine_opcode`], returning that opcode.
+pub fn register_engine_named<F, R>(name: &str, f: F) -> Result<u32, String>
+where
+    F: Fn(&JobContext, &[u8]) -> Result<R, String> + Send + Sync + 'static,
+    R: Into<JobOutput> + 'static,
+{
+    if name.is_empty() {
+        return Err("gusset: engine name must not be empty".to_string());
+    }
+    let opcode = engine_opcode(name);
+    register_engine(opcode, f)?;
+    Ok(opcode)
+}
+
+/// Idempotently registers an engine declared via [`crate::export_engines!`].
+///
+/// Used by `gusset_init` so repeated calls to `gusset_init` succeed without
+/// overwriting existing registrations, while `clear_engine_handlers` followed
+/// by `gusset_init` cleanly reinstalls every exported engine.
+#[doc(hidden)]
+pub fn register_exported_engine<F, R>(name: &str, f: F) -> Result<u32, String>
+where
+    F: Fn(&JobContext, &[u8]) -> Result<R, String> + Send + Sync + 'static,
+    R: Into<JobOutput> + 'static,
+{
+    if name.is_empty() {
+        return Err("gusset: exported engine name must not be empty".to_string());
+    }
+    let opcode = engine_opcode(name);
+    let mut w = ENGINE_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let map = w.get_or_insert_with(IdMap::default);
+    map.entry(opcode)
+        .or_insert_with(|| Arc::new(move |ctx, input| f(ctx, input).map(Into::into)));
+    Ok(opcode)
+}
+
+/// Declares named engines (and optional streaming engines) to be installed
+/// automatically when Go initializes Gusset via `gusset_init`.
+///
+/// This eliminates manual `#[no_mangle] pub extern "C"` init exports in Rust
+/// umbrella crates and matching Go cgo init shims, without adding any C ABI
+/// exports beyond Gusset's 17 symbols.
+///
+/// Each engine name is hashed to a deterministic nonzero `u32` opcode via
+/// [`engine_opcode`], matching Go's `gusset.WithEngineName(name)`.
+///
+/// # Example
+///
+/// ```ignore
+/// gusset_core::export_engines!(
+///     ("solver", solver_fn),
+///     ("selftest", panic_fn),
+///     stream("streamer", MyStreamEngine),
+/// );
+/// ```
+#[macro_export]
+macro_rules! export_engines {
+    ( $($tokens:tt)* ) => {
+        #[allow(unsafe_code)]
+        extern "C" fn __gusset_install_exported_engines() -> usize {
+            let mut seen: ::std::vec::Vec<(u32, &'static str)> = ::std::vec::Vec::new();
+            let mut count: usize = 0;
+            $crate::__export_engines_munch!(seen, count, $($tokens)*);
+            count
+        }
+
+        #[allow(unsafe_code)]
+        #[used]
+        #[export_name = "__gusset_exported_engines_init"]
+        static __GUSSET_EXPORTED_ENGINES_INIT: extern "C" fn() -> usize =
+            __gusset_install_exported_engines;
+    };
+}
+
+/// Internal helper macro for [`export_engines!`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __export_engines_munch {
+    ($seen:ident, $count:ident, ) => {};
+    ($seen:ident, $count:ident, ($name:expr, $handler:expr) $(, $($rest:tt)* )? ) => {{
+        let name: &'static str = $name;
+        assert!(!name.is_empty(), "gusset::export_engines!: engine name must not be empty");
+        let opcode = $crate::engine_opcode(name);
+        if let Some((_, prev)) = $seen.iter().find(|(op, _)| *op == opcode) {
+            panic!(
+                "gusset::export_engines!: opcode collision ({opcode}) between {:?} and {:?}",
+                prev, name
+            );
+        }
+        $seen.push((opcode, name));
+        if let Err(err) = $crate::pool::register_exported_engine(name, $handler) {
+            panic!("gusset::export_engines!: failed to register {:?}: {}", name, err);
+        }
+        $count += 1;
+        $( $crate::__export_engines_munch!($seen, $count, $($rest)*); )?
+    }};
+    ($seen:ident, $count:ident, stream($name:expr, $engine:expr) $(, $($rest:tt)* )? ) => {{
+        let name: &'static str = $name;
+        assert!(!name.is_empty(), "gusset::export_engines!: stream engine name must not be empty");
+        let opcode = $crate::engine_opcode(name);
+        if let Some((_, prev)) = $seen.iter().find(|(op, _)| *op == opcode) {
+            panic!(
+                "gusset::export_engines!: opcode collision ({opcode}) between {:?} and {:?}",
+                prev, name
+            );
+        }
+        $seen.push((opcode, name));
+        let handler = $crate::pool::stream_engine_handler($engine);
+        if let Err(err) = $crate::pool::register_exported_engine(name, handler) {
+            panic!("gusset::export_engines!: failed to register stream engine {:?}: {}", name, err);
+        }
+        $count += 1;
+        $( $crate::__export_engines_munch!($seen, $count, $($rest)*); )?
+    }};
+}
+
 /// Clears all registered engine handlers: the global one and every opcode entry.
 ///
 /// This is the first step of recovering from a poisoned handle whose engine
@@ -180,4 +321,24 @@ pub fn default_dispatch(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Str
          submitting work (submission refused rather than run against a built-in engine)"
             .to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_opcode_matches_go_fnv1a_vectors() {
+        let cases = [
+            ("solver", 0xe751_43e6u32),
+            ("selftest", 0x9692_f9c3u32),
+            ("uniffi", 0x682c_fab8u32),
+            ("stream_demo", 0xd302_5a11u32),
+        ];
+        for (name, want) in cases {
+            let got = engine_opcode(name);
+            assert_ne!(got, 0, "engine_opcode({name:?}) must be nonzero");
+            assert_eq!(got, want, "engine_opcode({name:?}) mismatch with Go");
+        }
+    }
 }

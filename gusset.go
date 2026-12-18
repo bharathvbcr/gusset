@@ -435,6 +435,13 @@ func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 	return context.WithValue(ctx, OpcodeContextKey, opcode)
 }
 
+// ContextWithEngineName attaches the deterministic nonzero opcode for name
+// (computed via [EngineOpcode]) to ctx, overriding the handle's default opcode
+// for calls made with that context.
+func ContextWithEngineName(ctx context.Context, name string) context.Context {
+	return ContextWithOpcode(ctx, EngineOpcode(name))
+}
+
 // callHeaderIDs builds a submission header from the handle's flags and the
 // context's trace carrier and opcode. The timeout is left for stampTimeout.
 //

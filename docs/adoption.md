@@ -118,54 +118,107 @@ What changes for you once an engine is sealed:
 engines beside `libgusset.a` and checks panics, panic hooks, allocators and
 thread-locals stay per engine (`docs/rfc-r14.md`).
 
-## 2. Register your engine, and call the registration
+## 2. Register your engine with `export_engines!` (zero adopter cgo shims)
 
-Gusset exports exactly 17 C symbols and **none of them registers an engine**.
-Registration is a Rust API, so the umbrella crate has to export its own entry point
-for Go to call:
+Gusset exports exactly 17 C symbols and **none of them is an adopter-specific
+init function**. Instead, your umbrella crate declares its engines once with the
+declarative macro `gusset_core::export_engines!`, and `gusset_init` installs
+them automatically on first `gusset.Open`:
 
 ```rust
-use gusset_core::{set_engine_handler, JobContext};
+use gusset_core::JobContext;
 
-/// # Safety
-/// Call once, before the first submission. Safe to call across FFI.
-#[no_mangle]
-pub extern "C" fn myservice_engine_init() {
-    set_engine_handler(|ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
-        // Cooperative cancellation between work units (I3, R9). `?` converts
-        // the CancelReason into the message Go maps to context.Canceled /
-        // context.DeadlineExceeded. An Err returned after a failed check is
-        // reported as the cancel whatever its text, so your own wording works too.
-        ctx.check()?;
+fn run_engine(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
+    // Cooperative cancellation between work units (I3, R9). `?` converts
+    // the CancelReason into the message Go maps to context.Canceled /
+    // context.DeadlineExceeded.
+    ctx.check()?;
 
-        // Validate at the boundary. Return Err for bad input; never panic and
-        // never `from_utf8_unchecked`.
-        let text = std::str::from_utf8(input)
-            .map_err(|e| format!("input is not valid UTF-8: {}", e))?;
+    // Validate at the boundary. Return Err for bad input; never panic and
+    // never `from_utf8_unchecked`.
+    let text = std::str::from_utf8(input)
+        .map_err(|e| format!("input is not valid UTF-8: {}", e))?;
 
-        Ok(my_engine::run(text).into_bytes())
-    });
+    Ok(my_engine::run(text).into_bytes())
+}
+
+gusset_core::export_engines!(
+    ("my_engine", run_engine),
+);
+```
+
+On the Go side, open a handle by name — no `import "C"` init shim, no
+`#cgo noescape`/`nocallback` declarations, and no adopter `exports.txt`:
+
+```go
+h, err := gusset.Open(
+    gusset.WithPoolSize(4),
+    gusset.WithEngineName("my_engine"),
+)
+```
+
+Both sides hash the engine name with FNV-1a 32-bit (remapping `0` to `1`) to the
+same deterministic nonzero opcode (`gusset::engine_opcode` in Rust,
+`gusset.EngineOpcode` in Go). For per-call routing across multiple exported
+engines on one handle, use `gusset.ContextWithEngineName(ctx, "other_engine")`.
+
+### Typed calls (`TypedClient[Req, Resp]`) and codec ownership
+
+Structured wire marshalling stays the responsibility of the adopter's chosen
+codec (JSON, protobuf, flatbuffers, UniFFI, or a custom binary frame). Gusset
+does not own a schema format or code generator. To avoid repeating 4 KiB
+inline-vs-buffer dispatch and `Buffer.Free` cleanup, wrap a `*gusset.Handle` in
+`gusset.NewTypedClient[Req, Resp](h, codec)`:
+
+```go
+client := gusset.NewTypedClient[MyReq, MyResp](h, gusset.JSONCodec{})
+resp, err := client.Call(ctx, req)
+```
+
+`TypedClient.Call` routes encoded requests `<= 4 KiB` through `Handle.Call` and
+larger requests through `Handle.CallBuffer`, freeing every intermediate Rust
+`Buffer` before returning.
+
+### Pull-based cursor streaming and host callbacks (`StreamEngine` / `OpenSession`)
+
+For outputs that exceed a single buffer or require Rust-to-Go host callbacks
+without blocking Rust worker threads, implement `gusset_core::StreamEngine` and
+`gusset_core::StreamSession`, register with `stream("name", MyStreamEngine)`
+inside `export_engines!`, and drive the session from Go with
+`Handle.OpenSession`:
+
+```go
+sess, err := h.OpenSession(ctx, initBytes, gusset.WithHostHandler(hostFn))
+if err != nil {
+    return err
+}
+defer sess.Close(context.Background())
+
+for {
+    chunk, ok, err := sess.Next(ctx)
+    if err != nil {
+        return err
+    }
+    if !ok {
+        break
+    }
+    process(chunk)
 }
 ```
 
-and a small cgo shim on the Go side:
+Each `sess.Next(ctx)` executes one non-blocking turn over `Handle.CallBuffer`
+using a 16-byte little-endian header. Sessions are capped at 64 per handle
+(`MAX_SESSIONS_PER_HANDLE`) and dropped automatically on `Handle.Close`,
+handle poison (`ErrPanic`), or context cancellation.
 
-```go
-package main
+### Manual registration (low-level escape hatch)
 
-/*
-#cgo noescape myservice_engine_init
-#cgo nocallback myservice_engine_init
-void myservice_engine_init(void);
-*/
-import "C"
+`set_engine_handler`, `register_engine`, and `clear_engine_handlers` remain
+available if you need dynamic runtime registration from a custom `extern "C"`
+entry point.
 
-func registerEngine() { C.myservice_engine_init() }
-```
-
-Call `registerEngine()` before the first `Call`, `Submit`, or `NewBuffer`.
-
-**If you forget, every submission is refused** with
+**If you neither use `export_engines!` nor register a handler manually, every
+submission is refused** with
 
 ```
 gusset: no engine handler registered; call gusset::set_engine_handler() before
@@ -184,18 +237,15 @@ Production code must never pass it.
 sequenceDiagram
     autonumber
     participant Go as Go Application
-    participant Shim as cgo Shim (registerEngine)
-    participant CInit as C Export (myservice_engine_init)
     participant RustGusset as Gusset Core Runtime
+    participant Macro as export_engines! Table
     participant Engine as Adopter Engine Closure
 
-    Note over Go,RustGusset: Step 1: Startup Registration
-    Go->>Shim: registerEngine()
-    Shim->>CInit: myservice_engine_init()
-    CInit->>RustGusset: set_engine_handler(closure)
-    RustGusset-->>CInit: Registered in global state
-    CInit-->>Shim: Complete
-    Shim-->>Go: Complete
+    Note over Go,RustGusset: Step 1: Automatic Registration on First Open
+    Go->>RustGusset: gusset.Open(WithEngineName("my_engine"))
+    RustGusset->>Macro: __gusset_exported_engines_init() inside gusset_init
+    Macro->>RustGusset: register_exported_engine("my_engine", closure)
+    RustGusset-->>Go: Handle bound to EngineOpcode("my_engine")
 
     Note over Go,RustGusset: Step 2: Safe Closed-by-Default Dispatch
     alt No Engine Registered
