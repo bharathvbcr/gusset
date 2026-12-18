@@ -8,6 +8,12 @@ package ffibench
 #cgo nocallback rs_batch
 #cgo noescape rs_spin
 #cgo nocallback rs_spin
+#cgo noescape rs_guarded_doc
+#cgo nocallback rs_guarded_doc
+#cgo noescape rs_free_string
+#cgo nocallback rs_free_string
+#cgo noescape c_noop
+#cgo nocallback c_noop
 #include <stdint.h>
 #include <stddef.h>
 typedef struct { int32_t code; char* error_msg; } FfiStatus;

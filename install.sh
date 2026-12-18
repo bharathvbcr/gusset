@@ -151,9 +151,11 @@ make -C "$SRC" install \
 	PREFIX="$PREFIX" LIBDIR="$LIBDIR" INCLUDEDIR="$INCLUDEDIR" BINDIR="$BINDIR" \
 	PKGCONFIGDIR="$PKGCONFIGDIR" DESTDIR="$DESTDIR"
 
-# 5. Verification: the installed linter checks the source it was built from.
+# 5. Verification: the installed linter checks the source it was built from
+# across both default and gusset_pkgconfig build configurations.
 info "Running installation verification..."
 "$DESTDIR$BINDIR/gussetvet" "$SRC/internal/ffi" >/dev/null
+"$DESTDIR$BINDIR/gussetvet" -tags gusset_pkgconfig "$SRC/internal/ffi" >/dev/null
 
 success "Gusset installed successfully!"
 
