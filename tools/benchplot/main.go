@@ -26,8 +26,9 @@ import (
 )
 
 const (
-	resultsDir = "bench/results/crossover"
-	outDir     = "docs/img"
+	resultsDir        = "bench/results/crossover"
+	linuxCrossoverDir = "bench/results/crossover/linux-amd64"
+	outDir            = "docs/img"
 
 	// The adoption guide's measured tables, generated from the same medians as
 	// the charts that sit beside them. tools/internal/docblock owns the marker
@@ -455,9 +456,13 @@ func mustLoadFile(path string) *benchfile.File {
 // own workload. The break-even line is drawn because crossing it is the whole
 // point — below it, the safer transport is also the faster one.
 func crossoverChart(m map[string][]benchfile.Sample, works []workPoint) string {
-	c := newChart(780, 430,
+	return crossoverChartWithTitle(m, works,
 		"What Gusset's coordination costs, against how much work a call does",
 		"Gusset ÷ one blocking cgo call, same Rust loop on both sides. Lower is better; 1× is break-even.")
+}
+
+func crossoverChartWithTitle(m map[string][]benchfile.Sample, works []workPoint, title, sub string) string {
+	c := newChart(780, 430, title, sub)
 
 	// Ceiling above the largest measured ratio, so the noop point — which is
 	// the whole point of the left-hand end — is on the chart rather than
@@ -488,10 +493,16 @@ func crossoverChart(m map[string][]benchfile.Sample, works []workPoint) string {
 		parallel = append(parallel, [2]float64{fx, logRatio(pRatio)})
 
 		// Label the last two work sizes: that is the crossover region, and it
-		// is where a reader needs the number rather than the shape.
+		// is where a reader needs the number rather than the shape. Place the
+		// higher ratio's label above its point and the lower ratio's below so
+		// the two labels never collide with the opposite curve.
 		if i >= len(works)-2 {
-			c.pointLabel(fx, logRatio(sRatio), ratioLabel(sRatio), colSerial, -11)
-			c.pointLabel(fx, logRatio(pRatio), ratioLabel(pRatio), colPar, 19)
+			sDy, pDy := -11.0, 19.0
+			if pRatio > sRatio {
+				sDy, pDy = 19.0, -11.0
+			}
+			c.pointLabel(fx, logRatio(sRatio), ratioLabel(sRatio), colSerial, sDy)
+			c.pointLabel(fx, logRatio(pRatio), ratioLabel(pRatio), colPar, pDy)
 		}
 	}
 
@@ -657,8 +668,14 @@ func main() {
 
 	transportFile := mustLoadFile(transport)
 	tm := transportFile.ByName
-	rm := mustLoad(scalingRaw)
-	gm := mustLoad(scalingGus)
+	scalingRawFile := mustLoadFile(scalingRaw)
+	scalingGusFile := mustLoadFile(scalingGus)
+	rm := scalingRawFile.ByName
+	gm := scalingGusFile.ByName
+
+	if err := checkPairProvenance(scalingRawFile, scalingGusFile); err != nil {
+		fatal(err)
+	}
 
 	// The work-size fragments are read back out of the committed benchmark
 	// names rather than hardcoded: the duration in each name is calibrated on
@@ -685,9 +702,31 @@ func main() {
 		fatal(err)
 	}
 
+	// Certified Linux x86-64 crossover recording, held to the exact same
+	// calibration and transport-ordering gates as darwin/arm64.
+	linuxTransport := mustOne(linuxCrossoverDir, "transport-*.txt")
+	linuxTransportFile := mustLoadFile(linuxTransport)
+	ltm := linuxTransportFile.ByName
+	linuxWorks := discoverWorks(ltm)
+	if err := checkCalibrationAgreement(ltm); err != nil {
+		fatal(err)
+	}
+	if err := checkTransportOrdering(ltm, linuxWorks); err != nil {
+		fatal(err)
+	}
+	linuxParallel, err := parallelGoroutines(linuxTransportFile)
+	if err != nil {
+		fatal(err)
+	}
+
+	simdLegacy, simdMulti, simdCopyIn := loadSIMDFiles()
+
 	files := map[string]string{
 		"crossover.svg": crossoverChart(tm, works),
-		"threads.svg":   threadChart(rm, gm, concs),
+		"crossover-linux-amd64.svg": crossoverChartWithTitle(ltm, linuxWorks,
+			"What Gusset's coordination costs on Linux x86-64, against work per call",
+			"Gusset ÷ one blocking cgo call, same Rust loop on both sides (linux/amd64). Lower is better; 1× is break-even."),
+		"threads.svg": threadChart(rm, gm, concs),
 		"memory.svg": memChart(rm, gm, concs,
 			"Peak resident memory under the same load",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
@@ -704,7 +743,11 @@ func main() {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+	stale := writeDocTables(
+		transportFile, linuxTransportFile, scalingRawFile, scalingGusFile,
+		works, linuxWorks, concs, parallel, linuxParallel,
+		simdLegacy, simdMulti, simdCopyIn, *check,
+	)
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
@@ -842,14 +885,29 @@ func resolveOne(dir, glob string) (string, error) {
 
 // writeDocTables regenerates the measured tables in docs/choosing.md, or in
 // -check mode reports whether they are stale. It returns true when stale.
-func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool) bool {
-	body := renderDocTables(tm, rm, gm, works, concs, parallel)
+func writeDocTables(
+	transportFile, linuxTransportFile, scalingRawFile, scalingGusFile *benchfile.File,
+	works, linuxWorks []workPoint, concs []int, parallel, linuxParallel string,
+	simdLegacy, simdMulti, simdCopyIn *benchfile.File, check bool,
+) bool {
+	body := renderDocTables(
+		transportFile, linuxTransportFile, scalingRawFile, scalingGusFile,
+		works, linuxWorks, concs, parallel, linuxParallel,
+	)
+	simdBody := renderSIMDDocBlock(simdLegacy, simdMulti, simdCopyIn)
 
 	doc, err := os.ReadFile(docPath)
 	if err != nil {
 		fatal(err)
 	}
+	if err := checkMixedToolchainHeader(string(doc), transportFile, scalingRawFile); err != nil {
+		fatal(err)
+	}
 	updated, err := docblock.Replace(string(doc), docPath, docBlockName, body)
+	if err != nil {
+		fatal(err)
+	}
+	updated, err = docblock.Replace(updated, docPath, simdDocBlockName, simdBody)
 	if err != nil {
 		fatal(err)
 	}
@@ -868,29 +926,50 @@ func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint,
 	return false
 }
 
-func renderDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string) string {
+func renderDocTables(
+	transportFile, linuxTransportFile, scalingRawFile, scalingGusFile *benchfile.File,
+	works, linuxWorks []workPoint, concs []int, parallel, linuxParallel string,
+) string {
+	tm := transportFile.ByName
+	ltm := linuxTransportFile.ByName
+	rm := scalingRawFile.ByName
+	gm := scalingGusFile.ByName
+
 	var b strings.Builder
 	b.WriteString("<!-- Generated by `make docs` (tools/benchplot). Do not edit by hand. -->\n")
 
-	b.WriteString("\n**Cost per call, by how much work the call does.** " +
-		"Both transports run a byte-identical Rust loop, so the difference is transport alone.\n\n")
+	b.WriteString("\n**Cost per call, by how much work the call does (darwin/arm64).** " +
+		"Both transports run a byte-identical Rust loop, so the difference is transport alone. Cells show `median (min–max)`.\n\n")
 	b.WriteString(renderCostTable(tm, works, parallel))
+	b.WriteString("\n" + formatCaption(extractProvenance(transportFile)))
 
 	repLo, repHi := repetitions(tm, works)
 	b.WriteString(renderCrossover(crossoverArms(tm, works), repLo, repHi, parallel))
 
-	b.WriteString("\n**Cost of concurrency.** Medians over the committed sweep, each transport in its own process.\n\n")
+	b.WriteString("\n**Cost per call, by how much work the call does (Linux x86-64).** " +
+		"Certified on linux/amd64 under the same 10% calibration-agreement and transport-ordering gates. Cells show `median (min–max)`.\n\n")
+	b.WriteString(renderCostTable(ltm, linuxWorks, linuxParallel))
+	b.WriteString("\n" + formatCaption(extractProvenance(linuxTransportFile)))
+
+	lRepLo, lRepHi := repetitions(ltm, linuxWorks)
+	b.WriteString(renderCrossover(crossoverArms(ltm, linuxWorks), lRepLo, lRepHi, linuxParallel))
+
+	b.WriteString("\n**Cost of concurrency (darwin/arm64).** Medians with `min–max` spread over the committed sweep, each transport in its own process.\n\n")
 	b.WriteString("| in-flight calls | peak threads, cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, Gusset | wall clock, cgo | wall clock, Gusset |\n")
 	b.WriteString("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	name := func(transport string, c int) string {
 		return fmt.Sprintf("BenchmarkThreadScaling/%s/conc%d", transport, c)
 	}
 	for _, c := range concs {
-		b.WriteString(fmt.Sprintf("| %d | %.0f | %.0f | %.1f MiB | %.1f MiB | %s | %s |\n", c,
-			mustMedian(rm, name("RawCgo", c), "peakThreads"), mustMedian(gm, name("Gusset", c), "peakThreads"),
-			mustMedian(rm, name("RawCgo", c), "peakRSSmib"), mustMedian(gm, name("Gusset", c), "peakRSSmib"),
-			fmtDur(mustMedian(rm, name("RawCgo", c), "ns/op")), fmtDur(mustMedian(gm, name("Gusset", c), "ns/op"))))
+		b.WriteString(fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s |\n", c,
+			fmtIntSpread(mustStats(rm, name("RawCgo", c), "peakThreads")),
+			fmtIntSpread(mustStats(gm, name("Gusset", c), "peakThreads")),
+			fmtMiBSpread(mustStats(rm, name("RawCgo", c), "peakRSSmib")),
+			fmtMiBSpread(mustStats(gm, name("Gusset", c), "peakRSSmib")),
+			fmtDurSpread(mustStats(rm, name("RawCgo", c), "ns/op")),
+			fmtDurSpread(mustStats(gm, name("Gusset", c), "ns/op"))))
 	}
+	b.WriteString("\n" + formatCaption(extractProvenance(scalingRawFile), extractProvenance(scalingGusFile)))
 
 	// The address-space figures, derived rather than quoted, because this is the
 	// number the write-ups get wrong. "threads × 8 MiB" is the usual arithmetic

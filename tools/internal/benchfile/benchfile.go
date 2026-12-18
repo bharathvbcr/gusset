@@ -68,6 +68,9 @@ type Env struct {
 type File struct {
 	Path   string
 	Env    *Env // nil when the file carries no provenance header
+	Goos   string
+	Goarch string
+	CPU    string
 	Rows   []Row
 	ByName map[string][]Sample
 }
@@ -99,6 +102,18 @@ func Parse(path string) (*File, error) {
 		lineNo := i + 1
 		if strings.HasPrefix(line, provenanceKey) {
 			f.readProvenance(line)
+			continue
+		}
+		if f.Goos == "" && strings.HasPrefix(line, "goos:") {
+			f.Goos = strings.TrimSpace(strings.TrimPrefix(line, "goos:"))
+			continue
+		}
+		if f.Goarch == "" && strings.HasPrefix(line, "goarch:") {
+			f.Goarch = strings.TrimSpace(strings.TrimPrefix(line, "goarch:"))
+			continue
+		}
+		if f.CPU == "" && strings.HasPrefix(line, "cpu:") {
+			f.CPU = strings.TrimSpace(strings.TrimPrefix(line, "cpu:"))
 			continue
 		}
 		if !strings.HasPrefix(line, "Benchmark") {

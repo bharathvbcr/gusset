@@ -44,6 +44,8 @@ read it.
 
 ![Serial and parallel cost against work size](img/crossover.svg)
 
+![Serial and parallel cost against work size on Linux x86-64](img/crossover-linux-amd64.svg)
+
 ## Threads and memory under concurrency
 
 The failure the library exists to prevent: blocking cgo's thread count tracks
