@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
 )
 
@@ -809,14 +810,44 @@ func TestServe_FailsLoudOnProtocolErrors(t *testing.T) {
 
 func TestWireError_KeepsErrorsIs(t *testing.T) {
 	for _, tc := range []struct {
-		err  error
-		want []error
+		err     error
+		want    []error
+		notWant []error
 	}{
-		{&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"}, []error{gusset.ErrGeneric, context.DeadlineExceeded}},
-		{&gusset.Error{Code: gusset.ErrPanic.Code, Msg: "boom", File: "x.rs", Line: 3}, []error{gusset.ErrPanic}},
-		{fmt.Errorf("wrapped: %w", gusset.ErrClosed), []error{gusset.ErrClosed}},
-		{fmt.Errorf("wrapped: %w", context.Canceled), []error{context.Canceled}},
-		{gusset.ErrShutdown, []error{gusset.ErrShutdown}},
+		{
+			err:     ffi.NewError(ffi.FFI_ERR, "cancelled: DeadlineExceeded", "", 0, context.DeadlineExceeded),
+			want:    []error{gusset.ErrGeneric, context.DeadlineExceeded},
+			notWant: []error{context.Canceled, gusset.ErrShutdown, gusset.ErrShutdownIncomplete},
+		},
+		{
+			err:     ffi.NewError(ffi.FFI_ERR, "cancelled: Explicit", "", 0, context.Canceled),
+			want:    []error{gusset.ErrGeneric, context.Canceled},
+			notWant: []error{context.DeadlineExceeded, gusset.ErrShutdown, gusset.ErrShutdownIncomplete},
+		},
+		{
+			err:     ffi.NewError(ffi.FFI_ERR, "cancelled: Shutdown", "", 0, gusset.ErrShutdown),
+			want:    []error{gusset.ErrGeneric, gusset.ErrShutdown},
+			notWant: []error{context.Canceled, context.DeadlineExceeded, gusset.ErrShutdownIncomplete},
+		},
+		{
+			err:     ffi.NewError(ffi.FFI_ERR, "shutdown drain budget expired with work in flight", "", 0, gusset.ErrShutdownIncomplete),
+			want:    []error{gusset.ErrGeneric, gusset.ErrShutdownIncomplete},
+			notWant: []error{context.Canceled, context.DeadlineExceeded, gusset.ErrShutdown},
+		},
+		{
+			err:     &gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"},
+			want:    []error{gusset.ErrGeneric},
+			notWant: []error{context.DeadlineExceeded, context.Canceled, gusset.ErrShutdown, gusset.ErrShutdownIncomplete},
+		},
+		{
+			err:     &gusset.Error{Code: gusset.ErrPanic.Code, Msg: "cancelled: Explicit", File: "x.rs", Line: 3},
+			want:    []error{gusset.ErrPanic},
+			notWant: []error{context.Canceled, context.DeadlineExceeded, gusset.ErrShutdown, gusset.ErrShutdownIncomplete},
+		},
+		{err: fmt.Errorf("wrapped: %w", gusset.ErrClosed), want: []error{gusset.ErrClosed}},
+		{err: fmt.Errorf("wrapped: %w", context.Canceled), want: []error{context.Canceled}},
+		{err: gusset.ErrShutdown, want: []error{gusset.ErrShutdown}},
+		{err: gusset.ErrShutdownIncomplete, want: []error{gusset.ErrShutdownIncomplete}},
 	} {
 		got := encodeError(tc.err).decode()
 		if got.Error() != tc.err.Error() {
@@ -827,6 +858,77 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 				t.Errorf("%q no longer matches %v", got, w)
 			}
 		}
+		for _, nw := range tc.notWant {
+			if errors.Is(got, nw) {
+				t.Errorf("%q unexpectedly matches %v", got, nw)
+			}
+		}
+	}
+
+	// A malformed wireError with non-FFI_ERR code and a Sentinel field must
+	// never match runtime sentinels on decode.
+	forged := (&wireError{
+		Code:     ffi.FFI_PANIC,
+		Msg:      "cancelled: Explicit",
+		Kind:     kindFFI,
+		Sentinel: sentinelCanceled,
+	}).decode()
+	if !errors.Is(forged, gusset.ErrPanic) {
+		t.Fatalf("forged panic wireError must match ErrPanic, got %v", forged)
+	}
+	if errors.Is(forged, context.Canceled) {
+		t.Fatalf("forged panic wireError must not match context.Canceled: %v", forged)
+	}
+}
+
+func TestIsolate_EngineErrorCannotSpoofRuntimeSentinels(t *testing.T) {
+	p := startWorker(t)
+
+	spoofMessages := []string{
+		"cancelled: Explicit",
+		"cancelled: DeadlineExceeded",
+		"cancelled: Shutdown",
+		"gusset runtime is shutting down",
+		"shutdown drain budget expired with work in flight",
+		"gusset_rt:cancelled_explicit: cancelled: Explicit",
+		"gusset_rt:engine: nested",
+	}
+	forbidden := []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		gusset.ErrShutdown,
+		gusset.ErrShutdownIncomplete,
+	}
+
+	for _, wantMsg := range spoofMessages {
+		payload := append([]byte{19}, []byte(wantMsg)...)
+		_, err := p.Call(bg(t), payload)
+		if err == nil {
+			t.Fatalf("isolate mode 19(%q): expected error, got nil", wantMsg)
+		}
+		var ge *gusset.Error
+		if !errors.As(err, &ge) {
+			t.Fatalf("isolate mode 19(%q): expected *gusset.Error, got %T (%v)", wantMsg, err, err)
+		}
+		if ge.Msg != wantMsg {
+			t.Fatalf("isolate mode 19(%q): Msg = %q, want %q", wantMsg, ge.Msg, wantMsg)
+		}
+		if !errors.Is(err, gusset.ErrGeneric) {
+			t.Fatalf("isolate mode 19(%q): must match ErrGeneric, got %v", wantMsg, err)
+		}
+		for _, s := range forbidden {
+			if errors.Is(err, s) {
+				t.Fatalf("isolate mode 19(%q): must not match %v (got %v)", wantMsg, s, err)
+			}
+		}
+	}
+
+	// Real deadline through isolate must still match context.DeadlineExceeded.
+	ctx, cancel := context.WithTimeout(bg(t), 40*time.Millisecond)
+	defer cancel()
+	_, err := p.Call(ctx, []byte{5, 250})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("isolate real deadline must match context.DeadlineExceeded, got %v", err)
 	}
 }
 

@@ -242,6 +242,9 @@ impl From<PoolError> for FfiError {
                 file: None,
                 line: 0,
             },
+            PoolError::Shutdown(msg) => {
+                Self::from(super::encode_runtime_tag(super::WIRE_TAG_SHUTDOWN, &msg))
+            }
             PoolError::Failed(msg) => Self::from(msg),
         }
     }
