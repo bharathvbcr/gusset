@@ -444,17 +444,30 @@ on Linux and macOS (`.github/workflows/adopter.yml`).
 
 ### Checking your shim with `gussetvet`
 
-`make install` puts `gussetvet` in `BINDIR`. Point it at the directory holding your
-cgo shim and at the list of C symbols that shim imports:
+`make install` puts `gussetvet` in `BINDIR` (or install it directly from the
+`tools/gussetvet` submodule with `go install github.com/bharathvbcr/gusset/tools/gussetvet@latest`).
+Run it across your whole repository with standard `go vet`:
 
 ```bash
-gussetvet -exports engine-exports.txt ./internal/engine
+go vet -vettool=$(which gussetvet) ./...
 ```
 
-The list is one symbol per line (`#` comments allowed). It checks that each symbol
-carries `#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper, and that
-nothing in your module calls `C.free` or exports a Go callback. An empty or missing
-list is an error: nothing was checked.
+When `-exports` is omitted, `gussetvet` auto-discovers C function declarations
+from every `import "C"` preamble (and any local `#include "..."` headers it
+references). It verifies that each export carries `#cgo noescape` and
+`#cgo nocallback` (R5), has a Go wrapper (R1), that nothing in your module calls
+`C.free` / preamble `free()` (R4) or exports a Go callback (`//export`), and
+enforces type-checked `Buffer.Bytes()` lifetime, `Buffer.Free()`, concurrent
+`Submit` input-buffer write, and `Submit` ticket collection rules.
+
+To enforce a strict manifest file instead of auto-discovery, pass `-exports`:
+
+```bash
+go vet -vettool=$(which gussetvet) -exports engine-exports.txt ./internal/engine
+```
+
+The manifest is one symbol per line (`#` comments allowed). An empty or missing
+`-exports` file is an error: nothing was checked.
 
 ## 4. Use the handle
 

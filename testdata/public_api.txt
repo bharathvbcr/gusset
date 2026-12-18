@@ -27,6 +27,7 @@ func AdviseMemoryLimit(total int64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
 func Open(opts ...Option) (*Handle, error)
+func RegisterHeapObserver(fn func() uint64) (unregister func())
 func Shutdown(drain time.Duration) error
 func Stats() AllocStats
 func Threads() int64
