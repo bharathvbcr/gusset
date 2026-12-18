@@ -40,12 +40,21 @@ const (
 // mode accepts the other does not refuse.
 const maxInlineInput = 4096
 
-// Frame bounds. A request carries at most maxInlineInput bytes, base64 in
-// JSON, so 64 KiB is generous. A response carries one result of at most
+// Frame bounds. A hello frame carries only the handshake metadata, so 4 KiB is
+// generous. A request carries at most maxInlineInput bytes, base64 in JSON, so
+// 64 KiB is generous. A response carries one result of at most
 // gusset.MaxBufferBytes, which base64 inflates by 4/3.
 const (
+	maxHelloFrame    = 4 << 10
 	maxRequestFrame  = 64 << 10
 	maxResponseFrame = gusset.MaxBufferBytes/3*4 + 64<<10
+
+	// eagerFrameLimit is the largest frame body readFrame allocates upfront in
+	// one slice via io.ReadFull. Larger frames grow progressively in bounded
+	// frameChunkSize steps so a forged length header cannot force a huge
+	// upfront allocation before bytes arrive.
+	eagerFrameLimit = 1 << 20
+	frameChunkSize  = 64 << 10
 )
 
 type request struct {
@@ -74,13 +83,17 @@ type response struct {
 // wireError carries a worker-side error. A *gusset.Error crosses as its
 // fields, so errors.Is by code, and the cancel-message matches
 // (context.DeadlineExceeded, ErrShutdown), work on the host unchanged.
-// Anything else crosses as a kind plus its text.
+// Sentinels carries any additional public sentinels matched by the error
+// (additive and omitempty for wire compatibility), and Text carries the outer
+// error text when a *gusset.Error was wrapped.
 type wireError struct {
-	Code int    `json:"code,omitempty"`
-	Msg  string `json:"msg"`
-	File string `json:"file,omitempty"`
-	Line int    `json:"line,omitempty"`
-	Kind string `json:"kind,omitempty"`
+	Code      int      `json:"code,omitempty"`
+	Msg       string   `json:"msg"`
+	File      string   `json:"file,omitempty"`
+	Line      int      `json:"line,omitempty"`
+	Kind      string   `json:"kind,omitempty"`
+	Sentinels []string `json:"sentinels,omitempty"`
+	Text      string   `json:"text,omitempty"`
 }
 
 const (
@@ -90,7 +103,39 @@ const (
 	kindDeadline = "deadline"
 	kindCanceled = "canceled"
 	kindOther    = "other"
+
+	sentinelInputTooLarge      = "input_too_large"
+	sentinelBufferBudget       = "buffer_budget"
+	sentinelTooManyUncollected = "too_many_uncollected"
+	sentinelUnknownTicket      = "unknown_ticket"
+	sentinelTicketBusy         = "ticket_busy"
 )
+
+type wireSentinel struct {
+	name string
+	err  error
+}
+
+var wireSentinels = []wireSentinel{
+	{kindClosed, gusset.ErrClosed},
+	{kindShutdown, gusset.ErrShutdown},
+	{kindDeadline, contextDeadlineExceeded},
+	{kindCanceled, contextCanceled},
+	{sentinelInputTooLarge, gusset.ErrInputTooLarge},
+	{sentinelBufferBudget, gusset.ErrBufferBudget},
+	{sentinelTooManyUncollected, gusset.ErrTooManyUncollected},
+	{sentinelUnknownTicket, gusset.ErrUnknownTicket},
+	{sentinelTicketBusy, gusset.ErrTicketBusy},
+}
+
+func lookupSentinel(name string) error {
+	for _, s := range wireSentinels {
+		if s.name == name {
+			return s.err
+		}
+	}
+	return nil
+}
 
 func encodeError(err error) *wireError {
 	if err == nil {
@@ -98,7 +143,25 @@ func encodeError(err error) *wireError {
 	}
 	var fe *gusset.Error
 	if errors.As(err, &fe) {
-		return &wireError{Code: fe.Code, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
+		var sentinels []string
+		for _, s := range wireSentinels {
+			if errors.Is(err, s.err) && !errors.Is(fe, s.err) {
+				sentinels = append(sentinels, s.name)
+			}
+		}
+		var text string
+		if s := err.Error(); s != fe.Error() {
+			text = s
+		}
+		return &wireError{
+			Code:      fe.Code,
+			Msg:       fe.Msg,
+			File:      fe.File,
+			Line:      fe.Line,
+			Kind:      kindFFI,
+			Sentinels: sentinels,
+			Text:      text,
+		}
 	}
 	kind := kindOther
 	switch {
@@ -111,34 +174,73 @@ func encodeError(err error) *wireError {
 	case errors.Is(err, contextCanceled):
 		kind = kindCanceled
 	}
-	return &wireError{Msg: err.Error(), Kind: kind}
+	var sentinels []string
+	for _, s := range wireSentinels {
+		if s.name == kind {
+			continue
+		}
+		if errors.Is(err, s.err) {
+			sentinels = append(sentinels, s.name)
+		}
+	}
+	return &wireError{Msg: err.Error(), Kind: kind, Sentinels: sentinels}
 }
 
 func (w *wireError) decode() error {
-	switch w.Kind {
-	case kindFFI:
-		return &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
-	case kindClosed:
-		return &remoteError{msg: w.Msg, base: gusset.ErrClosed}
-	case kindShutdown:
-		return &remoteError{msg: w.Msg, base: gusset.ErrShutdown}
-	case kindDeadline:
-		return &remoteError{msg: w.Msg, base: contextDeadlineExceeded}
-	case kindCanceled:
-		return &remoteError{msg: w.Msg, base: contextCanceled}
-	default:
-		return &remoteError{msg: w.Msg}
+	appendSentinels := func(causes []error, names []string) []error {
+		for _, name := range names {
+			s := lookupSentinel(name)
+			if s == nil {
+				continue
+			}
+			dup := false
+			for _, existing := range causes {
+				if existing == s {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				causes = append(causes, s)
+			}
+		}
+		return causes
 	}
+	if w.Kind == kindFFI {
+		fe := &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
+		if len(w.Sentinels) == 0 && w.Text == "" {
+			return fe
+		}
+		causes := appendSentinels([]error{fe}, w.Sentinels)
+		msg := w.Text
+		if msg == "" {
+			msg = fe.Error()
+		}
+		return &remoteError{msg: msg, causes: causes}
+	}
+	var causes []error
+	switch w.Kind {
+	case kindClosed:
+		causes = append(causes, gusset.ErrClosed)
+	case kindShutdown:
+		causes = append(causes, gusset.ErrShutdown)
+	case kindDeadline:
+		causes = append(causes, contextDeadlineExceeded)
+	case kindCanceled:
+		causes = append(causes, contextCanceled)
+	}
+	causes = appendSentinels(causes, w.Sentinels)
+	return &remoteError{msg: w.Msg, causes: causes}
 }
 
-// remoteError keeps the worker's text and the sentinel it matched there.
+// remoteError keeps the worker's text and the causes it matched there.
 type remoteError struct {
-	msg  string
-	base error
+	msg    string
+	causes []error
 }
 
-func (e *remoteError) Error() string { return e.msg }
-func (e *remoteError) Unwrap() error { return e.base }
+func (e *remoteError) Error() string   { return e.msg }
+func (e *remoteError) Unwrap() []error { return e.causes }
 
 // writeFrame writes v as a 4-byte big-endian length and a JSON body.
 func writeFrame(w io.Writer, v any, limit int) error {
@@ -181,18 +283,47 @@ func readFrame(r *bufio.Reader, limit int, v any) error {
 		return err
 	}
 	length := binary.BigEndian.Uint32(hdr[:])
-	if uint64(length) > uint64(limit) {
+	if limit < 0 || uint64(length) > uint64(limit) {
 		return fmt.Errorf("isolate: frame of %d bytes exceeds the %d-byte limit", length, limit)
 	}
-	body, err := io.ReadAll(io.LimitReader(r, int64(length)))
-	if len(body) == int(length) {
+	target := int(length)
+	if target <= eagerFrameLimit {
+		body := make([]byte, target)
+		n, err = io.ReadFull(r, body)
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			consumed := make([]byte, 4+n)
+			copy(consumed, hdr[:])
+			copy(consumed[4:], body[:n])
+			return &frameError{err: err, consumed: consumed}
+		}
 		return json.Unmarshal(body, v)
 	}
-	consumed := make([]byte, 4+len(body))
-	copy(consumed, hdr[:])
-	copy(consumed[4:], body)
-	if err == nil {
-		err = io.ErrUnexpectedEOF
+	body := make([]byte, 0, min(target, frameChunkSize))
+	for len(body) < target {
+		if len(body) == cap(body) {
+			nextCap := min(cap(body)*2, target)
+			grown := make([]byte, len(body), nextCap)
+			copy(grown, body)
+			body = grown
+		}
+		end := min(len(body)+frameChunkSize, cap(body))
+		n, err := r.Read(body[len(body):end])
+		body = body[:len(body)+n]
+		if err != nil {
+			if len(body) == target && err == io.EOF {
+				break
+			}
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			consumed := make([]byte, 4+len(body))
+			copy(consumed, hdr[:])
+			copy(consumed[4:], body)
+			return &frameError{err: err, consumed: consumed}
+		}
 	}
-	return &frameError{err: err, consumed: consumed}
+	return json.Unmarshal(body, v)
 }

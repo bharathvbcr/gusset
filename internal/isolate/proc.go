@@ -30,7 +30,7 @@ var ErrBufferUnsupported = errors.New("isolate: *gusset.Buffer input needs a sha
 
 // errProcClosed is what a waiter released by Close gets, with the text an
 // in-process waiter released by the drain reader sees.
-var errProcClosed error = &remoteError{msg: "gusset: handle closed", base: gusset.ErrClosed}
+var errProcClosed error = &remoteError{msg: "gusset: handle closed", causes: []error{gusset.ErrClosed}}
 
 // waitDelay bounds cmd.Wait once the worker is dead: a grandchild that
 // inherited one of the worker's stderr or stdout pipes cannot hold it open.
@@ -194,6 +194,9 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 	if ctx == nil {
 		return nil, gusset.ErrNilContext
 	}
+	if cmd == nil {
+		return nil, errors.New("isolate: nil command")
+	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -231,7 +234,7 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 
 	hello := make(chan error, 1)
 	var h response
-	go func() { hello <- readFrame(br, maxResponseFrame, &h) }()
+	go func() { hello <- readFrame(br, maxHelloFrame, &h) }()
 	select {
 	case err = <-hello:
 	case <-ctx.Done():
