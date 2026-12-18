@@ -41,7 +41,10 @@ pub struct RawBuffer {
     layout: Layout,
 }
 
+// SAFETY: RawBuffer owns its heap allocation exclusively; transferring it
+// across threads or sharing read-only views via &RawBuffer is sound.
 unsafe impl Send for RawBuffer {}
+// SAFETY: Shared references only expose immutable slice views of the buffer.
 unsafe impl Sync for RawBuffer {}
 
 impl RawBuffer {
@@ -63,6 +66,8 @@ impl RawBuffer {
         // System, not the global allocator: buffer memory is counted by Gusset
         // alone (see count_buffer_alloc), so it must not also pass through an
         // installed Counting.
+        // SAFETY: `layout` has non-zero size (verified by `check_buffer_len`) and
+        // valid power-of-two alignment `BUFFER_ALIGN`.
         let ptr = unsafe {
             if zeroed {
                 System.alloc_zeroed(layout)
@@ -85,6 +90,8 @@ impl RawBuffer {
     pub fn from_bytes(src: &[u8]) -> std::result::Result<Self, String> {
         // Every byte is overwritten below, so zeroing first would be waste.
         let buf = Self::allocate_with(src.len(), false)?;
+        // SAFETY: `buf.ptr` is freshly allocated for `src.len()` bytes and does
+        // not overlap `src`.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len());
         }
@@ -134,6 +141,8 @@ impl RawBuffer {
 
     /// Returns a slice view of the buffer memory.
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is valid for reads of `self.len` initialized bytes
+        // for the lifetime of `&self`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -151,6 +160,8 @@ impl RawBuffer {
 impl Drop for RawBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated from `System` with `self.layout`
+            // (either via `allocate_with` or `BufferAlloc` adopted in `adopt`).
             unsafe {
                 System.dealloc(self.ptr, self.layout);
             }
@@ -165,6 +176,8 @@ impl Drop for RawBuffer {
 /// (Go's runtime owns it), and only writes from Gusset's own workers need the
 /// EPIPE-instead-of-signal behaviour.
 pub fn block_sigpipe_on_this_thread() -> bool {
+    // SAFETY: `set` is initialized via `sigemptyset`/`sigaddset` before being
+    // passed to `pthread_sigmask` for the calling thread.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -184,6 +197,10 @@ pub struct SigAltStackGuard {
 impl Drop for SigAltStackGuard {
     fn drop(&mut self) {
         if !self.map_base.is_null() {
+            // SAFETY: `map_base` and `map_len` came from `mmap` in
+            // `install_sigaltstack`; `sigaltstack` and `munmap` are called with
+            // valid pointers and we only unmap after successfully disabling our
+            // own stack.
             unsafe {
                 // Read before touching anything: disabling first would clobber
                 // an alternate stack something else installed over ours (an
@@ -266,6 +283,7 @@ mod unmapped_record {
 /// which is what makes R8 testable without a musl host.
 pub fn current_thread_stack_size() -> Option<usize> {
     #[cfg(target_vendor = "apple")]
+    // SAFETY: `pthread_self()` is always a valid thread handle for the caller.
     unsafe {
         // Darwin has no pthread_getattr_np; this is the documented equivalent and
         // returns the usable stack size for the calling thread.
@@ -278,6 +296,8 @@ pub fn current_thread_stack_size() -> Option<usize> {
     }
 
     #[cfg(all(unix, not(target_vendor = "apple")))]
+    // SAFETY: `attr` is initialized by `pthread_getattr_np` for the calling
+    // thread and destroyed before returning.
     unsafe {
         // glibc and musl both provide pthread_getattr_np. The attr owns a cpuset
         // allocation on glibc, so it must be destroyed even on the success path.
@@ -316,6 +336,8 @@ pub const SIGALTSTACK_MIN: usize = 64 * 1024;
 pub fn sigaltstack_size() -> usize {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `getauxval` is read-only and returns 0 if `AT_MINSIGSTKSZ` is
+        // absent.
         let min = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) } as usize;
         // The frame plus room for Go's handler, which needs ~32 KiB below it
         // (needm on a thread Go did not create).
@@ -329,20 +351,35 @@ pub fn sigaltstack_size() -> usize {
     }
 }
 
+/// Computes `(stack_size, map_len)` for [`install_sigaltstack`], rounding
+/// `min_stack` up to a multiple of `page` and reserving one `PROT_NONE` guard
+/// page below it. Returns `None` if `page == 0` or any intermediate size
+/// overflows `usize`.
+fn sigaltstack_map_layout(min_stack: usize, page: usize) -> Option<(usize, usize)> {
+    if page == 0 {
+        return None;
+    }
+    let stack_size = min_stack.div_ceil(page).checked_mul(page)?;
+    // One PROT_NONE page below the stack: a signal frame that overruns it
+    // faults instead of silently corrupting whatever malloc put there.
+    let map_len = stack_size.checked_add(page)?;
+    Some((stack_size, map_len))
+}
+
 /// Installs an alternate signal stack (at least 64 KiB) on the current OS thread.
 ///
 /// Go requires SA_ONSTACK handlers to have an alternate stack on threads it did
 /// not create; see [`sigaltstack_size`] for what that does and does not buy.
 pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
+    // SAFETY: `sysconf`, `mmap`, `mprotect`, `sigaltstack`, and `munmap` are
+    // invoked with valid arguments; `map_len = stack_size + page` is checked
+    // against overflow so `map_base.add(page)` stays strictly in bounds.
     unsafe {
         let page = match libc::sysconf(libc::_SC_PAGESIZE) {
             p if p > 0 => p as usize,
             _ => 4096,
         };
-        let stack_size = sigaltstack_size().div_ceil(page) * page;
-        // One PROT_NONE page below the stack: a signal frame that overruns it
-        // faults instead of silently corrupting whatever malloc put there.
-        let map_len = stack_size + page;
+        let (stack_size, map_len) = sigaltstack_map_layout(sigaltstack_size(), page)?;
         let map_base = libc::mmap(
             std::ptr::null_mut(),
             map_len,
@@ -418,6 +455,8 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
     let mut backoff = std::time::Duration::ZERO;
 
     while !remaining.is_empty() {
+        // SAFETY: `remaining` is a valid readable byte slice and `fd >= 0` was
+        // checked above.
         let n = unsafe {
             libc::write(
                 fd,
@@ -481,6 +520,8 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
 /// the ownership contract for those is checked elsewhere.
 pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
     #[cfg(target_os = "linux")]
+    // SAFETY: `F_GETPIPE_SZ` and `F_SETPIPE_SZ` are valid Linux `fcntl` commands
+    // taking no pointer arguments.
     unsafe {
         let cur = libc::fcntl(fd, libc::F_GETPIPE_SZ);
         if cur < 0 || cur as usize >= bytes {
@@ -534,8 +575,9 @@ pub fn check_pipe_write_end(fd: i32) -> Result<()> {
     if flags < 0 {
         return Err(Error::last_os_error());
     }
-    // SAFETY: `st` is a valid out-pointer and fstat only reads the descriptor.
+    // SAFETY: `libc::stat` is a plain-old-data C struct valid when zeroed.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is a valid out-pointer and `fstat` only reads the descriptor.
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(Error::last_os_error());
     }
@@ -1477,7 +1519,11 @@ mod tests {
 /// speed of a `-C target-cpu=native` build without giving up portability.
 /// `docs/adoption.md` shows the pattern for an engine's own kernels.
 pub fn sum_squares_chunk(chunk: &[u8]) -> u32 {
-    debug_assert!(chunk.len() <= 4096);
+    assert!(
+        chunk.len() <= 4096,
+        "sum_squares_chunk input length {} exceeds 4096-byte u32 bound",
+        chunk.len()
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx512bw") {
@@ -1494,7 +1540,13 @@ pub fn sum_squares_chunk(chunk: &[u8]) -> u32 {
 
 #[inline(always)]
 fn sum_squares_portable(chunk: &[u8]) -> u32 {
-    chunk.iter().map(|&b| (b as u32) * (b as u32)).sum()
+    // Callers enforce `chunk.len() <= 4096`, so the sum is at most
+    // `4096 * 255^2 = 266_342_400 < u32::MAX`. `wrapping_add` avoids
+    // per-element overflow branches that block LLVM auto-vectorization under
+    // release `overflow-checks = true`.
+    chunk
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add((b as u32) * (b as u32)))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1534,8 +1586,8 @@ mod kernel_tests {
                     assert_eq!(unsafe { sum_squares_avx2(&data) }, want, "avx2, len {len}");
                 }
                 if std::is_x86_feature_detected!("avx512bw") {
-                    // SAFETY: guarded by the detection above.
                     assert_eq!(
+                        // SAFETY: guarded by the detection above.
                         unsafe { sum_squares_avx512(&data) },
                         want,
                         "avx512, len {len}"
@@ -1545,5 +1597,33 @@ mod kernel_tests {
         }
         // The u32 bound: 4096 bytes of 255.
         assert_eq!(sum_squares_chunk(&[255u8; 4096]), 4096 * 255 * 255);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds 4096-byte u32 bound")]
+    fn sum_squares_chunk_rejects_oversized_input() {
+        let _ = sum_squares_chunk(&[255u8; 4097]);
+    }
+
+    #[test]
+    fn sigaltstack_map_layout_handles_normal_and_overflow_inputs() {
+        assert_eq!(
+            sigaltstack_map_layout(64 * 1024, 4096),
+            Some((64 * 1024, 68 * 1024))
+        );
+        assert_eq!(
+            sigaltstack_map_layout(64 * 1024 + 1, 4096),
+            Some((68 * 1024, 72 * 1024))
+        );
+        assert_eq!(sigaltstack_map_layout(64 * 1024, 0), None);
+        // `div_ceil(4096).checked_mul(4096)` overflows when rounding up past `usize::MAX`.
+        assert_eq!(sigaltstack_map_layout(usize::MAX, 4096), None);
+        // `stack_size` fits, but adding the guard page overflows `usize::MAX`.
+        let max_aligned = usize::MAX - (usize::MAX % 4096);
+        assert_eq!(sigaltstack_map_layout(max_aligned, 4096), None);
+        assert_eq!(
+            sigaltstack_map_layout(max_aligned - 4096, 4096),
+            Some((max_aligned - 4096, max_aligned))
+        );
     }
 }

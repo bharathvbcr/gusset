@@ -44,6 +44,7 @@ fn register_engine_rejects_opcode_zero() {
         "the refused opcode-0 handler ran"
     );
     handle.close().must("close");
+    // SAFETY: `r` is the read end this test owns.
     unsafe {
         libc::close(r);
     }
@@ -79,6 +80,7 @@ fn register_engine_does_not_overwrite_an_opcode() {
         other => panic!("unexpected result: {other:?}"),
     }
     handle.close().must("close");
+    // SAFETY: `r` is the read end this test owns.
     unsafe {
         libc::close(r);
     }
@@ -165,6 +167,7 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
 
     poisoned.close().must("close poisoned");
     live.close().must("close live");
+    // SAFETY: `r1` and `r2` are the read ends this test owns.
     unsafe {
         libc::close(r1);
         libc::close(r2);
@@ -231,6 +234,59 @@ fn close_returns_while_a_worker_ignores_cancel() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
+    // SAFETY: `r` is the read end this test owns.
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// An unexpected integer overflow inside an engine handler panics under
+/// `overflow-checks = true` (in both dev and release profiles) and must be
+/// caught cleanly by the worker's `catch_unwind` firewall, poisoning the
+/// handle instead of unwinding across the C ABI boundary.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn arithmetic_overflow_in_engine_is_caught_by_firewall_and_poisons_handle() {
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9304;
+    clear_engine_handlers();
+    register_engine(OPCODE, |_ctx, input: &[u8]| {
+        let base = u32::from_le_bytes([
+            *input.first().unwrap_or(&0),
+            *input.get(1).unwrap_or(&0),
+            *input.get(2).unwrap_or(&0),
+            *input.get(3).unwrap_or(&0),
+        ]);
+        let bump = *input.get(4).unwrap_or(&1) as u32;
+        let sum = std::hint::black_box(base) + std::hint::black_box(bump);
+        Ok(sum.to_le_bytes().to_vec())
+    })
+    .must("register");
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let header = CallHeader {
+        reserved: OPCODE,
+        ..Default::default()
+    };
+    let mut payload = [0u8; 5];
+    payload[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    payload[4] = 1;
+    let ticket = handle.submit(header, &payload, 0).must("submit");
+    assert_eq!(read_ticket(r), ticket);
+    match handle.take(ticket).must("take") {
+        JobResult::Panic { msg, .. } => assert!(
+            msg.contains("overflow"),
+            "expected overflow panic message, got: {msg}"
+        ),
+        other => panic!("expected caught overflow panic, got: {other:?}"),
+    }
+    assert!(
+        handle.is_poisoned(),
+        "overflow panic must poison the handle"
+    );
+    handle.close().must("close");
+    // SAFETY: `r` is the read end this test owns.
     unsafe {
         libc::close(r);
     }
