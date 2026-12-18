@@ -294,7 +294,8 @@ check_ffi_untouched() { # who
 }
 
 fileset() { (cd "$1" && find . -type f | LC_ALL=C sort); }
-want_files="./bin/gussetvet
+want_files="./bin/gusset-gate
+./bin/gussetvet
 ./include/gusset.h
 ./lib/libgusset.a
 ./lib/pkgconfig/gusset.pc"
