@@ -102,6 +102,10 @@ impl FfiStatus {
     /// `status` must be non-null and point to a valid, initialised `FfiStatus`
     /// whose message, if any, was allocated by [`FfiStatus::new_err`].
     pub unsafe fn overwrite(status: *mut FfiStatus, new: FfiStatus) {
+        // SAFETY: Caller guarantees `status` is non-null, aligned, and points
+        // to an initialised `FfiStatus` whose message (if any) was allocated by
+        // `FfiStatus::new_err`. Freeing before `ptr::write` releases the prior
+        // message without reading `status` after overwrite.
         unsafe {
             (*status).free_msg();
             ptr::write(status, new);
@@ -118,6 +122,9 @@ impl FfiStatus {
     /// stack pointer.
     pub unsafe fn free_msg(&mut self) {
         if !self.msg.is_null() && self.msg_len > 0 {
+            // SAFETY: Caller guarantees `(self.msg, self.msg_len)` is a live
+            // boxed slice allocated by `FfiStatus::new_err` and not yet freed;
+            // we clear both fields immediately below to prevent double-free.
             unsafe {
                 let slice_ptr = ptr::slice_from_raw_parts_mut(self.msg, self.msg_len);
                 drop(Box::from_raw(slice_ptr));
