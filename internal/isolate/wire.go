@@ -28,7 +28,7 @@ import (
 // protocolVersion is checked in the worker's hello frame. A host and worker
 // built from different revisions refuse each other instead of misreading a
 // frame (the I6 rule, applied to the process contract).
-const protocolVersion = 1
+const protocolVersion = 2
 
 const (
 	opHello  = "hello"
@@ -63,82 +63,131 @@ type request struct {
 }
 
 type response struct {
-	Op       string     `json:"op,omitempty"`
-	ID       uint64     `json:"id,omitempty"`
-	Out      []byte     `json:"out,omitempty"`
-	Err      *wireError `json:"err,omitempty"`
-	Version  int        `json:"version,omitempty"`
-	PoolSize int        `json:"pool_size,omitempty"`
+	Op              string     `json:"op,omitempty"`
+	ID              uint64     `json:"id,omitempty"`
+	Out             []byte     `json:"out,omitempty"`
+	Err             *wireError `json:"err,omitempty"`
+	Version         int        `json:"version,omitempty"`
+	PoolSize        int        `json:"pool_size,omitempty"`
+	MaxInlineInput  int        `json:"max_inline_input,omitempty"`
+	MaxRequestFrame int        `json:"max_request_frame,omitempty"`
 }
 
-// wireError carries a worker-side error. A *gusset.Error crosses as its
-// fields, so errors.Is by code, and the cancel-message matches
-// (context.DeadlineExceeded, ErrShutdown), work on the host unchanged.
-// Anything else crosses as a kind plus its text.
-type wireError struct {
-	Code int    `json:"code,omitempty"`
+// wireFFIError carries the structured fields of a *gusset.Error across the
+// process boundary so errors.As and code-based errors.Is work unchanged.
+type wireFFIError struct {
+	Code int    `json:"code"`
 	Msg  string `json:"msg"`
 	File string `json:"file,omitempty"`
 	Line int    `json:"line,omitempty"`
-	Kind string `json:"kind,omitempty"`
 }
 
-const (
-	kindFFI      = ""
-	kindClosed   = "closed"
-	kindShutdown = "shutdown"
-	kindDeadline = "deadline"
-	kindCanceled = "canceled"
-	kindOther    = "other"
-)
+// wireError carries a worker-side error. A *gusset.Error crosses in FFI, and
+// every matching gusset and context sentinel crosses as a machine-readable code
+// in ErrorCodes even when FFI is present, so wrapped sentinel chains survive
+// the hop losslessly.
+type wireError struct {
+	Msg        string        `json:"msg"`
+	FFI        *wireFFIError `json:"ffi,omitempty"`
+	ErrorCodes []string      `json:"error_codes,omitempty"`
+}
+
+type wireSentinel struct {
+	code string
+	err  error
+}
+
+// wireSentinelList is the deterministic encoding order for all non-FFI gusset
+// and context sentinels, modeled on GoSree's SolveError::code / engineKinds
+// contract.
+var wireSentinelList = []wireSentinel{
+	{"closed", gusset.ErrClosed},
+	{"shutdown", gusset.ErrShutdown},
+	{"shutdown_incomplete", gusset.ErrShutdownIncomplete},
+	{"nil_handle", gusset.ErrNilHandle},
+	{"nil_context", gusset.ErrNilContext},
+	{"nil_buffer", gusset.ErrNilBuffer},
+	{"input_too_large", gusset.ErrInputTooLarge},
+	{"unknown_ticket", gusset.ErrUnknownTicket},
+	{"ticket_busy", gusset.ErrTicketBusy},
+	{"too_many_uncollected", gusset.ErrTooManyUncollected},
+	{"buffer_budget", gusset.ErrBufferBudget},
+	{"deadline_exceeded", contextDeadlineExceeded},
+	{"canceled", contextCanceled},
+}
+
+var wireSentinelMap = func() map[string]error {
+	m := make(map[string]error, len(wireSentinelList))
+	for _, s := range wireSentinelList {
+		m[s.code] = s.err
+	}
+	return m
+}()
 
 func encodeError(err error) *wireError {
 	if err == nil {
 		return nil
 	}
+	w := &wireError{Msg: err.Error()}
 	var fe *gusset.Error
-	if errors.As(err, &fe) {
-		return &wireError{Code: fe.Code, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
+	if errors.As(err, &fe) && fe != nil {
+		w.FFI = &wireFFIError{
+			Code: fe.Code,
+			Msg:  fe.Msg,
+			File: fe.File,
+			Line: fe.Line,
+		}
 	}
-	kind := kindOther
-	switch {
-	case errors.Is(err, gusset.ErrClosed):
-		kind = kindClosed
-	case errors.Is(err, gusset.ErrShutdown):
-		kind = kindShutdown
-	case errors.Is(err, contextDeadlineExceeded):
-		kind = kindDeadline
-	case errors.Is(err, contextCanceled):
-		kind = kindCanceled
+	for _, s := range wireSentinelList {
+		if errors.Is(err, s.err) {
+			w.ErrorCodes = append(w.ErrorCodes, s.code)
+		}
 	}
-	return &wireError{Msg: err.Error(), Kind: kind}
+	return w
 }
 
 func (w *wireError) decode() error {
-	switch w.Kind {
-	case kindFFI:
-		return &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
-	case kindClosed:
-		return &remoteError{msg: w.Msg, base: gusset.ErrClosed}
-	case kindShutdown:
-		return &remoteError{msg: w.Msg, base: gusset.ErrShutdown}
-	case kindDeadline:
-		return &remoteError{msg: w.Msg, base: contextDeadlineExceeded}
-	case kindCanceled:
-		return &remoteError{msg: w.Msg, base: contextCanceled}
-	default:
-		return &remoteError{msg: w.Msg}
+	if w == nil {
+		return nil
 	}
+	var causes []error
+	msg := w.Msg
+	if w.FFI != nil {
+		fe := &gusset.Error{
+			Code: w.FFI.Code,
+			Msg:  w.FFI.Msg,
+			File: w.FFI.File,
+			Line: w.FFI.Line,
+		}
+		causes = append(causes, fe)
+		if msg == "" {
+			msg = fe.Error()
+		}
+	}
+	if len(w.ErrorCodes) > 0 {
+		seen := make(map[string]struct{}, len(w.ErrorCodes))
+		for _, code := range w.ErrorCodes {
+			if _, dup := seen[code]; dup {
+				continue
+			}
+			if sentinel, ok := wireSentinelMap[code]; ok {
+				seen[code] = struct{}{}
+				causes = append(causes, sentinel)
+			}
+		}
+	}
+	return &remoteError{msg: msg, causes: causes}
 }
 
-// remoteError keeps the worker's text and the sentinel it matched there.
+// remoteError keeps the worker's text and every error identity (*gusset.Error
+// and sentinel) it matched there.
 type remoteError struct {
-	msg  string
-	base error
+	msg    string
+	causes []error
 }
 
-func (e *remoteError) Error() string { return e.msg }
-func (e *remoteError) Unwrap() error { return e.base }
+func (e *remoteError) Error() string   { return e.msg }
+func (e *remoteError) Unwrap() []error { return e.causes }
 
 // writeFrame writes v as a 4-byte big-endian length and a JSON body.
 func writeFrame(w io.Writer, v any, limit int) error {

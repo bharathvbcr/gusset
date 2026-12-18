@@ -54,15 +54,22 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 		defer wmu.Unlock()
 		return writeFrame(w, resp, maxResponseFrame)
 	}
-	if err := send(&response{Op: opHello, Version: protocolVersion, PoolSize: poolSize}); err != nil {
+	if err := send(&response{
+		Op:              opHello,
+		Version:         protocolVersion,
+		PoolSize:        poolSize,
+		MaxInlineInput:  maxInlineInput,
+		MaxRequestFrame: maxRequestFrame,
+	}); err != nil {
 		return err
 	}
 
 	var (
-		mu      sync.Mutex
-		cancels = make(map[uint64]context.CancelFunc)
-		wg      sync.WaitGroup
-		sendErr error
+		mu            sync.Mutex
+		cancels       = make(map[uint64]context.CancelFunc)
+		activeCredits int
+		wg            sync.WaitGroup
+		sendErr       error
 	)
 	stop := func() {
 		mu.Lock()
@@ -85,15 +92,28 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 		}
 		switch req.Op {
 		case opSubmit:
-			ctx, cancel := requestContext(req)
+			if req.ID == 0 || req.ID >= supervisorIDCeiling {
+				stop()
+				return fmt.Errorf("isolate: invalid submit id %d outside [1, %d)", req.ID, supervisorIDCeiling)
+			}
+			if len(req.In) > maxInlineInput {
+				stop()
+				return fmt.Errorf("isolate: inline input of %d bytes exceeds the %d-byte limit", len(req.In), maxInlineInput)
+			}
 			mu.Lock()
 			if _, dup := cancels[req.ID]; dup {
 				mu.Unlock()
-				cancel()
 				stop()
 				return fmt.Errorf("isolate: duplicate in-flight id %d", req.ID)
 			}
+			if activeCredits >= poolSize {
+				mu.Unlock()
+				stop()
+				return fmt.Errorf("isolate: credit limit %d exhausted", poolSize)
+			}
+			ctx, cancel := requestContext(req)
 			cancels[req.ID] = cancel
+			activeCredits++
 			mu.Unlock()
 			wg.Add(1)
 			go func() {
@@ -101,6 +121,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 				out, err := run(ctx, h, req.In)
 				mu.Lock()
 				delete(cancels, req.ID)
+				activeCredits--
 				mu.Unlock()
 				cancel()
 				if err := send(&response{ID: req.ID, Out: out, Err: encodeError(err)}); err != nil {
