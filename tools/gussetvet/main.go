@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -27,10 +28,12 @@ const usage = `Usage: gussetvet [-exports file] [-tags list] [dir]
 
 Checks the cgo shim in dir (default internal/ffi) against the Gusset rules:
 R5 (every referenced export carries #cgo noescape and #cgo nocallback,
-package-wide; no //export), R4 (no C.free on Rust memory) and R1 (every export
-has a Go wrapper). R5's directive check and R1 read the files of dir that
-go build compiles; R4 and the //export scan walk every file of the Go module
-that contains dir, whatever its build constraints.
+package-wide; no //export), R4 (no C.free on Rust memory), R1 (every export
+has a Go wrapper), and unsafe containment (dir exports no unsafe.Pointer in
+types or signatures, and no non-test Go file outside dir imports unsafe). R5's
+directive check, R1, and the unsafe-export check read the files of dir that
+go build compiles; R4, the //export scan, and the unsafe-import scan walk
+every file of the Go module that contains dir, whatever its build constraints.
 
   -exports file   list of exported C symbols, one per line, '#' comments allowed
                   (default dir/exports.txt). An adopter names its own list here.
@@ -159,6 +162,20 @@ func runWith(targetDir, exportsFile string, tags []string, stdout, stderr io.Wri
 	}
 	violations = append(violations, wrappers...)
 
+	unsafeExports, err := checkFFIUnsafeExports(ctx, targetDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: unsafe-export scan failed: %v\n", err)
+		return 1
+	}
+	violations = append(violations, unsafeExports...)
+
+	unsafeImports, err := checkUnsafeImports(root, targetDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: unsafe-import scan failed: %v\n", err)
+		return 1
+	}
+	violations = append(violations, unsafeImports...)
+
 	if len(violations) > 0 {
 		fmt.Fprintln(stderr, "gussetvet: violations found:")
 		for _, v := range violations {
@@ -171,6 +188,7 @@ func runWith(targetDir, exportsFile string, tags []string, stdout, stderr io.Wri
 	fmt.Fprintf(stdout, "gussetvet: R4 checks passed (no C.free or preamble free() on Rust-owned memory under %s)\n", root)
 	fmt.Fprintf(stdout, "gussetvet: R5 checks passed (no //export callbacks from C into Go under %s)\n", root)
 	fmt.Fprintln(stdout, "gussetvet: R1 checks passed (every export has a Go wrapper)")
+	fmt.Fprintln(stdout, "gussetvet: unsafe containment checks passed (no exported unsafe.Pointer from FFI; no non-test unsafe imports outside FFI)")
 	return 0
 }
 
@@ -449,6 +467,255 @@ func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, 
 		}
 	}
 	return violations, nil
+}
+
+// unsafeImportAllowed lists non-test files outside the FFI package that are
+// explicitly permitted to import "unsafe". tests/cgoprobe exists only because
+// Go forbids cgo in _test.go files and is never imported by shipping code.
+var unsafeImportAllowed = map[string]bool{
+	filepath.Join("tests", "cgoprobe", "probe.go"):     true,
+	filepath.Join("tests", "cgoprobe", "crossfree.go"): true,
+}
+
+// checkFFIUnsafeExports enforces that the FFI package in dir does not export
+// unsafe.Pointer in any exported struct field, type definition, variable, or
+// function/method signature. Unexported fields on opaque wrapper structs (such
+// as Handle or Ring) remain permitted.
+func checkFFIUnsafeExports(ctx *build.Context, dir string) ([]string, error) {
+	filenames, err := packageFiles(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	fset := token.NewFileSet()
+	var violations []string
+	for _, filename := range filenames {
+		file, err := parser.ParseFile(fset, filename, nil, 0)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", filename, err)
+		}
+		unsafeNames := map[string]bool{}
+		dotUnsafe := false
+		for _, imp := range file.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || p != "unsafe" {
+				continue
+			}
+			switch {
+			case imp.Name == nil:
+				unsafeNames["unsafe"] = true
+			case imp.Name.Name == ".":
+				dotUnsafe = true
+			case imp.Name.Name != "_":
+				unsafeNames[imp.Name.Name] = true
+			}
+		}
+		if len(unsafeNames) == 0 && !dotUnsafe {
+			continue
+		}
+
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if !d.Name.IsExported() {
+					continue
+				}
+				if fieldListHasUnsafePointer(d.Type.Params, unsafeNames, dotUnsafe) ||
+					fieldListHasUnsafePointer(d.Type.Results, unsafeNames, dotUnsafe) {
+					violations = append(violations, fmt.Sprintf(
+						"%s:%d: exported function %s exposes unsafe.Pointer in its signature",
+						filename, fset.Position(d.Pos()).Line, d.Name.Name))
+				}
+			case *ast.GenDecl:
+				switch d.Tok {
+				case token.TYPE:
+					for _, spec := range d.Specs {
+						ts, ok := spec.(*ast.TypeSpec)
+						if !ok || !ts.Name.IsExported() {
+							continue
+						}
+						if st, ok := ts.Type.(*ast.StructType); ok {
+							if st.Fields == nil {
+								continue
+							}
+							for _, f := range st.Fields.List {
+								if !containsUnsafePointer(f.Type, unsafeNames, dotUnsafe) {
+									continue
+								}
+								if len(f.Names) == 0 {
+									violations = append(violations, fmt.Sprintf(
+										"%s:%d: exported struct %s embeds unsafe.Pointer",
+										filename, fset.Position(f.Pos()).Line, ts.Name.Name))
+									continue
+								}
+								for _, name := range f.Names {
+									if name.IsExported() {
+										violations = append(violations, fmt.Sprintf(
+											"%s:%d: exported struct field %s.%s exposes unsafe.Pointer",
+											filename, fset.Position(name.Pos()).Line, ts.Name.Name, name.Name))
+									}
+								}
+							}
+						} else if containsUnsafePointer(ts.Type, unsafeNames, dotUnsafe) {
+							violations = append(violations, fmt.Sprintf(
+								"%s:%d: exported type %s exposes unsafe.Pointer",
+								filename, fset.Position(ts.Pos()).Line, ts.Name.Name))
+						}
+					}
+				case token.VAR:
+					for _, spec := range d.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok || vs.Type == nil || !containsUnsafePointer(vs.Type, unsafeNames, dotUnsafe) {
+							continue
+						}
+						for _, name := range vs.Names {
+							if name.IsExported() {
+								violations = append(violations, fmt.Sprintf(
+									"%s:%d: exported variable %s exposes unsafe.Pointer",
+									filename, fset.Position(name.Pos()).Line, name.Name))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return violations, nil
+}
+
+func fieldListHasUnsafePointer(fl *ast.FieldList, unsafeNames map[string]bool, dotUnsafe bool) bool {
+	if fl == nil {
+		return false
+	}
+	for _, f := range fl.List {
+		if containsUnsafePointer(f.Type, unsafeNames, dotUnsafe) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsUnsafePointer(expr ast.Expr, unsafeNames map[string]bool, dotUnsafe bool) bool {
+	switch e := expr.(type) {
+	case nil:
+		return false
+	case *ast.SelectorExpr:
+		if id, ok := e.X.(*ast.Ident); ok && unsafeNames[id.Name] && e.Sel.Name == "Pointer" {
+			return true
+		}
+		return false
+	case *ast.Ident:
+		return dotUnsafe && e.Name == "Pointer"
+	case *ast.StarExpr:
+		return containsUnsafePointer(e.X, unsafeNames, dotUnsafe)
+	case *ast.ArrayType:
+		return containsUnsafePointer(e.Elt, unsafeNames, dotUnsafe)
+	case *ast.MapType:
+		return containsUnsafePointer(e.Key, unsafeNames, dotUnsafe) || containsUnsafePointer(e.Value, unsafeNames, dotUnsafe)
+	case *ast.ChanType:
+		return containsUnsafePointer(e.Value, unsafeNames, dotUnsafe)
+	case *ast.Ellipsis:
+		return containsUnsafePointer(e.Elt, unsafeNames, dotUnsafe)
+	case *ast.ParenExpr:
+		return containsUnsafePointer(e.X, unsafeNames, dotUnsafe)
+	case *ast.FuncType:
+		return fieldListHasUnsafePointer(e.Params, unsafeNames, dotUnsafe) || fieldListHasUnsafePointer(e.Results, unsafeNames, dotUnsafe)
+	case *ast.StructType:
+		if e.Fields == nil {
+			return false
+		}
+		for _, f := range e.Fields.List {
+			if !containsUnsafePointer(f.Type, unsafeNames, dotUnsafe) {
+				continue
+			}
+			if len(f.Names) == 0 {
+				return true
+			}
+			for _, name := range f.Names {
+				if name.IsExported() {
+					return true
+				}
+			}
+		}
+		return false
+	case *ast.InterfaceType:
+		if e.Methods == nil {
+			return false
+		}
+		for _, m := range e.Methods.List {
+			if len(m.Names) == 0 {
+				if containsUnsafePointer(m.Type, unsafeNames, dotUnsafe) {
+					return true
+				}
+				continue
+			}
+			for _, name := range m.Names {
+				if name.IsExported() && containsUnsafePointer(m.Type, unsafeNames, dotUnsafe) {
+					return true
+				}
+			}
+		}
+		return false
+	case *ast.IndexExpr:
+		return containsUnsafePointer(e.X, unsafeNames, dotUnsafe) || containsUnsafePointer(e.Index, unsafeNames, dotUnsafe)
+	case *ast.IndexListExpr:
+		if containsUnsafePointer(e.X, unsafeNames, dotUnsafe) {
+			return true
+		}
+		for _, idx := range e.Indices {
+			if containsUnsafePointer(idx, unsafeNames, dotUnsafe) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// checkUnsafeImports enforces that no non-test Go file outside the FFI package
+// imports "unsafe".
+func checkUnsafeImports(root, targetDir string) ([]string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	absTarget, err := filepath.Abs(targetDir)
+	if err != nil {
+		return nil, err
+	}
+	targetRel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		targetRel = ""
+	}
+	ffiRel := filepath.Join("internal", "ffi")
+
+	var violations []string
+	err = walkGo(root, func(rel string, fset *token.FileSet, file *ast.File) {
+		if strings.HasSuffix(rel, "_test.go") || unsafeImportAllowed[rel] {
+			return
+		}
+		if inRelDir(rel, targetRel) || inRelDir(rel, ffiRel) {
+			return
+		}
+		for _, imp := range file.Imports {
+			if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "unsafe" {
+				violations = append(violations, fmt.Sprintf(
+					"%s:%d: non-test file imports \"unsafe\" outside %s; encapsulate unsafe operations in the FFI package",
+					rel, fset.Position(imp.Pos()).Line, targetDir))
+			}
+		}
+	})
+	return violations, err
+}
+
+func inRelDir(rel, dir string) bool {
+	if dir == "" || strings.HasPrefix(dir, "..") {
+		return false
+	}
+	if dir == "." {
+		return true
+	}
+	return rel == dir || strings.HasPrefix(rel, dir+string(filepath.Separator))
 }
 
 type preambleLine struct {

@@ -6,10 +6,8 @@ import (
 	"io"
 	"os"
 	"runtime"
-	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -74,7 +72,7 @@ type ticketReader struct {
 	// readMode selects readOnce's behaviour on EAGAIN (see readSpin etc.).
 	readMode int
 
-	// Completion ring (gusset_handle_ring); ring.Owner is nil without one.
+	// Completion ring (gusset_handle_ring); !ring.Valid() without one.
 	ring ffi.Ring
 	// head is the next ring position to consume; only this reader moves it.
 	head uint64
@@ -120,7 +118,7 @@ func newTicketReader(f *os.File) *ticketReader {
 // buffers and are valid only until the following call. inline is false for a
 // bare ticket, whose outcome is collected with gusset_take.
 func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err error) {
-	if tr.ring.Owner == nil {
+	if !tr.ring.Valid() {
 		return tr.nextPipe()
 	}
 	for {
@@ -159,40 +157,22 @@ func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err err
 	}
 }
 
-// ringSlot is the slot at the reader's position.
-func (tr *ticketReader) ringSlot() unsafe.Pointer {
-	return unsafe.Add(tr.ring.Slots, uintptr(tr.head&tr.mask)*ffi.RingSlotBytes)
-}
-
 // ringReady reports whether the slot at the reader's position is published.
 func (tr *ticketReader) ringReady() bool {
-	return atomic.LoadUint64((*uint64)(tr.ringSlot())) == tr.head+1
+	return tr.ring.SlotReady(tr.head, tr.mask)
 }
 
 // popRing takes the published slot at the reader's position and hands it
 // back to the producers.
 func (tr *ticketReader) popRing() (uint64, []byte, bool, error) {
-	slot := tr.ringSlot()
-	rec := unsafe.Add(slot, ffi.RingSlotOffRecord)
-	w := atomic.LoadUint64((*uint64)(rec))
+	w, n, inline, err := tr.ring.Pop(tr.head, tr.mask, tr.ringData[:])
+	if err != nil {
+		return 0, nil, false, err
+	}
 	var data []byte
-	inline := w&ffi.InlineRecordFlag != 0
 	if inline {
-		n := atomic.LoadUint64((*uint64)(unsafe.Add(rec, 8)))
-		if n > uint64(ffi.InlineResultMax) {
-			return 0, nil, false, fmt.Errorf("gusset: corrupt ring record (length %d)", n)
-		}
-		// Ordered after the acquire load of the sequence in ringReady.
-		copy(tr.ringData[:n], unsafe.Slice((*byte)(unsafe.Add(rec, inlineHeaderBytes)), n))
 		data = tr.ringData[:n]
-		w &^= ffi.InlineRecordFlag
 	}
-	if w == 0 {
-		// Tickets start at 1 and a ring slot never carries a wake token, so a
-		// zero id is a corrupt slot, not a completion.
-		return 0, nil, false, fmt.Errorf("gusset: corrupt ring record (ticket 0)")
-	}
-	atomic.StoreUint64((*uint64)(slot), tr.head+tr.ring.Capacity)
 	tr.head++
 	tr.completed()
 	return w, data, inline, nil
@@ -201,8 +181,7 @@ func (tr *ticketReader) popRing() (uint64, []byte, bool, error) {
 // overflowPending reports records the workers sent through the pipe that
 // this reader has not read yet.
 func (tr *ticketReader) overflowPending() bool {
-	ov := atomic.LoadUint64((*uint64)(unsafe.Add(tr.ring.Shared, ffi.RingOffOverflow)))
-	return int64(ov-tr.overflowSeen) > 0
+	return int64(tr.ring.Overflow()-tr.overflowSeen) > 0
 }
 
 // waitRing polls the ring until something arrives or the spin budget runs
@@ -220,17 +199,16 @@ func (tr *ticketReader) waitRing() error {
 			tr.pollPause()
 		}
 	}
-	waiting := (*uint32)(unsafe.Add(tr.ring.Shared, ffi.RingOffWaiting))
-	// atomic.SwapUint32 emits SWPALW on ARM64 (AcqRel), enforcing sequential
-	// consistency before reading the ring slot sequence in ringReady.
-	atomic.SwapUint32(waiting, 1)
+	// SwapWaiting uses atomic.SwapUint32 (SWPALW on ARM64, AcqRel), enforcing
+	// sequential consistency before reading the ring slot sequence in ringReady.
+	tr.ring.SwapWaiting(1)
 	var err error
 	if !tr.ringReady() && !tr.overflowPending() {
 		err = tr.fillMode(readPark)
 	}
 	// A 0 here means a worker took the flag and owes a token (possibly
 	// already read into the buffer, which then pays it off).
-	if atomic.SwapUint32(waiting, 0) == 0 {
+	if tr.ring.SwapWaiting(0) == 0 {
 		tr.tokensOwed++
 	}
 	return err

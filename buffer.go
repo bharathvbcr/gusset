@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -180,14 +179,7 @@ const heapBufferAlign = 64
 // reaches here only within the 4 KiB inline limit, which is also all Submit
 // accepts back from an id-0 Buffer.
 func newHeapBuffer(s *handleState, data []byte) *Buffer {
-	backing := make([]byte, len(data)+heapBufferAlign-1)
-	off := 0
-	if rem := int(uintptr(unsafe.Pointer(unsafe.SliceData(backing))) % heapBufferAlign); rem != 0 {
-		off = heapBufferAlign - rem
-	}
-	view := backing[off : off+len(data) : off+len(data)]
-	copy(view, data)
-	return &Buffer{state: s, data: view}
+	return &Buffer{state: s, data: ffi.AlignedCopy(data, heapBufferAlign)}
 }
 
 // adoptHeapBuffer is newHeapBuffer without the copy when data can serve as the
@@ -206,7 +198,7 @@ func newHeapBuffer(s *handleState, data []byte) *Buffer {
 // reallocates rather than writing past the result.
 func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 	n := len(data)
-	if n > 0 && uintptr(unsafe.Pointer(unsafe.SliceData(data)))%heapBufferAlign == 0 {
+	if ffi.IsAligned(data, heapBufferAlign) {
 		return &Buffer{state: s, data: data[:n:n]}
 	}
 	return newHeapBuffer(s, data)

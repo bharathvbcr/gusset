@@ -28,7 +28,7 @@ func TestRingStallState_NamesAPublishedSlotAtTheReadersPosition(t *testing.T) {
 	if !fr.tryPublish(encodeRecord(fuzzRecord{ticket: 7, inline: true, data: []byte("abc")})) {
 		t.Fatal("an empty ring refused a record")
 	}
-	atomic.StoreUint32(fr.waiting(), 1)
+	fr.ring().SwapWaiting(1)
 	atomic.AddUint64(fr.overflow(), 2)
 	// Bytes already read from the pipe but not yet parsed: the report prints
 	// them raw so a partial record can be told from a whole one.
