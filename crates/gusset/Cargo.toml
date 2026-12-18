@@ -22,11 +22,13 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 static_assertions = "1.1"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [build-dependencies]
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 # Already a direct dependency of this crate; the runtime tests need it to create
 # pipes and probe descriptor state.
 libc = "0.2"

@@ -179,7 +179,7 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	wfd := int(w.Fd())
 
 	t.Run("pool size over the ceiling", func(t *testing.T) {
-		_, err := ffi.HandleOpen(MaxPoolSize+1, wfd)
+		_, err := ffi.HandleOpen(MaxPoolSize+1, uintptr(wfd))
 		wantBadArg(t, "HandleOpen(MaxPoolSize+1)", err, "exceeds maximum")
 		// A refusal leaves the descriptor the caller's.
 		if _, err := syscall.Write(wfd, []byte{0}); err != nil {
@@ -187,9 +187,9 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 		}
 	})
 
-	t.Run("negative descriptor", func(t *testing.T) {
-		_, err := ffi.HandleOpen(1, -1)
-		wantBadArg(t, "HandleOpen(1, -1)", err, "non-negative")
+	t.Run("invalid wake handle", func(t *testing.T) {
+		_, err := ffi.HandleOpen(1, ^uintptr(0))
+		wantBadArg(t, "HandleOpen(1, ^uintptr(0))", err, "invalid")
 	})
 
 	t.Run("non-FIFO descriptor", func(t *testing.T) {
@@ -198,12 +198,12 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer null.Close()
-		_, err = ffi.HandleOpen(1, int(null.Fd()))
+		_, err = ffi.HandleOpen(1, null.Fd())
 		wantBadArg(t, "HandleOpen on /dev/null", err, "not the write end")
 	})
 
 	t.Run("read end of a pipe", func(t *testing.T) {
-		_, err := ffi.HandleOpen(1, int(r.Fd()))
+		_, err := ffi.HandleOpen(1, r.Fd())
 		wantBadArg(t, "HandleOpen on a read end", err, "not the write end")
 	})
 

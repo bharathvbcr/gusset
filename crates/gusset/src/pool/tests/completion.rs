@@ -5,7 +5,7 @@ use crate::pool::{
     lock_recover, sys, Handle, IdMap, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX,
     INLINE_RESULT_MAX,
 };
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// A non-blocking pipe whose buffer is full, returning `(read_fd, write_fd)`.
 fn full_pipe() -> (i32, i32) {
     let (r, w) = make_pipe();
-    sys::set_nonblocking(w).must("set_nonblocking");
+    sys::set_nonblocking(w as sys::WakeHandle).must("set_nonblocking");
     let filler = [0u8; 4096];
     // SAFETY: writing from a valid stack buffer until the kernel refuses.
     while unsafe { libc::write(w, filler.as_ptr() as *const libc::c_void, filler.len()) } > 0 {}
@@ -32,7 +32,7 @@ fn full_pipe() -> (i32, i32) {
 fn write_completion_gives_up_on_a_full_pipe_once_the_handle_closes() {
     let (r, w) = full_pipe();
     let lock = Mutex::new(());
-    let fd = AtomicI32::new(w);
+    let fd = AtomicUsize::new(w as sys::WakeHandle);
     let closed = Arc::new(AtomicBool::new(false));
 
     // Before the spawn: the closer's 200 ms starts when it runs, which can be
@@ -83,16 +83,18 @@ fn write_completion_gives_up_on_a_full_pipe_once_the_handle_closes() {
 #[cfg_attr(miri, ignore)]
 fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as sys::WakeHandle) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
     // SAFETY: creating a socket this test owns.
     let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(sock >= 0, "socket: {}", std::io::Error::last_os_error());
-    sys::set_nonblocking(sock).must("set_nonblocking");
-    let pipe_end = handle.pipe_write_fd.swap(sock, Ordering::AcqRel);
-    assert_eq!(pipe_end, w);
+    sys::set_nonblocking(sock as sys::WakeHandle).must("set_nonblocking");
+    let pipe_end = handle
+        .wake_handle
+        .swap(sock as sys::WakeHandle, Ordering::AcqRel);
+    assert_eq!(pipe_end, w as sys::WakeHandle);
     assert!(!handle.is_poisoned());
 
     // A ticket no other test in this binary issues, to find its log line.
@@ -122,7 +124,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
         "no log line for the failed write: {text:?}"
     );
 
-    handle.pipe_write_fd.store(pipe_end, Ordering::Release);
+    handle.wake_handle.store(pipe_end, Ordering::Release);
     handle.close().must("close");
     // SAFETY: the read end and the socket are owned by this test.
     unsafe {
@@ -140,7 +142,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
 fn write_completion_succeeds_once_a_stalled_reader_drains() {
     let (r, w) = full_pipe();
     let lock = Mutex::new(());
-    let fd = AtomicI32::new(w);
+    let fd = AtomicUsize::new(w as sys::WakeHandle);
     let closed = AtomicBool::new(false);
 
     let reader = thread::spawn(move || {
@@ -204,7 +206,7 @@ fn ticket_only_pipe_ignores_the_inline_flag() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     let (r, w) = make_pipe();
     *lock_recover(&FORCE_TICKET_ONLY) = Some(std::thread::current().id());
-    let opened = Handle::open(1, w);
+    let opened = Handle::open(1, w as usize);
     *lock_recover(&FORCE_TICKET_ONLY) = None;
     let handle = match opened {
         Ok(h) => h,
@@ -267,7 +269,7 @@ fn word(b: &[u8]) -> u64 {
 fn inline_completion_records_carry_small_results_only_when_asked() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -341,7 +343,7 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
     let (r, w) = make_pipe();
     // SAFETY: fcntl on a descriptor this test owns.
     unsafe { libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK) };
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -459,7 +461,7 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
         let (r, w) = make_pipe();
         // SAFETY: fcntl on a descriptor this test owns.
         unsafe { libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK) };
-        let handle = match Handle::open(pool as u32, w) {
+        let handle = match Handle::open(pool as u32, w as usize) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {}", e),
         };
@@ -663,7 +665,7 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
     use std::sync::atomic::Ordering::SeqCst;
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };

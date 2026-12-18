@@ -28,7 +28,7 @@ fn register_engine_rejects_opcode_zero() {
     );
 
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     let header = CallHeader::default();
     let ticket = handle.submit(header, b"nope", 0).must("submit");
     assert_eq!(read_ticket(r), ticket);
@@ -67,7 +67,7 @@ fn register_engine_does_not_overwrite_an_opcode() {
     }
 
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     let header = CallHeader {
         reserved: OPCODE,
         ..Default::default()
@@ -103,7 +103,7 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     .must("register");
 
     let (r1, w1) = make_pipe();
-    let poisoned = Handle::open(1, w1).must("open poisoned");
+    let poisoned = Handle::open(1, w1 as usize).must("open poisoned");
     let header = CallHeader {
         reserved: OPCODE,
         ..Default::default()
@@ -126,7 +126,7 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     );
 
     let (r2, w2) = make_pipe();
-    let live = Handle::open(1, w2).must("open live");
+    let live = Handle::open(1, w2 as usize).must("open live");
     let ticket = live.submit(header, b"still-here", 0).must("submit live");
     assert_eq!(read_ticket(r2), ticket);
     match live.take(ticket).must("take live") {
@@ -193,7 +193,7 @@ fn close_returns_while_a_worker_ignores_cancel() {
     .must("register");
 
     let (r, w) = make_pipe();
-    let handle = Handle::open(1, w).must("open");
+    let handle = Handle::open(1, w as usize).must("open");
     let header = CallHeader {
         reserved: OPCODE,
         ..Default::default()

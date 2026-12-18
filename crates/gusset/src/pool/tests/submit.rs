@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 fn submit_does_not_leave_a_cancel_flag_when_the_sender_is_gone() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -87,11 +87,11 @@ fn tickets_are_unique_across_handles() {
     };
     let (ra, wa) = make_pipe();
     let (rb, wb) = make_pipe();
-    let a = match Handle::open(1, wa) {
+    let a = match Handle::open(1, wa as usize) {
         Ok(h) => h,
         Err(e) => panic!("open a: {e}"),
     };
-    let b = match Handle::open(1, wb) {
+    let b = match Handle::open(1, wb as usize) {
         Ok(h) => h,
         Err(e) => panic!("open b: {e}"),
     };
@@ -123,7 +123,7 @@ fn tickets_are_unique_across_handles() {
 fn submit_on_a_full_queue_fails_without_blocking_or_leaking() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -188,7 +188,7 @@ fn submit_on_a_full_queue_fails_without_blocking_or_leaking() {
 fn large_ok_result_is_promoted_off_the_cgo_thread() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -271,7 +271,7 @@ fn gusset_buf_alloc_marks_the_buffer_caller_held() {
     .must("register opcode");
 
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -353,11 +353,11 @@ fn a_foreign_handles_buffer_id_is_refused_as_an_output() {
 
     let (ra, wa) = make_pipe();
     let (rb, wb) = make_pipe();
-    let a = match Handle::open(1, wa) {
+    let a = match Handle::open(1, wa as usize) {
         Ok(h) => h,
         Err(e) => panic!("open a: {e}"),
     };
-    let b = match Handle::open(1, wb) {
+    let b = match Handle::open(1, wb as usize) {
         Ok(h) => h,
         Err(e) => panic!("open b: {e}"),
     };
@@ -421,7 +421,7 @@ fn a_foreign_handles_buffer_id_is_refused_as_an_output() {
 fn submit_rejects_inline_input_over_4kib() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -463,7 +463,7 @@ fn submit_rejects_inline_input_over_4kib() {
 #[cfg_attr(miri, ignore)]
 fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
     let (r, w) = make_pipe();
-    let handle = match Handle::open(2, w) {
+    let handle = match Handle::open(2, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };

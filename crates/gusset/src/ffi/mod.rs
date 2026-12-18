@@ -8,6 +8,7 @@ pub mod status;
 
 use crate::header::CallHeader;
 use crate::pool::ring::Ring;
+use crate::pool::sys::WakeHandle;
 use crate::pool::{Handle, JobResult};
 use alloc::{get_alloc_stats, AllocStats};
 use guard::{
@@ -45,9 +46,10 @@ assert_eq_align!(AbiLayout, u32);
 /// Current Gusset ABI version.
 ///
 /// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// from 28 to 36 bytes. Bumped to 3 when `gusset_handle_open` replaced `int32_t pipe_write_fd`
+/// with `uintptr_t wake_handle` so both POSIX pipe fds and Windows named-pipe handles
+/// cross the boundary with the same signature.
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -413,9 +415,9 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 
 /// 4. Opens a new handle with a worker pool (I4).
 ///
-/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, a negative
-/// `pipe_write_fd` and a descriptor that is not the write end of an open pipe
-/// (`DECISIONS.md` 2026-10-24). A refusal leaves the descriptor untouched.
+/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, or a
+/// `wake_handle` that is invalid, closed, or not the write end of an open pipe
+/// (`DECISIONS.md` 2026-10-24). A refusal leaves the caller's handle untouched.
 ///
 /// # Safety
 ///
@@ -423,7 +425,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_handle_open(
     pool_size: u32,
-    pipe_write_fd: i32,
+    wake_handle: WakeHandle,
     out_handle: *mut *mut Handle,
     status: *mut FfiStatus,
 ) -> i32 {
@@ -433,7 +435,7 @@ pub unsafe extern "C" fn gusset_handle_open(
 
     let res = unsafe {
         ffi_guard_code(status, || {
-            let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
+            let handle = Handle::open_classified(pool_size, wake_handle)?;
             let raw = Arc::into_raw(handle) as *mut Handle;
             ptr::write(out_handle, raw);
             Ok(())
@@ -1259,7 +1261,7 @@ mod export_panic_poisons_tests {
         let mut fds = [0i32; 2];
         // SAFETY: `fds` is a valid two-element array for pipe(2) to fill.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
-        match Handle::open(1, fds[1]) {
+        match Handle::open(1, fds[1] as WakeHandle) {
             Ok(h) => (h, fds[0]),
             Err(e) => panic!("open failed: {e}"),
         }
@@ -1474,11 +1476,11 @@ mod argument_refusal_tests {
 
     /// Calls `gusset_handle_open`, returning its code, the status code it wrote
     /// and the message. A handle it opened is closed again.
-    fn open_with(pool_size: u32, fd: i32) -> (i32, i32, String) {
+    fn open_with(pool_size: u32, wake_handle: WakeHandle) -> (i32, i32, String) {
         let mut handle: *mut Handle = ptr::null_mut();
         let mut st = FfiStatus::ok();
         // SAFETY: `handle` and `st` are valid locals.
-        let rc = unsafe { gusset_handle_open(pool_size, fd, &mut handle, &mut st) };
+        let rc = unsafe { gusset_handle_open(pool_size, wake_handle, &mut handle, &mut st) };
         let code = st.code;
         let msg = take_msg(&mut st);
         if rc == FFI_OK {
@@ -1519,23 +1521,27 @@ mod argument_refusal_tests {
         let (r, w) = pipe();
 
         assert_bad_arg(
-            open_with(MAX_POOL_SIZE as u32 + 1, w),
+            open_with(MAX_POOL_SIZE as u32 + 1, w as WakeHandle),
             "pool size over the ceiling",
             "exceeds maximum",
         );
         assert_bad_arg(
-            open_with(u32::MAX, w),
+            open_with(u32::MAX, w as WakeHandle),
             "pool size u32::MAX",
             "exceeds maximum",
         );
-        assert_bad_arg(open_with(1, -1), "negative fd", "non-negative");
+        assert_bad_arg(
+            open_with(1, crate::pool::sys::INVALID_WAKE_HANDLE),
+            "invalid wake handle",
+            "invalid",
+        );
 
         // Open, writable, and not a FIFO.
         // SAFETY: a NUL-terminated path; the descriptor is closed below.
         let file = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
         assert!(file >= 0, "cannot open /dev/null");
         assert_bad_arg(
-            open_with(1, file),
+            open_with(1, file as WakeHandle),
             "a non-FIFO descriptor",
             "not the write end",
         );
@@ -1543,7 +1549,7 @@ mod argument_refusal_tests {
 
         // The read end is a FIFO, but not open for writing.
         assert_bad_arg(
-            open_with(1, r),
+            open_with(1, r as WakeHandle),
             "the read end of a pipe",
             "not the write end",
         );
@@ -1552,14 +1558,14 @@ mod argument_refusal_tests {
         // pipe end: tests in this binary open pipes concurrently, and a number
         // another test has been handed since would be a valid descriptor here.
         assert_bad_arg(
-            open_with(1, i32::MAX),
+            open_with(1, i32::MAX as WakeHandle),
             "a descriptor that is not open",
             "not the write end",
         );
 
         // Control: the same pipe opens with valid arguments, so the refusals
         // above were about the arguments.
-        let (rc, code, msg) = open_with(1, w);
+        let (rc, code, msg) = open_with(1, w as WakeHandle);
         assert_eq!((rc, code), (FFI_OK, FFI_OK), "a valid open: {msg}");
         close_fd(r);
     }
@@ -1568,7 +1574,7 @@ mod argument_refusal_tests {
     #[cfg_attr(miri, ignore)]
     fn submit_refuses_unknown_flag_bits_as_bad_arg() {
         let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
+        let handle = match Handle::open(1, w as WakeHandle) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {e}"),
         };
@@ -1601,7 +1607,7 @@ mod argument_refusal_tests {
     #[cfg_attr(miri, ignore)]
     fn buf_alloc_refuses_a_bad_length_as_bad_arg() {
         let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
+        let handle = match Handle::open(1, w as WakeHandle) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {e}"),
         };
@@ -1641,7 +1647,7 @@ mod argument_refusal_tests {
     #[cfg_attr(miri, ignore)]
     fn refusals_outside_the_argument_list_stay_ffi_err() {
         let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
+        let handle = match Handle::open(1, w as WakeHandle) {
             Ok(h) => h,
             Err(e) => panic!("open failed: {e}"),
         };

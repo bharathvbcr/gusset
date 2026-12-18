@@ -51,7 +51,7 @@ fn engine(_ctx: &gusset::JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
 
 fn assert_bomb_completes(kind: u8) {
     let (r, w) = make_pipe();
-    let handle = match Handle::open(1, w) {
+    let handle = match Handle::open(1, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
@@ -110,7 +110,7 @@ fn panicking_payload_destructor_does_not_kill_the_worker() {
     // A healthy handle on the same process still round-trips: containment must not
     // have wedged any process-global state (hook, location list, log ring).
     let (r, w) = make_pipe();
-    let handle = match Handle::open(2, w) {
+    let handle = match Handle::open(2, w as usize) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };

@@ -250,7 +250,7 @@ fn round_order(round: u32) -> Vec<Arm> {
 fn main() {
     let cfg = parse_args("dispatch", DEFAULT_ITERS);
     let (read_fd, write_fd) = open_pipe();
-    let handle = match Handle::open(1, write_fd) {
+    let handle = match Handle::open(1, write_fd as usize) {
         Ok(handle) => handle,
         Err(err) => fail(&err),
     };
