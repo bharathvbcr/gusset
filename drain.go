@@ -117,24 +117,19 @@ func drainPipe(s *handleState) {
 				s.poisoned.Store(true)
 			}
 			res = callResult{err: takeErr}
-		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > inlineResultBytes):
-			// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
-			// wraps with no Go copy; Wait copies out and frees. Wrapping here
-			// forced every Wait of a large result to allocate a *Buffer it
-			// immediately destroyed. The id lives in takeIDs, not callResult,
+		case bufID != 0:
+			// Keep take()'s Rust buffer until a waiter consumes it. Every
+			// non-empty result above INLINE_RESULT_MAX (48 bytes) is promoted
+			// onto a pooled Rust buffer by the worker (TAKE_OWNED_FLAG set),
+			// and any non-empty unflagged result from take() is also already a
+			// Rust registry buffer. WaitBuffer wraps it with no Go copy; Wait
+			// copies out and frees. The id lives in takeIDs, not callResult,
 			// so a one-byte Call does not pay a larger completion object.
 			res = callResult{data: outBytes}
 			takeID = bufID &^ ffi.TakeOwnedFlag
 		default:
-			var out []byte
-			if len(outBytes) > 0 {
-				out = make([]byte, len(outBytes))
-				copy(out, outBytes)
-			}
-			if bufID > 0 {
-				_ = ffi.BufFree(s.ptr, bufID)
-			}
-			res = callResult{data: out}
+			// Empty result (bufID == 0, outBytes == nil).
+			res = callResult{}
 		}
 		s.cgoMu.RUnlock()
 

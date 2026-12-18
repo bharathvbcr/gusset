@@ -35,13 +35,14 @@ func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 // WaitBuffer waits for completion of an asynchronously submitted job ticket,
 // returning a *Buffer that holds the result.
 //
-// A result of 4 KiB or less that the engine returned as bytes is carried in
-// 64-byte aligned Go memory (ID is 0): it owns nothing in Rust, so it is not
-// counted in Stats, and passing it to Submit or CallBuffer sends its bytes
-// inline. A result over 4 KiB, or one the engine returned in a Rust buffer
-// of its own (JobOutput::Buffer or JobOutput::Allocated, whatever its size),
-// is a zero-copy *Buffer backed by Rust-owned memory (ID is non-zero).
-// Bytes, Free and the closed-handle behaviour are the same for both.
+// A result of 48 bytes (the inline completion limit) or less that the engine
+// returned as bytes is carried in 64-byte aligned Go memory (ID is 0): it owns
+// nothing in Rust, so it is not counted in Stats, and passing it to Submit or
+// CallBuffer sends its bytes inline. A result over 48 bytes, or one the engine
+// returned in a Rust buffer of its own (JobOutput::Buffer or
+// JobOutput::Allocated, whatever its size), is a zero-copy *Buffer backed by
+// Rust-owned memory (ID is non-zero). Bytes, Free and the closed-handle
+// behaviour are the same for both.
 //
 // The caller is responsible for calling buf.Free() when done. For a
 // Rust-backed result runtime.AddCleanup acts as a safety net if the buffer is
@@ -124,6 +125,7 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		}
 		buf := newBufferFromRaw(s, takeID, res.data)
 		s.cgoMu.RUnlock()
+		maybeAdviseMemoryLimit()
 		return buf, nil
 	}
 

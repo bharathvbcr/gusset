@@ -31,14 +31,18 @@ pub fn check_buffer_len(len: usize) -> std::result::Result<(), String> {
 
 /// Raw buffer allocated in Rust memory with 64-byte alignment (R16).
 ///
-/// `len` is what Go sees; `layout.size()` is what was allocated. They differ only
-/// for an adopted `BufferAlloc` vector, whose spare capacity is kept rather
-/// than paid for with a shrinking realloc.
+/// `len` is what Go sees; `layout.size()` is what was allocated. They differ
+/// for an adopted `BufferAlloc` vector (spare capacity kept) and for a
+/// slab-pooled buffer (allocated at a fixed size class). `counted` is the
+/// byte count currently recorded in the global allocator stats for this buffer
+/// (0 while parked idle in a handle's slab pool so idle slabs never distort
+/// `Stats().LiveBytes`).
 #[derive(Debug)]
 pub struct RawBuffer {
     ptr: *mut u8,
     len: usize,
     layout: Layout,
+    counted: usize,
 }
 
 unsafe impl Send for RawBuffer {}
@@ -74,14 +78,19 @@ impl RawBuffer {
             return Err("allocation failed".to_string());
         }
         count_buffer_alloc(len);
-        Ok(Self { ptr, len, layout })
+        Ok(Self {
+            ptr,
+            len,
+            layout,
+            counted: len,
+        })
     }
 
     /// Copies `src` into a newly allocated buffer.
     ///
-    /// Used to promote a large `JobResult::Ok` onto a `Buffer` on the worker
-    /// thread so `gusset_take` is a pointer return rather than a memcpy on the
-    /// cgo thread (R16 egress).
+    /// Used to promote a `JobResult::Ok` onto a `Buffer` on the worker thread
+    /// so `gusset_take` is a pointer return rather than a memcpy on the cgo
+    /// thread (R16 egress).
     pub fn from_bytes(src: &[u8]) -> std::result::Result<Self, String> {
         // Every byte is overwritten below, so zeroing first would be waste.
         let buf = Self::allocate_with(src.len(), false)?;
@@ -89,6 +98,69 @@ impl RawBuffer {
             std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len());
         }
         Ok(buf)
+    }
+
+    /// Allocates a 64-byte aligned slab of `cap` bytes and copies `src` into
+    /// its prefix, counting `src.len()` live bytes in global stats.
+    pub(crate) fn from_bytes_with_capacity(
+        src: &[u8],
+        cap: usize,
+    ) -> std::result::Result<Self, String> {
+        check_buffer_len(src.len())?;
+        check_buffer_len(cap)?;
+        if src.len() > cap {
+            return Err("buffer source exceeds slab capacity".to_string());
+        }
+        let layout = Layout::from_size_align(cap, BUFFER_ALIGN)
+            .map_err(|e| format!("invalid layout: {}", e))?;
+        let ptr = unsafe { System.alloc(layout) };
+        if ptr.is_null() {
+            return Err("allocation failed".to_string());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
+        }
+        count_buffer_alloc(src.len());
+        Ok(Self {
+            ptr,
+            len: src.len(),
+            layout,
+            counted: src.len(),
+        })
+    }
+
+    /// Reuses an idle pooled slab by copying `src` into it and counting
+    /// `src.len()` live bytes in global stats.
+    pub(crate) fn reuse_from_bytes(&mut self, src: &[u8]) -> std::result::Result<(), String> {
+        check_buffer_len(src.len())?;
+        if src.len() > self.layout.size() {
+            return Err("buffer source exceeds slab capacity".to_string());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len());
+        }
+        self.len = src.len();
+        if self.counted > 0 {
+            count_buffer_dealloc(self.counted);
+        }
+        count_buffer_alloc(src.len());
+        self.counted = src.len();
+        Ok(())
+    }
+
+    /// Uncounts this buffer's live bytes before parking it idle in a slab pool
+    /// so idle slabs do not distort `Stats().LiveBytes`.
+    pub(crate) fn park_in_pool(&mut self) {
+        if self.counted > 0 {
+            count_buffer_dealloc(self.counted);
+            self.counted = 0;
+        }
+        self.len = 0;
+    }
+
+    /// Returns the underlying allocation capacity in bytes.
+    pub(crate) fn capacity(&self) -> usize {
+        self.layout.size()
     }
 
     /// Takes ownership of a `Vec<u8, BufferAlloc>` without copying its bytes.
@@ -120,10 +192,12 @@ impl RawBuffer {
         // BufferAlloc is a zero-sized Copy type, so forgetting the vector forgets
         // nothing but the allocation this RawBuffer now owns.
         let mut v = std::mem::ManuallyDrop::new(v);
+        let cap = layout.size();
         Ok(Self {
             ptr: v.as_mut_ptr(),
             len: v.len(),
             layout,
+            counted: cap,
         })
     }
 
@@ -154,7 +228,10 @@ impl Drop for RawBuffer {
             unsafe {
                 System.dealloc(self.ptr, self.layout);
             }
-            count_buffer_dealloc(self.layout.size());
+            if self.counted > 0 {
+                count_buffer_dealloc(self.counted);
+                self.counted = 0;
+            }
         }
     }
 }

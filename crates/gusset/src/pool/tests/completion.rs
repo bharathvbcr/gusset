@@ -309,11 +309,20 @@ fn inline_completion_records_carry_small_results_only_when_asked() {
         let rec = read_exact_fd(r, 8);
         assert_eq!(word(&rec), ticket, "expected a bare ticket");
     };
-    // One byte over the limit: stored, bare ticket.
+    // One byte over the limit: promoted to a pooled Rust buffer, bare ticket.
     let big = vec![0u8; INLINE_RESULT_MAX + 1];
     let t = submit(inline, &big);
     bare(t);
-    assert!(matches!(handle.take(t), Ok(JobResult::Ok(ref v)) if v == &big));
+    match handle.take(t) {
+        Ok(JobResult::Buffer(buf_id)) => {
+            let (ptr, len) = handle.buf_get(buf_id).must("buf_get");
+            // SAFETY: buf_id is live in this handle until buf_free below.
+            let got = unsafe { std::slice::from_raw_parts(ptr, len) };
+            assert_eq!(got, big.as_slice());
+            handle.buf_free(buf_id).must("buf_free");
+        }
+        other => panic!("expected promoted JobResult::Buffer for 49B result, got {other:?}"),
+    }
     // Without the flag, even a one-byte result is a bare ticket.
     let t = submit(plain, &[0]);
     bare(t);

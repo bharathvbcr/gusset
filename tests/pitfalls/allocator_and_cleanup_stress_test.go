@@ -84,10 +84,10 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 		}
 	}
 
-	// Phase 2: Go-owned heap Buffer (ID == 0) from an inline result
+	// Phase 2: Go-owned heap Buffer (ID == 0) from an inline result (<= 48 bytes)
 	for trial := 0; trial < 20; trial++ {
-		// Echo a 64-byte payload
-		payload := make([]byte, 64)
+		// Echo a 32-byte payload
+		payload := make([]byte, 32)
 		payload[0] = 0 // mode 0 echo
 		for i := 1; i < len(payload); i++ {
 			payload[i] = byte(i ^ trial)

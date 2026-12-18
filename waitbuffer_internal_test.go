@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 func dataPtr(b []byte) uintptr {
@@ -120,7 +122,7 @@ func TestWaitBuffer_EverySizeIsAlignedAndCorrectWhetherAdoptedOrCopied(t *testin
 	ctx := context.Background()
 
 	var adopted, copied int
-	for n := 1; n <= inlineResultBytes; n++ {
+	for n := 1; n <= ffi.InlineResultMax; n++ {
 		in := echoInput(n)
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
@@ -149,14 +151,30 @@ func TestWaitBuffer_EverySizeIsAlignedAndCorrectWhetherAdoptedOrCopied(t *testin
 			t.Fatal(err)
 		}
 	}
-	// Both arms must have run, or this test proved nothing about one of them.
-	// A result of 4096 bytes is a whole size class and lands on a page-aligned
-	// span, so the adopting arm always runs; the sizes between 64-byte classes
-	// are placed at 16-byte multiples and so exercise the copying arm.
+	// Results above ffi.InlineResultMax (48 B) are promoted to pooled zero-copy Rust buffers.
+	for _, n := range []int{ffi.InlineResultMax + 1, 64, 512, 1024, 4096} {
+		in := echoInput(n)
+		tk, err := h.Submit(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf, err := h.WaitBuffer(ctx, tk)
+		if err != nil {
+			t.Fatalf("%d B: %v", n, err)
+		}
+		got := buf.Bytes()
+		if buf.ID() == 0 || !bytes.Equal(got, in) || !isAligned64(got) {
+			t.Fatalf("%d B: id %d, intact %v, aligned %v, len %d",
+				n, buf.ID(), bytes.Equal(got, in), isAligned64(got), len(got))
+		}
+		if err := buf.Free(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if adopted == 0 || copied == 0 {
 		t.Fatalf("adopted %d, copied %d: the sweep did not exercise both arms", adopted, copied)
 	}
-	t.Logf("adopted %d sizes, copied %d, of %d", adopted, copied, inlineResultBytes)
+	t.Logf("adopted %d sizes, copied %d, of %d", adopted, copied, ffi.InlineResultMax)
 }
 
 // CallBuffer reaches the same Buffer through waitBuffer, from a Go-heap input
@@ -183,7 +201,7 @@ func TestCallBuffer_EverySizeIsAlignedAndCorrect(t *testing.T) {
 		if !isAligned64(got) {
 			t.Fatalf("%d B: result is not 64-byte aligned", n)
 		}
-		if n <= inlineResultBytes {
+		if n <= ffi.InlineResultMax {
 			if out.ID() != 0 || cap(got) != len(got) {
 				t.Fatalf("%d B: id %d cap %d len %d, want id 0 and cap == len", n, out.ID(), cap(got), len(got))
 			}
@@ -192,7 +210,7 @@ func TestCallBuffer_EverySizeIsAlignedAndCorrect(t *testing.T) {
 		}
 	}
 
-	for n := 1; n <= inlineResultBytes; n++ {
+	for n := 1; n <= ffi.InlineResultMax; n++ {
 		in := echoInput(n)
 		seed, err := h.Submit(ctx, in)
 		if err != nil {
@@ -205,7 +223,7 @@ func TestCallBuffer_EverySizeIsAlignedAndCorrect(t *testing.T) {
 		check(n, src, in)
 		_ = src.Free()
 	}
-	for _, n := range []int{inlineResultBytes + 1, inlineResultBytes + 64, 5000, 16384, 65536} {
+	for _, n := range []int{ffi.InlineResultMax + 1, 64, 512, 4096, inlineResultBytes + 1, inlineResultBytes + 64, 5000, 16384, 65536} {
 		in, err := h.NewBuffer(n)
 		if err != nil {
 			t.Fatal(err)
@@ -331,30 +349,16 @@ func TestWaitBuffer_AlignedResultCostsOnlyTheBufferHeader(t *testing.T) {
 	}
 	defer h.Close()
 	ctx := context.Background()
-	in := echoInput(inlineResultBytes)
-
-	tk, err := h.Submit(ctx, in)
+	in4096 := echoInput(inlineResultBytes)
+	in4097, err := h.NewBuffer(inlineResultBytes + 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held := completedData(t, h.state, tk); dataPtr(held)%heapBufferAlign != 0 {
-		t.Fatalf("a %d-byte result is not 64-byte aligned (%#x): the size-class placement this fast path relies on no longer holds", inlineResultBytes, dataPtr(held))
-	}
-	if err := h.Discard(tk); err != nil {
-		t.Fatal(err)
-	}
+	defer in4097.Free()
+	copy(in4097.Bytes(), echoInput(inlineResultBytes+1))
 
-	waitAllocs := testing.AllocsPerRun(200, func() {
-		tk, err := h.Submit(ctx, in)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := h.Wait(ctx, tk); err != nil {
-			t.Fatal(err)
-		}
-	})
-	waitBufferAllocs := testing.AllocsPerRun(200, func() {
-		tk, err := h.Submit(ctx, in)
+	allocs4096 := testing.AllocsPerRun(200, func() {
+		tk, err := h.Submit(ctx, in4096)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -362,13 +366,28 @@ func TestWaitBuffer_AlignedResultCostsOnlyTheBufferHeader(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if buf.ID() == 0 {
+			t.Fatal("4096 B result must be a zero-copy Rust buffer")
+		}
 		_ = buf.Free()
 	})
-	t.Logf("allocs/op at %d B: Wait %v, WaitBuffer %v", inlineResultBytes, waitAllocs, waitBufferAllocs)
-	// Wait allocates the result once (drainPipe). WaitBuffer may add the
-	// *Buffer, and nothing else: a second backing array is the copy.
-	if waitBufferAllocs > waitAllocs+1 {
-		t.Fatalf("WaitBuffer costs %v allocs/op against Wait's %v: the result was copied instead of adopted", waitBufferAllocs, waitAllocs)
+	allocs4097 := testing.AllocsPerRun(200, func() {
+		tk, err := h.Submit(ctx, in4097)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf, err := h.WaitBuffer(ctx, tk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if buf.ID() == 0 {
+			t.Fatal("4097 B result must be a zero-copy Rust buffer")
+		}
+		_ = buf.Free()
+	})
+	t.Logf("WaitBuffer allocs/op: 4096 B = %v, 4097 B = %v", allocs4096, allocs4097)
+	if allocs4096 > allocs4097 {
+		t.Fatalf("WaitBuffer at 4096 B costs %v allocs/op vs 4097 B's %v: expected zero-copy Rust path", allocs4096, allocs4097)
 	}
 }
 
@@ -539,7 +558,7 @@ func TestWaitBuffer_CloseCannotFreeTheResultBeingFilled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := make([]byte, 973) // inline (<= inlineResultBytes): the size class of the original SIGSEGV
+	in := make([]byte, 32) // inline (<= ffi.InlineResultMax): takes the Go-heap fill path
 	for i := 1; i < len(in); i++ {
 		in[i] = byte(i*7 + 3)
 	}
@@ -621,7 +640,7 @@ func TestWaitBuffer_InlineResultIsGoMemoryWithTheSameContract(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 
-	for _, n := range []int{1, 48, 256, 1024, inlineResultBytes} {
+	for _, n := range []int{1, 16, 32, ffi.InlineResultMax} {
 		t.Run(fmt.Sprintf("%dB", n), func(t *testing.T) {
 			in := echoInput(n)
 			tk, err := h.Submit(ctx, in)
@@ -754,7 +773,7 @@ func TestWaitBuffer_InlineResultSurvivesConcurrentClose(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		in := echoInput(973)
+		in := echoInput(32)
 		ctx := context.Background()
 		tk, err := h.Submit(ctx, in)
 		if err != nil {

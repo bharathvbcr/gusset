@@ -163,7 +163,7 @@ int32_t gusset_init(void);
 /* FFI_OK: drained. FFI_ERR: drain budget expired with work in flight.
  * FFI_PANIC: shutdown itself panicked; drain state unknown. */
 int32_t gusset_shutdown(uint32_t drain_ms);
-int32_t gusset_handle_open(uint32_t pool_size, int32_t pipe_write_fd, GussetHandle** out_handle, FfiStatus* status);
+int32_t gusset_handle_open(uint32_t pool_size, int32_t pipe_write_fd, size_t buffer_budget, GussetHandle** out_handle, FfiStatus* status);
 int32_t gusset_handle_close(GussetHandle* handle, FfiStatus* status);
 int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint8_t* input_ptr, size_t input_len, uint64_t buffer_id, uint64_t* out_ticket, FfiStatus* status);
 /* Takes the result of a completed ticket. On FFI_OK, *out_buf_id is 0 or the id
@@ -191,10 +191,12 @@ void gusset_alloc_stats(AllocStats* out);
 void gusset_drain_logs(uint8_t* buf, size_t len, size_t* out_written);
 /* Commits len bytes, zero-filled, per call: any len from 1 to
  * GUSSET_MAX_BUFFER_BYTES (1 GiB) is accepted, and 0 or a larger len is refused
- * with FFI_BAD_ARG before anything is allocated. There is no cap below that and no
- * budget across calls (the Go wrapper's WithBufferBudget is opt-in and is not
- * applied here), so a C host that takes len from untrusted input must cap it
- * itself. */
+ * with FFI_BAD_ARG before anything is allocated. When buffer_budget is nonzero
+ * in gusset_handle_open, all live buffers registered on the handle (explicit
+ * allocations, adopted outputs, and materialized results) are capped at that
+ * total and exceeding it fails with FFI_ERR. When buffer_budget is 0, there is
+ * no cap below GUSSET_MAX_BUFFER_BYTES, so a C host that takes len from
+ * untrusted input must set a budget or cap len itself. */
 int32_t gusset_buf_alloc(GussetHandle* handle, size_t len, uint64_t* out_id, uint8_t** out_ptr, FfiStatus* status);
 int32_t gusset_buf_free(GussetHandle* handle, uint64_t id, FfiStatus* status);
 

@@ -424,6 +424,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 pub unsafe extern "C" fn gusset_handle_open(
     pool_size: u32,
     pipe_write_fd: i32,
+    buffer_budget: usize,
     out_handle: *mut *mut Handle,
     status: *mut FfiStatus,
 ) -> i32 {
@@ -433,7 +434,7 @@ pub unsafe extern "C" fn gusset_handle_open(
 
     let res = unsafe {
         ffi_guard_code(status, || {
-            let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
+            let handle = Handle::open_classified(pool_size, pipe_write_fd, buffer_budget)?;
             let raw = Arc::into_raw(handle) as *mut Handle;
             ptr::write(out_handle, raw);
             Ok(())
@@ -1478,7 +1479,7 @@ mod argument_refusal_tests {
         let mut handle: *mut Handle = ptr::null_mut();
         let mut st = FfiStatus::ok();
         // SAFETY: `handle` and `st` are valid locals.
-        let rc = unsafe { gusset_handle_open(pool_size, fd, &mut handle, &mut st) };
+        let rc = unsafe { gusset_handle_open(pool_size, fd, 0, &mut handle, &mut st) };
         let code = st.code;
         let msg = take_msg(&mut st);
         if rc == FFI_OK {

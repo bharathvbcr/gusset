@@ -651,8 +651,8 @@ func TestZeroCopyEgress_InlineWaitBufferResultIsNotRustMemory(t *testing.T) {
 	defer cancel()
 
 	const (
-		count = 64
-		small = 4096
+		count = 256
+		small = 48
 	)
 	baseline := livebytes.Quiesce(t)
 
