@@ -13,8 +13,11 @@ const MaxBufferBytes
 const MaxDrain
 const MaxPoolSize
 func (b *Buffer) Bytes() []byte
+func (b *Buffer) CopyFrom(src []byte) (int, error)
+func (b *Buffer) CopyTo(dst []byte) (int, error)
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
+func (b *Buffer) Pin() (BufferLease, error)
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) Close() error
@@ -23,6 +26,8 @@ func (h *Handle) NewBuffer(n int) (*Buffer, error)
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
 func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
+func (l BufferLease) Bytes() []byte
+func (l BufferLease) Release()
 func AdviseMemoryLimit(total int64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
@@ -41,6 +46,9 @@ type AllocStats struct {
 	AllocCount uint64
 }
 type Buffer struct {
+	// contains filtered or unexported fields
+}
+type BufferLease struct {
 	// contains filtered or unexported fields
 }
 type Error = ffi.Error

@@ -96,6 +96,12 @@ type handleState struct {
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// pinMu guards activePins and pinZeroCh for BufferLease pin tracking.
+	// close() waits on pinZeroCh after acquiring cgoMu.Lock() so no Rust memory
+	// is freed while any BufferLease is active.
+	pinMu      sync.Mutex
+	activePins int64
+	pinZeroCh  chan struct{}
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -291,13 +297,15 @@ func (s *handleState) close() error {
 	}
 	s.cgoMu.RUnlock()
 
-	// 2. Wait for all active CGO operations to finish, free any unclaimed take
-	// buffers while s.ptr is still valid, and close the Rust handle.
+	// 2. Wait for all active CGO operations to finish, wait for any active
+	// BufferLease pins to release, free any unclaimed take buffers while s.ptr
+	// is still valid, and close the Rust handle.
 	// Once cgoMu.Lock() is acquired after s.closed is true, no enterCgo() can
 	// succeed: every in-flight submitInput has already inserted into semTickets
-	// and released cgoMu, and drainPipe cannot call ffi.Take to create any new
-	// non-zero takeID.
+	// and released cgoMu, drainPipe cannot call ffi.Take to create any new
+	// non-zero takeID, and no Buffer.Pin can increment activePins.
 	s.cgoMu.Lock()
+	s.waitPins()
 	s.mu.Lock()
 	toFree := s.takeUnclaimedLocked()
 	s.mu.Unlock()
@@ -367,4 +375,32 @@ func (s *handleState) enterCgo() bool {
 		return false
 	}
 	return true
+}
+
+func (s *handleState) addPin() {
+	s.pinMu.Lock()
+	s.activePins++
+	s.pinMu.Unlock()
+}
+
+func (s *handleState) releasePin() {
+	s.pinMu.Lock()
+	s.activePins--
+	if s.activePins == 0 && s.pinZeroCh != nil {
+		close(s.pinZeroCh)
+		s.pinZeroCh = nil
+	}
+	s.pinMu.Unlock()
+}
+
+func (s *handleState) waitPins() {
+	s.pinMu.Lock()
+	if s.activePins == 0 {
+		s.pinMu.Unlock()
+		return
+	}
+	ch := make(chan struct{})
+	s.pinZeroCh = ch
+	s.pinMu.Unlock()
+	<-ch
 }
