@@ -1,0 +1,20 @@
+// Exported surface of package gussetcheck. Generated: see public_api_test.go.
+const ExitFailed
+const ExitNotLinked
+const ExitOK
+func Run(ctx context.Context, opts ...Option) (Report, error)
+func RunCLI(ctx context.Context, stdout, stderr io.Writer, opts ...Option) int
+func WithArgs(args []string) Option
+func WithEngineCheck(fn func(context.Context) error) Option
+func WithJSON(enabled bool) Option
+type Option func(*config)
+type Report struct {
+	Linked           bool   `json:"linked"`
+	ABIVersion       uint32 `json:"abi_version"`
+	PanicContained   bool   `json:"panic_contained"`
+	PoisonEnforced   bool   `json:"poison_enforced"`
+	WorkerStackBytes uint64 `json:"worker_stack_bytes"`
+	LiveRustBytes    uint64 `json:"live_rust_bytes"`
+	EngineCheckOK    *bool  `json:"engine_check_ok,omitempty"`
+}
+var ErrNotLinked

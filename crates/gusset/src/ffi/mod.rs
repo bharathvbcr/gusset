@@ -266,7 +266,7 @@ unsafe fn refuse_poisoned(status: *mut FfiStatus) -> i32 {
 }
 
 // ----------------------------------------------------------------------------
-// The 17 Exported C Functions (R1)
+// The 18 Exported C Functions (R1)
 // ----------------------------------------------------------------------------
 
 /// 1. Exports the ABI layout and sizes of all repr(C) types (R12).
@@ -946,6 +946,186 @@ pub unsafe extern "C" fn gusset_buf_free(
     };
 
     handle_outcome(h, res)
+}
+
+/// Timeout for each internal completion wait inside [`gusset_self_test`].
+const SELF_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs the isolated self-test sequence on a private one-slot handle.
+///
+/// Never consults or mutates `GLOBAL_ENGINE`, `ENGINE_REGISTRY`, or any live
+/// adopter handle. Verifies worker thread stack sizing, `gusset_alloc_stats`
+/// reachability, `catch_unwind` panic containment (with an embedded NUL byte),
+/// and handle poisoning enforcement, then closes the private handle before
+/// returning the observed worker stack size in bytes.
+fn run_self_test() -> Result<u64, FfiError> {
+    struct FdGuard(i32);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            crate::pool::sys::close_fd(self.0);
+        }
+    }
+
+    let (read_fd, write_fd) = crate::pool::sys::create_pipe()
+        .map_err(|e| FfiError::from(format!("self-test: failed to create pipe: {}", e)))?;
+    let _read_guard = FdGuard(read_fd);
+
+    let handle = match Handle::open_self_test(write_fd) {
+        Ok(h) => h,
+        Err(e) => {
+            crate::pool::sys::close_fd(write_fd);
+            return Err(FfiError::from(e));
+        }
+    };
+
+    let outcome: Result<u64, FfiError> = (|| {
+        // 1. Verify worker thread stack sizing (I5/R8) via diagnostic mode 8.
+        let stack_ticket = handle
+            .submit(CallHeader::default(), &[8u8], 0)
+            .map_err(|e| FfiError::from(format!("self-test: stack probe submit failed: {}", e)))?;
+        let got_ticket = crate::pool::sys::read_ticket_timeout(read_fd, SELF_TEST_TIMEOUT)
+            .map_err(|e| FfiError::from(format!("self-test: stack probe wait failed: {}", e)))?;
+        if got_ticket != stack_ticket {
+            return Err(FfiError::from(format!(
+                "self-test: stack probe ticket mismatch: expected {}, got {}",
+                stack_ticket, got_ticket
+            )));
+        }
+        let stack_bytes = match handle
+            .take(stack_ticket)
+            .map_err(|e| FfiError::from(format!("self-test: stack probe take failed: {}", e)))?
+        {
+            JobResult::Ok(bytes) if bytes.len() == 8 => u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            other => {
+                return Err(FfiError::from(format!(
+                    "self-test: unexpected stack probe result: {:?}",
+                    other
+                )));
+            }
+        };
+        let min_stack = crate::pool::WORKER_STACK_SIZE as u64;
+        if stack_bytes < min_stack {
+            return Err(FfiError::from(format!(
+                "self-test: worker stack size {} bytes is below required {} bytes",
+                stack_bytes, min_stack
+            )));
+        }
+
+        // 2. Verify allocator accounting (`gusset_alloc_stats` reachability).
+        let before = get_alloc_stats();
+        let (buf_id, _ptr) = handle
+            .buf_alloc(64)
+            .map_err(|e| FfiError::from(format!("self-test: buf_alloc failed: {}", e)))?;
+        let during = get_alloc_stats();
+        let free_res = handle.buf_free(buf_id);
+        if let Err(e) = free_res {
+            return Err(FfiError::from(format!("self-test: buf_free failed: {}", e)));
+        }
+        if during.alloc_count <= before.alloc_count || during.peak_bytes < 64 {
+            return Err(FfiError::from(format!(
+                "self-test: allocator stats did not observe allocation (before={:?}, during={:?})",
+                before, during
+            )));
+        }
+
+        // 3. Verify `catch_unwind` panic containment (mode 2: embedded NUL byte, I2/R2/R3).
+        let panic_ticket = handle
+            .submit(CallHeader::default(), &[2u8], 0)
+            .map_err(|e| FfiError::from(format!("self-test: panic probe submit failed: {}", e)))?;
+        let got_panic_ticket = crate::pool::sys::read_ticket_timeout(read_fd, SELF_TEST_TIMEOUT)
+            .map_err(|e| FfiError::from(format!("self-test: panic probe wait failed: {}", e)))?;
+        if got_panic_ticket != panic_ticket {
+            return Err(FfiError::from(format!(
+                "self-test: panic probe ticket mismatch: expected {}, got {}",
+                panic_ticket, got_panic_ticket
+            )));
+        }
+        match handle
+            .take(panic_ticket)
+            .map_err(|e| FfiError::from(format!("self-test: panic probe take failed: {}", e)))?
+        {
+            JobResult::Panic { .. } => {}
+            other => {
+                return Err(FfiError::from(format!(
+                    "self-test: expected contained panic result, got {:?}",
+                    other
+                )));
+            }
+        }
+
+        // 4. Verify handle poisoning enforcement (I2/R10).
+        if !handle.is_poisoned() {
+            return Err(FfiError::from(
+                "self-test: handle was not poisoned after caught panic".to_string(),
+            ));
+        }
+        if handle.submit(CallHeader::default(), &[0u8], 0).is_ok() {
+            return Err(FfiError::from(
+                "self-test: poisoned handle accepted a follow-up submit".to_string(),
+            ));
+        }
+        if handle.buf_alloc(64).is_ok() {
+            return Err(FfiError::from(
+                "self-test: poisoned handle accepted a follow-up buf_alloc".to_string(),
+            ));
+        }
+
+        Ok(stack_bytes)
+    })();
+
+    let close_res = handle.close();
+    drop(handle);
+
+    match (outcome, close_res) {
+        (Ok(stack_bytes), Ok(())) => Ok(stack_bytes),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(close_err)) => Err(FfiError::from(format!(
+            "self-test: closing private handle failed: {}",
+            close_err
+        ))),
+    }
+}
+
+/// 18. Runs an isolated runtime self-test on a private one-slot handle (I2, I5).
+///
+/// Verifies `catch_unwind` panic containment (including embedded NUL safety),
+/// handle poisoning enforcement, worker thread stack sizing, and
+/// `gusset_alloc_stats` reachability without consulting or mutating
+/// `GLOBAL_ENGINE`, `ENGINE_REGISTRY`, or any live adopter handle. Closes the
+/// private handle before returning.
+///
+/// If `out_worker_stack_bytes` is non-null, writes the observed worker stack
+/// size in bytes on `FFI_OK`. Passing NULL for `out_worker_stack_bytes` or
+/// `status` is allowed.
+///
+/// # Safety
+///
+/// If non-null, `out_worker_stack_bytes` must point to valid writable memory
+/// for a `u64`, and `status` must point to valid writable memory for an
+/// `FfiStatus`.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_self_test(
+    out_worker_stack_bytes: *mut u64,
+    status: *mut FfiStatus,
+) -> i32 {
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            #[cfg(test)]
+            fault::trip();
+            let stack_bytes = run_self_test()?;
+            if !out_worker_stack_bytes.is_null() {
+                ptr::write(out_worker_stack_bytes, stack_bytes);
+            }
+            Ok(())
+        })
+    };
+
+    match res {
+        Ok(()) => FFI_OK,
+        Err(code) => code,
+    }
 }
 
 #[cfg(test)]

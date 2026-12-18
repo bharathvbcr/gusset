@@ -339,6 +339,17 @@ func DrainLogs(buf []byte) int {
 	return ffi.DrainLogs(buf)
 }
 
+// SelfTest runs Gusset's isolated runtime self-test on a private one-slot
+// handle without consulting or mutating any registered engine handler or live
+// adopter handle. It verifies catch_unwind panic containment, handle poisoning
+// enforcement, worker thread stack sizing, and allocator stats reachability,
+// then closes the private handle before returning.
+//
+// On success, it returns the observed worker thread stack size in bytes.
+func SelfTest() (uint64, error) {
+	return ffi.SelfTest()
+}
+
 // Shutdown drains the whole runtime within a budget: it refuses further
 // submissions, cancels every job on every live handle, and waits up to drain for
 // the work already running to finish.

@@ -261,6 +261,11 @@ pub struct Handle {
     /// (`gusset_handle_ring`). Until then, and for any host that never does,
     /// completions go through the pipe.
     ring: std::sync::OnceLock<Arc<ring::Ring>>,
+    /// True only for the private throwaway handle opened by `gusset_self_test`.
+    /// Workers on a self-test handle dispatch straight to `diagnostic_dispatch`
+    /// without consulting `GLOBAL_ENGINE` or `ENGINE_REGISTRY`, and external
+    /// callers can never set this flag.
+    internal_self_test: bool,
 }
 
 /// Default worker count when the caller passes 0.
@@ -355,6 +360,23 @@ impl Handle {
         pool_size: u32,
         pipe_write_fd: i32,
     ) -> Result<Arc<Self>, PoolError> {
+        Self::open_inner(pool_size, pipe_write_fd, false)
+    }
+
+    /// Opens an isolated one-slot handle for `gusset_self_test`.
+    ///
+    /// Its worker dispatches directly to `diagnostic_dispatch` without
+    /// consulting `GLOBAL_ENGINE` or `ENGINE_REGISTRY`, and it is not
+    /// registered in `LIVE_HANDLES`.
+    pub(crate) fn open_self_test(pipe_write_fd: i32) -> Result<Arc<Self>, PoolError> {
+        Self::open_inner(1, pipe_write_fd, true)
+    }
+
+    fn open_inner(
+        pool_size: u32,
+        pipe_write_fd: i32,
+        internal_self_test: bool,
+    ) -> Result<Arc<Self>, PoolError> {
         install_panic_hook();
 
         let pool_size = if pool_size == 0 {
@@ -427,6 +449,7 @@ impl Handle {
             respawn_lock: Mutex::new(()),
             inline_ok,
             ring: std::sync::OnceLock::new(),
+            internal_self_test,
         });
 
         // Store weak self reference for worker threads. If this were skipped the
@@ -454,8 +477,9 @@ impl Handle {
 
         // Register for gusset_shutdown. Registered last so a handle that failed to
         // open never appears, and pruned here so the list cannot grow without bound
-        // across many open/close cycles.
-        {
+        // across many open/close cycles. Private self-test handles are ephemeral
+        // and isolated, so they stay out of the global registry.
+        if !internal_self_test {
             let mut registry = lock_recover(&LIVE_HANDLES);
             registry.retain(|w| w.strong_count() > 0);
             registry.push(Arc::downgrade(&handle));

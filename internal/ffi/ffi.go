@@ -69,6 +69,8 @@ package ffi
 #cgo nocallback gusset_handle_ring
 #cgo noescape gusset_ring_release
 #cgo nocallback gusset_ring_release
+#cgo noescape gusset_self_test
+#cgo nocallback gusset_self_test
 #include "gusset.h"
 */
 import "C"
@@ -647,4 +649,16 @@ func BufAlloc(h unsafe.Pointer, len int) (uint64, []byte, error) {
 func BufFree(h unsafe.Pointer, id uint64) error {
 	var st C.FfiStatus
 	return checkStatus(C.gusset_buf_free((*C.GussetHandle)(h), C.uint64_t(id), &st), &st)
+}
+
+// SelfTest runs Gusset's isolated runtime self-test on a private one-slot
+// handle and returns the observed worker thread stack size in bytes.
+func SelfTest() (uint64, error) {
+	var stackBytes C.uint64_t
+	var st C.FfiStatus
+	code := C.gusset_self_test(&stackBytes, &st)
+	if code != C.FFI_OK {
+		return 0, statusToError(&st)
+	}
+	return uint64(stackBytes), nil
 }

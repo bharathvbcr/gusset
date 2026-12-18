@@ -34,7 +34,7 @@ pub(super) struct Startup {
 ///
 /// The worker calls this under a second `catch_unwind`, so the unit — and the
 /// input payload it owns — is consumed and dropped in here, inside that firewall.
-fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
+fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit, is_self_test: bool) -> JobResult {
     unit.ctx.mark_dequeued();
 
     // Check cancellation before starting
@@ -53,7 +53,13 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
     // `resume_unwind` (rayon, cross-thread joins) never runs the hook, so the
     // stale entry was reported as this job's panic site.
     let _ = take_panic_location();
-    let dispatch_res = catch_unwind(AssertUnwindSafe(|| default_dispatch(&unit.ctx, slice)));
+    let dispatch_res = catch_unwind(AssertUnwindSafe(|| {
+        if is_self_test {
+            super::diagnostic::diagnostic_dispatch(&unit.ctx, slice).map(JobOutput::Bytes)
+        } else {
+            default_dispatch(&unit.ctx, slice)
+        }
+    }));
 
     match dispatch_res {
         Ok(Ok(JobOutput::Bytes(out))) => JobResult::Ok(out),
@@ -294,6 +300,7 @@ impl Handle {
             let weak_clone = weak_handle.clone();
             let exited = Arc::clone(&self.exited);
             let receiver_clone = Arc::clone(&self.receiver);
+            let is_self_test = self.internal_self_test;
             // Monotonic, so a respawned worker never reuses a retired worker's name
             // in a thread dump (workers.len() shrinks when dead entries are reaped).
             let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
@@ -425,7 +432,7 @@ impl Handle {
                         // duplicate the ticket), so that ticket may stay
                         // uncompleted until Close or its deadline.
                         let result = match catch_unwind(AssertUnwindSafe(|| {
-                            execute_unit(&weak_clone, unit)
+                            execute_unit(&weak_clone, unit, is_self_test)
                         })) {
                             Ok(r) => r,
                             Err(payload) => caught_panic(&weak_clone, payload, |msg| {

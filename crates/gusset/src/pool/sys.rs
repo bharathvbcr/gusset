@@ -645,6 +645,82 @@ pub(crate) fn close_fd_with(fd: i32, close: impl FnOnce(i32) -> i32) {
     }
 }
 
+/// Creates a POSIX pipe and returns `(read_fd, write_fd)`.
+pub(crate) fn create_pipe() -> Result<(i32, i32)> {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+/// Reads a single 8-byte native-endian completion ticket from `fd`, waiting up
+/// to `timeout`. Retries on `EINTR`.
+pub(crate) fn read_ticket_timeout(fd: i32, timeout: std::time::Duration) -> Result<u64> {
+    if fd < 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid file descriptor",
+        ));
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut buf = [0u8; 8];
+    let mut read_so_far = 0usize;
+
+    while read_so_far < buf.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "timed out waiting for self-test completion ticket",
+            ));
+        }
+        let timeout_ms = remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single-element `pollfd`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready < 0 {
+            let err = Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        if ready == 0 {
+            continue;
+        }
+        // SAFETY: `buf[read_so_far..]` is valid writable memory.
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf[read_so_far..].as_mut_ptr() as *mut libc::c_void,
+                buf.len() - read_so_far,
+            )
+        };
+        if n < 0 {
+            let err = Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(Error::new(
+                ErrorKind::UnexpectedEof,
+                "self-test completion pipe closed before ticket arrived",
+            ));
+        }
+        read_so_far += n as usize;
+    }
+
+    Ok(u64::from_ne_bytes(buf))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

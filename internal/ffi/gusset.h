@@ -197,6 +197,12 @@ void gusset_drain_logs(uint8_t* buf, size_t len, size_t* out_written);
  * itself. */
 int32_t gusset_buf_alloc(GussetHandle* handle, size_t len, uint64_t* out_id, uint8_t** out_ptr, FfiStatus* status);
 int32_t gusset_buf_free(GussetHandle* handle, uint64_t id, FfiStatus* status);
+/* Runs an isolated runtime self-test on a private one-slot handle without
+ * consulting or mutating GLOBAL_ENGINE, ENGINE_REGISTRY, or any live handle.
+ * Verifies worker stack sizing, allocator stats reachability, catch_unwind
+ * panic containment, and handle poisoning, then closes the private handle.
+ * out_worker_stack_bytes and status may be NULL. */
+int32_t gusset_self_test(uint64_t* out_worker_stack_bytes, FfiStatus* status);
 
 #ifdef __cplusplus
 }

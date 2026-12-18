@@ -11,6 +11,7 @@ gusset_handle_open
 gusset_handle_ring
 gusset_init
 gusset_ring_release
+gusset_self_test
 gusset_shutdown
 gusset_status_free
 gusset_submit

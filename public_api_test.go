@@ -17,7 +17,10 @@ import (
 
 var updatePublicAPI = flag.Bool("update-public-api", false, "rewrite testdata/public_api.txt from the current exported surface")
 
-const publicAPIFile = "testdata/public_api.txt"
+const (
+	publicAPIFile            = "testdata/public_api.txt"
+	gussetcheckPublicAPIFile = "testdata/gussetcheck_public_api.txt"
+)
 
 // TestPublicSurfaceMatchesCommittedList is the Go half of what
 // tests/rust/exports_match.rs does for the C ABI: the exported surface
@@ -33,32 +36,38 @@ const publicAPIFile = "testdata/public_api.txt"
 //
 // Regenerate with: go test -run TestPublicSurfaceMatchesCommittedList -update-public-api .
 func TestPublicSurfaceMatchesCommittedList(t *testing.T) {
-	got, err := publicSurface(".")
+	checkPublicSurface(t, ".", "gusset", publicAPIFile)
+	checkPublicSurface(t, "gussetcheck", "gussetcheck", gussetcheckPublicAPIFile)
+}
+
+func checkPublicSurface(t *testing.T, dir, pkgName, goldenFile string) {
+	t.Helper()
+	got, err := publicSurface(dir, pkgName)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if *updatePublicAPI {
-		if err := os.MkdirAll(filepath.Dir(publicAPIFile), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(goldenFile), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(publicAPIFile, []byte(got), 0o644); err != nil {
+		if err := os.WriteFile(goldenFile, []byte(got), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-	want, err := os.ReadFile(publicAPIFile)
+	want, err := os.ReadFile(goldenFile)
 	if err != nil {
 		t.Fatalf("%v; create it with -update-public-api", err)
 	}
 	if got != string(want) {
-		t.Errorf("the exported surface of package gusset differs from %s.\n%s\nIf the change is intended, regenerate with: go test -run TestPublicSurfaceMatchesCommittedList -update-public-api .", publicAPIFile, lineDiff(string(want), got))
+		t.Errorf("the exported surface of package %s differs from %s.\n%s\nIf the change is intended, regenerate with: go test -run TestPublicSurfaceMatchesCommittedList -update-public-api .", pkgName, goldenFile, lineDiff(string(want), got))
 	}
 }
 
 // publicSurface renders every exported declaration of the package in dir, one
 // declaration per entry, sorted, using the build context's file selection so a
 // platform-specific file is judged as the toolchain would judge it.
-func publicSurface(dir string) (string, error) {
+func publicSurface(dir, pkgName string) (string, error) {
 	pkg, err := build.ImportDir(dir, 0)
 	if err != nil {
 		return "", err
@@ -87,7 +96,7 @@ func publicSurface(dir string) (string, error) {
 		}
 	}
 	sort.Strings(entries)
-	return "// Exported surface of package gusset. Generated: see public_api_test.go.\n" + strings.Join(entries, "\n") + "\n", nil
+	return "// Exported surface of package " + pkgName + ". Generated: see public_api_test.go.\n" + strings.Join(entries, "\n") + "\n", nil
 }
 
 func exportedReceiver(recv *ast.FieldList) bool {
@@ -189,7 +198,7 @@ func TestPublicSurfaceSeesAnAddedExport(t *testing.T) {
 		}
 	}
 	write("package p\nfunc Open() error { return nil }\ntype T struct{ A int; b int }\nfunc (T) M() {}\nfunc (T) m() {}\nconst c = 1\n")
-	before, err := publicSurface(dir)
+	before, err := publicSurface(dir, "p")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +220,7 @@ func TestPublicSurfaceSeesAnAddedExport(t *testing.T) {
 		"removed export": "package p\ntype T struct{ A int; b int }\nfunc (T) M() {}\n",
 	} {
 		write(src)
-		after, err := publicSurface(dir)
+		after, err := publicSurface(dir, "p")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -237,7 +246,7 @@ func TestPublicSurfaceIgnoresCommentsInsideAnEntry(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "p.go"), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		got, err := publicSurface(dir)
+		got, err := publicSurface(dir, "p")
 		if err != nil {
 			t.Fatal(err)
 		}
