@@ -276,6 +276,211 @@ func TestMultiEngine_DiagnosticEnginePrecedence(t *testing.T) {
 	}
 }
 
+type pinnedPitfallTraceCarrier struct {
+	traceID [16]byte
+	spanID  [8]byte
+}
+
+func (c pinnedPitfallTraceCarrier) TraceID() [16]byte { return c.traceID }
+func (c pinnedPitfallTraceCarrier) SpanID() [8]byte   { return c.spanID }
+
+// TestMultiEngine_WithPinnedOpcode verifies that WithPinnedOpcode locks dispatch
+// to the configured opcode across Call, CallBuffer, and Submit, ignoring valid and
+// malformed OpcodeContextKey values while preserving trace and deadline propagation.
+func TestMultiEngine_WithPinnedOpcode(t *testing.T) {
+	t.Run("PinnedZero_IgnoresOverridesAndMalformedAcrossEntryPoints", func(t *testing.T) {
+		h, err := gusset.Open(
+			gusset.WithPoolSize(2),
+			gusset.WithPinnedOpcode(0),
+			gusset.WithDiagnosticEngine(),
+		)
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+
+		baseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ctxs := []struct {
+			name string
+			ctx  context.Context
+		}{
+			{name: "override_opcode", ctx: gusset.ContextWithOpcode(baseCtx, 999)},
+			{name: "negative_int", ctx: context.WithValue(baseCtx, gusset.OpcodeContextKey, -1)},
+			{name: "non_integer", ctx: context.WithValue(baseCtx, gusset.OpcodeContextKey, "bad-opcode")},
+			{name: "oversized_uint64", ctx: context.WithValue(baseCtx, gusset.OpcodeContextKey, uint64(1)<<32)},
+		}
+
+		payload := []byte{0, 42}
+		for _, tc := range ctxs {
+			t.Run(tc.name, func(t *testing.T) {
+				// 1. Call
+				res, err := h.Call(tc.ctx, payload)
+				if err != nil {
+					t.Fatalf("Call failed on pinned handle: %v", err)
+				}
+				if !bytes.Equal(res, payload) {
+					t.Fatalf("Call got %v, want %v", res, payload)
+				}
+
+				// 2. CallBuffer
+				inBuf, err := h.NewBuffer(len(payload))
+				if err != nil {
+					t.Fatalf("NewBuffer failed: %v", err)
+				}
+				copy(inBuf.Bytes(), payload)
+				outBuf, err := h.CallBuffer(tc.ctx, inBuf)
+				_ = inBuf.Free()
+				if err != nil {
+					t.Fatalf("CallBuffer failed on pinned handle: %v", err)
+				}
+				gotBuf := append([]byte(nil), outBuf.Bytes()...)
+				_ = outBuf.Free()
+				if !bytes.Equal(gotBuf, payload) {
+					t.Fatalf("CallBuffer got %v, want %v", gotBuf, payload)
+				}
+
+				// 3. Submit + Wait
+				ticket, err := h.Submit(tc.ctx, payload)
+				if err != nil {
+					t.Fatalf("Submit failed on pinned handle: %v", err)
+				}
+				res, err = h.Wait(tc.ctx, ticket)
+				if err != nil {
+					t.Fatalf("Wait failed on pinned handle: %v", err)
+				}
+				if !bytes.Equal(res, payload) {
+					t.Fatalf("Submit+Wait got %v, want %v", res, payload)
+				}
+			})
+		}
+	})
+
+	t.Run("PinnedNonzero_BlocksDiagnosticPanicSpoofing", func(t *testing.T) {
+		// Pin to unregistered opcode 999 with diagnostic engine enabled.
+		// On an unpinned handle, ContextWithOpcode(ctx, 0) with payload []byte{1}
+		// reaches the diagnostic engine, panics, and poisons the handle.
+		h, err := gusset.Open(
+			gusset.WithPoolSize(2),
+			gusset.WithPinnedOpcode(999),
+			gusset.WithDiagnosticEngine(),
+		)
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		spoofCtx := gusset.ContextWithOpcode(ctx, 0)
+
+		// Call with panic payload must fail with unregistered opcode 999, never ErrPanic/ErrPoisoned.
+		_, err = h.Call(spoofCtx, []byte{1})
+		if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
+			t.Fatalf("spoofed context opcode 0 panicked/poisoned pinned handle: %v", err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "no engine handler registered") {
+			t.Fatalf("expected unregistered opcode refusal, got: %v", err)
+		}
+
+		// Handle must remain unpoisoned on subsequent calls.
+		_, err = h.Call(ctx, []byte{0, 1})
+		if errors.Is(err, gusset.ErrPoisoned) {
+			t.Fatalf("pinned handle became poisoned after spoof attempt: %v", err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "no engine handler registered") {
+			t.Fatalf("expected unregistered opcode refusal on follow-up call, got: %v", err)
+		}
+	})
+
+	t.Run("Pinned_PreservesTraceAndDeadline", func(t *testing.T) {
+		h, err := gusset.Open(
+			gusset.WithPoolSize(2),
+			gusset.WithPinnedOpcode(0),
+			gusset.WithDiagnosticEngine(),
+		)
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+
+		carrier := pinnedPitfallTraceCarrier{
+			traceID: [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+			spanID:  [8]byte{1, 2, 3, 4, 5, 6, 7, 8},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctx = context.WithValue(ctx, gusset.SpanContextKey, carrier)
+		ctx = gusset.ContextWithOpcode(ctx, 999)
+
+		res, err := h.Call(ctx, []byte{0, 7})
+		if err != nil {
+			t.Fatalf("pinned call with trace carrier failed: %v", err)
+		}
+		if !bytes.Equal(res, []byte{0, 7}) {
+			t.Fatalf("unexpected echo response: %v", res)
+		}
+
+		expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer expiredCancel()
+		expiredCtx = gusset.ContextWithOpcode(expiredCtx, 999)
+		_, err = h.Call(expiredCtx, []byte{0, 7})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on pinned handle, got: %v", err)
+		}
+	})
+
+	t.Run("OptionComposition_LastOptionWins", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// WithOpcode(999) followed by WithPinnedOpcode(0): pinned to 0.
+		hPinned, err := gusset.Open(
+			gusset.WithPoolSize(2),
+			gusset.WithOpcode(999),
+			gusset.WithPinnedOpcode(0),
+			gusset.WithDiagnosticEngine(),
+		)
+		if err != nil {
+			t.Fatalf("Open(WithOpcode, WithPinnedOpcode) failed: %v", err)
+		}
+		defer hPinned.Close()
+
+		res, err := hPinned.Call(gusset.ContextWithOpcode(ctx, 999), []byte{0, 5})
+		if err != nil {
+			t.Fatalf("expected pinned opcode 0 to succeed, got: %v", err)
+		}
+		if !bytes.Equal(res, []byte{0, 5}) {
+			t.Fatalf("unexpected echo response: %v", res)
+		}
+
+		// WithPinnedOpcode(0) followed by WithOpcode(999): unpinned default 999.
+		hUnpinned, err := gusset.Open(
+			gusset.WithPoolSize(2),
+			gusset.WithPinnedOpcode(0),
+			gusset.WithOpcode(999),
+			gusset.WithDiagnosticEngine(),
+		)
+		if err != nil {
+			t.Fatalf("Open(WithPinnedOpcode, WithOpcode) failed: %v", err)
+		}
+		defer hUnpinned.Close()
+
+		if _, err := hUnpinned.Call(ctx, []byte{0, 5}); err == nil || !strings.Contains(err.Error(), "no engine handler registered") {
+			t.Fatalf("expected unregistered opcode 999, got: %v", err)
+		}
+		res, err = hUnpinned.Call(gusset.ContextWithOpcode(ctx, 0), []byte{0, 5})
+		if err != nil {
+			t.Fatalf("expected ContextWithOpcode(0) override on unpinned handle to succeed, got: %v", err)
+		}
+		if !bytes.Equal(res, []byte{0, 5}) {
+			t.Fatalf("unexpected echo response: %v", res)
+		}
+	})
+}
+
 // TestZeroCopyEgress_ConcurrentStress tests high concurrency with WaitBuffer.
 func TestZeroCopyEgress_ConcurrentStress(t *testing.T) {
 	h, err := gusset.Open(gusset.WithPoolSize(8), gusset.WithDiagnosticEngine())

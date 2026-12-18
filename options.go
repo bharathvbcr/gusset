@@ -25,6 +25,7 @@ type handleConfig struct {
 	// crosses the pipe. Unexported: it exists for tests and A/B benchmarks.
 	pipeOnly          bool
 	defaultOpcode     uint32
+	opcodePinned      bool
 	bufferBudget      int64
 	maxUncollected    int
 	maxUncollectedSet bool
@@ -112,9 +113,37 @@ func WithBufferBudget(bytes int64) Option {
 // and set_engine_handler replaces the global engine instead of refusing a
 // second install, so with several engines in one process give each a nonzero
 // opcode. docs/adoption.md covers re-registering engines after a poisoned handle.
+//
+// Calls on a handle configured with WithOpcode still honor [ContextWithOpcode]
+// overrides; use [WithPinnedOpcode] to lock the handle to a single opcode. When
+// both WithOpcode and [WithPinnedOpcode] are passed to [Open], the last option
+// wins for both the opcode value and whether context overrides are ignored.
 func WithOpcode(opcode uint32) Option {
 	return func(c *handleConfig) {
 		c.defaultOpcode = opcode
+		c.opcodePinned = false
+	}
+}
+
+// WithPinnedOpcode sets the engine dispatch opcode for this handle and ignores
+// [ContextWithOpcode] / [OpcodeContextKey] overrides on every call (R9).
+//
+// The opcode follows the same routing rule as [WithOpcode]: opcode 0 dispatches
+// to the global engine (or the diagnostic engine when [WithDiagnosticEngine] is
+// set), and a nonzero opcode dispatches only to the engine registered for that
+// exact opcode.
+//
+// Because a pinned handle skips reading [OpcodeContextKey] from the call context,
+// both valid and malformed context opcode values are ignored, while [SpanContextKey]
+// trace propagation and context deadlines continue to apply normally.
+//
+// When both [WithOpcode] and WithPinnedOpcode are passed to [Open], the last
+// option wins for both the opcode value and the pinned state: a later
+// WithPinnedOpcode pins the opcode, and a later WithOpcode unpins it.
+func WithPinnedOpcode(opcode uint32) Option {
+	return func(c *handleConfig) {
+		c.defaultOpcode = opcode
+		c.opcodePinned = true
 	}
 }
 

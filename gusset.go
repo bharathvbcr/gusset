@@ -429,8 +429,9 @@ type opcodeContextKey struct{}
 
 // ContextWithOpcode attaches an engine dispatch opcode to the context.
 // Overrides the default opcode configured on the Handle for the calls made with
-// that context. The routing rule is WithOpcode's: opcode 0 is the global
-// engine, a nonzero opcode needs an engine registered for exactly that opcode.
+// that context, unless the Handle was opened with [WithPinnedOpcode]. The
+// routing rule is WithOpcode's: opcode 0 is the global engine, a nonzero opcode
+// needs an engine registered for exactly that opcode.
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 	return context.WithValue(ctx, OpcodeContextKey, opcode)
 }
@@ -444,9 +445,12 @@ func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 // recovered: it unwound through submit with the permit taken, and the permit
 // was gone for the life of the handle (I4). Out here nothing is held yet.
 //
+// When opcodePinned is true, OpcodeContextKey is not consulted so header.Reserved
+// remains defaultOpcode and malformed context opcode values are ignored.
+//
 // An opcode that does not fit in the header's u32 is an error. Narrowing it
 // used to store the low 32 bits, and `1<<32` became 0 — the diagnostic engine.
-func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi.CallHeader, error) {
+func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, opcodePinned bool) (ffi.CallHeader, error) {
 	header := ffi.CallHeader{
 		Flags:    flags,
 		Reserved: defaultOpcode,
@@ -462,12 +466,14 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi
 		}
 	}
 
-	if opVal := ctx.Value(OpcodeContextKey); opVal != nil {
-		op, err := opcodeFromContext(opVal)
-		if err != nil {
-			return header, err
+	if !opcodePinned {
+		if opVal := ctx.Value(OpcodeContextKey); opVal != nil {
+			op, err := opcodeFromContext(opVal)
+			if err != nil {
+				return header, err
+			}
+			header.Reserved = op
 		}
-		header.Reserved = op
 	}
 
 	return header, nil

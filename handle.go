@@ -34,6 +34,7 @@ type handleState struct {
 	ptr           unsafe.Pointer
 	callFlags     uint32
 	defaultOpcode uint32
+	opcodePinned  bool
 	sem           chan struct{}
 	// ring is the attached completion ring, if any (Owner nil when not).
 	// drainPipe releases it once it has stopped reading.
@@ -211,6 +212,7 @@ func Open(opts ...Option) (*Handle, error) {
 		ptr:           hPtr,
 		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
 		defaultOpcode: cfg.defaultOpcode,
+		opcodePinned:  cfg.opcodePinned,
 		bufBudget:     cfg.bufferBudget,
 		sem:           make(chan struct{}, cfg.poolSize),
 		ring:          ring,
