@@ -270,6 +270,9 @@ where
     F: FnOnce() -> Result<R, FfiError>,
 {
     if !status.is_null() {
+        // SAFETY: `status` is non-null and caller guarantees it points to
+        // valid, aligned, writable memory for an `FfiStatus`. `ptr::write`
+        // avoids dropping potentially uninitialised memory.
         unsafe {
             ptr::write(status, FfiStatus::ok());
         }
@@ -283,6 +286,8 @@ where
     match unwind_result {
         Ok(Ok(val)) => {
             if !status.is_null() {
+                // SAFETY: `status` is non-null, valid for writes per caller
+                // contract, and was initialised to `FfiStatus::ok()` above.
                 unsafe {
                     (*status).code = FFI_OK;
                 }
@@ -302,6 +307,9 @@ where
                     Some(f) => (f.as_ptr(), f.len()),
                     None => (ptr::null(), 0),
                 };
+                // SAFETY: `status` is non-null and valid for writes per caller
+                // contract; the `FfiStatus::ok()` written above owns no message
+                // allocation, so `ptr::write` does not leak.
                 unsafe {
                     ptr::write(
                         status,
@@ -339,6 +347,9 @@ where
                         }
                     }
                 };
+                // SAFETY: `status` is non-null and valid for writes per caller
+                // contract; the `FfiStatus::ok()` written above owns no message
+                // allocation, so `ptr::write` does not leak.
                 unsafe {
                     ptr::write(status, st);
                 }
@@ -524,6 +535,33 @@ mod tests {
             })
         };
         assert_eq!(st.code, FFI_PANIC);
+        unsafe { gusset_status_free(&mut st) };
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn release_overflow_checks_trap_integer_overflow() {
+        // Fails under `--release` (`cfg!(not(debug_assertions))`) unless
+        // `[profile.release]` sets `overflow-checks = true`.
+        let sum = std::hint::black_box(usize::MAX) + std::hint::black_box(1);
+        std::hint::black_box(sum);
+    }
+
+    #[test]
+    fn ffi_guard_catches_integer_overflow_panic() {
+        let mut st = FfiStatus::ok();
+        let res: Result<usize, i32> = unsafe {
+            ffi_guard_code(&mut st, || {
+                Ok(std::hint::black_box(usize::MAX) + std::hint::black_box(1))
+            })
+        };
+        assert_eq!(res, Err(FFI_PANIC));
+        assert_eq!(st.code, FFI_PANIC);
+        assert!(
+            msg_of(&st).contains("overflow"),
+            "expected overflow message, got: {}",
+            msg_of(&st)
+        );
         unsafe { gusset_status_free(&mut st) };
     }
 }

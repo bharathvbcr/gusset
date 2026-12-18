@@ -298,8 +298,12 @@ vp_baked_commit() {
 
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
-# reach for unwrap.
-step_cargo_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
+# reach for unwrap. The --lib pass additionally enforces safety comments on
+# every non-test unsafe block and impl.
+step_cargo_clippy() {
+	cargo clippy --locked --workspace --all-targets -- -D warnings &&
+		cargo clippy --locked --lib -- -D clippy::undocumented_unsafe_blocks
+}
 
 step_cargo_fmt() { cargo fmt --all -- --check; }
 

@@ -21,6 +21,7 @@ overflow-checks = true
 
 [profile.release]
 panic = "unwind"
+overflow-checks = true
 codegen-units = 1
 lto = "fat"
 opt-level = 3
