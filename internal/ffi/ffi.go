@@ -498,12 +498,26 @@ type Ring struct {
 
 // Completion ring layout (gusset.h).
 const (
-	RingOffCapacity   = uintptr(C.GUSSET_RING_OFF_CAPACITY)
-	RingOffSlotBytes  = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
-	RingOffWaiting    = uintptr(C.GUSSET_RING_OFF_WAITING)
-	RingOffOverflow   = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
-	RingSlotBytes     = uintptr(C.GUSSET_RING_SLOT_BYTES)
-	RingSlotOffRecord = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingOffCapacity         = uintptr(C.GUSSET_RING_OFF_CAPACITY)
+	RingOffSlotBytes        = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
+	RingOffWaiting          = uintptr(C.GUSSET_RING_OFF_WAITING)
+	RingOffOverflow         = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
+	RingSlotBytes           = uintptr(C.GUSSET_RING_SLOT_BYTES)
+	RingSlotOffRecord       = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingSlotOffQueueDelayNS = uintptr(C.GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS)
+	RingSlotOffExecNS       = uintptr(C.GUSSET_RING_SLOT_OFF_EXEC_NS)
+	RingSlotOffWorkerID     = uintptr(C.GUSSET_RING_SLOT_OFF_WORKER_ID)
+	RingSlotOffOutcomeFlags = uintptr(C.GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS)
+)
+
+// Ring slot outcome flags (gusset.h).
+const (
+	OutcomeOK                   uint32 = C.GUSSET_OUTCOME_OK
+	OutcomeErr                  uint32 = C.GUSSET_OUTCOME_ERR
+	OutcomeCancelled            uint32 = C.GUSSET_OUTCOME_CANCELLED
+	OutcomePanic                uint32 = C.GUSSET_OUTCOME_PANIC
+	OutcomeInline               uint32 = C.GUSSET_OUTCOME_INLINE
+	OutcomeTelemetryUnavailable uint32 = C.GUSSET_OUTCOME_TELEMETRY_UNAVAILABLE
 )
 
 // HandleRing attaches a completion ring to the handle.

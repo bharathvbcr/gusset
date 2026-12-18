@@ -129,6 +129,11 @@ impl JobContext {
         self.dequeued_at = Some(Instant::now());
     }
 
+    /// Returns the instant when this job was dequeued, if marked.
+    pub fn dequeued_at(&self) -> Option<Instant> {
+        self.dequeued_at
+    }
+
     /// Time spent waiting in the worker queue before execution began.
     pub fn queue_delay(&self) -> Option<Duration> {
         self.dequeued_at

@@ -34,9 +34,7 @@ pub(super) struct Startup {
 ///
 /// The worker calls this under a second `catch_unwind`, so the unit — and the
 /// input payload it owns — is consumed and dropped in here, inside that firewall.
-fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
-    unit.ctx.mark_dequeued();
-
+fn execute_unit(weak: &Weak<Handle>, unit: WorkUnit) -> JobResult {
     // Check cancellation before starting
     if let Err(reason) = unit.ctx.check() {
         return JobResult::Cancelled(reason);
@@ -155,6 +153,7 @@ fn deliver(
     ticket: u64,
     result: JobResult,
     wants_inline: bool,
+    telemetry: super::ring::SlotTelemetry,
     #[cfg(test)] trace: [u8; 16],
 ) {
     let Some(h) = weak.upgrade() else {
@@ -174,7 +173,7 @@ fn deliver(
         }),
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        h.complete(ticket, result, wants_inline)
+        h.complete(ticket, result, wants_inline, telemetry)
     })) {
         if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
             crate::ffi::log_event(&format!(
@@ -401,10 +400,19 @@ impl Handle {
                     loop {
                         // Spin briefly, then park (see pool::queue). None once
                         // the handle closed and the queue is drained.
-                        let unit = match receiver_clone.pop() {
+                        let mut unit = match receiver_clone.pop() {
                             Some(u) => u,
                             None => break,
                         };
+                        unit.ctx.mark_dequeued();
+                        let queue_delay_ns = unit
+                            .ctx
+                            .queue_delay()
+                            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+                        let exec_start = unit
+                            .ctx
+                            .dequeued_at()
+                            .unwrap_or_else(|| unit.ctx.submit_instant());
                         let ticket = unit.ticket;
                         #[cfg(test)]
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
@@ -432,6 +440,14 @@ impl Handle {
                                 format!("worker fault outside the engine call: {}", msg)
                             }),
                         };
+                        let exec_ns =
+                            u64::try_from(exec_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        let telemetry = super::ring::SlotTelemetry {
+                            queue_delay_ns,
+                            exec_ns,
+                            worker_id: u32::try_from(worker_id).unwrap_or(u32::MAX),
+                            outcome_flags: 0,
+                        };
 
                         // Store result and wake netpoller if handle still alive.
                         // Guarded as a third layer: `deliver` guards each step
@@ -446,6 +462,7 @@ impl Handle {
                                 ticket,
                                 result,
                                 wants_inline,
+                                telemetry,
                                 #[cfg(test)]
                                 trace,
                             )

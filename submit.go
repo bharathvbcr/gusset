@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -196,6 +197,11 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		return 0, err
 	}
 
+	var startAt time.Time
+	if s.observer != nil {
+		startAt = time.Now()
+	}
+
 	// Acquire semaphore slot. drainDone closes when the reader stops for good;
 	// after that no completion can be delivered, and a submitter parked here
 	// on a full pool used to stay parked until Close — forever, with a
@@ -253,6 +259,11 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		s.mu.Unlock()
 	}
 
+	var submitAt time.Time
+	if s.observer != nil {
+		submitAt = time.Now()
+	}
+
 	stampTimeout(ctx, &header)
 	if !s.enterCgo() {
 		<-s.sem
@@ -273,8 +284,25 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		return 0, err
 	}
 
+	var earlyStats CallStats
+	var hasEarlyStats bool
 	s.mu.Lock()
 	s.semTickets[ticket] = struct{}{}
+	if s.observer != nil {
+		timing := callTiming{
+			startAt:  startAt,
+			submitAt: submitAt,
+			semWait:  submitAt.Sub(startAt),
+			opcode:   header.Reserved,
+		}
+		if early, ok := s.earlyTelemetry[ticket]; ok {
+			delete(s.earlyTelemetry, ticket)
+			earlyStats = buildCallStats(ticket, timing, early.telemetry, early.completedAt, early.err)
+			hasEarlyStats = true
+		} else {
+			s.callTimings[ticket] = timing
+		}
+	}
 	// The reader can deliver this ticket before we get here: the worker ran
 	// between gusset_submit returning and this insert. deliver stored the
 	// result and left the permit, because the ticket was not in semTickets
@@ -289,6 +317,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	s.cgoMu.RUnlock()
 	if releaseNow {
 		<-s.sem
+	}
+	if hasEarlyStats {
+		s.invokeObserver(earlyStats)
 	}
 
 	return ticket, nil
