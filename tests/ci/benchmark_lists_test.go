@@ -79,6 +79,10 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip": "seed study; see BenchmarkBatch16.",
 	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
+
+	"bench/baselines:BenchmarkBaselinesSerial":         "ecosystem transport comparison in its own isolated module (bench/baselines/go.mod) with wazero, purego, and gRPC; recorded by `make bench-baselines`.",
+	"bench/baselines:BenchmarkBaselinesParallel":       "ecosystem transport comparison; recorded by `make bench-baselines`.",
+	"bench/baselines:BenchmarkBaselinesThreadPressure": "measures 512-concurrency OS threads across eight runtimes, one transport per process; recorded by `make bench-baselines`.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a

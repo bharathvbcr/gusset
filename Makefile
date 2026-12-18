@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-baselines bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -264,6 +264,41 @@ bench-scaling: linked-target-dir
 	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
 
+# Ecosystem transport baselines: PureGo, RawCgo, SemCgo, Gusset, IsolateIPC,
+# PuregoFFI, WasmWazero, and GrpcSidecar on the identical rs_spin workload.
+#
+# Lives in an isolated module (bench/baselines/go.mod) and Rust workspace
+# (bench/baselines/rs/Cargo.toml) so wazero, purego, and gRPC never enter the
+# root module or bench/seed/go. Every transport arm runs in its own process
+# through bench/record.sh, and thread-pressure arms write one file per
+# transport so Go OS threads created by one runtime never contaminate another.
+BASELINES_BENCHTIME ?= 500ms
+BASELINES_COUNT ?= 6
+BASELINES_TRANSPORTS := PureGo RawCgo SemCgo Gusset IsolateIPC PuregoFFI WasmWazero GrpcSidecar
+bench-baselines: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	cargo build --locked --release --manifest-path bench/baselines/rs/Cargo.toml -p spin-cdylib
+	rustup target add wasm32-unknown-unknown
+	cargo build --locked --release --manifest-path bench/baselines/rs/Cargo.toml -p spin-cdylib --target wasm32-unknown-unknown
+	cargo build --locked --release --manifest-path bench/baselines/rs/Cargo.toml -p grpc-spin-server
+	go generate ./internal/ffi
+	mkdir -p bench/results/baselines
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh \
+		bench/results/baselines/transport-$(CROSS_SUFFIX) $(BASELINES_BENCHTIME) $(BASELINES_COUNT) \
+		BaselinesSerial/PureGo BaselinesSerial/RawCgo BaselinesSerial/SemCgo BaselinesSerial/Gusset \
+		BaselinesSerial/IsolateIPC BaselinesSerial/PuregoFFI BaselinesSerial/WasmWazero BaselinesSerial/GrpcSidecar \
+		BaselinesParallel/PureGo BaselinesParallel/RawCgo BaselinesParallel/SemCgo BaselinesParallel/Gusset \
+		BaselinesParallel/IsolateIPC BaselinesParallel/PuregoFFI BaselinesParallel/WasmWazero BaselinesParallel/GrpcSidecar
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-purego-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/PureGo'
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-rawcgo-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/RawCgo'
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-semcgo-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/SemCgo'
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-gusset-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/Gusset'
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-isolateipc-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/IsolateIPC'
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-puregoffi-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/PuregoFFI'
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-wasmwazero-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/WasmWazero'
+	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-grpcsidecar-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/GrpcSidecar'
+
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo
 # arm of record.sh, so it takes the same lock, idle checks and provenance header
@@ -384,6 +419,6 @@ docs-check:
 
 clean:
 	cargo clean
-	rm -rf examples/uniffi_bindgen_go/rust/target fuzz/target
+	rm -rf examples/uniffi_bindgen_go/rust/target fuzz/target bench/baselines/rs/target
 	rm -f bench/results/tmp* bench/results/*.tmp internal/ffi/zz_archive_hash.go
 
