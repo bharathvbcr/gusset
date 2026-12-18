@@ -98,13 +98,16 @@ type handleState struct {
 	uncollectedCh chan struct{}
 }
 
-// inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
-// Results this size and under are copied onto the Go heap in drainPipe so a
-// one-byte Call does not pay a Buffer wrapper and AddCleanup. Larger results
-// keep take()'s Rust buffer id until a waiter consumes it: WaitBuffer wraps
-// with no Go copy, Wait copies out and frees. Wrapping in drainPipe taxed
-// Wait with a Buffer object it immediately destroyed (6 allocs/op vs 3).
-const inlineResultBytes = 4096
+// MaxInlineBytes is the 4 KiB inline copy limit for both ingress and egress (R16).
+// Inputs up to MaxInlineBytes bytes are copied during Submit and Call; larger
+// inputs must travel in a Rust-owned Buffer from NewBuffer (submitted via
+// CallBuffer or Submit). On egress, results this size and under are copied onto
+// the Go heap in drainPipe so a one-byte Call does not pay a Buffer wrapper and
+// AddCleanup. Larger results keep take()'s Rust buffer id until a waiter consumes
+// it: WaitBuffer wraps with no Go copy, Wait copies out and frees. Wrapping in
+// drainPipe taxed Wait with a Buffer object it immediately destroyed (6 allocs/op
+// vs 3).
+const MaxInlineBytes = 4096
 
 // Handle represents an active Gusset runtime session (I4).
 type Handle struct {

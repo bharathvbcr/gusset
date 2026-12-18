@@ -16,6 +16,7 @@ package isolate
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -38,7 +39,7 @@ const (
 
 // maxInlineInput is the in-process copy limit (R16), kept so a payload one
 // mode accepts the other does not refuse.
-const maxInlineInput = 4096
+const maxInlineInput = gusset.MaxInlineBytes
 
 // Frame bounds. A request carries at most maxInlineInput bytes, base64 in
 // JSON, so 64 KiB is generous. A response carries one result of at most
@@ -140,12 +141,36 @@ type remoteError struct {
 func (e *remoteError) Error() string { return e.msg }
 func (e *remoteError) Unwrap() error { return e.base }
 
+// boundedFrameWriter buffers JSON encoded by json.NewEncoder while refusing
+// writes that would exceed limit bytes (plus one trailing '\n' appended by
+// json.Encoder.Encode, which writeFrame trims before framing).
+type boundedFrameWriter struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedFrameWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// Allow 1 extra byte only for json.Encoder.Encode's trailing '\n'.
+	rem := b.limit - b.buf.Len()
+	if len(p) > rem+1 || (len(p) == rem+1 && p[len(p)-1] != '\n') {
+		return 0, fmt.Errorf("isolate: frame exceeds the %d-byte limit", b.limit)
+	}
+	return b.buf.Write(p)
+}
+
 // writeFrame writes v as a 4-byte big-endian length and a JSON body.
 func writeFrame(w io.Writer, v any, limit int) error {
-	body, err := json.Marshal(v)
-	if err != nil {
+	if limit < 0 {
+		return fmt.Errorf("isolate: frame exceeds the %d-byte limit", limit)
+	}
+	bw := boundedFrameWriter{limit: limit}
+	if err := json.NewEncoder(&bw).Encode(v); err != nil {
 		return err
 	}
+	body := bytes.TrimSuffix(bw.buf.Bytes(), []byte{'\n'})
 	if len(body) > limit {
 		return fmt.Errorf("isolate: frame of %d bytes exceeds the %d-byte limit", len(body), limit)
 	}
@@ -154,7 +179,7 @@ func writeFrame(w io.Writer, v any, limit int) error {
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
-	_, err = w.Write(body)
+	_, err := w.Write(body)
 	return err
 }
 
@@ -185,7 +210,7 @@ func readFrame(r *bufio.Reader, limit int, v any) error {
 		return fmt.Errorf("isolate: frame of %d bytes exceeds the %d-byte limit", length, limit)
 	}
 	body, err := io.ReadAll(io.LimitReader(r, int64(length)))
-	if len(body) == int(length) {
+	if err == nil && len(body) == int(length) {
 		return json.Unmarshal(body, v)
 	}
 	consumed := make([]byte, 4+len(body))

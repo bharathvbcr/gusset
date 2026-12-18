@@ -17,7 +17,7 @@ import (
 //	49      the smallest result that is stored and fetched with gusset_take
 //	256     typical small payloads, 1024 a typical RPC body
 //	4096    the largest result Go copies out of take()'s buffer in drainPipe
-//	        (inlineResultBytes), and the largest the worker leaves unpromoted
+//	        (gusset.MaxInlineBytes), and the largest the worker leaves unpromoted
 //	4097    the smallest result the worker promotes onto a Buffer, so take()
 //	        returns a pointer and the waiter owns the free
 //
@@ -28,7 +28,7 @@ var resultSizes = []int{0, 48, 49, 256, 1024, 4096, 4097}
 
 // maxInlineInput is MAX_INLINE_INPUT: the largest input copied during
 // gusset_submit. A request over it must travel in a Rust-owned Buffer.
-const maxInlineInput = 4096
+const maxInlineInput = gusset.MaxInlineBytes
 
 // echoRequest builds a diagnostic-engine request whose result is exactly n
 // bytes: mode 0 echoes its whole input, so the request is the result. The
