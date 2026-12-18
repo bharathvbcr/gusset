@@ -81,28 +81,44 @@ import (
 )
 
 const (
-	FFI_OK       = int(C.FFI_OK)
-	FFI_ERR      = int(C.FFI_ERR)
-	FFI_PANIC    = int(C.FFI_PANIC)
-	FFI_POISONED = int(C.FFI_POISONED)
-	FFI_BAD_ARG  = int(C.FFI_BAD_ARG)
+	FFI_OK          = int(C.FFI_OK)
+	FFI_ERR         = int(C.FFI_ERR)
+	FFI_PANIC       = int(C.FFI_PANIC)
+	FFI_POISONED    = int(C.FFI_POISONED)
+	FFI_BAD_ARG     = int(C.FFI_BAD_ARG)
+	FFI_ERR_PAYLOAD = int(C.FFI_ERR_PAYLOAD)
 )
 
 // Error represents an error returned across the FFI boundary.
 type Error struct {
-	Code int
-	Msg  string
-	File string
-	Line int
+	Code       int
+	DomainCode uint32
+	Msg        string
+	Payload    []byte
+	File       string
+	Line       int
 }
 
+// Error formats a human-readable summary. For FFI_ERR_PAYLOAD, raw binary
+// Payload bytes are never printed directly; only the status code, DomainCode,
+// and byte length are formatted.
 func (e *Error) Error() string {
+	if e.Code == FFI_ERR_PAYLOAD {
+		return fmt.Sprintf("gusset error [%d] (domain %d): binary payload (%d bytes)", e.Code, e.DomainCode, len(e.Payload))
+	}
 	if e.File != "" && e.Line > 0 {
 		return fmt.Sprintf("gusset error [%d]: %s (at %s:%d)", e.Code, e.Msg, e.File, e.Line)
+	}
+	if e.DomainCode != 0 {
+		return fmt.Sprintf("gusset error [%d] (domain %d): %s", e.Code, e.DomainCode, e.Msg)
 	}
 	return fmt.Sprintf("gusset error [%d]: %s", e.Code, e.Msg)
 }
 
+// Is matches another *Error by exact Code equality, plus context and shutdown
+// sentinels. FFI_ERR_PAYLOAD matches ErrPayload only and does not match
+// ErrGeneric: callers handling engines that return binary error payloads should
+// check errors.Is(err, ErrPayload) or extract *Error with errors.As.
 func (e *Error) Is(target error) bool {
 	if e == nil {
 		return false
@@ -143,6 +159,7 @@ var (
 	ErrPanic    = &Error{Code: FFI_PANIC}
 	ErrPoisoned = &Error{Code: FFI_POISONED}
 	ErrBadArg   = &Error{Code: FFI_BAD_ARG}
+	ErrPayload  = &Error{Code: FFI_ERR_PAYLOAD}
 )
 
 // checkStatus is the epilogue of the exports that return only an error: nil
@@ -188,14 +205,20 @@ func statusToError(st *C.FfiStatus) error {
 	}
 
 	code := int(st.code)
+	domainCode := uint32(st.domain_code)
 	var msg string
+	var payload []byte
 	if st.msg != nil && st.msg_len > 0 {
 		msgLen := st.msg_len
 		if msgLen > 65536 {
 			msgLen = 65536
 		}
 		b := C.GoBytes(unsafe.Pointer(st.msg), C.int(msgLen))
-		msg = string(b)
+		if code == FFI_ERR_PAYLOAD {
+			payload = b
+		} else {
+			msg = string(b)
+		}
 	}
 
 	var file string
@@ -212,10 +235,12 @@ func statusToError(st *C.FfiStatus) error {
 	C.gusset_status_free(st)
 
 	return &Error{
-		Code: code,
-		Msg:  msg,
-		File: file,
-		Line: line,
+		Code:       code,
+		DomainCode: domainCode,
+		Msg:        msg,
+		Payload:    payload,
+		File:       file,
+		Line:       line,
 	}
 }
 
@@ -235,7 +260,7 @@ const AbiTypeCount = 4
 // AbiFieldCount is the number of named fields across those structs, in the
 // same struct order and in each struct's declaration order. It has to match
 // the count Rust returns from gusset_abi_fields; a mismatch is a refused start.
-const AbiFieldCount = 17
+const AbiFieldCount = 18
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -250,6 +275,7 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"FfiStatus.file",
 	"FfiStatus.file_len",
 	"FfiStatus.line",
+	"FfiStatus.domain_code",
 	"AbiLayout.version",
 	"AbiLayout.sizes",
 	"AbiLayout.aligns",
@@ -266,11 +292,17 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagInlineError asks for small engine errors inside the completion record.
+// See GUSSET_FLAG_INLINE_ERROR in gusset.h.
+const FlagInlineError uint32 = C.GUSSET_FLAG_INLINE_ERROR
+
 // Completion record layout (gusset.h).
 const (
-	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
-	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
-	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
+	InlineRecordFlag      uint64 = C.GUSSET_INLINE_RECORD_FLAG
+	InlineErrorFlag       uint64 = C.GUSSET_INLINE_ERROR_FLAG
+	InlineErrorPayloadBit uint64 = C.GUSSET_INLINE_ERROR_PAYLOAD_BIT
+	InlineResultMax              = int(C.GUSSET_INLINE_RESULT_MAX)
+	InlineRecordMax              = int(C.GUSSET_INLINE_RECORD_MAX)
 )
 
 // TakeOwnedFlag marks a Take buffer id as the result's own buffer, which the
@@ -346,6 +378,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(status.file)),
 		uint32(unsafe.Offsetof(status.file_len)),
 		uint32(unsafe.Offsetof(status.line)),
+		uint32(unsafe.Offsetof(status.domain_code)),
 		uint32(unsafe.Offsetof(layout.version)),
 		uint32(unsafe.Offsetof(layout.sizes)),
 		uint32(unsafe.Offsetof(layout.aligns)),
@@ -365,6 +398,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(status.file)),
 		uint32(unsafe.Sizeof(status.file_len)),
 		uint32(unsafe.Sizeof(status.line)),
+		uint32(unsafe.Sizeof(status.domain_code)),
 		uint32(unsafe.Sizeof(layout.version)),
 		uint32(unsafe.Sizeof(layout.sizes)),
 		uint32(unsafe.Sizeof(layout.aligns)),

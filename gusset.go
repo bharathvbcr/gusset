@@ -38,8 +38,14 @@ type Error = ffi.Error
 
 var (
 	// ErrGeneric matches an *Error with status FFI_ERR: the engine or the
-	// runtime returned an error without panicking.
+	// runtime returned a UTF-8 error without panicking. It does not match
+	// FFI_ERR_PAYLOAD; check ErrPayload (or errors.As into *Error) for binary
+	// domain error payloads.
 	ErrGeneric = ffi.ErrGeneric
+	// ErrPayload matches an *Error with status FFI_ERR_PAYLOAD: the engine
+	// returned a structured binary error payload in Error.Payload alongside
+	// Error.DomainCode. It matches ErrPayload only and does not match ErrGeneric.
+	ErrPayload = ffi.ErrPayload
 	// ErrPanic matches an *Error with status FFI_PANIC: a panic was caught in
 	// Rust. The handle that ran the job is poisoned.
 	ErrPanic = ffi.ErrPanic
@@ -162,7 +168,7 @@ var errHandlePoisoned = &ffi.Error{
 // header drifting from the Rust structs.
 const (
 	// ExpectedAbiVersion is the version gusset_abi_layout must report.
-	ExpectedAbiVersion = 2
+	ExpectedAbiVersion = 3
 	// ExpectedHeaderSize is size_of CallHeader, in bytes.
 	ExpectedHeaderSize = 40
 	// ExpectedStatusSize is size_of FfiStatus, in bytes.

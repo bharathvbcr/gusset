@@ -38,7 +38,7 @@ func drainPipe(s *handleState) {
 	var procsAt time.Time
 
 	for {
-		ticket, inlineData, inline, err := tr.next()
+		rec, err := tr.nextRecord()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
 			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -82,18 +82,42 @@ func drainPipe(s *handleState) {
 			return
 		}
 
-		// A small success arrived whole in its record: no gusset_take, no
-		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
-		// the reader's buffer, so they are copied out before the next read.
-		if inline {
+		// A small success or error arrived whole in its record: no gusset_take,
+		// no registry buffer, no gusset_status_free, and no cgoMu. The bytes
+		// alias the reader's buffer, so they are copied out before the next read.
+		switch rec.kind {
+		case completionInlineOk:
 			var out []byte
-			if len(inlineData) > 0 {
-				out = make([]byte, len(inlineData))
-				copy(out, inlineData)
+			if len(rec.data) > 0 {
+				out = make([]byte, len(rec.data))
+				copy(out, rec.data)
 			}
-			handOff(ticket, callResult{data: out}, 0)
+			handOff(rec.ticket, callResult{data: out}, 0)
+			continue
+		case completionInlineErrMsg:
+			if s.closed.Load() {
+				handOff(rec.ticket, callResult{err: errDrainClosed}, 0)
+				continue
+			}
+			var msg string
+			if len(rec.data) > 0 {
+				msg = string(rec.data)
+			}
+			handOff(rec.ticket, callResult{err: &ffi.Error{
+				Code:       ffi.FFI_ERR,
+				DomainCode: rec.domainCode,
+				Msg:        msg,
+			}}, 0)
+			continue
+		case completionInlineErrPayload:
+			if s.closed.Load() {
+				handOff(rec.ticket, callResult{err: errDrainClosed}, 0)
+				continue
+			}
+			handOff(rec.ticket, callResult{err: newInlinePayloadError(rec.domainCode, rec.data)}, 0)
 			continue
 		}
+		ticket := rec.ticket
 
 		// Synchronize with handle close to eliminate UAF on s.ptr, without
 		// ever blocking. This goroutine used to wait on cgoMu.RLock behind
@@ -139,6 +163,38 @@ func drainPipe(s *handleState) {
 		s.cgoMu.RUnlock()
 
 		handOff(ticket, res, takeID)
+	}
+}
+
+// newInlinePayloadError builds an *ffi.Error for an inline binary error record,
+// copying data out of the reader's scratch buffer. Payloads up to 32 bytes are
+// co-allocated with the Error struct in a single allocation.
+func newInlinePayloadError(domainCode uint32, data []byte) *ffi.Error {
+	if len(data) == 0 {
+		return &ffi.Error{
+			Code:       ffi.FFI_ERR_PAYLOAD,
+			DomainCode: domainCode,
+		}
+	}
+	if len(data) <= 32 {
+		var box struct {
+			err ffi.Error
+			buf [32]byte
+		}
+		copy(box.buf[:], data)
+		box.err = ffi.Error{
+			Code:       ffi.FFI_ERR_PAYLOAD,
+			DomainCode: domainCode,
+			Payload:    box.buf[:len(data):len(data)],
+		}
+		return &box.err
+	}
+	payload := make([]byte, len(data))
+	copy(payload, data)
+	return &ffi.Error{
+		Code:       ffi.FFI_ERR_PAYLOAD,
+		DomainCode: domainCode,
+		Payload:    payload,
 	}
 }
 

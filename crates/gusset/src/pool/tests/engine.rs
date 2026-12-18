@@ -33,9 +33,9 @@ fn register_engine_rejects_opcode_zero() {
     let ticket = handle.submit(header, b"nope", 0).must("submit");
     assert_eq!(read_ticket(r), ticket);
     match handle.take(ticket).must("take") {
-        JobResult::Err(msg) => assert!(
-            msg.contains("no engine handler registered"),
-            "opcode 0 must not run the refused handler, got: {msg}"
+        JobResult::Err(err) => assert!(
+            err.to_string().contains("no engine handler registered"),
+            "opcode 0 must not run the refused handler, got: {err}"
         ),
         other => panic!("opcode 0 ran a handler: {other:?}"),
     }
@@ -144,9 +144,9 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     let ticket = live.submit(header, b"again", 0).must("submit after clear");
     assert_eq!(read_ticket(r2), ticket);
     match live.take(ticket).must("take after clear") {
-        JobResult::Err(msg) => assert!(
-            msg.contains("no engine handler registered"),
-            "the adopter must reinstall explicitly, got: {msg}"
+        JobResult::Err(err) => assert!(
+            err.to_string().contains("no engine handler registered"),
+            "the adopter must reinstall explicitly, got: {err}"
         ),
         other => panic!("cleared engine still ran: {other:?}"),
     }
@@ -231,6 +231,128 @@ fn close_returns_while_a_worker_ignores_cancel() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// `JobError` conversions and `register_typed_engine` / `set_typed_engine_handler`
+/// preserve both structured binary payloads (with NUL and invalid UTF-8 bytes)
+/// and UTF-8 messages with domain codes across `Handle::take` and inline records.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn typed_engine_binary_payload_and_inline_error_round_trip() {
+    use crate::header::GUSSET_FLAG_INLINE_ERROR;
+    use crate::pool::{
+        register_typed_engine, set_typed_engine_handler, CancelReason, JobError, INLINE_ERROR_FLAG,
+        INLINE_ERROR_PAYLOAD_BIT,
+    };
+
+    // Verify JobError conversions and safe Display.
+    let from_str: JobError = "plain error".to_string().into();
+    assert_eq!(from_str.domain_code(), 0);
+    assert!(!from_str.is_payload());
+    assert_eq!(from_str.to_string(), "plain error");
+
+    let from_cancel: JobError = CancelReason::DeadlineExceeded.into();
+    assert_eq!(from_cancel.domain_code(), 0);
+    assert!(!from_cancel.is_payload());
+    assert_eq!(
+        from_cancel.to_string(),
+        CancelReason::DeadlineExceeded.to_string()
+    );
+
+    let bin = JobError::payload(42, vec![0x00, 0xff, 0xfe, 0x80, b'X']);
+    assert_eq!(bin.domain_code(), 42);
+    assert!(bin.is_payload());
+    assert_eq!(bin.as_bytes(), &[0x00, 0xff, 0xfe, 0x80, b'X']);
+    let disp = bin.to_string();
+    assert!(disp.contains("42"), "Display missing domain_code: {disp}");
+    assert!(disp.contains("5 bytes"), "Display missing length: {disp}");
+    assert!(!disp.contains('X'), "Display leaked payload byte: {disp}");
+
+    struct CustomErr {
+        code: u32,
+        bytes: Vec<u8>,
+    }
+    impl From<CustomErr> for JobError {
+        fn from(e: CustomErr) -> Self {
+            JobError::payload(e.code, e.bytes)
+        }
+    }
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9310;
+    clear_engine_handlers();
+    set_typed_engine_handler(|_ctx, input: &[u8]| -> Result<Vec<u8>, CustomErr> {
+        Err(CustomErr {
+            code: 99,
+            bytes: input.to_vec(),
+        })
+    });
+    register_typed_engine(OPCODE, |_ctx, input: &[u8]| -> Result<Vec<u8>, CustomErr> {
+        Err(CustomErr {
+            code: 777,
+            bytes: input.to_vec(),
+        })
+    })
+    .must("register_typed_engine");
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+
+    // 1. Bare ticket (no GUSSET_FLAG_INLINE_ERROR) -> take() returns JobError::Payload.
+    let payload = vec![0x00, 0xff, 0xfe, 0x80, 0xc0, 0x00];
+    let ticket = handle
+        .submit(
+            CallHeader {
+                reserved: OPCODE,
+                ..Default::default()
+            },
+            &payload,
+            0,
+        )
+        .must("submit bare");
+    assert_eq!(read_ticket(r), ticket);
+    match handle.take(ticket).must("take bare") {
+        JobResult::Err(JobError::Payload {
+            domain_code,
+            payload: got,
+        }) => {
+            assert_eq!(domain_code, 777);
+            assert_eq!(got, payload);
+        }
+        other => panic!("expected JobError::Payload, got {other:?}"),
+    }
+
+    // 2. Inline error (GUSSET_FLAG_INLINE_ERROR) for 32-byte binary payload on global handler.
+    let inline_bytes: Vec<u8> = (0u8..32)
+        .map(|i| if i % 4 == 0 { 0 } else { 0xff - i })
+        .collect();
+    let ticket2 = handle
+        .submit(
+            CallHeader {
+                flags: GUSSET_FLAG_INLINE_ERROR,
+                ..Default::default()
+            },
+            &inline_bytes,
+            0,
+        )
+        .must("submit inline error");
+    let word0 = read_ticket(r);
+    assert_eq!(word0 & INLINE_ERROR_FLAG, INLINE_ERROR_FLAG);
+    assert_eq!(word0 & !INLINE_ERROR_FLAG, ticket2);
+    let word1 = read_ticket(r);
+    assert_eq!((word1 >> 32) as u32, 99);
+    assert_ne!(word1 & INLINE_ERROR_PAYLOAD_BIT, 0);
+    assert_eq!((word1 & 0x7fff_ffff) as usize, 32);
+    let mut got_inline = [0u8; 32];
+    let n = unsafe { libc::read(r, got_inline.as_mut_ptr().cast(), got_inline.len()) };
+    assert_eq!(n, 32);
+    assert_eq!(got_inline.as_slice(), inline_bytes.as_slice());
+
+    clear_engine_handlers();
+    handle.close().must("close");
     unsafe {
         libc::close(r);
     }

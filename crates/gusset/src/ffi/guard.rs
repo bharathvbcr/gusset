@@ -1,8 +1,8 @@
 //! Panic firewall and FFI boundary guard (R1, R2, R3).
 #![allow(unsafe_code)]
 
-use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
-use crate::pool::PoolError;
+use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_ERR_PAYLOAD, FFI_OK, FFI_PANIC};
+use crate::pool::{JobError, PoolError};
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
 
@@ -119,6 +119,7 @@ pub fn panic_location_count() -> usize {
 }
 
 const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
+const MAX_BINARY_ERROR_PAYLOAD_BYTES: usize = 64 * 1024;
 
 fn truncate_payload(mut s: String) -> String {
     if s.len() > MAX_PANIC_PAYLOAD_BYTES {
@@ -205,10 +206,14 @@ fn describe_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
 /// Structured error passed through ffi_guard_code to populate FfiStatus (R1, R2, R3).
 #[derive(Debug, Clone)]
 pub struct FfiError {
-    /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG).
+    /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG, FFI_ERR_PAYLOAD).
     pub code: i32,
-    /// Detailed error message.
+    /// Detailed UTF-8 error message (used when `payload` is `None`).
     pub msg: String,
+    /// Raw binary error payload (used when `code == FFI_ERR_PAYLOAD`).
+    pub payload: Option<Vec<u8>>,
+    /// Adopter-defined domain error code (0 when unset).
+    pub domain_code: u32,
     /// Source file path where error occurred.
     pub file: Option<&'static str>,
     /// Source line number where error occurred.
@@ -225,8 +230,39 @@ impl From<String> for FfiError {
         Self {
             code: FFI_ERR,
             msg,
+            payload: None,
+            domain_code: 0,
             file: None,
             line: 0,
+        }
+    }
+}
+
+impl From<JobError> for FfiError {
+    fn from(err: JobError) -> Self {
+        match err {
+            JobError::Message {
+                domain_code,
+                message,
+            } => Self {
+                code: FFI_ERR,
+                msg: message,
+                payload: None,
+                domain_code,
+                file: None,
+                line: 0,
+            },
+            JobError::Payload {
+                domain_code,
+                payload,
+            } => Self {
+                code: FFI_ERR_PAYLOAD,
+                msg: String::new(),
+                payload: Some(payload),
+                domain_code,
+                file: None,
+                line: 0,
+            },
         }
     }
 }
@@ -239,6 +275,8 @@ impl From<PoolError> for FfiError {
             PoolError::BadArg(msg) => Self {
                 code: FFI_BAD_ARG,
                 msg,
+                payload: None,
+                domain_code: 0,
                 file: None,
                 line: 0,
             },
@@ -291,22 +329,38 @@ where
         }
         Ok(Err(ffi_err)) => {
             if !status.is_null() {
-                // Capped like a panic payload. An engine's Err(String) is as
-                // unbounded as its input, and Go reads at most 64 KiB of a
-                // status message, cutting wherever that lands.
-                let msg = truncate_payload(ffi_err.msg);
-                let bytes = msg.as_bytes();
                 // No location is a null file, not a placeholder name: the
                 // field is read as a path in this crate.
                 let (file_ptr, file_len) = match ffi_err.file {
                     Some(f) => (f.as_ptr(), f.len()),
                     None => (ptr::null(), 0),
                 };
+                let st = if let Some(payload) = ffi_err.payload {
+                    let cap = payload.len().min(MAX_BINARY_ERROR_PAYLOAD_BYTES);
+                    FfiStatus::new_err(
+                        ffi_err.code,
+                        &payload[..cap],
+                        file_ptr,
+                        file_len,
+                        ffi_err.line,
+                    )
+                    .with_domain_code(ffi_err.domain_code)
+                } else {
+                    // Capped like a panic payload. An engine's Err(String) is as
+                    // unbounded as its input, and Go reads at most 64 KiB of a
+                    // status message, cutting wherever that lands.
+                    let msg = truncate_payload(ffi_err.msg);
+                    FfiStatus::new_err(
+                        ffi_err.code,
+                        msg.as_bytes(),
+                        file_ptr,
+                        file_len,
+                        ffi_err.line,
+                    )
+                    .with_domain_code(ffi_err.domain_code)
+                };
                 unsafe {
-                    ptr::write(
-                        status,
-                        FfiStatus::new_err(ffi_err.code, bytes, file_ptr, file_len, ffi_err.line),
-                    );
+                    ptr::write(status, st);
                 }
             }
             Err(ffi_err.code)
@@ -336,6 +390,7 @@ where
                             file: file_ptr,
                             file_len,
                             line,
+                            domain_code: 0,
                         }
                     }
                 };
@@ -371,6 +426,8 @@ mod tests {
                 Err(FfiError {
                     code: FFI_BAD_ARG,
                     msg: "x".to_string(),
+                    payload: None,
+                    domain_code: 0,
                     file: None,
                     line: 0,
                 })

@@ -18,11 +18,16 @@ pub mod ring;
 pub mod sys;
 mod worker;
 
-pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
-pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
+pub use completion::{
+    INLINE_ERROR_FLAG, INLINE_ERROR_PAYLOAD_BIT, INLINE_RECORD_FLAG, INLINE_RECORD_MAX,
+    INLINE_RESULT_MAX,
+};
+pub use diagnostic::{
+    diagnostic_dispatch, DIAG_MODE_ALLOCATED, DIAG_MODE_ERR_MESSAGE, DIAG_MODE_ERR_PAYLOAD,
+};
 pub use engine::{
     clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    set_engine_handler, EngineFn,
+    register_typed_engine, set_engine_handler, set_typed_engine_handler, EngineFn,
 };
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
@@ -175,6 +180,113 @@ impl From<u64> for JobOutput {
     }
 }
 
+/// Structured error returned by an engine execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobError {
+    /// Human-readable UTF-8 error message with an adopter-defined domain code.
+    Message {
+        /// Adopter-defined domain error code (0 when unset).
+        domain_code: u32,
+        /// UTF-8 error message.
+        message: String,
+    },
+    /// Arbitrary NUL-safe binary error payload with an adopter-defined domain code.
+    Payload {
+        /// Adopter-defined domain error code (0 when unset).
+        domain_code: u32,
+        /// Raw binary error bytes.
+        payload: Vec<u8>,
+    },
+}
+
+impl JobError {
+    /// Constructs a UTF-8 message error with an adopter-defined domain code.
+    pub fn message(domain_code: u32, message: impl Into<String>) -> Self {
+        Self::Message {
+            domain_code,
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a raw binary payload error with an adopter-defined domain code.
+    pub fn payload(domain_code: u32, payload: impl Into<Vec<u8>>) -> Self {
+        Self::Payload {
+            domain_code,
+            payload: payload.into(),
+        }
+    }
+
+    /// Returns the adopter-defined domain error code.
+    pub fn domain_code(&self) -> u32 {
+        match self {
+            Self::Message { domain_code, .. } | Self::Payload { domain_code, .. } => *domain_code,
+        }
+    }
+
+    /// Returns the raw error bytes (UTF-8 message bytes or binary payload bytes).
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Message { message, .. } => message.as_bytes(),
+            Self::Payload { payload, .. } => payload.as_slice(),
+        }
+    }
+
+    /// Reports whether this error carries a raw binary payload (`FFI_ERR_PAYLOAD`).
+    pub fn is_payload(&self) -> bool {
+        matches!(self, Self::Payload { .. })
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message {
+                domain_code: 0,
+                message,
+            } => f.write_str(message),
+            Self::Message {
+                domain_code,
+                message,
+            } => write!(f, "(domain {domain_code}) {message}"),
+            Self::Payload {
+                domain_code,
+                payload,
+            } => write!(
+                f,
+                "(domain {domain_code}) binary payload ({} bytes)",
+                payload.len()
+            ),
+        }
+    }
+}
+
+impl From<String> for JobError {
+    fn from(message: String) -> Self {
+        Self::Message {
+            domain_code: 0,
+            message,
+        }
+    }
+}
+
+impl From<&str> for JobError {
+    fn from(message: &str) -> Self {
+        Self::Message {
+            domain_code: 0,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<CancelReason> for JobError {
+    fn from(reason: CancelReason) -> Self {
+        Self::Message {
+            domain_code: 0,
+            message: String::from(reason),
+        }
+    }
+}
+
 /// Result of job execution.
 #[derive(Debug)]
 pub enum JobResult {
@@ -182,8 +294,8 @@ pub enum JobResult {
     Ok(Vec<u8>),
     /// Succeeded with a Rust-owned buffer id (zero-copy egress, R16).
     Buffer(u64),
-    /// Returned error.
-    Err(String),
+    /// Returned structured error.
+    Err(JobError),
     /// Panic caught by firewall with source location.
     Panic {
         /// Panic message string.
@@ -283,11 +395,13 @@ pub const MAX_BUFFER_BYTES: usize = sys::MAX_BUFFER_BYTES;
 /// a full pipe under the documented bounded-concurrency contract (I4, R11).
 pub const MAX_POOL_SIZE: usize = 1024;
 
-/// Tickets and buffer ids occupy the low 63 bits and start at 1.
+/// Tickets and buffer ids occupy the low 62 bits and start at 1.
 ///
-/// Zero means "no buffer" on the submit header. A counter that wraps, or that
+/// Zero means "no buffer" on the submit header. Bit 63 is `INLINE_RECORD_FLAG` /
+/// `TAKE_OWNED_FLAG` and bit 62 is `INLINE_ERROR_FLAG`, so ids stay below
+/// `1 << 62` and never collide with either flag. A counter that wraps, or that
 /// advances while refusing, later reissues an id that is still live.
-const ID_CEILING: u64 = TAKE_OWNED_FLAG;
+const ID_CEILING: u64 = INLINE_ERROR_FLAG;
 
 /// Set on `gusset_take`'s buffer id when that id is the result's own buffer,
 /// which the caller frees once consumed (`GUSSET_TAKE_OWNED_FLAG`). Every id is

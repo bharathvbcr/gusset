@@ -13,17 +13,19 @@ pub const FFI_PANIC: i32 = 2;
 pub const FFI_POISONED: i32 = 3;
 /// Invalid argument passed across boundary (e.g. invalid UTF-8, null pointer).
 pub const FFI_BAD_ARG: i32 = 4;
+/// Structured binary error payload reported by engine (`msg`/`msg_len` carry raw bytes).
+pub const FFI_ERR_PAYLOAD: i32 = 5;
 
 /// ABI status struct returned across FFI (R3).
 ///
 /// Strings and buffers cross as `(ptr, len)`. No CString and no NUL termination.
 #[repr(C)]
 pub struct FfiStatus {
-    /// Return code: FFI_OK, FFI_ERR, FFI_PANIC, FFI_POISONED, or FFI_BAD_ARG.
+    /// Return code: FFI_OK, FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG, or FFI_ERR_PAYLOAD.
     pub code: i32,
-    /// Pointer to UTF-8 error or panic message allocated by Rust.
+    /// Pointer to UTF-8 error/panic message or raw binary error payload allocated by Rust.
     pub msg: *mut u8,
-    /// Byte length of message.
+    /// Byte length of message or binary payload.
     pub msg_len: usize,
     /// Static string pointer to source file where error or panic occurred.
     pub file: *const u8,
@@ -31,6 +33,8 @@ pub struct FfiStatus {
     pub file_len: usize,
     /// Source line number where error or panic occurred.
     pub line: u32,
+    /// Adopter-defined domain error code (0 when unset).
+    pub domain_code: u32,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -47,10 +51,11 @@ impl FfiStatus {
             file: ptr::null(),
             file_len: 0,
             line: 0,
+            domain_code: 0,
         }
     }
 
-    /// Constructs an error status with an allocated message buffer.
+    /// Constructs an error status with an allocated message or payload buffer.
     pub fn new_err(code: i32, msg: &[u8], file: *const u8, file_len: usize, line: u32) -> Self {
         if msg.is_empty() {
             Self {
@@ -60,6 +65,7 @@ impl FfiStatus {
                 file,
                 file_len,
                 line,
+                domain_code: 0,
             }
         } else {
             let boxed = msg.to_vec().into_boxed_slice();
@@ -72,8 +78,15 @@ impl FfiStatus {
                 file,
                 file_len,
                 line,
+                domain_code: 0,
             }
         }
+    }
+
+    /// Attaches an adopter-defined domain error code to this status.
+    pub fn with_domain_code(mut self, domain_code: u32) -> Self {
+        self.domain_code = domain_code;
+        self
     }
 
     /// Constructs a BAD_ARG error status, with no source location.
