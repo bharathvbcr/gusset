@@ -37,9 +37,9 @@ import (
 	"context"
 	"debug/elf"
 	"debug/macho"
-	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -150,44 +150,56 @@ func seal(archive, prefix, out string) error {
 	if !strings.HasSuffix(out, ".a") {
 		return fmt.Errorf("output %q must end in .a", out)
 	}
-	if _, err := os.Stat(archive); err != nil {
+
+	ws, err := ltostrip.NewWorkspace(out)
+	if err != nil {
 		return err
 	}
-	obj := strings.TrimSuffix(out, ".a") + ".o"
+	defer ws.Close()
+
+	const (
+		inName      = "in.a"
+		objName     = "sealed.o"
+		exportsName = "exports.txt"
+		outName     = "out.a"
+	)
+	if _, err := ws.StageInput(archive, inName); err != nil {
+		return err
+	}
+	objPath := ws.Path(objName)
+	outPath := ws.Path(outName)
 
 	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
 	defer cancel()
 
 	switch runtime.GOOS {
 	case "darwin":
-		list := strings.TrimSuffix(out, ".a") + ".exports"
-		if err := os.WriteFile(list, []byte("_"+prefix+"*\n"), 0o644); err != nil {
+		if err := os.WriteFile(ws.Path(exportsName), []byte("_"+prefix+"*\n"), 0o600); err != nil {
 			return err
 		}
-		arch, err := archiveArch(ctx, archive)
+		arch, err := archiveArch(ctx, ws.Dir, inName)
 		if err != nil {
 			return err
 		}
 		// The compiler driver rather than bare ld, so ld64 gets -platform_version,
 		// and -arch from the archive itself: left to default, the driver assumes
 		// the host's, and an x86_64 archive sealed on arm64 comes out empty.
-		if err := run(ctx, env("CC", "cc"), "-arch", arch, "-r", "-nostdlib", "-o", obj,
-			"-Wl,-force_load,"+archive, "-Wl,-exported_symbols_list,"+list); err != nil {
+		// -Xlinker with workspace-local alphanumeric filenames prevents comma,
+		// dash, and @-file injection in both cc and ld64.
+		if err := runInDir(ctx, ws.Dir, env("CC", "cc"), "-arch", arch, "-r", "-nostdlib", "-o", objName,
+			"-Xlinker", "-force_load", "-Xlinker", inName,
+			"-Xlinker", "-exported_symbols_list", "-Xlinker", exportsName); err != nil {
 			return err
 		}
 	case "linux":
-		if err := run(ctx, env("LD", "ld"), "-r", "--whole-archive", archive, "-o", obj); err != nil {
+		if err := runInDir(ctx, ws.Dir, env("LD", "ld"), "-r", "--whole-archive", inName, "-o", objName); err != nil {
 			return err
 		}
-		groups, commons, err := elfSharedNames(obj)
+		groups, commons, err := elfSharedNames(objPath)
 		if err != nil {
 			return err
 		}
-		args := []string{"--wildcard", "--keep-global-symbol=" + prefix + "*",
-			// A fat-LTO staticlib inherits .llvmbc/.llvmcmd from the prebuilt std
-			// rlibs. ld -r concatenates them into one invalid bitcode blob, which
-			// binutils' ar aborts on when the LLVMgold plugin is installed.
-			"--remove-section=.llvmbc", "--remove-section=.llvmcmd"}
+		args := []string{"--wildcard", "--keep-global-symbol=" + prefix + "*"}
 		for _, g := range groups {
 			if !engineOwned(g, prefix) {
 				args = append(args, "--redefine-sym", g+"="+g+"."+prefix)
@@ -205,59 +217,118 @@ func seal(archive, prefix, out string) error {
 				args = append(args, "--redefine-sym", c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
 			}
 		}
-		if err := run(ctx, env("OBJCOPY", "objcopy"), append(args, obj)...); err != nil {
+		if err := runInDir(ctx, ws.Dir, env("OBJCOPY", "objcopy"), append(args, objName)...); err != nil {
 			return err
 		}
 	default:
 		return fmt.Errorf("no sealing recipe for %s; R14 allows only the single unsealed archive there", runtime.GOOS)
 	}
 
-	if err := verifyObject(obj, prefix); err != nil {
+	// Unify LTO stripping across Linux and Darwin before verification and
+	// archiving so every disallowed ELF/Mach-O LTO section is removed using
+	// internal/ltostrip's single source of truth, and ar never sees concatenated
+	// bitcode sections.
+	if _, err := ltostrip.StripObject(ctx, objPath); err != nil {
+		return fmt.Errorf("stripping LTO sections from sealed object, %s not written: %w", out, err)
+	}
+
+	if err := verifyObject(objPath, prefix); err != nil {
 		return fmt.Errorf("sealed object failed verification, %s not written: %w", out, err)
 	}
-	if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := run(ctx, env("AR", "ar"), "rcs", out, obj); err != nil {
+	if err := runInDir(ctx, ws.Dir, env("AR", "ar"), "rcs", outName, objName); err != nil {
 		return err
 	}
 	// Verify what ships, not only what was verified: the archive must hold
 	// exactly the object that passed, byte for byte, plus only the padding
 	// Apple's ar writes.
-	if err := archiveHoldsExactly(out, obj); err != nil {
-		os.Remove(out)
-		return fmt.Errorf("%s does not hold the verified object, removed: %w", out, err)
+	if err := archiveHoldsExactly(outPath, objPath); err != nil {
+		return fmt.Errorf("%s does not hold the verified object, not written: %w", out, err)
 	}
-	return nil
+	return ws.Commit(outName)
 }
+
+const compareChunkSize = 64 * 1024
 
 // archiveHoldsExactly fails unless archive's only member, symbol tables aside,
 // has the same bytes as obj. It reads both the GNU/SysV format (ar on Linux)
-// and the BSD one with #1/len names (ar on darwin). Apple's ar pads a BSD
-// member with '\n' to a multiple of 8 inside its declared size, so there obj
-// may be followed by exactly that padding and nothing else.
+// and the BSD one with #1/len names (ar on darwin) using bounded chunked reads.
+// Apple's ar pads a BSD member with '\n' to a multiple of 8 inside its declared
+// size, so there obj may be followed by exactly that padding and nothing else.
 func archiveHoldsExactly(archive, obj string) error {
-	want, err := os.ReadFile(obj)
+	st, err := os.Stat(obj)
 	if err != nil {
 		return err
 	}
-	members, err := archiveMembers(archive)
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file (mode %s)", obj, st.Mode())
+	}
+	if ltostrip.MaxMemberBytes > 0 && st.Size() > ltostrip.MaxMemberBytes {
+		return fmt.Errorf("%s size %d exceeds limit %d", obj, st.Size(), ltostrip.MaxMemberBytes)
+	}
+	objFile, err := os.Open(obj)
 	if err != nil {
 		return err
 	}
-	if len(members) != 1 {
-		return fmt.Errorf("%d members, want 1", len(members))
+	defer objFile.Close()
+	info, err := objFile.Stat()
+	if err != nil {
+		return err
 	}
-	m := members[0]
-	padded := m.bsd && len(m.data) == roundup8(len(want)) && bytes.Equal(m.data[:len(want)], want) &&
-		len(bytes.Trim(m.data[len(want):], "\n")) == 0
-	if !bytes.Equal(m.data, want) && !padded {
-		return fmt.Errorf("its member (%d bytes) differs from %s (%d bytes)", len(m.data), obj, len(want))
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file (mode %s)", obj, info.Mode())
+	}
+	wantSize := info.Size()
+	if ltostrip.MaxMemberBytes > 0 && wantSize > ltostrip.MaxMemberBytes {
+		return fmt.Errorf("%s size %d exceeds limit %d", obj, wantSize, ltostrip.MaxMemberBytes)
+	}
+
+	a, err := ltostrip.OpenArchive(archive)
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	if len(a.Members) != 1 {
+		return fmt.Errorf("%d members, want 1", len(a.Members))
+	}
+	m := a.Members[0]
+	exactSize := m.Size == wantSize
+	paddedSize := m.BSD && m.Size == roundup8(wantSize)
+	if !exactSize && !paddedSize {
+		return fmt.Errorf("its member (%d bytes) differs from %s (%d bytes)", m.Size, obj, wantSize)
+	}
+
+	memberReader := io.NewSectionReader(m.Reader, 0, m.Size)
+	bufObj := make([]byte, compareChunkSize)
+	bufMem := make([]byte, compareChunkSize)
+	for remaining := wantSize; remaining > 0; {
+		n := int64(len(bufObj))
+		if remaining < n {
+			n = remaining
+		}
+		if _, err := io.ReadFull(objFile, bufObj[:n]); err != nil {
+			return fmt.Errorf("reading %s: %w", obj, err)
+		}
+		if _, err := io.ReadFull(memberReader, bufMem[:n]); err != nil {
+			return fmt.Errorf("reading member from %s: %w", archive, err)
+		}
+		if !bytes.Equal(bufObj[:n], bufMem[:n]) {
+			return fmt.Errorf("its member (%d bytes) differs from %s (%d bytes)", m.Size, obj, wantSize)
+		}
+		remaining -= n
+	}
+	if tailLen := m.Size - wantSize; tailLen > 0 {
+		tail := make([]byte, tailLen)
+		if _, err := io.ReadFull(memberReader, tail); err != nil {
+			return fmt.Errorf("reading member padding from %s: %w", archive, err)
+		}
+		if len(bytes.Trim(tail, "\n")) != 0 {
+			return fmt.Errorf("its member (%d bytes) differs from %s (%d bytes)", m.Size, obj, wantSize)
+		}
 	}
 	return nil
 }
 
-func roundup8(n int) int { return (n + 7) &^ 7 }
+func roundup8(n int64) int64 { return (n + 7) &^ 7 }
 
 // arMember is one member's data; bsd is set when its name was a #1/len one.
 type arMember struct {
@@ -282,8 +353,9 @@ func archiveMembers(archive string) ([]arMember, error) {
 // archiveArch returns the one architecture a Mach-O archive holds. A universal
 // archive is refused: each slice needs its own seal (lipo -thin, seal, lipo
 // -create), and sealing only the host's slice would silently drop the rest.
-func archiveArch(ctx context.Context, archive string) (string, error) {
-	cmd := exec.CommandContext(ctx, env("LIPO", "lipo"), "-archs", archive)
+func archiveArch(ctx context.Context, dir, archive string) (string, error) {
+	cmd := exec.CommandContext(ctx, ltostrip.ResolveToolPath(env("LIPO", "lipo")), "-archs", archive)
+	cmd.Dir = dir
 	output, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("lipo -archs %s: %w", archive, err)
@@ -302,10 +374,15 @@ func engineOwned(sig, prefix string) bool {
 }
 
 // verifyObject fails unless obj exports at least one PREFIX* name and nothing
-// else, and (ELF) every COMDAT group it carries is named for this engine alone.
+// else, carries no disallowed LTO sections (GO-2026-6853), and (ELF) every
+// COMDAT group it carries is named for this engine alone.
 func verifyObject(obj, prefix string) error {
 	if err := checkPrefix(prefix); err != nil {
 		return err
+	}
+	ltoSecs, err := ltostrip.ObjectSectionsFile(obj)
+	if err != nil {
+		return fmt.Errorf("%s: %w", obj, err)
 	}
 	var exported, leaked, shared []string
 	if f, err := elf.Open(obj); err == nil {
@@ -374,6 +451,9 @@ func verifyObject(obj, prefix string) error {
 	}
 	if len(shared) > 0 {
 		problems = append(problems, fmt.Sprintf("%d COMDAT group(s) another engine can share, so the final link may discard this engine's copy: %s", len(shared), capped(shared)))
+	}
+	if len(ltoSecs) > 0 {
+		problems = append(problems, fmt.Sprintf("%d disallowed LTO section(s): %s", len(ltoSecs), capped(ltoSecs)))
 	}
 	if len(exported) == 0 {
 		problems = append(problems, fmt.Sprintf("no global named %s*: the engine would export nothing", prefix))
@@ -448,7 +528,12 @@ func env(name, def string) string {
 }
 
 func run(ctx context.Context, tool string, args ...string) error {
-	cmd := exec.CommandContext(ctx, tool, args...)
+	return runInDir(ctx, "", tool, args...)
+}
+
+func runInDir(ctx context.Context, dir, tool string, args ...string) error {
+	cmd := exec.CommandContext(ctx, ltostrip.ResolveToolPath(tool), args...)
+	cmd.Dir = dir
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
