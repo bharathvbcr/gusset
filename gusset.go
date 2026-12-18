@@ -27,6 +27,7 @@ import (
 	"math"
 	"reflect"
 	"runtime/metrics"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -97,6 +98,9 @@ var (
 	// ErrTooManyUncollected reports that Submit cannot proceed because the
 	// number of uncollected results has reached the configured ceiling.
 	ErrTooManyUncollected = errors.New("gusset: too many uncollected results")
+	// ErrOpcodeNotAllowed reports that a call's context specified an opcode
+	// outside the handle's WithAllowedOpcodes allowlist.
+	ErrOpcodeNotAllowed = errors.New("gusset: opcode not allowed")
 )
 
 // errDrainClosed is the error a waiter gets when the completion reader ends
@@ -446,7 +450,7 @@ func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 //
 // An opcode that does not fit in the header's u32 is an error. Narrowing it
 // used to store the low 32 bits, and `1<<32` became 0 — the diagnostic engine.
-func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi.CallHeader, error) {
+func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, allowedOpcodes []uint32) (ffi.CallHeader, error) {
 	header := ffi.CallHeader{
 		Flags:    flags,
 		Reserved: defaultOpcode,
@@ -467,10 +471,28 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi
 		if err != nil {
 			return header, err
 		}
+		if len(allowedOpcodes) > 0 && !opcodeAllowed(allowedOpcodes, op) {
+			return header, fmt.Errorf("%w: opcode %d", ErrOpcodeNotAllowed, op)
+		}
 		header.Reserved = op
 	}
 
 	return header, nil
+}
+
+// opcodeAllowed reports whether op is present in the sorted, deduplicated
+// allowlist. Lock-free and allocation-free on the hot path.
+func opcodeAllowed(allowed []uint32, op uint32) bool {
+	if len(allowed) <= 16 {
+		for _, a := range allowed {
+			if a == op {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := slices.BinarySearch(allowed, op)
+	return ok
 }
 
 // stampTimeout sets the header's relative timeout from the context deadline.
