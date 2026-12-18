@@ -93,6 +93,23 @@ jobs:
       - name: Run Rust tests (release)
         run: cargo test --locked --workspace --release
 
+      # R2: Profile-level panic overrides (CARGO_PROFILE_RELEASE_PANIC=abort)
+      # are omitted from CARGO_CFG_PANIC in build.rs; the compile-time cfg gate
+      # in lib.rs must reject them before producing libgusset.a.
+      - name: Refuse panic=abort profile override (R2)
+        run: |
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile override correctly refused with R2 error"
+
       # examples/uniffi_bindgen_go/rust declares its own [workspace], so the
       # `--workspace` runs above never build it. Without this step a change that
       # stopped lib.rs compiling against gusset, or altered the wire bytes in
