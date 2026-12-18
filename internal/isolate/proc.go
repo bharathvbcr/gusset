@@ -62,11 +62,23 @@ const queuedFrameProbe = 50 * time.Millisecond
 // actually hits it poisons the Proc instead of holding the lock.
 const cancelSendBudget = time.Second
 
+// statsQueryTimeout bounds an on-demand AllocStats query over the control pipe.
+const statsQueryTimeout = 200 * time.Millisecond
+
 // EnvProtocolFD names the environment variable Start sets for the worker: the
 // descriptor number of the pipe the worker writes its protocol frames to. The
 // protocol is off stdout so an engine's own prints (println!, a log line)
 // cannot corrupt the framing.
 const EnvProtocolFD = "GUSSET_ISOLATE_PROTOCOL_FD"
+
+// EnvControlInFD and EnvControlOutFD name the environment variables Start sets
+// for the dedicated control pipe pair carrying lightweight heartbeats and
+// worker AllocStats frames, isolated from the data pipes so large writes never
+// starve liveness checks.
+const (
+	EnvControlInFD  = "GUSSET_ISOLATE_CTRL_IN_FD"
+	EnvControlOutFD = "GUSSET_ISOLATE_CTRL_OUT_FD"
+)
 
 // ProtocolOut is the worker half's writer for Serve: the protocol pipe Start
 // passed this process. Stdout stays the engine's own.
@@ -85,6 +97,52 @@ func ProtocolOut() (*os.File, error) {
 	// still writes it. CLOEXEC drops it only across exec.
 	syscall.CloseOnExec(fd)
 	return f, nil
+}
+
+// ControlPipes opens the worker half of the dedicated control pipe pair passed
+// by Start via EnvControlInFD and EnvControlOutFD. When neither environment
+// variable is set (e.g. a unit test calling Serve directly on in-memory
+// buffers), it returns ok=false, err=nil.
+func ControlPipes() (in, out *os.File, ok bool, err error) {
+	vin := os.Getenv(EnvControlInFD)
+	vout := os.Getenv(EnvControlOutFD)
+	if vin == "" && vout == "" {
+		return nil, nil, false, nil
+	}
+	inFD, err := strconv.Atoi(vin)
+	if err != nil || inFD < 3 {
+		return nil, nil, false, fmt.Errorf("isolate: %s=%q is not a control descriptor", EnvControlInFD, vin)
+	}
+	outFD, err := strconv.Atoi(vout)
+	if err != nil || outFD < 3 {
+		return nil, nil, false, fmt.Errorf("isolate: %s=%q is not a control descriptor", EnvControlOutFD, vout)
+	}
+	syscall.CloseOnExec(inFD)
+	syscall.CloseOnExec(outFD)
+	_ = syscall.SetNonblock(inFD, true)
+	_ = syscall.SetNonblock(outFD, true)
+	in = os.NewFile(uintptr(inFD), "gusset-ctrl-in")
+	out = os.NewFile(uintptr(outFD), "gusset-ctrl-out")
+	return in, out, true, nil
+}
+
+// StartOption configures Start.
+type StartOption func(*startConfig) error
+
+type startConfig struct {
+	maxInput int
+}
+
+// WithMaxInputBytes configures the maximum []byte request size accepted by
+// Proc.Call and Proc.Submit. n must be in [1, gusset.MaxBufferBytes].
+func WithMaxInputBytes(n int) StartOption {
+	return func(cfg *startConfig) error {
+		if n < 1 || n > gusset.MaxBufferBytes {
+			return fmt.Errorf("isolate: MaxInputBytes %d outside [1, %d]", n, gusset.MaxBufferBytes)
+		}
+		cfg.maxInput = n
+		return nil
+	}
 }
 
 type result struct {
@@ -109,15 +167,10 @@ type ticketState struct {
 // panic, permits returned when a result lands — and adds one: a worker that
 // dies, of anything, poisons this Proc and leaves the host running.
 type Proc struct {
-	cmd   *exec.Cmd
-	stdin *os.File // write end; a deadline can interrupt a full-pipe write
-	rd    *os.File // read end of the protocol pipe; closed to unwedge the reader
-	sem   chan struct{}
-
-	// writeMu serializes frames on stdin. A channel, not a mutex, so a send
-	// whose context ends can return without waiting out a writer already
-	// blocked in the pipe (I3).
-	writeMu chan struct{}
+	cmd       *exec.Cmd
+	transport Transport
+	maxInput  int
+	sem       chan struct{}
 
 	mu       sync.Mutex
 	next     uint64
@@ -136,9 +189,17 @@ type Proc struct {
 	closeDone  chan struct{}
 	closeErr   error
 
+	// Control-channel state: heartbeat loop and on-demand AllocStats queries.
+	ctrlStop     chan struct{}
+	ctrlStopOnce sync.Once
+	ctrlDone     chan struct{}
+	statsReq     chan chan gusset.AllocStats
+	statsMu      sync.Mutex
+	lastStats    gusset.AllocStats
+
 	// retire is a buffer-1 signal for a supervisor, nil when this Proc has
-	// none. deliver and poisonStream send once under mu. The supervisor's
-	// goroutine kills; the goroutine inside writeLocked does not.
+	// none. deliver, poisonStream, and heartbeat send once under mu. The
+	// supervisor's goroutine kills; the goroutine inside writeLocked does not.
 	retire      chan struct{}
 	retireSent  bool
 	retireCause string
@@ -153,11 +214,6 @@ type Proc struct {
 	// that is dropped and re-abandoned cannot stack a second one.
 	stall      time.Duration
 	stallArmed bool
-
-	// stdinOnce makes the retirement close and poisonStream's close the same
-	// close. A second Close on an *os.File errors and does not close the
-	// descriptor twice; Once also keeps those two paths from racing.
-	stdinOnce sync.Once
 
 	// killGate is a test seam: when set, killIfAlive runs it before it looks at
 	// whether the worker has exited. It lets a test hold the reader until
@@ -175,14 +231,15 @@ type Proc struct {
 }
 
 // Start runs cmd as a worker. cmd must run Serve reading its stdin and
-// writing ProtocolOut; Start owns stdin and appends the protocol pipe to
-// cmd.ExtraFiles, naming its descriptor in EnvProtocolFD. An existing
-// EnvProtocolFD entry is replaced, so a factory that copied a previous
-// command's environment cannot leave the child pointed at a dead descriptor.
-// cmd.Stdout and cmd.Stderr stay as the caller set them. ctx bounds the
-// handshake only: a worker that has not announced itself by then is killed.
-func Start(ctx context.Context, cmd *exec.Cmd) (*Proc, error) {
-	return start(ctx, cmd, nil, 0)
+// writing ProtocolOut; Start owns stdin and appends the protocol pipe and
+// dedicated control pipe pair to cmd.ExtraFiles, naming their descriptors in
+// EnvProtocolFD, EnvControlInFD, and EnvControlOutFD. Existing entries are
+// replaced, so a factory that copied a previous command's environment cannot
+// leave the child pointed at dead descriptors. cmd.Stdout and cmd.Stderr stay
+// as the caller set them. ctx bounds the handshake only: a worker that has not
+// announced itself by then is killed.
+func Start(ctx context.Context, cmd *exec.Cmd, opts ...StartOption) (*Proc, error) {
+	return start(ctx, cmd, nil, 0, opts...)
 }
 
 // start is Start with an optional supervisor signal. retire is nil for a Proc
@@ -190,9 +247,17 @@ func Start(ctx context.Context, cmd *exec.Cmd) (*Proc, error) {
 // return; the handshake failure path reaps the process that never became a
 // Proc. stall is the supervisor's StallTimeout; 0 turns the liveness rule off,
 // as it is for a bare Proc.
-func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.Duration) (*Proc, error) {
+func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.Duration, opts ...StartOption) (*Proc, error) {
 	if ctx == nil {
 		return nil, gusset.ErrNilContext
+	}
+	cfg := startConfig{maxInput: defaultMaxInlineInput}
+	for _, opt := range opts {
+		if opt != nil {
+			if err := opt(&cfg); err != nil {
+				return nil, err
+			}
+		}
 	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -208,21 +273,46 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 		_ = stdin.Close()
 		return nil, err
 	}
+	ctrlChildRd, ctrlHostWr, err := os.Pipe()
+	if err != nil {
+		_ = rd.Close()
+		_ = wr.Close()
+		_ = stdin.Close()
+		return nil, err
+	}
+	ctrlHostRd, ctrlChildWr, err := os.Pipe()
+	if err != nil {
+		_ = ctrlChildRd.Close()
+		_ = ctrlHostWr.Close()
+		_ = rd.Close()
+		_ = wr.Close()
+		_ = stdin.Close()
+		return nil, err
+	}
 	if cmd.Env == nil {
 		cmd.Env = os.Environ()
 	}
-	// Drop every previous value, then append the descriptor this Start just
+	// Drop every previous value, then append the descriptors this Start just
 	// created. Getenv returns the first match, so a stale entry left in front
 	// would win over one appended after it.
-	cmd.Env = replaceEnv(cmd.Env, EnvProtocolFD, strconv.Itoa(3+len(cmd.ExtraFiles)))
-	cmd.ExtraFiles = append(cmd.ExtraFiles, wr)
+	protoFD := 3 + len(cmd.ExtraFiles)
+	ctrlInFD := protoFD + 1
+	ctrlOutFD := protoFD + 2
+	cmd.Env = replaceEnv(cmd.Env, EnvProtocolFD, strconv.Itoa(protoFD))
+	cmd.Env = replaceEnv(cmd.Env, EnvControlInFD, strconv.Itoa(ctrlInFD))
+	cmd.Env = replaceEnv(cmd.Env, EnvControlOutFD, strconv.Itoa(ctrlOutFD))
+	cmd.ExtraFiles = append(cmd.ExtraFiles, wr, ctrlChildRd, ctrlChildWr)
 	if cmd.WaitDelay == 0 {
 		cmd.WaitDelay = waitDelay
 	}
 	ownProcessGroup(cmd)
 	err = cmd.Start()
-	_ = wr.Close() // the child holds the only write end that matters
+	_ = wr.Close() // the child holds the only ends that matter
+	_ = ctrlChildRd.Close()
+	_ = ctrlChildWr.Close()
 	if err != nil {
+		_ = ctrlHostRd.Close()
+		_ = ctrlHostWr.Close()
 		_ = rd.Close()
 		_ = stdin.Close()
 		return nil, err
@@ -231,7 +321,7 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 
 	hello := make(chan error, 1)
 	var h response
-	go func() { hello <- readFrame(br, maxResponseFrame, &h) }()
+	go func() { hello <- readResponse(br, maxResponseFrame, &h) }()
 	select {
 	case err = <-hello:
 	case <-ctx.Done():
@@ -246,22 +336,27 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 	pgid := ownedGroup(cmd)
 	if err != nil {
 		killTree(cmd, pgid)
+		_ = ctrlHostRd.Close()
+		_ = ctrlHostWr.Close()
 		_ = rd.Close()
 		_ = stdin.Close()
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("isolate: worker handshake: %w", err)
 	}
 
+	tr := newPipeTransport(stdin, rd, br, ctrlHostWr, ctrlHostRd)
 	p := &Proc{
 		cmd:        cmd,
-		stdin:      stdin,
-		rd:         rd,
+		transport:  tr,
+		maxInput:   cfg.maxInput,
 		sem:        make(chan struct{}, h.PoolSize),
-		writeMu:    make(chan struct{}, 1),
 		tickets:    make(map[uint64]*ticketState),
 		readerDone: make(chan struct{}),
 		procExited: make(chan struct{}),
 		closeDone:  make(chan struct{}),
+		ctrlStop:   make(chan struct{}),
+		ctrlDone:   make(chan struct{}),
+		statsReq:   make(chan chan gusset.AllocStats),
 		retire:     retire,
 		stall:      stall,
 		pgid:       pgid,
@@ -271,8 +366,153 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 	// end would otherwise keep readFrame from ever returning, so Wait would
 	// never be reached.
 	go p.waitProc()
-	go p.read(br)
+	go p.controlLoop()
+	go p.read()
 	return p, nil
+}
+
+func (p *Proc) stopControl() {
+	if p.ctrlStop != nil {
+		p.ctrlStopOnce.Do(func() { close(p.ctrlStop) })
+	}
+	if p.transport != nil {
+		_ = p.transport.CloseControl()
+	}
+}
+
+func (p *Proc) setLastStats(st gusset.AllocStats) {
+	p.statsMu.Lock()
+	p.lastStats = st
+	p.statsMu.Unlock()
+}
+
+func (p *Proc) getLastStats() gusset.AllocStats {
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
+	return p.lastStats
+}
+
+// controlLoop owns the host side of the dedicated control channel: it serves
+// on-demand AllocStats queries and, when supervised with a positive
+// StallTimeout, sends periodic heartbeat pings to detect both frozen workers
+// and wedged engine threads even while pool permits remain free.
+func (p *Proc) controlLoop() {
+	defer close(p.ctrlDone)
+	if p.transport == nil || !p.transport.HasControl() {
+		return
+	}
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	defer loopCancel()
+	go func() {
+		select {
+		case <-p.ctrlStop:
+			loopCancel()
+		case <-loopCtx.Done():
+		}
+	}()
+
+	var seq uint64
+	doPing := func(timeout time.Duration) (ctrlPong, error) {
+		seq++
+		pctx, cancel := context.WithTimeout(loopCtx, timeout)
+		defer cancel()
+		pong, err := p.transport.Ping(pctx, seq)
+		if err == nil {
+			p.setLastStats(gusset.AllocStats{
+				LiveBytes:  pong.LiveBytes,
+				PeakBytes:  pong.PeakBytes,
+				AllocCount: pong.AllocCount,
+			})
+		}
+		return pong, err
+	}
+
+	var tickC <-chan time.Time
+	var ticker *time.Ticker
+	if p.retire != nil && p.stall > 0 {
+		interval := p.stall / 4
+		if interval < 15*time.Millisecond {
+			interval = 15 * time.Millisecond
+		}
+		if interval > time.Second {
+			interval = time.Second
+		}
+		if interval > p.stall {
+			interval = p.stall
+		}
+		ticker = time.NewTicker(interval)
+		defer ticker.Stop()
+		tickC = ticker.C
+	}
+
+	for {
+		select {
+		case <-p.ctrlStop:
+			return
+		case reply := <-p.statsReq:
+			_, err := doPing(statsQueryTimeout)
+			if err != nil {
+				if loopCtx.Err() != nil {
+					reply <- gusset.AllocStats{}
+					return
+				}
+				reply <- p.getLastStats()
+			} else {
+				reply <- p.getLastStats()
+			}
+		case <-tickC:
+			pong, err := doPing(p.stall)
+			if loopCtx.Err() != nil {
+				return
+			}
+			if err != nil {
+				p.mu.Lock()
+				if !p.closed && p.dead == nil && !p.exited() {
+					p.notifyRetireLocked("unresponsive")
+				}
+				p.mu.Unlock()
+				return
+			}
+			if pong.OldestCancelledNS >= uint64(p.stall) {
+				p.mu.Lock()
+				if !p.closed && p.dead == nil && !p.exited() {
+					p.notifyRetireLocked("unresponsive")
+				}
+				p.mu.Unlock()
+				return
+			}
+		}
+	}
+}
+
+// AllocStats returns the worker process's current Rust allocator statistics
+// queried over the dedicated control pipe, or a zero AllocStats once the
+// worker has closed or exited.
+func (p *Proc) AllocStats() gusset.AllocStats {
+	if p == nil {
+		return gusset.AllocStats{}
+	}
+	p.mu.Lock()
+	inactive := p.closed || p.dead != nil || p.exited()
+	p.mu.Unlock()
+	if inactive {
+		return gusset.AllocStats{}
+	}
+	if p.transport != nil && p.transport.HasControl() && p.statsReq != nil && p.ctrlDone != nil {
+		reply := make(chan gusset.AllocStats, 1)
+		select {
+		case p.statsReq <- reply:
+			select {
+			case st := <-reply:
+				return st
+			case <-p.ctrlDone:
+				return gusset.AllocStats{}
+			}
+		case <-p.ctrlDone:
+			return gusset.AllocStats{}
+		}
+	}
+	return p.getLastStats()
 }
 
 // waitProc is the only cmd.Wait after a successful Start. Once the worker
@@ -300,10 +540,7 @@ func (p *Proc) waitProc() {
 			timer.Reset(protocolDrain)
 			continue
 		}
-		if derr := p.rd.SetReadDeadline(time.Now()); derr != nil {
-			// A fd that cannot take a deadline still has to wake the reader.
-			_ = p.rd.Close()
-		}
+		_ = p.transport.UnblockRecv()
 		return
 	}
 }
@@ -311,31 +548,11 @@ func (p *Proc) waitProc() {
 // read delivers results until the protocol stream ends, then latches the
 // worker's death and releases every waiter with it. It does not call
 // cmd.Wait; waitProc owns that, including after a Kill from this loop.
-func (p *Proc) read(initial *bufio.Reader) {
-	// bufio keeps a sticky error and serves it before the next file read, so
-	// a past deadline drops a frame already sitting in the pipe. streamSrc
-	// holds those bytes across a fresh reader.
-	src := &streamSrc{r: p.rd}
-	br := detachBufio(initial, src)
+func (p *Proc) read() {
 	var cause error
-	probed := false
+	var resp response
 	for {
-		var resp response
-		err := readFrame(br, maxResponseFrame, &resp)
-		if err != nil && !probed && errors.Is(err, os.ErrDeadlineExceeded) {
-			probed = true
-			var incomplete *frameError
-			errors.As(err, &incomplete)
-			br = detachBufio(br, src)
-			if incomplete != nil && len(incomplete.consumed) > 0 {
-				kept := make([]byte, len(incomplete.consumed)+len(src.pending))
-				copy(kept, incomplete.consumed)
-				copy(kept[len(incomplete.consumed):], src.pending)
-				src.pending = kept
-			}
-			_ = p.rd.SetReadDeadline(time.Now().Add(queuedFrameProbe))
-			continue
-		}
+		err := p.transport.Recv(&resp)
 		if err != nil {
 			cause = err
 			p.killIfAlive()
@@ -347,14 +564,12 @@ func (p *Proc) read(initial *bufio.Reader) {
 			break
 		}
 		p.frames.Add(1)
-		if probed {
-			// The probe is a gap limit, not a total: a frame just landed, so
-			// the next one gets a whole window. Armed after deliver, so time
-			// spent on the lock is not taken from it.
-			_ = p.rd.SetReadDeadline(time.Now().Add(queuedFrameProbe))
-		}
 	}
-	_ = p.rd.Close()
+	p.stopControl()
+	_ = p.transport.Close()
+	if p.ctrlDone != nil {
+		<-p.ctrlDone
+	}
 	<-p.procExited
 
 	p.mu.Lock()
@@ -386,6 +601,9 @@ func (p *Proc) read(initial *bufio.Reader) {
 // under mu before procExited is closed, so a caller holding mu that sees true
 // also sees it.
 func (p *Proc) exited() bool {
+	if p.procExited == nil {
+		return false
+	}
 	select {
 	case <-p.procExited:
 		return true
@@ -450,7 +668,7 @@ func killTree(cmd *exec.Cmd, pgid int) {
 	if pgid > 1 && pgid != syscall.Getpgrp() {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
-	if cmd.Process != nil {
+	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
 }
@@ -464,37 +682,6 @@ func killTree(cmd *exec.Cmd, pgid int) {
 // never hold a group id for later.
 func (p *Proc) killTree() {
 	killTree(p.cmd, p.pgid)
-}
-
-// streamSrc is the protocol pipe plus bytes peeled out of a bufio.Reader
-// before that reader is thrown away. A new bufio.Reader does not inherit the
-// sticky deadline.
-type streamSrc struct {
-	pending []byte
-	r       io.Reader
-}
-
-func (s *streamSrc) Read(p []byte) (int, error) {
-	if len(s.pending) > 0 {
-		n := copy(p, s.pending)
-		s.pending = s.pending[n:]
-		return n, nil
-	}
-	return s.r.Read(p)
-}
-
-// detachBufio copies br's unread bytes onto src and returns a reader with no
-// sticky error. Peek does not consume, so the copy is the only record of them.
-func detachBufio(br *bufio.Reader, src *streamSrc) *bufio.Reader {
-	if n := br.Buffered(); n > 0 {
-		if peeked, _ := br.Peek(n); len(peeked) > 0 {
-			kept := make([]byte, len(peeked)+len(src.pending))
-			copy(kept, peeked)
-			copy(kept[len(peeked):], src.pending)
-			src.pending = kept
-		}
-	}
-	return bufio.NewReader(src)
 }
 
 // workerExitError reports a worker that ended while the Proc was open. It
@@ -562,8 +749,9 @@ func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
 	return p.Wait(ctx, ticket)
 }
 
-// Submit sends a job to the worker and returns its ticket. in is []byte (at
-// most 4096 bytes, as in process) or nil.
+// Submit sends a job to the worker and returns its ticket. in is []byte (up to
+// the configured MaxInputBytes ceiling, defaulting to defaultMaxInlineInput) or
+// nil. *gusset.Buffer returns ErrBufferUnsupported until iceoryx2-go ships.
 func (p *Proc) Submit(ctx context.Context, in any) (uint64, error) {
 	if p == nil {
 		return 0, gusset.ErrNilHandle
@@ -591,6 +779,13 @@ func (p *Proc) submit(ctx context.Context, in []byte) (uint64, error) {
 	return id, err
 }
 
+func (p *Proc) inputLimit() int {
+	if p.maxInput > 0 {
+		return p.maxInput
+	}
+	return defaultMaxInlineInput
+}
+
 // submitCounted is submit that also says whether the request was certainly not
 // written to the worker. unsent is true for every refusal before the frame is
 // sent (closed, dead, poisoned, a context that ended while queued for a permit,
@@ -601,7 +796,7 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 	if err := p.refusal(); err != nil {
 		return 0, true, err
 	}
-	if len(in) > maxInlineInput {
+	if len(in) > p.inputLimit() {
 		return 0, true, gusset.ErrInputTooLarge
 	}
 	req := request{Op: opSubmit, In: in}
@@ -649,21 +844,15 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 		// finish in time, whether or not the reader has latched the worker.
 		// A write that did not fail that way still waits for the reader: the
 		// refusal carries the worker's exit, which is the caller's error.
-		// writeLocked reports the first case as context.DeadlineExceeded
-		// even when the context's own timer has not run yet (ctx.Err() is
-		// still nil): the write deadline is the context's deadline, and the
-		// two fire together. That is honoured here, not left to the select
-		// below, which would pick the reader's exit about as often as the
-		// deadline when both are ready.
+		// send reports the first case as context.DeadlineExceeded even when the
+		// context's own timer has not run yet (ctx.Err() is still nil): the
+		// write deadline is the context's deadline, and the two fire together.
 		if cerr := ctx.Err(); cerr != nil {
 			return 0, false, cerr
 		}
 		// A cancellable context with no deadline gets the internal write bound
 		// (internalWriteDeadline). When it fires, Submit reports
-		// context.DeadlineExceeded although the caller set no deadline. That
-		// is deliberate: the stream is poisoned, and an unsupervised Proc whose
-		// worker stopped reading stdin does not exit, so waiting on the reader
-		// below would leave Submit unbounded until the caller cancels.
+		// context.DeadlineExceeded although the caller set no deadline.
 		if errors.Is(err, context.DeadlineExceeded) {
 			return 0, false, err
 		}
@@ -680,72 +869,24 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 	return req.ID, false, nil
 }
 
-// send writes one frame. A context that ends while this call is waiting for
-// writeMu, or during the write, returns ctx.Err() without waiting out another
-// writer. A write that hits that deadline may have been partial: the Proc is
-// poisoned and stdin is closed so the stream cannot continue and every writer
-// blocked in the pipe unblocks (I3, I4).
+// internalWriteDeadline bounds a write whose context can be cancelled but has
+// no deadline, so cancellation has a deadline to move into the past. It is a
+// variable only so a test can shorten it; production never changes it. When it
+// fires, send returns context.DeadlineExceeded and submitCounted passes it on,
+// so a caller that set no deadline still sees DeadlineExceeded; that is
+// documented behaviour (DECISIONS 2026-11-09), not a caller's deadline.
+var internalWriteDeadline = 24 * time.Hour
+
+// send writes one frame through the Transport. A write that hits a deadline or
+// cancellation may have been partial: the Proc is poisoned and the send side is
+// closed so the stream cannot continue and every writer blocked in the pipe
+// unblocks (I3, I4).
 func (p *Proc) send(ctx context.Context, req *request) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	select {
-	case p.writeMu <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-p.writeMu }()
-	return p.writeLocked(ctx, req)
-}
-
-// internalWriteDeadline bounds a write whose context can be cancelled but has
-// no deadline, so cancellation has a deadline to move into the past. It is a
-// variable only so a test can shorten it; production never changes it. When it
-// fires, writeLocked returns context.DeadlineExceeded and submitCounted passes
-// it on, so a caller that set no deadline still sees DeadlineExceeded; that is
-// documented behaviour (DECISIONS 2026-11-09), not a caller's deadline.
-var internalWriteDeadline = 24 * time.Hour
-
-func (p *Proc) writeLocked(ctx context.Context, req *request) error {
-	if err := ctx.Err(); err != nil {
-		// The lock was acquired after the context ended, and nothing was written.
-		return err
-	}
-	// A deadline only interrupts a write that is already in the poller. Arm
-	// one before Write, and let cancellation move it into the past: a mutex
-	// around the write used to hide both from the caller.
-	arm := false
-	if d, ok := ctx.Deadline(); ok {
-		if err := p.stdin.SetWriteDeadline(d); err != nil {
-			return err
-		}
-		arm = true
-	} else if ctx.Done() != nil {
-		if err := p.stdin.SetWriteDeadline(time.Now().Add(internalWriteDeadline)); err != nil {
-			return err
-		}
-		arm = true
-	}
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	if ctx.Done() != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case <-ctx.Done():
-				_ = p.stdin.SetWriteDeadline(time.Unix(1, 0))
-			case <-stop:
-			}
-		}()
-	}
-	err := writeFrame(p.stdin, req, maxRequestFrame)
-	close(stop)
-	wg.Wait()
-	if arm {
-		_ = p.stdin.SetWriteDeadline(time.Time{})
-	}
-	if err != nil && (ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)) {
+	err := p.transport.Send(ctx, req)
+	if err != nil && (errors.Is(err, os.ErrDeadlineExceeded) || (ctx.Err() != nil && !errors.Is(err, ctx.Err()))) {
 		p.poisonStream()
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -759,8 +900,8 @@ func (p *Proc) writeLocked(ctx context.Context, req *request) error {
 // followed by another, and closing the pipe is what unblocks a write stuck
 // in the kernel. The notify is under the lock this function already holds.
 // Killing the child, when a supervisor is attached, is that supervisor's
-// goroutine: the caller is writeLocked, and the goroutine it arms only moves
-// the write deadline.
+// goroutine: the caller is send, and the goroutine it arms only moves the write
+// deadline.
 func (p *Proc) poisonStream() {
 	p.mu.Lock()
 	if !p.closed {
@@ -849,10 +990,10 @@ func (p *Proc) retireReason() string {
 // Close all end here; the second and third calls do not close the descriptor
 // again.
 func (p *Proc) closeStdin() {
-	if p == nil || p.stdin == nil {
+	if p == nil || p.transport == nil {
 		return
 	}
-	p.stdinOnce.Do(func() { _ = p.stdin.Close() })
+	_ = p.transport.CloseSend()
 }
 
 // usable reports whether a new submission can still be sent to this process.
@@ -1027,6 +1168,7 @@ func (p *Proc) close(budget time.Duration) error {
 	// ending the pipe is what releases that writer.
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
+	p.stopControl()
 	p.closeStdin()
 	select {
 	case <-p.readerDone:
@@ -1035,7 +1177,7 @@ func (p *Proc) close(budget time.Duration) error {
 		// worker that waitProc has already reaped, so a helper the worker
 		// spawned would outlive this Close if the kill here left it alone.
 		p.killTree()
-		_ = p.rd.Close()
+		_ = p.transport.Close()
 		<-p.readerDone
 		p.closeErr = fmt.Errorf("isolate: worker did not exit within %v of Close and was killed", budget)
 	}
