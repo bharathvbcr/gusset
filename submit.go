@@ -148,7 +148,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	var bufferID uint64
 
 	if buf == nil {
-		if len(raw) > inlineResultBytes {
+		if len(raw) > MaxInlineBytes {
 			return 0, ErrInputTooLarge
 		}
 		rawInput = raw
@@ -182,7 +182,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 			// *Buffer escape, which boxed every Submit input on the heap
 			// (SubmitWait 2 -> 3 allocs/op).
 			data := v.data
-			if len(data) > inlineResultBytes {
+			if len(data) > MaxInlineBytes {
 				return 0, errBufferInputTooLarge
 			}
 			rawInput = data

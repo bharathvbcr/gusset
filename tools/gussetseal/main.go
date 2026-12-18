@@ -3,7 +3,8 @@
 //
 //	gussetseal -prefix PREFIX -o OUT.a IN.a   seal IN.a into OUT.a
 //	gussetseal -prefix PREFIX -verify OBJ.o   check an already-sealed object
-//	gussetseal -strip-lto -o OUT.a IN.a       copy IN.a without its LTO IR sections
+//	gussetseal -strip-lto -o OUT.a [-emit-hash-go PATH -pkg PKG] IN.a
+//	                                          copy IN.a without its LTO IR sections
 //	gussetseal -strip-lto -tree DIR           the same, in place, for every .a under DIR
 //
 // -strip-lto is unrelated to sealing. Go 1.26.11 and 1.27.4 refuse a library
@@ -66,18 +67,20 @@ func main() {
 	verify := flag.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
 	stripLTO := flag.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
 	tree := flag.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
+	emitHashGo := flag.String("emit-hash-go", "", "with -strip-lto -o: write a Go file containing the output archive's SHA-256 ArchiveHash constant")
+	pkg := flag.String("pkg", "", "with -emit-hash-go: package name for the generated Go file")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: gussetseal -prefix PREFIX -o OUT.a IN.a")
 		fmt.Fprintln(os.Stderr, "       gussetseal -prefix PREFIX -verify OBJ.o")
-		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -o OUT.a IN.a")
+		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -o OUT.a [-emit-hash-go PATH -pkg PKG] IN.a")
 		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -tree DIR")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 	if *stripLTO {
-		os.Exit(stripLTOMain(*out, *tree, flag.Args()))
+		os.Exit(stripLTOMain(*out, *tree, *emitHashGo, *pkg, flag.Args()))
 	}
-	if *tree != "" {
+	if *tree != "" || *emitHashGo != "" || *pkg != "" {
 		flag.Usage()
 		os.Exit(2)
 	}
