@@ -44,7 +44,7 @@ fn open(pool: u32) -> Open {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
     let mut st = FfiStatus::ok();
-    let code = unsafe { gusset_handle_open(pool, w, &mut handle, &mut st) };
+    let code = unsafe { gusset_handle_open(pool, w, 0, &mut handle, &mut st) };
     if code != FFI_OK {
         panic!("open failed with {code}");
     }
@@ -85,7 +85,7 @@ fn handle_open_failure_reports_the_same_code_without_a_status() {
     let (with, without) = both(|st| {
         let mut h: *mut Handle = ptr::null_mut();
         // A negative fd is refused by Handle::open, after the null checks.
-        unsafe { gusset_handle_open(1, -1, &mut h, st) }
+        unsafe { gusset_handle_open(1, -1, 0, &mut h, st) }
     });
     // FFI_BAD_ARG since DECISIONS.md 2026-10-24 (owner decision 2026-10-13): a
     // refused argument was FFI_ERR. The property under test is unchanged, that

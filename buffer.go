@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
@@ -42,9 +43,11 @@ type Buffer struct {
 	budgeted int64
 }
 
-// ErrBufferBudget is returned by NewBuffer when the handle's live
-// caller-allocated buffers would exceed WithBufferBudget.
-var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
+// ErrBufferBudget is returned by NewBuffer when the handle's live Rust-backed
+// buffers (both caller-allocated and Rust-backed results) would exceed
+// WithBufferBudget, or wrapped with ctx.Err() by Submit/CallBuffer when context
+// ends while waiting for budget admission backpressure.
+var ErrBufferBudget = ffi.ErrBufferBudget
 
 type bufferCleanupInfo struct {
 	state *handleState
@@ -90,16 +93,60 @@ func (s *handleState) reserveBudget(n int64) bool {
 	}
 }
 
-func (s *handleState) releaseBudget(n int64) {
+// gcAssistInterval rate-limits GC assists triggered when a handle reaches its
+// WithBufferBudget ceiling, preventing concurrent callers from causing a GC storm.
+const gcAssistInterval = 100 * time.Millisecond
+
+// chargeBudget unconditionally adds n bytes to the handle's buffer budget
+// counter. Used for already-completed Rust-backed result buffers so finished
+// work is never discarded even when charging pushes bufBytes past bufBudget.
+func (s *handleState) chargeBudget(n int64) {
 	if n > 0 {
-		s.bufBytes.Add(-n)
+		s.bufBytes.Add(n)
+	}
+}
+
+func (s *handleState) releaseBudget(n int64) {
+	if n <= 0 {
+		return
+	}
+	after := s.bufBytes.Add(-n)
+	if s.bufBudget > 0 && after < s.bufBudget {
+		s.notifyBudget()
+	}
+}
+
+func (s *handleState) notifyBudget() {
+	if s.budgetCh != nil {
+		select {
+		case s.budgetCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// maybeGCAssist triggers a rate-limited background runtime.GC() when the handle
+// has a buffer budget and is at or over it, waking runtime.AddCleanup backstops
+// for unreachable *Buffer values that Go's GC pacer cannot see.
+func (s *handleState) maybeGCAssist() {
+	if s.bufBudget <= 0 || s.bufBytes.Load() < s.bufBudget {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := s.lastGCAssistNS.Load()
+	if last != 0 && now-last < int64(gcAssistInterval) {
+		return
+	}
+	if s.lastGCAssistNS.CompareAndSwap(last, now) {
+		go runtime.GC()
 	}
 }
 
 // allocBuffer allocates a caller-owned Rust buffer, counted against
-// WithBufferBudget. A result buffer (WaitBuffer) never comes through here: it
-// is a take buffer wrapped in place or Go memory, and refusing one over budget
-// would lose work that already completed.
+// WithBufferBudget. Rust-backed result buffers (WaitBuffer, CallBuffer) are
+// charged separately via chargeBudget in waitBuffer so finished work is never
+// discarded; Submit and CallBuffer apply admission backpressure while bufBytes
+// is at or above bufBudget.
 //
 // Nothing writes into the buffer while this holds cgoMu. Close frees every Rust
 // buffer of the handle under cgoMu held exclusively, so a write made after
@@ -122,6 +169,7 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 	var charge int64
 	if s.bufBudget > 0 {
 		if !s.reserveBudget(int64(n)) {
+			s.maybeGCAssist()
 			return nil, ErrBufferBudget
 		}
 		charge = int64(n)

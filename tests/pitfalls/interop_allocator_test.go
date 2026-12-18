@@ -613,16 +613,42 @@ func TestInterop_BufferBudget(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Results are never charged: a large WaitBuffer succeeds at full budget.
+	// Under unified buffer governance, holding the full budget applies
+	// admission backpressure to new submissions until space is freed, and
+	// worker BufferAlloc allocations above the budget are refused with
+	// ErrBufferBudget.
 	full, err := h.NewBuffer(64 << 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer full.Free()
-	out, err := h.Call(context.Background(), allocatedInput(200_000, 1))
-	if err != nil || len(out) != 200_000 {
-		t.Fatalf("a result must not be refused by the buffer budget: %d, %v", len(out), err)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, err = h.Call(ctx, []byte{0, 1, 2, 3})
+	cancel()
+	if !errors.Is(err, gusset.ErrBufferBudget) || !errors.Is(err, context.DeadlineExceeded) {
+		_ = full.Free()
+		t.Fatalf("expected backpressure error matching ErrBufferBudget and DeadlineExceeded at full budget, got: %v", err)
 	}
+	_ = full.Free()
+
+	if _, err := h.Call(context.Background(), allocatedInput(200_000, 1)); !errors.Is(err, gusset.ErrBufferBudget) {
+		t.Fatalf("expected worker BufferAlloc over budget to fail with ErrBufferBudget, got: %v", err)
+	}
+
+	// Within budget, a BufferAlloc-backed result succeeds via WaitBuffer, is
+	// charged until freed, and releases its charge on Free.
+	tkt, err := h.Submit(context.Background(), allocatedInput(48<<10, 1))
+	if err != nil {
+		t.Fatalf("Submit within budget failed: %v", err)
+	}
+	resBuf, err := h.WaitBuffer(context.Background(), tkt)
+	if err != nil || len(resBuf.Bytes()) != 48<<10 {
+		t.Fatalf("WaitBuffer within budget failed: %v", err)
+	}
+	if _, err := h.NewBuffer(20 << 10); !errors.Is(err, gusset.ErrBufferBudget) {
+		_ = resBuf.Free()
+		t.Fatalf("expected result buffer to count toward handle budget, got: %v", err)
+	}
+	_ = resBuf.Free()
 }
 
 // Any integer kind, named types included, is a valid opcode context value.

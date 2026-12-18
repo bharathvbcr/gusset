@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -196,6 +197,21 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		return 0, err
 	}
 
+	// Apply buffer budget admission backpressure before acquiring a pool permit
+	// so parked submitters do not starve pool workers. When bufBudget == 0 (the
+	// default) this is a single branch with zero allocations or atomics.
+	// Exclude this call's own already-budgeted input buffer so NewBuffer(budget)
+	// followed by CallBuffer(ctx, buf) does not self-deadlock.
+	if s.bufBudget > 0 {
+		var selfCharge int64
+		if buf != nil {
+			selfCharge = buf.budgeted
+		}
+		if err := s.waitBudget(ctx, selfCharge); err != nil {
+			return 0, err
+		}
+	}
+
 	// Acquire semaphore slot. drainDone closes when the reader stops for good;
 	// after that no completion can be delivered, and a submitter parked here
 	// on a full pool used to stay parked until Close — forever, with a
@@ -292,4 +308,42 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	}
 
 	return ticket, nil
+}
+
+// waitBudget blocks while the handle's live Rust buffer charge (excluding
+// selfCharge from this submission's own already-budgeted input buffer) is at or
+// above bufBudget. It runs before acquiring s.sem so parked submitters do not
+// hold pool permits, and triggers a rate-limited GC assist so unreachable
+// *Buffer values are reclaimed by runtime.AddCleanup.
+func (s *handleState) waitBudget(ctx context.Context, selfCharge int64) error {
+	if s.bufBytes.Load()-selfCharge < s.bufBudget {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrBufferBudget, err)
+	}
+	timer := time.NewTimer(gcAssistInterval)
+	defer timer.Stop()
+	for s.bufBytes.Load()-selfCharge >= s.bufBudget {
+		if s.closed.Load() || s.drainExited.Load() {
+			return s.closedErr()
+		}
+		if s.poisoned.Load() {
+			return errHandlePoisoned
+		}
+		s.maybeGCAssist()
+		select {
+		case <-s.budgetCh:
+		case <-timer.C:
+			timer.Reset(gcAssistInterval)
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %w", ErrBufferBudget, ctx.Err())
+		case <-s.drainDone:
+			return s.closedErr()
+		}
+	}
+	if s.bufBytes.Load() < s.bufBudget {
+		s.notifyBudget()
+	}
+	return nil
 }
