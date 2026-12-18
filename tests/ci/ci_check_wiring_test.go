@@ -19,9 +19,10 @@ import (
 // --- a pipe into tee must run under pipefail ---------------------------------
 
 type runBlock struct {
-	n     int      // 1-based line of the `run:` key
-	body  []string // the script's lines
-	shell string   // the step's `shell:` value, if any
+	n         int      // 1-based line of the `run:` key
+	body      []string // the script's lines
+	shell     string   // the step's `shell:` value, if any
+	multiline bool     // true when `run:` uses a YAML block scalar (`|` or `>`)
 }
 
 var (
@@ -47,6 +48,7 @@ func runBlocks(lines []string) []runBlock {
 		}
 		b := runBlock{n: i + 1}
 		if rest := strings.TrimSpace(m[3]); strings.HasPrefix(rest, "|") || strings.HasPrefix(rest, ">") {
+			b.multiline = true
 			for j := i + 1; j < len(lines); j++ {
 				if strings.TrimSpace(lines[j]) != "" && indentOf(lines[j]) <= keyCol {
 					break
@@ -170,6 +172,244 @@ func TestEveryTeePipeRunsUnderPipefail(t *testing.T) {
 	}
 	if teeLines == 0 {
 		t.Error("no `| tee` in any workflow: the rule matched nothing, so it proves nothing; the extractor is broken or the rule is obsolete")
+	}
+}
+
+// --- filtered test invocations must route through tools/ci/run-filtered-test.sh ---
+
+var (
+	filteredTestWrapper = regexp.MustCompile(`(?:^|\s)(?:\./)?tools/ci/run-filtered-test\.sh\b`)
+	filteredGoTestCmd   = regexp.MustCompile(`\bgo\s+test\b`)
+	goTestRunFlag       = regexp.MustCompile(`(?:^|\s)-run(?:=|\s)`)
+	goTestBenchFlag     = regexp.MustCompile(`(?:^|\s)(?:-test\.bench|-bench)(?:=|\s|$)`)
+	goBenchEmptyRun     = regexp.MustCompile(`(?:^|\s)(?:-test\.run|-run)(?:=|\s+)['"]?\^\$['"]?(?:\s|$)`)
+	goCompiledTestBin   = regexp.MustCompile(`(?:^|\s)\S+\.test\b`)
+	goBinTestRunFlag    = regexp.MustCompile(`(?:^|\s)-test\.run(?:=|\s)`)
+	cargoTestOrMiriCmd  = regexp.MustCompile(`\bcargo(?:\s+\+\S+)?(?:\s+miri)?\s+test\b`)
+)
+
+// cargoValueOpts are `cargo test` / `cargo miri test` options that consume the
+// next whitespace-separated token as their value rather than a test filter.
+var cargoValueOpts = map[string]bool{
+	"-p": true, "--package": true, "--bin": true, "--example": true,
+	"--test": true, "--bench": true, "--manifest-path": true,
+	"--target": true, "--target-dir": true, "--features": true,
+	"--profile": true, "-j": true, "--jobs": true, "--color": true,
+	"--message-format": true, "-Z": true, "--config": true,
+}
+
+// libtestValueOpts are libtest options after `--` that consume the next token.
+var libtestValueOpts = map[string]bool{
+	"--skip": true, "--test-threads": true, "--format": true,
+	"--color": true, "--logfile": true, "--report-time": true,
+}
+
+// cargoSegmentHasFilter reports whether a shell segment invoking `cargo test`
+// or `cargo miri test` passes a positional test-name filter (either before or
+// after `--`). Unfiltered invocations such as `cargo test --workspace`,
+// `cargo test --test foo`, and `cargo test --lib -- --list` return false.
+func cargoSegmentHasFilter(seg string) bool {
+	loc := cargoTestOrMiriCmd.FindStringIndex(seg)
+	if loc == nil {
+		return false
+	}
+	words := strings.Fields(seg[loc[1]:])
+	afterSep := false
+	for i := 0; i < len(words); i++ {
+		w := strings.Trim(words[i], `"'`)
+		if w == "" {
+			continue
+		}
+		if w == "--" && !afterSep {
+			afterSep = true
+			continue
+		}
+		if strings.HasPrefix(w, ">") || strings.HasPrefix(w, "<") || strings.HasPrefix(w, "2>") || strings.HasPrefix(w, "1>") {
+			// Redirection operator (and optional separate filename).
+			if w == ">" || w == ">>" || w == "<" || w == "2>" || w == "1>" {
+				i++
+			}
+			continue
+		}
+		if !afterSep {
+			if strings.HasPrefix(w, "-") {
+				if cargoValueOpts[w] {
+					i++
+				}
+				continue
+			}
+			return true
+		}
+		if strings.HasPrefix(w, "-") {
+			if libtestValueOpts[w] {
+				i++
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// directFilteredTestViolations reports filtered Go, compiled Go `*.test`,
+// Cargo, or Miri test invocations that do not route through
+// `tools/ci/run-filtered-test.sh`. Benchmark-only invocations passing
+// `-run '^$'` / `-test.run '^$'` alongside `-bench` / `-test.bench` are exempt.
+func directFilteredTestViolations(name string, lines []string) []string {
+	var out []string
+	for _, b := range runBlocks(lines) {
+		for _, ll := range logicalLines(b.body) {
+			for _, seg := range commandSegments(ll.text) {
+				if filteredTestWrapper.MatchString(seg) {
+					continue
+				}
+				// Exempt benchmark-only commands (`-run '^$'` + `-bench`).
+				if goBenchEmptyRun.MatchString(seg) && goTestBenchFlag.MatchString(seg) {
+					continue
+				}
+				at := name + ":" + strconv.Itoa(b.n) + ": "
+				switch {
+				case filteredGoTestCmd.MatchString(seg) && goTestRunFlag.MatchString(seg):
+					out = append(out, at+"direct filtered `go test -run` must run through tools/ci/run-filtered-test.sh: "+strings.TrimSpace(seg))
+				case goCompiledTestBin.MatchString(seg) && goBinTestRunFlag.MatchString(seg):
+					out = append(out, at+"direct filtered `*.test -test.run` must run through tools/ci/run-filtered-test.sh: "+strings.TrimSpace(seg))
+				case cargoTestOrMiriCmd.MatchString(seg) && cargoSegmentHasFilter(seg):
+					out = append(out, at+"direct filtered `cargo [miri] test` must run through tools/ci/run-filtered-test.sh: "+strings.TrimSpace(seg))
+				}
+			}
+		}
+	}
+	return out
+}
+
+func TestEveryFilteredTestRunsThroughWrapper(t *testing.T) {
+	wrapped := 0
+	for name, lines := range workflows(t) {
+		for _, b := range runBlocks(lines) {
+			for _, ll := range logicalLines(b.body) {
+				for _, seg := range commandSegments(ll.text) {
+					if filteredTestWrapper.MatchString(seg) {
+						wrapped++
+					}
+				}
+			}
+		}
+		for _, v := range directFilteredTestViolations(name, lines) {
+			t.Error(v)
+		}
+	}
+	if wrapped == 0 {
+		t.Error("no tools/ci/run-filtered-test.sh invocation in any workflow: the rule matched nothing, so it proves nothing")
+	}
+}
+
+// --- every multi-line run: block arms set -euo pipefail ----------------------
+
+type strictShellState struct {
+	e        bool
+	u        bool
+	pipefail bool
+}
+
+func (s strictShellState) armed() bool { return s.e && s.u && s.pipefail }
+
+// applyShellOptionFlags updates strictShellState from a shell flag list (either
+// from a `shell:` line or a `set ...` command).
+func applyShellOptionFlags(words []string, st strictShellState) strictShellState {
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		if w == "--" {
+			break
+		}
+		if len(w) < 2 || (w[0] != '-' && w[0] != '+') {
+			continue
+		}
+		enable := w[0] == '-'
+		flags := w[1:]
+		for j := 0; j < len(flags); j++ {
+			switch flags[j] {
+			case 'e':
+				st.e = enable
+			case 'u':
+				st.u = enable
+			case 'o':
+				if i+1 < len(words) {
+					i++
+					switch words[i] {
+					case "errexit":
+						st.e = enable
+					case "nounset":
+						st.u = enable
+					case "pipefail":
+						st.pipefail = enable
+					}
+				}
+			}
+		}
+	}
+	return st
+}
+
+// multilineRunWithoutStrictShellViolations reports any multi-line `run:` block
+// (`run: |` or `run: >`) that neither uses a strict `shell:` (`-e`, `-u`, and
+// `-o pipefail`) nor arms `set -euo pipefail` before executing any other
+// command.
+func multilineRunWithoutStrictShellViolations(name string, lines []string) []string {
+	var out []string
+	for _, b := range runBlocks(lines) {
+		if !b.multiline {
+			continue
+		}
+		st := strictShellState{}
+		if b.shell != "" {
+			st = applyShellOptionFlags(strings.Fields(b.shell), st)
+		}
+		// Inspect leading `set` commands before the first non-`set` command.
+		for _, ll := range logicalLines(b.body) {
+			if st.armed() {
+				break
+			}
+			stopped := false
+			for _, seg := range pipelineSegments(blankQuotes(ll.text)) {
+				f := strings.Fields(seg)
+				if len(f) == 0 {
+					continue
+				}
+				if f[0] == "set" {
+					st = applyShellOptionFlags(f[1:], st)
+					if st.armed() {
+						break
+					}
+					continue
+				}
+				stopped = true
+				break
+			}
+			if stopped {
+				break
+			}
+		}
+		if !st.armed() {
+			out = append(out, name+":"+strconv.Itoa(b.n)+": multi-line `run:` block does not arm `set -euo pipefail` (or `shell: bash -euo pipefail {0}`) before running commands")
+		}
+	}
+	return out
+}
+
+func TestEveryMultilineRunBlockArmsStrictShell(t *testing.T) {
+	blocks := 0
+	for name, lines := range workflows(t) {
+		for _, b := range runBlocks(lines) {
+			if b.multiline {
+				blocks++
+			}
+		}
+		for _, v := range multilineRunWithoutStrictShellViolations(name, lines) {
+			t.Error(v)
+		}
+	}
+	if blocks == 0 {
+		t.Error("no multi-line `run:` block in any workflow: the rule matched nothing, so it proves nothing")
 	}
 }
 
@@ -486,6 +726,19 @@ func TestPlantedCheckWiringViolationsAreCaught(t *testing.T) {
 		{"stale exclusion of a run binary", asanCoverageViolations([]string{"a"}, map[string]bool{"a": true}, map[string]string{"a": "why"}), nil},
 		{"exclusion naming no binary", asanCoverageViolations([]string{"a"}, map[string]bool{"a": true}, map[string]string{"gone": "why"}), nil},
 		{"--test naming no binary", asanCoverageViolations([]string{"a"}, map[string]bool{"a": true, "typo": true}, nil), nil},
+		// Filtered test wrapper wiring rules:
+		{"direct go test -run", directFilteredTestViolations("x", step("", "set -euo pipefail", "go test -v -run TestFoo ./...")), directFilteredTestViolations("x", step("", "set -euo pipefail", "tools/ci/run-filtered-test.sh --mode go-test -- go test -v -run TestFoo ./..."))},
+		{"direct go test -run=Foo", directFilteredTestViolations("x", step("", "set -euo pipefail", "go test -run=TestFoo .")), directFilteredTestViolations("x", step("", "set -euo pipefail", "go test -run '^$' -bench . ./bench/..."))},
+		{"direct compiled *.test -test.run", directFilteredTestViolations("x", step("", "set -euo pipefail", "./hammer.test -test.run Hammer -test.v")), directFilteredTestViolations("x", step("", "set -euo pipefail", "tools/ci/run-filtered-test.sh --mode go-bin -- ./hammer.test -test.run Hammer -test.v"))},
+		{"direct *.test benchmark exempt", directFilteredTestViolations("x", step("", "set -euo pipefail", "./hammer.test -test.run=Hammer")), directFilteredTestViolations("x", step("", "set -euo pipefail", "./bench.test -test.run '^$' -test.bench ."))},
+		{"direct cargo test with filter", directFilteredTestViolations("x", step("", "set -euo pipefail", "cargo test --locked -p gusset --lib worker_stack")), directFilteredTestViolations("x", step("", "set -euo pipefail", "tools/ci/run-filtered-test.sh --mode cargo-test -- cargo test --locked -p gusset --lib worker_stack"))},
+		{"direct cargo miri test with filter", directFilteredTestViolations("x", step("", "set -euo pipefail", "cargo miri test -p gusset --lib pool::ring")), directFilteredTestViolations("x", step("", "set -euo pipefail", "tools/ci/run-filtered-test.sh --mode cargo-miri -- cargo miri test -p gusset --lib pool::ring"))},
+		{"unfiltered cargo test and --list allowed", directFilteredTestViolations("x", step("", "set -euo pipefail", "cargo test --locked -p gusset --lib -- my_filter")), directFilteredTestViolations("x", step("", "set -euo pipefail", "cargo test --locked --workspace", "cargo test --locked -p gusset --test rust_runtime", "cargo test --locked -p gusset --lib -- --list"))},
+		// Strict shell on multi-line run blocks:
+		{"multiline run without set -euo pipefail", multilineRunWithoutStrictShellViolations("x", step("", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("", "set -euo pipefail", "echo hi"))},
+		{"multiline run with only set -o pipefail", multilineRunWithoutStrictShellViolations("x", step("", "set -o pipefail", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("bash -euo pipefail {0}", "echo hi"))},
+		{"multiline run with only set -eu", multilineRunWithoutStrictShellViolations("x", step("", "set -eu", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("", "set -o errexit -o nounset -o pipefail", "echo hi"))},
+		{"multiline run with set -euo pipefail after command", multilineRunWithoutStrictShellViolations("x", step("", "echo hi", "set -euo pipefail")), multilineRunWithoutStrictShellViolations("x", []string{"      - name: single", "        run: echo hi"})},
 	}
 	for _, c := range cases {
 		if len(c.got) == 0 {

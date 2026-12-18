@@ -52,6 +52,7 @@ jobs:
 
       - name: Set up Go Tip
         run: |
+          set -euo pipefail
           gov="$(go env GOVERSION)"
           bootstrap="$(go env GOROOT)"
           echo "bootstrap ${gov} at ${bootstrap}"
@@ -74,6 +75,7 @@ jobs:
 
       - name: Confirm the test steps run on tip
         run: |
+          set -euo pipefail
           go version
           case "$(go version)" in
             *devel*) ;;
@@ -104,9 +106,13 @@ jobs:
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: |
-          go test -v -timeout 20m \
-            -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
-            ./tests/pitfalls/
+          set -euo pipefail
+          tools/ci/run-filtered-test.sh --mode go-test \
+            --require-pass 'TestPitfall_ThreadCapBoundedSoak' \
+            --require-pass 'TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+            -- go test -v -timeout 20m \
+              -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+              ./tests/pitfalls/
 
   # The matrix said failure here opens an issue tagged `toolchain`. It did not:
   # the job just went red on a schedule nobody watches, which is the same as
