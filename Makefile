@@ -81,9 +81,12 @@ install: $(INSTALL_BUILD)
 	done; \
 	[ -f $(call shq,$(ARCHIVE)) ] || { echo "install: archive $(call shq,$(ARCHIVE)) does not exist" >&2; exit 1; }; \
 	go build -o $(call shq,$(TARGET_DIR))/gussetvet ./tools/gussetvet || exit 1; \
+	stage_dir=$$(mktemp -d 2>/dev/null || mktemp -d -t gusset-stage) || exit 1; \
+	trap 'rm -rf "$$stage_dir"' EXIT; \
+	go run ./tools/gussetstage -in $(call shq,$(ARCHIVE)) -out "$$stage_dir" || exit 1; \
 	install -d $(call shq,$(DESTDIR)$(LIBDIR)) $(call shq,$(DESTDIR)$(INCLUDEDIR)) \
 		$(call shq,$(DESTDIR)$(BINDIR)) $(call shq,$(DESTDIR)$(PKGCONFIGDIR)) || exit 1; \
-	install -m 644 $(call shq,$(ARCHIVE)) $(call shq,$(DESTDIR)$(LIBDIR))/libgusset.a || exit 1; \
+	install -m 644 "$$stage_dir/libgusset.a" $(call shq,$(DESTDIR)$(LIBDIR))/libgusset.a || exit 1; \
 	install -m 644 internal/ffi/gusset.h $(call shq,$(DESTDIR)$(INCLUDEDIR))/gusset.h || exit 1; \
 	install -m 755 $(call shq,$(TARGET_DIR))/gussetvet $(call shq,$(DESTDIR)$(BINDIR))/gussetvet || exit 1; \
 	GUSSET_PC_LIBDIR=$(call shq,$(LIBDIR)) GUSSET_PC_INCLUDEDIR=$(call shq,$(INCLUDEDIR)) GUSSET_PC_VERSION="$$version" \

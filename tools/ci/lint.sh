@@ -244,8 +244,8 @@ step_version_parity() {
 		"$(sed -n 's/^| *`< *v\([^`]*\)` *| *:x: *|.*/\1/p' SECURITY.md)" || fail=1
 	vp_check "install.sh GUSSET_DEFAULT_REF" \
 		"$(sed -n 's/^GUSSET_DEFAULT_REF="v\([^"]*\)"$/\1/p' install.sh)" || fail=1
-	vp_check "docs/adoption.md gusset_core tag" \
-		"$(sed -n 's/^gusset_core = {.* git = .*tag = "v\([^"]*\)".*/\1/p' docs/adoption.md)" || fail=1
+	vp_check "docs/adoption.md gusset_core version" \
+		"$(sed -n -e 's/^gusset_core = {.* version = "\([^"]*\)".*/\1/p' -e 's/^gusset_core = {.* git = .*tag = "v\([^"]*\)".*/\1/p' docs/adoption.md)" || fail=1
 	vp_release_window=0
 	vp_baked_commit || fail=1
 	[ $fail -eq 0 ] || return 1

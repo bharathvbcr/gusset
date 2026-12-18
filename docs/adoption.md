@@ -59,11 +59,11 @@ name = "gusset"                    # <- the output must be libgusset.a
 crate-type = ["staticlib"]
 
 [dependencies]
-# Renamed, because this crate cannot also be called `gusset`. Gusset is not on
-# crates.io: pin a release tag, or use `path = ".../gusset/crates/gusset"` for a
-# local checkout, as the known adopters do. `Handle.Discard` (step 4) needs v0.0.3
-# or later.
-gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset", tag = "v0.0.3" }
+# Renamed, because this crate cannot also be called `gusset`. Pin the crates.io
+# version matching your Go module tag (`vX.Y.Z` in go.mod <-> `X.Y.Z` on
+# crates.io), or use a git tag / local `path` checkout when developing Gusset
+# itself. `Handle.Discard` (step 4) needs v0.0.3 or later.
+gusset_core = { package = "gusset", version = "0.0.3" }
 my-engine  = { path = "../my-engine" }
 
 [profile.release]
@@ -355,21 +355,29 @@ ld: library 'gusset' not found
 > sections ([GO-2026-6853](https://pkg.go.dev/vuln/GO-2026-6853), no opt-out). Local
 > means a relative path, or an absolute one under the directory you run `go` from,
 > `GOMODCACHE` or `$TMPDIR`. Every Rust staticlib carries those sections whether or
-> not LTO is on, because it bundles the prebuilt std. Option A with an installed
-> prefix such as `/opt/myservice` and Option B (`CGO_LDFLAGS`) are outside that
-> check; a prefix under `/tmp` or your working directory is not. If a `#cgo` line
-> of yours, or the prefix `pkg-config` names, is local, put a stripped copy of the
-> archive there and nothing else:
+> not LTO is on, because it bundles the prebuilt std. Option A (`make install`,
+> which strips LTO sections before installing `libgusset.a`) and Option B
+> (`CGO_LDFLAGS`) both pass this check. If a `#cgo LDFLAGS: -L…` line of yours
+> points inside your repository, stage the umbrella archive with `gussetstage`:
 >
 > ```sh
-> go run github.com/bharathvbcr/gusset/tools/gussetseal -strip-lto \
->     -o internal/native/libgusset.a engine/target/release/libgusset.a
+> go run github.com/bharathvbcr/gusset/tools/gussetstage \
+>     -in engine/target/release/libgusset.a \
+>     -out engine/target/gusset \
+>     -pkg ./internal/engine \
+>     -check-version
 > ```
 >
-> Stripping needs an `objcopy` that accepts `--remove-section`: `llvm-objcopy`, the
-> `llvm-tools` rustup component (`rustup component add llvm-tools`), or `objcopy`
-> from binutils on Linux. Every member and every global symbol is kept, and the
-> output is written only after it re-reads clean.
+> `gussetstage` locates `$OBJCOPY`, `llvm-objcopy`, the `llvm-tools` rustup
+> component's `rust-objcopy` (`rustup component add llvm-tools`), or Linux
+> `objcopy`, removes disallowed LTO sections while verifying every global symbol
+> stays intact, stages `libgusset.a` atomically (removing any other `.a` files in
+> `-out`, and removing any stale archive if stripping fails), writes
+> `zz_gusset_archive_hash.go` into `-pkg` so `go test ./...` / `go build ./...`
+> invalidates Go's build cache automatically without `go build -a`, and with
+> `-check-version` verifies that `github.com/bharathvbcr/gusset` in `go.mod`
+> matches `gusset` in `Cargo.lock`. Gitignore `zz_gusset_archive_hash.go` and
+> `.zz_gusset_archive_hash.go.*` in your repository.
 
 ```mermaid
 flowchart LR
@@ -405,12 +413,14 @@ make -C /path/to/gusset install \
 PKG_CONFIG_PATH=/opt/myservice/lib/pkgconfig go build -tags gusset_pkgconfig ./...
 ```
 
-`make install` writes `libgusset.a` (your archive, not rebuilt), `gusset.h`,
+`make install` strips LLVM bitcode sections from `libgusset.a` (so even local
+prefixes under `$TMPDIR` or the workspace pass `GO-2026-6853`) and writes
+`libgusset.a` (your archive, not rebuilt), `gusset.h`,
 `gusset.pc` and `gussetvet` under `PREFIX`; `LIBDIR`, `INCLUDEDIR`, `BINDIR` and
 `DESTDIR` override where, and the `.pc` names the directories the files
 finally live in. The version in it is Gusset's, read from `Cargo.toml`. Run it
-again after every umbrella rebuild: the installed archive is a copy. Paths with
-whitespace are refused, because pkg-config cannot split them.
+again after every umbrella rebuild: the installed archive is a stripped copy.
+Paths with whitespace are refused, because pkg-config cannot split them.
 
 Go caches the link flags it got from `pkg-config` with the compiled cgo
 package, and the cache key does not include them. Changing the prefix, or
