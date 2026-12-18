@@ -50,11 +50,21 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
+/// Header flag: internal runtime self-test panic probe.
+///
+/// Reserved for `gusset.SelfTest` to verify runtime linkage, `catch_unwind`
+/// panic containment, and per-handle poisoning on an isolated throwaway handle.
+/// When set, `default_dispatch` unconditionally triggers a fixed panic, ignoring
+/// input payload bytes and bypassing registered global/opcode engines without
+/// modifying them or exposing the diagnostic engine.
+pub const GUSSET_FLAG_SELF_TEST: u32 = 1 << 2;
+
 /// Mask of every `flags` bit this ABI version understands.
 ///
 /// A submission carrying an unknown bit is rejected rather than silently ignored,
 /// so a newer caller cannot believe a flag took effect against an older library.
-pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION;
+pub const GUSSET_FLAGS_KNOWN: u32 =
+    GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_SELF_TEST;
 
 /// Cancellation or timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,9 +281,10 @@ mod tests {
     fn known_flags_are_exactly_the_documented_bits() {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
+        assert_eq!(GUSSET_FLAG_SELF_TEST, 4);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
-            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION
+            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_SELF_TEST
         );
         // Anything outside the known mask must be detectable as unknown.
         assert_ne!((1u32 << 31) & !GUSSET_FLAGS_KNOWN, 0);

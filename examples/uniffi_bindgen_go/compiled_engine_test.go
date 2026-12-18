@@ -90,4 +90,15 @@ func TestCompiledEngine_TypedClientMatchesGolden(t *testing.T) {
 	if err != nil || calc.Result != 5 || calc.OperationsTotal != 6 {
 		t.Fatalf("Calculate on a fresh handle: got %+v, %v; want 5 with OperationsTotal 6", calc, err)
 	}
+
+	// Built-in SelfTest must succeed even with the compiled engine registered
+	// and must leave h2 and the registered engine unaffected.
+	if err := gusset.SelfTest(ctx); err != nil {
+		t.Fatalf("gusset.SelfTest with compiled engine registered: %v", err)
+	}
+	calc2, err := uniffi.NewClient(uniffi.NewGussetTransport(h2)).Calculate(ctx,
+		uniffi.CalculateRequest{Op: uniffi.OpAdd, A: 4, B: 6})
+	if err != nil || calc2.Result != 10 || calc2.OperationsTotal != 7 {
+		t.Fatalf("Calculate after SelfTest: got %+v, %v; want 10 with OperationsTotal 7", calc2, err)
+	}
 }

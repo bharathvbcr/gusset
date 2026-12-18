@@ -5,7 +5,7 @@
 //! 2. Zero-copy buffer egress (`JobOutput::Buffer(buf_id)`) (R16).
 //! 3. JobContext observability metrics: opcode, queue delay, compute duration, total duration.
 
-use gusset::header::CallHeader;
+use gusset::header::{CallHeader, GUSSET_FLAG_SELF_TEST};
 use gusset::pool::{Handle, JobResult};
 
 #[path = "../../../tests/rust/common/mod.rs"]
@@ -103,6 +103,40 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
             msg
         ),
         other => panic!("expected Err for unregistered opcode, got {:?}", other),
+    }
+
+    // GUSSET_FLAG_SELF_TEST must bypass registered nonzero opcodes too, ignore
+    // input bytes, poison only the throwaway handle, and leave opcode 42 live.
+    {
+        let (st_r, st_w) = make_pipe();
+        let st_handle = match Handle::open(1, st_w) {
+            Ok(h) => h,
+            Err(e) => panic!("self-test open failed: {}", e),
+        };
+        let st_header = CallHeader {
+            flags: GUSSET_FLAG_SELF_TEST,
+            reserved: 42,
+            ..Default::default()
+        };
+        match run(&st_handle, st_r, st_header, &[1, 2, 3, 4]) {
+            JobResult::Panic { msg, .. } => assert!(
+                msg.contains("self-test panic probe"),
+                "expected self-test panic probe, got: {}",
+                msg
+            ),
+            other => panic!("expected self-test panic, got {:?}", other),
+        }
+        assert!(st_handle.is_poisoned());
+        assert!(st_handle.close().is_ok());
+        unsafe {
+            libc::close(st_r);
+        }
+
+        // Opcode 42 on the original handle must remain unaffected.
+        match run(&handle, r, header, &[5, 6, 7]) {
+            JobResult::Ok(out) => assert_eq!(out, vec![7, 6, 5]),
+            other => panic!("opcode 42 disrupted by self-test: {:?}", other),
+        }
     }
 
     assert!(handle.close().is_ok());

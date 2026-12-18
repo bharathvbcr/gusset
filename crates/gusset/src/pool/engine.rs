@@ -2,7 +2,7 @@
 
 use super::diagnostic::{diagnostic_allocated, diagnostic_dispatch, DIAG_MODE_ALLOCATED};
 use super::{IdMap, JobOutput};
-use crate::header::{JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
+use crate::header::{JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_SELF_TEST};
 use std::sync::{Arc, RwLock};
 
 /// Engine handler function type.
@@ -121,7 +121,16 @@ pub fn has_engine_handler() -> bool {
 
 /// Dispatches one work unit (R9).
 ///
-/// Resolution order, and why it is this order. It depends on `ctx.opcode()`.
+/// Resolution order, and why it is this order:
+///
+/// 0. If `GUSSET_FLAG_SELF_TEST` is set on `ctx.header().flags`, a dedicated
+///    fixed self-test panic probe runs immediately, ignoring all `input` bytes
+///    and bypassing both `ENGINE_REGISTRY` and `GLOBAL_ENGINE` without
+///    modifying them. This lets `gusset.SelfTest` verify panic containment and
+///    handle poisoning on an isolated throwaway handle even after an adopter
+///    has registered production engines, while never exposing `diagnostic_dispatch`.
+///
+/// Otherwise, resolution depends on `ctx.opcode()`.
 ///
 /// A nonzero opcode:
 ///
@@ -143,6 +152,13 @@ pub fn has_engine_handler() -> bool {
 ///    registration was forgotten, or lost a startup race, is how a payload's
 ///    first byte comes to select `panic!` in a production process.
 pub fn default_dispatch(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
+    // 0. Internal self-test probe: fixed panic, ignores input bytes, works
+    //    even when global or opcode engines are registered.
+    if ctx.header().flags & GUSSET_FLAG_SELF_TEST != 0 {
+        let _ = input;
+        panic!("gusset: self-test panic probe");
+    }
+
     let opcode = ctx.opcode();
     if opcode != 0 {
         let engine = {

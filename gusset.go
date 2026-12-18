@@ -339,6 +339,74 @@ func DrainLogs(buf []byte) int {
 	return ffi.DrainLogs(buf)
 }
 
+// SelfTest verifies that the linked Rust runtime passed ABI verification at
+// init, contains a Rust panic behind its worker firewall without aborting the
+// process, and poisons only the isolated handle that ran the probe.
+//
+// SelfTest opens a throwaway one-slot handle carrying the internal self-test
+// flag, submits a call that triggers a fixed Rust panic (ignoring input bytes
+// and bypassing any registered global or opcode engines without modifying
+// them), asserts that the first call returns [ErrPanic] and the second returns
+// [ErrPoisoned], and closes the handle. Live adopter handles and registered
+// engine handlers are unaffected.
+//
+// Returns [ErrNilContext] if ctx is nil, [ErrShutdown] if [Shutdown] has
+// already been called, or ctx.Err() if ctx is cancelled or expires.
+func SelfTest(ctx context.Context) error {
+	if ctx == nil {
+		return ErrNilContext
+	}
+	if !abiAtInit.verified {
+		return errors.New("gusset: self-test failed: ABI layout was not verified at init")
+	}
+	if shutdownStarted.Load() {
+		return ErrShutdown
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	h, err := Open(WithPoolSize(1), withSelfTest())
+	if err != nil {
+		return fmt.Errorf("gusset: self-test open handle: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = h.Close()
+		}
+	}()
+
+	_, err = h.Call(ctx, nil)
+	if err == nil {
+		return errors.New("gusset: self-test first call succeeded; expected ErrPanic")
+	}
+	if errors.Is(err, ErrShutdown) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if !errors.Is(err, ErrPanic) {
+		return fmt.Errorf("gusset: self-test first call expected ErrPanic, got: %w", err)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	_, err = h.Call(ctx, nil)
+	if err == nil {
+		return errors.New("gusset: self-test second call succeeded on poisoned handle; expected ErrPoisoned")
+	}
+	if !errors.Is(err, ErrPoisoned) {
+		return fmt.Errorf("gusset: self-test second call expected ErrPoisoned, got: %w", err)
+	}
+
+	closed = true
+	if err := h.Close(); err != nil {
+		return fmt.Errorf("gusset: self-test close handle: %w", err)
+	}
+	return nil
+}
+
 // Shutdown drains the whole runtime within a budget: it refuses further
 // submissions, cancels every job on every live handle, and waits up to drain for
 // the work already running to finish.

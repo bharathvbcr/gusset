@@ -11,7 +11,7 @@
 //! Its own test binary: `set_engine_handler` installs a process-global handler, and
 //! a parallel test expecting the diagnostic engine would silently get this one.
 
-use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
+use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_SELF_TEST};
 use gusset::pool::{Handle, JobResult};
 use gusset_example::init_example_engine;
 
@@ -153,6 +153,47 @@ fn adopter_engine_runs_and_displaces_the_diagnostic_engine() {
         !handle.is_poisoned(),
         "no panic should have occurred, so the handle must be healthy"
     );
+
+    // GUSSET_FLAG_SELF_TEST must run the fixed internal panic probe even when a
+    // global engine is installed, ignore input bytes, poison only its isolated
+    // handle, and leave the global engine and live adopter handle untouched.
+    {
+        let (st_r, st_w) = make_pipe();
+        let st_handle = match Handle::open(1, st_w) {
+            Ok(h) => h,
+            Err(e) => panic!("self-test open failed: {}", e),
+        };
+        let st_header = CallHeader {
+            flags: GUSSET_FLAG_SELF_TEST,
+            ..Default::default()
+        };
+        // Payload [12, 1, 2, 3] would echo on the adopter engine; self-test
+        // must ignore it and trigger the fixed panic probe instead.
+        match run(&st_handle, st_r, st_header, &[12, 1, 2, 3]) {
+            JobResult::Panic { msg, .. } => assert!(
+                msg.contains("self-test panic probe"),
+                "expected self-test panic probe, got: {}",
+                msg
+            ),
+            other => panic!("expected self-test panic, got {:?}", other),
+        }
+        assert!(
+            st_handle.is_poisoned(),
+            "self-test handle must be poisoned after panic"
+        );
+        assert!(st_handle.close().is_ok());
+        unsafe {
+            libc::close(st_r);
+        }
+
+        // The live adopter handle and global engine must remain healthy.
+        assert!(!handle.is_poisoned());
+        assert!(gusset::pool::has_engine_handler());
+        match run(&handle, r, CallHeader::default(), &[12, 9, 8]) {
+            JobResult::Ok(out) => assert_eq!(out, vec![9, 8]),
+            other => panic!("adopter handle disrupted by self-test: {:?}", other),
+        }
+    }
 
     // Opcode 11 is the adopter's own deliberate panic: the firewall catches it,
     // reports the location, and poisons the handle (I2, R10).

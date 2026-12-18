@@ -60,6 +60,10 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: internal runtime self-test probe. Reserved for gusset.SelfTest; runs
+ * a fixed panic ignoring input bytes even when production engines are
+ * registered, without exposing the diagnostic engine. */
+#define GUSSET_FLAG_SELF_TEST 4u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u

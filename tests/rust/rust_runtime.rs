@@ -714,3 +714,52 @@ fn deadline_edges_expire_at_once_or_never_early() {
     assert!(handle.close().is_ok());
     unsafe { libc::close(r) };
 }
+
+/// `GUSSET_FLAG_SELF_TEST` must trigger the fixed panic probe when no engine
+/// handler is registered, ignore input payload bytes, poison only its handle,
+/// and leave sibling handles healthy.
+#[test]
+fn self_test_flag_panics_ignoring_input_and_isolates_poison() {
+    use gusset::header::GUSSET_FLAG_SELF_TEST;
+    use gusset::pool::JobResult;
+
+    let (sib_r, sib_w) = make_pipe();
+    let sibling = Handle::open(1, sib_w).must("open sibling");
+
+    for payload in [&[][..], &[0u8][..], &[5u8, 200][..]] {
+        let (r, w) = make_pipe();
+        let h = Handle::open(1, w).must("open self-test");
+        let hdr = CallHeader {
+            flags: GUSSET_FLAG_SELF_TEST,
+            ..Default::default()
+        };
+        let t = h.submit(hdr, payload, 0).must("submit self-test");
+        assert_eq!(read_ticket_within(r, Duration::from_secs(5)), Some(t));
+        match h.take(t).must("take self-test") {
+            JobResult::Panic { msg, .. } => assert!(
+                msg.contains("self-test panic probe"),
+                "expected self-test panic probe, got: {msg}"
+            ),
+            other => panic!("expected Panic for payload {payload:?}, got {other:?}"),
+        }
+        assert!(h.is_poisoned());
+        assert!(h.submit(hdr, &[], 0).is_err());
+        assert!(h.close().is_ok());
+        unsafe { libc::close(r) };
+    }
+
+    // Sibling handle must remain healthy and unpoisoned.
+    assert!(!sibling.is_poisoned());
+    let echo_hdr = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+        ..Default::default()
+    };
+    let t = sibling.submit(echo_hdr, &[0, 42], 0).must("submit sibling");
+    assert_eq!(read_ticket_within(sib_r, Duration::from_secs(5)), Some(t));
+    match sibling.take(t).must("take sibling") {
+        JobResult::Ok(out) => assert_eq!(out, vec![0, 42]),
+        other => panic!("sibling handle disrupted: {other:?}"),
+    }
+    assert!(sibling.close().is_ok());
+    unsafe { libc::close(sib_r) };
+}

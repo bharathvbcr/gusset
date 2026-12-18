@@ -173,6 +173,10 @@ func TestShutdown_DrainsInFlightWorkThenRefusesSubmissions(t *testing.T) {
 	if _, err := fresh.Call(ctx, []byte{0}); err == nil {
 		t.Fatal("a handle opened after Shutdown accepted work; the latch is not process-wide")
 	}
+
+	if err := gusset.SelfTest(ctx); !errors.Is(err, gusset.ErrShutdown) {
+		t.Fatalf("SelfTest after Shutdown = %v, want ErrShutdown", err)
+	}
 }
 
 // Shutdown with nothing in flight answers promptly and cleanly for every

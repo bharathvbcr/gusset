@@ -266,6 +266,10 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagSelfTest opts a submission into Rust's internal fixed self-test panic
+// probe. See GUSSET_FLAG_SELF_TEST in gusset.h.
+const FlagSelfTest uint32 = C.GUSSET_FLAG_SELF_TEST
+
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG

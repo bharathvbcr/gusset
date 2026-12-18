@@ -63,6 +63,15 @@ func withPipeOnly() Option {
 	return func(c *handleConfig) { c.pipeOnly = true }
 }
 
+// withSelfTest configures an isolated handle to route submissions to Rust's
+// internal fixed self-test panic probe. Unexported so adopter handles cannot
+// opt into it through Open.
+func withSelfTest() Option {
+	return func(c *handleConfig) {
+		c.callFlags |= ffi.FlagSelfTest
+	}
+}
+
 // WithDiagnosticEngine routes this handle's calls to Gusset's built-in diagnostic
 // engine when no adopter engine is registered in Rust.
 //
