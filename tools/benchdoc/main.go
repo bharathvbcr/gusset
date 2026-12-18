@@ -11,7 +11,7 @@
 // Two modes:
 //
 //	benchdoc            rewrite the table in README.md
-//	benchdoc -check     exit 1 if README.md does not match the generated table
+//	benchdoc -check     exit 3 if README.md does not match the generated table
 //
 // Either takes an optional results file, `benchdoc [-check] <results-file>`,
 // which is required when bench/results holds more than one.
@@ -22,17 +22,25 @@ package main
 
 import (
 	"bytes"
-	"flag"
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
+	"github.com/bharathvbcr/gusset/tools/internal/cliexit"
 	"github.com/bharathvbcr/gusset/tools/internal/docblock"
 )
+
+// benchstatTimeout bounds the external benchstat invocation so a stalled
+// subprocess fails cleanly with exit 1 instead of hanging CI.
+var benchstatTimeout = 2 * time.Minute
 
 const (
 	readmePath = "README.md"
@@ -67,16 +75,34 @@ var friendly = map[string]string{
 }
 
 func main() {
-	check := flag.Bool("check", false, "verify README.md is up to date instead of rewriting it")
-	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "usage: benchdoc [-check] [results-file]\n")
-		flag.PrintDefaults()
-	}
-	flag.Parse()
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	resultsFile, err := resultsFile(resultsDir, flag.Args())
+func run(args []string, stdout, stderr io.Writer) int {
+	fs := cliexit.NewFlagSet("benchdoc")
+	check := fs.Bool("check", false, "verify README.md is up to date instead of rewriting it")
+	usage := func(w io.Writer) {
+		fs.SetOutput(w)
+		fmt.Fprintln(w, "usage: benchdoc [-check] [results-file]")
+		fs.PrintDefaults()
+	}
+	help, err := cliexit.ParseFlags(fs, args, stdout, usage)
+	if help {
+		return cliexit.Clean
+	}
 	if err != nil {
-		fatal(err)
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		usage(stderr)
+		return cliexit.Code(err)
+	}
+
+	resultsFile, err := resultsFile(resultsDir, fs.Args())
+	if err != nil {
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		if cliexit.Code(err) == cliexit.Usage {
+			usage(stderr)
+		}
+		return cliexit.Code(err)
 	}
 
 	// benchstat will summarise anything that parses, including a file two
@@ -86,62 +112,66 @@ func main() {
 	// Refuse the file before it becomes a published claim.
 	f, err := benchfile.Parse(resultsFile)
 	if err != nil {
-		fatal(err)
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		return cliexit.Code(err)
 	}
 	if err := f.RequireProvenance(); err != nil {
-		fatal(err)
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		return cliexit.Code(err)
 	}
 
 	out, err := runBenchstat(resultsFile)
 	if err != nil {
-		fatal(err)
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		return cliexit.Code(err)
 	}
 
 	rows, meta, err := parseBenchstat(out)
 	if err != nil {
-		fatal(err)
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		return cliexit.Code(err)
 	}
 	if len(rows) == 0 {
-		fatal(fmt.Errorf("benchstat produced no rows from %s; refusing to write an "+
-			"empty table over real numbers", resultsFile))
+		fmt.Fprintf(stderr, "benchdoc: benchstat produced no rows from %s; refusing to write an "+
+			"empty table over real numbers\n", resultsFile)
+		return cliexit.Failed
 	}
 
 	table := renderTable(rows, meta, resultsFile)
 
 	readme, err := os.ReadFile(readmePath)
 	if err != nil {
-		fatal(err)
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		return cliexit.Code(err)
 	}
 
 	updated, err := docblock.Replace(string(readme), readmePath, blockName, table)
 	if err != nil {
-		fatal(err)
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		return cliexit.Code(err)
 	}
 
 	if *check {
 		if updated != string(readme) {
-			fmt.Fprintf(os.Stderr,
+			fmt.Fprintf(stderr,
 				"benchdoc: README.md is out of date with %s.\nRun `make docs` and commit the result.\n",
 				resultsFile)
-			os.Exit(1)
+			return cliexit.Findings
 		}
-		fmt.Printf("benchdoc: README.md matches benchstat over %s\n", resultsFile)
-		return
+		fmt.Fprintf(stdout, "benchdoc: README.md matches benchstat over %s\n", resultsFile)
+		return cliexit.Clean
 	}
 
 	if updated == string(readme) {
-		fmt.Printf("benchdoc: README.md already matches benchstat over %s\n", resultsFile)
-		return
+		fmt.Fprintf(stdout, "benchdoc: README.md already matches benchstat over %s\n", resultsFile)
+		return cliexit.Clean
 	}
 	if err := os.WriteFile(readmePath, []byte(updated), 0o644); err != nil {
-		fatal(err)
+		fmt.Fprintf(stderr, "benchdoc: %v\n", err)
+		return cliexit.Code(err)
 	}
-	fmt.Printf("benchdoc: regenerated the README table from %s\n", resultsFile)
-}
-
-func fatal(err error) {
-	fmt.Fprintf(os.Stderr, "benchdoc: %v\n", err)
-	os.Exit(1)
+	fmt.Fprintf(stdout, "benchdoc: regenerated the README table from %s\n", resultsFile)
+	return cliexit.Clean
 }
 
 // resultsFile picks the raw results file to summarise: the one named in args,
@@ -161,7 +191,7 @@ func resultsFile(dir string, args []string) (string, error) {
 		}
 		return path, nil
 	default:
-		return "", fmt.Errorf("got %d results files %q; the README describes exactly one", len(args), args)
+		return "", cliexit.Usagef("got %d results files %q; the README describes exactly one", len(args), args)
 	}
 	entries, err := filepath.Glob(filepath.Join(dir, "*.txt"))
 	if err != nil {
@@ -180,11 +210,16 @@ func resultsFile(dir string, args []string) (string, error) {
 }
 
 func runBenchstat(path string) (string, error) {
-	cmd := exec.Command("benchstat", path)
+	ctx, cancel := context.WithTimeout(context.Background(), benchstatTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "benchstat", path)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "", fmt.Errorf("benchstat timed out after %s: %w", benchstatTimeout, ctx.Err())
+		}
 		return "", fmt.Errorf("benchstat failed: %v\n%s\n"+
 			"install the version pinned as BENCHSTAT_VERSION in tools/ci/versions.env: go install golang.org/x/perf/cmd/benchstat@<that version>", err, stderr.String())
 	}

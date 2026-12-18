@@ -12,8 +12,8 @@
 package main
 
 import (
-	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
+	"github.com/bharathvbcr/gusset/tools/internal/cliexit"
 	"github.com/bharathvbcr/gusset/tools/internal/docblock"
 )
 
@@ -648,8 +649,31 @@ func memChart(raw, gus map[string][]benchfile.Sample, concs []int, title, sub st
 // ---------------------------------------------------------------------------
 
 func main() {
-	check := flag.Bool("check", false, "fail if the committed charts are stale")
-	flag.Parse()
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	fs := cliexit.NewFlagSet("benchplot")
+	check := fs.Bool("check", false, "fail if the committed charts are stale")
+	usage := func(w io.Writer) {
+		fs.SetOutput(w)
+		fmt.Fprintln(w, "usage: benchplot [-check]")
+		fs.PrintDefaults()
+	}
+	help, err := cliexit.ParseFlags(fs, args, stdout, usage)
+	if help {
+		return cliexit.Clean
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "benchplot: %v\n", err)
+		usage(stderr)
+		return cliexit.Code(err)
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "benchplot: unexpected positional argument(s): %s\n", strings.Join(fs.Args(), " "))
+		usage(stderr)
+		return cliexit.Usage
+	}
 
 	transport := mustOne(resultsDir, "transport-*.txt")
 	scalingRaw := mustOne(resultsDir, "scaling-rawcgo-*.txt")
@@ -711,13 +735,13 @@ func main() {
 		same := err == nil && string(old) == body
 		if *check {
 			if !same {
-				fmt.Fprintf(os.Stderr, "benchplot: %s is stale; run `go run ./tools/benchplot`\n", path)
+				fmt.Fprintf(stderr, "benchplot: %s is stale; run `go run ./tools/benchplot`\n", path)
 				stale = true
 			}
 			continue
 		}
 		if same {
-			fmt.Printf("benchplot: %s already current\n", path)
+			fmt.Fprintf(stdout, "benchplot: %s already current\n", path)
 			continue
 		}
 		if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -726,14 +750,15 @@ func main() {
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			fatal(err)
 		}
-		fmt.Printf("benchplot: wrote %s\n", path)
+		fmt.Fprintf(stdout, "benchplot: wrote %s\n", path)
 	}
 	if stale {
-		os.Exit(1)
+		return cliexit.Findings
 	}
 	if *check {
-		fmt.Printf("benchplot: docs/img matches %s and %s\n", resultsDir, vmResultsDir)
+		fmt.Fprintf(stdout, "benchplot: docs/img matches %s and %s\n", resultsDir, vmResultsDir)
 	}
+	return cliexit.Clean
 }
 
 // discoverWorks pulls the serial sweep's work sizes out of the benchmark names,
@@ -967,5 +992,5 @@ func fmtDur(ns float64) string {
 
 func fatal(err error) {
 	fmt.Fprintf(os.Stderr, "benchplot: %v\n", err)
-	os.Exit(1)
+	os.Exit(cliexit.Failed)
 }

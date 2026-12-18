@@ -567,8 +567,8 @@ func Init() { C.myservice_engine_init() }
 			var stdout, stderr strings.Builder
 			code := realMain([]string{"-tags", tags, "-exports", list, ffi}, &stdout, &stderr)
 			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("-tags %s: exit %d, want 1 (a violation); stderr: %s", tags, code, got)
+			if code != 3 {
+				t.Fatalf("-tags %s: exit %d, want 3 (a violation); stderr: %s", tags, code, got)
 			}
 			if !strings.Contains(got, "shim_pkgconfig.go: missing '#cgo noescape myservice_engine_init'") {
 				t.Errorf("the gated shim's missing noescape is not reported:\n%s", got)
@@ -605,9 +605,9 @@ func Init() { C.myservice_engine_init() }
 `,
 	})
 	var out1, err1 strings.Builder
-	if code := realMain([]string{"-exports", list, ffi}, &out1, &err1); code != 1 ||
+	if code := realMain([]string{"-exports", list, ffi}, &out1, &err1); code != 3 ||
 		!strings.Contains(err1.String(), "R1: export myservice_engine_init has no Go wrapper") {
-		t.Fatalf("default build: want the R1 violation (exit 1), got exit %d: %s", code, err1.String())
+		t.Fatalf("default build: want the R1 violation (exit 3), got exit %d: %s", code, err1.String())
 	}
 	var out2, err2 strings.Builder
 	if code := realMain([]string{"-tags", "gusset_pkgconfig", "-exports", list, ffi}, &out2, &err2); code != 0 {
@@ -654,8 +654,8 @@ func Init() { C.myservice_engine_init() }
 			var stdout, stderr strings.Builder
 			code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
 			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("exit %d, want 1: a reference only in %s satisfied R1\nstdout: %s\nstderr: %s",
+			if code != 3 {
+				t.Fatalf("exit %d, want 3: a reference only in %s satisfied R1\nstdout: %s\nstderr: %s",
 					code, tc.file, stdout.String(), got)
 			}
 			if !strings.Contains(got, "R1: export myservice_engine_init has no Go wrapper") {
