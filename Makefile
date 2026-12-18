@@ -350,9 +350,18 @@ ALLOC_BOUNDS ?= -max ChannelHop=0 -max GussetCallNoop=1 -max GussetSubmitWait=1 
 alloc-gate:
 	go run ./tools/ci/benchgate allocs $(ALLOC_BOUNDS) $(ALLOC_FILE)
 
-# Every specs/NNN-* directory must validate; fails when the devcouncil binary is missing.
+# Every specs/NNN-* directory, ABI/isolate contract parity, and the pure-Go
+# executable contract model in internal/formal/ are validated with zero
+# external binaries (matching CI's `go test ./...`). If `devcouncil` is on PATH
+# (or DEVCOUNCIL_REQUIRED=1 is set), run `devcouncil spec validate` as well.
 check-specs:
-	devcouncil spec validate --all --strict
+	go test -count=1 -run '^TestSpec' ./tests/ci/...
+	go test -count=1 ./internal/formal/...
+	@if command -v devcouncil >/dev/null 2>&1; then \
+		devcouncil spec validate --all --strict; \
+	elif [ "$${DEVCOUNCIL_REQUIRED:-0}" = "1" ]; then \
+		echo "devcouncil not found on PATH (DEVCOUNCIL_REQUIRED=1)"; exit 1; \
+	fi
 
 ci-local: build test test-uniffi-link lint docs-check check-specs
 	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench/... > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }

@@ -11,7 +11,12 @@
 
 ## Validation
 
-The gate is `make check-specs`, which runs `devcouncil spec validate --all --strict` from the repository root and is part of `make ci-local`. It needs the `devcouncil` binary on `PATH` and fails loudly without it; it is not run in GitHub Actions. To validate one spec:
+Specification structure, contract parity, and executable lifecycle invariants are enforced in pure Go with zero external binaries on every pull request (across all OS legs in `.github/workflows/matrix.yml` via `go test ./...`) and locally via `make check-specs` (wired into `make ci-local`):
+
+- `go test -run '^TestSpec' ./tests/ci/...` validates every `specs/NNN-*` directory for its 7-layer files (`spec.md`, `plan.md`, `data-model.md`, `tasks.md`, `quickstart.md`, `research.md`, `verification.md`, and `contracts/`), enforces exact parity between `specs/001-in-process-runtime-contract/contracts/abi-exports.md` and `internal/ffi/exports.txt` + `internal/ffi/gusset.h`, and enforces exact parity between `specs/002-out-of-process-isolation/contracts/service.yaml` and `internal/isolate/`.
+- `go test ./internal/formal/...` executes the pure-Go contract reference model covering handle lifecycle states (`Open`, `Poisoned`, `Closed`), pool permit limits (I4), panic poisoning (I2), buffer allocation ownership (I1), and isolated worker generation retirement.
+
+If the optional `devcouncil` binary is installed on `PATH`, `make check-specs` also runs `devcouncil spec validate --all --strict`. Pass `DEVCOUNCIL_REQUIRED=1 make check-specs` to fail when `devcouncil` is absent. To validate one spec directly with `devcouncil`:
 
 ```bash
 devcouncil spec validate 001-in-process-runtime-contract --strict --json --project-root "$PWD"

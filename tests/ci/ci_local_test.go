@@ -50,7 +50,7 @@ func TestCILocalRunsTheUniffiLink(t *testing.T) {
 	if len(ciLocalPrereqs(mk)) == 0 {
 		t.Fatal("Makefile defines no ci-local prerequisites; the check examined nothing")
 	}
-	if miss := ciLocalMissing(mk, "build", "test", "test-uniffi-link", "lint", "docs-check"); len(miss) != 0 {
+	if miss := ciLocalMissing(mk, "build", "test", "test-uniffi-link", "lint", "docs-check", "check-specs"); len(miss) != 0 {
 		t.Errorf("make ci-local no longer depends on %v; matrix.yml's unit job and AGENTS.md's hand-off checklist run them", miss)
 	}
 }
@@ -61,16 +61,17 @@ func TestPlantedCILocalWithoutTheUniffiLinkIsCaught(t *testing.T) {
 		mk   []string
 		miss int
 	}{
-		{"complete", []string{"ci-local: build test test-uniffi-link lint docs-check", "\ttrue"}, 0},
-		{"link removed", []string{"ci-local: build test lint docs-check", "\ttrue"}, 1},
-		{"link removed, continued", []string{"ci-local: build test \\", "\tlint docs-check", "\ttrue"}, 1},
-		{"link on a continuation", []string{"ci-local: build test \\", "\ttest-uniffi-link lint docs-check"}, 0},
-		{"link only in a recipe line", []string{"ci-local: build test lint docs-check", "\tmake test-uniffi-link"}, 1},
-		{"a different target holds it", []string{"other: test-uniffi-link", "ci-local: build test lint docs-check"}, 1},
-		{"no ci-local at all", []string{"other: build"}, 5},
+		{"complete", []string{"ci-local: build test test-uniffi-link lint docs-check check-specs", "\ttrue"}, 0},
+		{"link removed", []string{"ci-local: build test lint docs-check check-specs", "\ttrue"}, 1},
+		{"check-specs removed", []string{"ci-local: build test test-uniffi-link lint docs-check", "\ttrue"}, 1},
+		{"link removed, continued", []string{"ci-local: build test \\", "\tlint docs-check check-specs", "\ttrue"}, 1},
+		{"link on a continuation", []string{"ci-local: build test \\", "\ttest-uniffi-link lint docs-check check-specs"}, 0},
+		{"link only in a recipe line", []string{"ci-local: build test lint docs-check check-specs", "\tmake test-uniffi-link"}, 1},
+		{"a different target holds it", []string{"other: test-uniffi-link", "ci-local: build test lint docs-check check-specs"}, 1},
+		{"no ci-local at all", []string{"other: build"}, 6},
 	}
 	for _, c := range cases {
-		got := ciLocalMissing(c.mk, "build", "test", "test-uniffi-link", "lint", "docs-check")
+		got := ciLocalMissing(c.mk, "build", "test", "test-uniffi-link", "lint", "docs-check", "check-specs")
 		if len(got) != c.miss {
 			t.Errorf("%s: missing %v, want %d missing", c.name, got, c.miss)
 		}
