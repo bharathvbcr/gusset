@@ -93,6 +93,14 @@ jobs:
       - name: Run Rust tests (release)
         run: cargo test --locked --workspace --release
 
+      # Exhaustive weak-memory concurrency proofs directly over pool/ring.rs
+      # (try_publish, take_waiter Dekker handshake, note_overflow, and negative
+      # fault-conviction tests).
+      - name: Run Rust loom ring concurrency proofs
+        env:
+          RUSTFLAGS: '--cfg loom'
+        run: cargo test --locked -p gusset --lib ring
+
       # examples/uniffi_bindgen_go/rust declares its own [workspace], so the
       # `--workspace` runs above never build it. Without this step a change that
       # stopped lib.rs compiling against gusset, or altered the wire bytes in
