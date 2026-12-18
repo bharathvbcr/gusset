@@ -11,7 +11,9 @@
 
 ## Validation
 
-The gate is `make check-specs`, which runs `devcouncil spec validate --all --strict` from the repository root and is part of `make ci-local`. It needs the `devcouncil` binary on `PATH` and fails loudly without it; it is not run in GitHub Actions. To validate one spec:
+The gate is `make check-specs`, which runs the zero-dependency pure-Go specification validator (`go test -count=1 -run '^TestSpec' ./tests/ci/...`) from the repository root and is part of `make ci-local`. It checks every `specs/NNN-*` 7-layer layout, `abi-exports.md` parity with `internal/ffi/exports.txt` and `internal/ffi/gusset.h`, and `service.yaml` parity with `internal/isolate/`. Because it uses only the Go standard library with no external binaries, it runs on every pull request in GitHub Actions via `go test ./...`.
+
+If `devcouncil` is installed locally, you can also run it directly:
 
 ```bash
 devcouncil spec validate 001-in-process-runtime-contract --strict --json --project-root "$PWD"

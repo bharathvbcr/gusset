@@ -45,6 +45,7 @@ import (
 	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/formal"
 )
 
 // fuzzRecord is one completion as the reader should report it.
@@ -1490,4 +1491,24 @@ func extractCallHeader(ctx context.Context, flags, defaultOpcode uint32) (ffi.Ca
 	}
 	stampTimeout(ctx, &h)
 	return h, nil
+}
+
+// FuzzHandleDifferentialOracle drives the shared pure-Go reference state machine
+// (internal/formal) in lockstep with a live *Handle across arbitrary operation
+// sequences, checking exact error classes, ticket retirement, I1 LiveBytes,
+// I2 panic poisoning, and I4 permit bounds.
+func FuzzHandleDifferentialOracle(f *testing.F) {
+	f.Add(uint8(0), []byte{0, 1, 5, 0, 10, 0, 13, 0})
+	f.Add(uint8(1), []byte{0, 5, 8, 1, 0, 6, 3, 0, 9, 3, 5, 0, 13, 0})
+	f.Add(uint8(2), []byte{2, 20, 7, 0, 10, 0, 0, 9, 6, 0, 0, 10, 5, 0, 13, 0})
+	f.Add(uint8(5), []byte{11, 0, 11, 8, 12, 0, 1, 1, 5, 0, 13, 0})
+
+	f.Fuzz(func(t *testing.T, cfg uint8, raw []byte) {
+		trace := formal.DecodeTrace(cfg, raw)
+		pipeOnly := cfg&4 != 0
+		b := newHandleOracleBackend(t, trace.PoolSize, pipeOnly)
+		if err := formal.RunTrace(trace, b); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

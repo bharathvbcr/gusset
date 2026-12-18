@@ -313,7 +313,7 @@ FUZZ_TARGETS ?= FuzzCallRefusesWithoutEngine FuzzDiagnosticEngineNeverAborts Fuz
 FUZZ_TARGETS_ROOT ?= FuzzTicketReaderPipeBytes FuzzRingSlotDecode \
 	FuzzTicketReaderPipeSplitReads FuzzTicketReaderPipeRecords FuzzTicketReaderFakeRing \
 	FuzzTicketReaderRustRing FuzzOpcodeFromContext FuzzReadTraceCarrier \
-	FuzzExtractCallHeaderDeadline FuzzHandleOpSequence
+	FuzzExtractCallHeaderDeadline FuzzHandleOpSequence FuzzHandleDifferentialOracle
 fuzz:
 	go generate ./internal/ffi
 	@for t in $(FUZZ_TARGETS); do \
@@ -350,9 +350,10 @@ ALLOC_BOUNDS ?= -max ChannelHop=0 -max GussetCallNoop=1 -max GussetSubmitWait=1 
 alloc-gate:
 	go run ./tools/ci/benchgate allocs $(ALLOC_BOUNDS) $(ALLOC_FILE)
 
-# Every specs/NNN-* directory must validate; fails when the devcouncil binary is missing.
+# Every specs/NNN-* directory and its ABI/protocol contracts must validate
+# with the zero-dependency pure-Go gate in tests/ci/ (also run in GitHub Actions).
 check-specs:
-	devcouncil spec validate --all --strict
+	go test -count=1 -run '^TestSpec' ./tests/ci/...
 
 ci-local: build test test-uniffi-link lint docs-check check-specs
 	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench/... > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
