@@ -237,6 +237,14 @@ func TestVersionParityPassesWhenEveryInputAgrees(t *testing.T) {
 	if strings.Contains(out, "9.9.9") {
 		t.Errorf("read a version outside [workspace.package]:\n%s", out)
 	}
+
+	// Crates.io version pin in docs/adoption.md passes too.
+	cratesFiles := versionTree()
+	cratesFiles["docs/adoption.md"] = "```toml\n[dependencies]\ngusset_core = { package = \"gusset\", version = \"1.2.3\" }\n```\n"
+	out, err = lintWith(t, cratesFiles, nil, tagFixture(t, tagLocal, false, "", false), "version-parity")
+	if err != nil || !strings.Contains(out, "version-parity PASS") {
+		t.Fatalf("crates.io version pin did not pass: %v\n%s", err, out)
+	}
 }
 
 // One planted disagreement per input, and each way an input can fail to say

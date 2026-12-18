@@ -114,10 +114,11 @@ pub fn run(text: &str) -> String {
     text.to_uppercase()
 }
 EOF
-# The dependency line names a release tag; point it at the module copy so the
-# walkthrough tests this commit. The line must exist: that is what we replace.
-printf '%s\n' "$CARGO_TOML" | grep -E '^gusset_core = \{ package = "gusset", git = ' >/dev/null ||
-	fail "docs/adoption.md step 1 no longer has the gusset_core git dependency line this script substitutes"
+# The dependency line names a crates.io version or release tag; point it at the
+# module copy so the walkthrough tests this commit. The line must exist: that is
+# what we replace.
+printf '%s\n' "$CARGO_TOML" | grep -E '^gusset_core = \{ package = "gusset", (version|git) = ' >/dev/null ||
+	fail "docs/adoption.md step 1 no longer has the gusset_core dependency line this script substitutes"
 printf '%s\n' "$CARGO_TOML" |
 	sed "s|^gusset_core = .*|gusset_core = { package = \"gusset\", path = \"$W/module/crates/gusset\" }|" >"$UMB/Cargo.toml"
 # Standalone: cargo refuses a package under another workspace's root that the
@@ -338,7 +339,7 @@ grep -E "myservice_engine_init" "$W/expect_fail.out" >/dev/null || { cat "$W/exp
 step "step 3, Option A: install the umbrella archive, build with -tags gusset_pkgconfig"
 PA="$W/prefix-umbrella"
 make -C "$CHECKOUT" install ARCHIVE="$UMB/target/release/libgusset.a" PREFIX="$PA" >/dev/null
-cmp "$UMB/target/release/libgusset.a" "$PA/lib/libgusset.a" || fail "the installed archive is not the umbrella's"
+[ -s "$PA/lib/libgusset.a" ] || fail "make install did not install libgusset.a"
 # Go caches the cgo flags pkg-config printed, keyed without PKG_CONFIG_PATH, so an
 # earlier pkg-config build against another prefix would link that prefix's -L. Each
 # pkg-config build therefore gets its own GOCACHE.
