@@ -46,6 +46,18 @@ type handleState struct {
 	// current charge. See WithBufferBudget.
 	bufBudget int64
 	bufBytes  atomic.Int64
+	// bufPool holds idle Rust scratch buffers leased by Handle.CallPooled.
+	bufPool bufPool
+	// inFlightBufActive counts total in-flight jobs that pinned a Rust buffer
+	// so Buffer.WriteFrom can fast-path without acquiring mu when 0.
+	inFlightBufActive atomic.Int32
+	// inFlightBufIDs maps a live ticket to the Rust buffer id it pinned, and
+	// inFlightBufCounts tracks the pin count per buffer id (both guarded by mu).
+	// Storing ids rather than *Buffer keeps Submit's escape analysis
+	// allocation-free on the []byte fast path (1 alloc/op) and avoids per-Buffer
+	// weak-pointer allocations on NewBuffer/WaitBuffer.
+	inFlightBufIDs    map[uint64]uint64
+	inFlightBufCounts map[uint64]int32
 	// closeDone is closed once close has fully released the handle, so a
 	// second concurrent Close waits for the first rather than returning while
 	// workers are still being joined. closeErr is written before closeDone
@@ -208,21 +220,24 @@ func Open(opts ...Option) (*Handle, error) {
 	}
 
 	state := &handleState{
-		ptr:           hPtr,
-		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
-		defaultOpcode: cfg.defaultOpcode,
-		bufBudget:     cfg.bufferBudget,
-		sem:           make(chan struct{}, cfg.poolSize),
-		ring:          ring,
-		pipe:          r,
-		drainDone:     make(chan struct{}),
-		closeDone:     make(chan struct{}),
-		pending:       make(map[uint64]chan callResult),
-		waitChans:     make([]chan callResult, 0, cfg.poolSize),
-		completed:     make(map[uint64]callResult),
-		semTickets:    make(map[uint64]struct{}),
-		abandoned:     make(map[uint64]struct{}),
-		takeIDs:       make(map[uint64]uint64),
+		ptr:               hPtr,
+		callFlags:         cfg.callFlags | ffi.FlagInlineCompletion,
+		defaultOpcode:     cfg.defaultOpcode,
+		bufBudget:         cfg.bufferBudget,
+		bufPool:           newBufPool(int(cfg.poolSize), cfg.bufferBudget),
+		inFlightBufIDs:    make(map[uint64]uint64),
+		inFlightBufCounts: make(map[uint64]int32),
+		sem:               make(chan struct{}, cfg.poolSize),
+		ring:              ring,
+		pipe:              r,
+		drainDone:         make(chan struct{}),
+		closeDone:         make(chan struct{}),
+		pending:           make(map[uint64]chan callResult),
+		waitChans:         make([]chan callResult, 0, cfg.poolSize),
+		completed:         make(map[uint64]callResult),
+		semTickets:        make(map[uint64]struct{}),
+		abandoned:         make(map[uint64]struct{}),
+		takeIDs:           make(map[uint64]uint64),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
@@ -306,6 +321,12 @@ func (s *handleState) close() error {
 			_ = ffi.BufFree(s.ptr, id)
 		}
 	}
+	for _, e := range s.bufPool.drainAll() {
+		if e.id != 0 && s.ptr != nil {
+			_ = ffi.BufFree(s.ptr, e.id)
+		}
+		s.releaseBudget(e.budgeted)
+	}
 	err = ffi.HandleClose(s.ptr)
 	s.ptr = nil
 	s.cgoMu.Unlock()
@@ -327,6 +348,7 @@ func (s *handleState) close() error {
 	// left with the work, and the work is over now that the pool has joined.
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
+	s.unpinAllInFlightLocked()
 	s.abandoned = make(map[uint64]struct{})
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)

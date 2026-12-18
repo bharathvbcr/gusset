@@ -32,6 +32,90 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	return s.wait(ctx, ticket)
 }
 
+// CallPooled executes a unit of work synchronously for any payload size up to
+// [MaxBufferBytes], without exposing a Rust-backed slice to caller code.
+//
+// Payloads up to 4 KiB route directly to the inline Call path. Larger payloads
+// lease an exact-size Rust scratch buffer from a bounded per-handle LRU pool,
+// copy in under the handle's cgo lock, submit by buffer id, wait for the
+// result, and return the scratch buffer to the pool on success (or free it on
+// cancellation, error, poisoning, or sizes above the pool ceiling).
+func (h *Handle) CallPooled(ctx context.Context, in []byte) ([]byte, error) {
+	if h == nil || h.state == nil {
+		return nil, ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	if len(in) <= inlineResultBytes {
+		res, err := h.state.call(ctx, in)
+		runtime.KeepAlive(h)
+		return res, err
+	}
+	res, err := h.state.callPooled(ctx, in)
+	runtime.KeepAlive(h)
+	return res, err
+}
+
+func (s *handleState) callPooled(ctx context.Context, in []byte) ([]byte, error) {
+	n := len(in)
+	if n > MaxBufferBytes {
+		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer size exceeds maximum %d bytes", MaxBufferBytes)}
+	}
+	if s.closed.Load() || s.drainExited.Load() {
+		return nil, s.closedErr()
+	}
+	if s.poisoned.Load() {
+		return nil, errHandlePoisoned
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var (
+		entry pooledBuf
+		ok    bool
+		err   error
+	)
+	if n <= maxPooledBufBytes {
+		entry, ok = s.bufPool.acquire(n)
+	}
+	if !ok {
+		entry, err = s.allocPooledBuf(n)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if !s.enterCgo() {
+		s.freePooledBuf(entry)
+		return nil, ErrClosed
+	}
+	copy(entry.data, in)
+	s.cgoMu.RUnlock()
+
+	ticket, err := s.submitRaw(ctx, nil, entry.id, nil)
+	if err != nil {
+		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) || errors.Is(err, ErrClosed) {
+			s.freePooledBuf(entry)
+		} else {
+			s.bufPool.release(s, entry)
+		}
+		return nil, err
+	}
+
+	res, err := s.wait(ctx, ticket)
+	if err != nil {
+		// On error (including context cancellation where the worker may still
+		// be reading the input buffer), free rather than recycle. Rust's Arc
+		// keeps the backing memory alive until any abandoned worker finishes.
+		s.freePooledBuf(entry)
+		return nil, err
+	}
+	s.bufPool.release(s, entry)
+	return res, nil
+}
+
 // CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
 // the whole zero-copy round trip in one call. The output is Rust-owned when it
 // is over 4 KiB or is the engine's own buffer, and 64-byte aligned Go memory
@@ -189,6 +273,12 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		}
 	}
 
+	return s.submitRaw(ctx, rawInput, bufferID, buf)
+}
+
+// submitRaw runs the shared permit, uncollected-ceiling, and ffi.Submit path
+// for inline slices, caller *Buffers, and CallPooled's internal scratch buffers.
+func (s *handleState) submitRaw(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
 	// Trace carrier and opcode before the permit: the carrier is caller code,
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
 	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
@@ -263,8 +353,15 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		<-s.sem
 		return 0, errHandlePoisoned
 	}
+	pinned := buf != nil && bufferID != 0
+	if pinned {
+		s.pinBufferID(bufferID)
+	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
+		if pinned {
+			s.unpinBufferID(bufferID)
+		}
 		s.cgoMu.RUnlock()
 		<-s.sem
 		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
@@ -284,6 +381,11 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	if _, done := s.completed[ticket]; done {
 		delete(s.semTickets, ticket)
 		releaseNow = true
+		if pinned {
+			s.unpinBufferIDLocked(bufferID)
+		}
+	} else if pinned {
+		s.inFlightBufIDs[ticket] = bufferID
 	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()

@@ -15,8 +15,11 @@ const MaxPoolSize
 func (b *Buffer) Bytes() []byte
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
+func (b *Buffer) ReadInto(dst []byte) (int, error)
+func (b *Buffer) WriteFrom(src []byte) error
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
+func (h *Handle) CallPooled(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) Close() error
 func (h *Handle) Discard(ticket uint64) error
 func (h *Handle) NewBuffer(n int) (*Buffer, error)
@@ -54,6 +57,7 @@ type TraceCarrier interface {
 }
 var ErrBadArg
 var ErrBufferBudget
+var ErrBufferInFlight
 var ErrClosed
 var ErrGeneric
 var ErrInputTooLarge

@@ -46,6 +46,10 @@ type Buffer struct {
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
 
+// ErrBufferInFlight is returned by Buffer.WriteFrom when the buffer is
+// currently in use as the input of one or more in-flight jobs.
+var ErrBufferInFlight = errors.New("gusset: buffer is in flight")
+
 type bufferCleanupInfo struct {
 	state *handleState
 	id    uint64
@@ -121,7 +125,7 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 
 	var charge int64
 	if s.bufBudget > 0 {
-		if !s.reserveBudget(int64(n)) {
+		if !s.reserveBudgetWithEviction(int64(n)) {
 			return nil, ErrBufferBudget
 		}
 		charge = int64(n)
@@ -287,6 +291,75 @@ func (b *Buffer) Bytes() []byte {
 		return nil
 	}
 	return b.data
+}
+
+// WriteFrom copies src into the buffer under the handle's cgo lock and the
+// buffer's lock, without ever exposing a Rust-backed slice to the caller.
+//
+// Returns [ErrNilBuffer] on a nil receiver, [ErrClosed] if the handle is
+// closed, [ErrBufferInFlight] if a job submitted with this buffer as input is
+// still running, and an error matching [ErrBadArg] if len(src) exceeds the
+// buffer's length.
+func (b *Buffer) WriteFrom(src []byte) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		return errors.New("gusset: buffer is freed")
+	}
+	if b.id != 0 && b.state.isBufferInFlight(b.id) {
+		return ErrBufferInFlight
+	}
+	if len(src) > len(b.data) {
+		return &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("source length %d exceeds buffer length %d", len(src), len(b.data))}
+	}
+	copy(b.data, src)
+	return nil
+}
+
+// ReadInto copies bytes from the buffer into dst under the handle's cgo lock
+// and the buffer's lock, without ever exposing a Rust-backed slice to the
+// caller. Returns the number of bytes copied (min(len(dst), len(buf))).
+//
+// Returns [ErrNilBuffer] on a nil receiver, [ErrClosed] if the handle is
+// closed, or an error if the buffer has been freed. Reading while a job using
+// this buffer as input is in flight is permitted.
+func (b *Buffer) ReadInto(dst []byte) (int, error) {
+	if b == nil {
+		return 0, ErrNilBuffer
+	}
+	if b.state == nil {
+		return 0, errors.New("gusset: buffer is not initialized")
+	}
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return 0, ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return 0, ErrClosed
+	}
+	if b.freed.Load() {
+		return 0, errors.New("gusset: buffer is freed")
+	}
+	return copy(dst, b.data), nil
 }
 
 // ID returns the Rust buffer id, or 0 for a buffer that owns no Rust memory: an

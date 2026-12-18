@@ -65,6 +65,7 @@ func drainPipe(s *handleState) {
 				toFree = s.takeUnclaimedLocked()
 			}
 			s.drainExited.Store(true)
+			s.unpinAllInFlightLocked()
 			// Permits held by abandoned tickets are returned by close, which
 			// drains every entry in semTickets. Clearing the set here only stops
 			// a late completion from being treated as abandoned after the drain
@@ -186,6 +187,7 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // waitInternal), or a submitter parked on the permit returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
 	s.mu.Lock()
+	s.unpinInFlightLocked(ticket)
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
 		heldPermit := false
