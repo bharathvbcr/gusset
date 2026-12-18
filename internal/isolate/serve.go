@@ -45,6 +45,15 @@ var (
 // poolSize must be h's pool size: the host bounds its in-flight submissions
 // by it, so the worker's own semaphore never queues (R11).
 func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
+	if r == nil {
+		return errors.New("isolate: nil reader")
+	}
+	if w == nil {
+		return errors.New("isolate: nil writer")
+	}
+	if h == nil {
+		return errors.New("isolate: nil caller")
+	}
 	if poolSize < 1 || poolSize > gusset.MaxPoolSize {
 		return fmt.Errorf("isolate: pool size %d outside [1, %d]", poolSize, gusset.MaxPoolSize)
 	}
@@ -54,7 +63,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 		defer wmu.Unlock()
 		return writeFrame(w, resp, maxResponseFrame)
 	}
-	if err := send(&response{Op: opHello, Version: protocolVersion, PoolSize: poolSize}); err != nil {
+	if err := writeFrame(w, &response{Op: opHello, Version: protocolVersion, PoolSize: poolSize}, maxHelloFrame); err != nil {
 		return err
 	}
 
@@ -92,6 +101,12 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 				cancel()
 				stop()
 				return fmt.Errorf("isolate: duplicate in-flight id %d", req.ID)
+			}
+			if len(cancels) >= poolSize {
+				mu.Unlock()
+				cancel()
+				stop()
+				return fmt.Errorf("isolate: in-flight requests exceed pool size %d", poolSize)
 			}
 			cancels[req.ID] = cancel
 			mu.Unlock()

@@ -209,6 +209,17 @@ func misbehave(mode string, out *os.File) int {
 		time.Sleep(time.Minute)
 		return 0
 	}
+	if mode == "oversize-hello" {
+		// A hello frame larger than 4 KiB (e.g. 5 KiB of payload) must be
+		// refused by Start before allocating a large response buffer.
+		pad := make([]byte, 5<<10)
+		for i := range pad {
+			pad[i] = 'a'
+		}
+		_ = writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: workerPool, Out: pad}, maxResponseFrame)
+		time.Sleep(time.Minute)
+		return 0
+	}
 	if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: workerPool}, maxResponseFrame); err != nil {
 		return 1
 	}

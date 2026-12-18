@@ -40,12 +40,24 @@ const (
 // mode accepts the other does not refuse.
 const maxInlineInput = 4096
 
-// Frame bounds. A request carries at most maxInlineInput bytes, base64 in
+// Frame bounds. A handshake frame carries only op, version, and pool size, so
+// 4 KiB is generous. A request carries at most maxInlineInput bytes, base64 in
 // JSON, so 64 KiB is generous. A response carries one result of at most
 // gusset.MaxBufferBytes, which base64 inflates by 4/3.
 const (
+	maxHelloFrame    = 4 << 10
 	maxRequestFrame  = 64 << 10
 	maxResponseFrame = gusset.MaxBufferBytes/3*4 + 64<<10
+)
+
+// readFrameProbeThreshold is the declared frame size above which readFrame
+// reads a small prefix before committing to the full length allocation. That
+// prevents a truncated header (e.g. a 512 MiB claim followed by EOF) from
+// triggering a multi-hundred-megabyte allocation while avoiding io.ReadAll's
+// 2x doubling on valid large frames.
+const (
+	readFrameProbeThreshold = 1 << 20
+	readFrameProbeSize      = 64 << 10
 )
 
 type request struct {
@@ -84,17 +96,25 @@ type wireError struct {
 }
 
 const (
-	kindFFI      = ""
-	kindClosed   = "closed"
-	kindShutdown = "shutdown"
-	kindDeadline = "deadline"
-	kindCanceled = "canceled"
-	kindOther    = "other"
+	kindFFI                = ""
+	kindClosed             = "closed"
+	kindShutdown           = "shutdown"
+	kindDeadline           = "deadline"
+	kindCanceled           = "canceled"
+	kindInputTooLarge      = "input_too_large"
+	kindBufferBudget       = "buffer_budget"
+	kindTooManyUncollected = "too_many_uncollected"
+	kindUnknownTicket      = "unknown_ticket"
+	kindTicketBusy         = "ticket_busy"
+	kindOther              = "other"
 )
 
 func encodeError(err error) *wireError {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, gusset.ErrShutdown) {
+		return &wireError{Msg: err.Error(), Kind: kindShutdown}
 	}
 	var fe *gusset.Error
 	if errors.As(err, &fe) {
@@ -104,12 +124,20 @@ func encodeError(err error) *wireError {
 	switch {
 	case errors.Is(err, gusset.ErrClosed):
 		kind = kindClosed
-	case errors.Is(err, gusset.ErrShutdown):
-		kind = kindShutdown
 	case errors.Is(err, contextDeadlineExceeded):
 		kind = kindDeadline
 	case errors.Is(err, contextCanceled):
 		kind = kindCanceled
+	case errors.Is(err, gusset.ErrInputTooLarge):
+		kind = kindInputTooLarge
+	case errors.Is(err, gusset.ErrBufferBudget):
+		kind = kindBufferBudget
+	case errors.Is(err, gusset.ErrTooManyUncollected):
+		kind = kindTooManyUncollected
+	case errors.Is(err, gusset.ErrUnknownTicket):
+		kind = kindUnknownTicket
+	case errors.Is(err, gusset.ErrTicketBusy):
+		kind = kindTicketBusy
 	}
 	return &wireError{Msg: err.Error(), Kind: kind}
 }
@@ -126,6 +154,16 @@ func (w *wireError) decode() error {
 		return &remoteError{msg: w.Msg, base: contextDeadlineExceeded}
 	case kindCanceled:
 		return &remoteError{msg: w.Msg, base: contextCanceled}
+	case kindInputTooLarge:
+		return &remoteError{msg: w.Msg, base: gusset.ErrInputTooLarge}
+	case kindBufferBudget:
+		return &remoteError{msg: w.Msg, base: gusset.ErrBufferBudget}
+	case kindTooManyUncollected:
+		return &remoteError{msg: w.Msg, base: gusset.ErrTooManyUncollected}
+	case kindUnknownTicket:
+		return &remoteError{msg: w.Msg, base: gusset.ErrUnknownTicket}
+	case kindTicketBusy:
+		return &remoteError{msg: w.Msg, base: gusset.ErrTicketBusy}
 	default:
 		return &remoteError{msg: w.Msg}
 	}
@@ -184,15 +222,36 @@ func readFrame(r *bufio.Reader, limit int, v any) error {
 	if uint64(length) > uint64(limit) {
 		return fmt.Errorf("isolate: frame of %d bytes exceeds the %d-byte limit", length, limit)
 	}
-	body, err := io.ReadAll(io.LimitReader(r, int64(length)))
-	if len(body) == int(length) {
+	var body []byte
+	offset := 0
+	if length > readFrameProbeThreshold {
+		probe := make([]byte, readFrameProbeSize)
+		pn, perr := io.ReadFull(r, probe)
+		if perr != nil {
+			if errors.Is(perr, io.EOF) {
+				perr = io.ErrUnexpectedEOF
+			}
+			consumed := make([]byte, 4+pn)
+			copy(consumed, hdr[:])
+			copy(consumed[4:], probe[:pn])
+			return &frameError{err: perr, consumed: consumed}
+		}
+		body = make([]byte, length)
+		copy(body, probe)
+		offset = pn
+	} else {
+		body = make([]byte, length)
+	}
+	n, err = io.ReadFull(r, body[offset:])
+	if err == nil {
 		return json.Unmarshal(body, v)
 	}
-	consumed := make([]byte, 4+len(body))
-	copy(consumed, hdr[:])
-	copy(consumed[4:], body)
-	if err == nil {
+	if errors.Is(err, io.EOF) {
 		err = io.ErrUnexpectedEOF
 	}
+	total := offset + n
+	consumed := make([]byte, 4+total)
+	copy(consumed, hdr[:])
+	copy(consumed[4:], body[:total])
 	return &frameError{err: err, consumed: consumed}
 }

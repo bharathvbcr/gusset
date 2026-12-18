@@ -194,6 +194,9 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 	if ctx == nil {
 		return nil, gusset.ErrNilContext
 	}
+	if cmd == nil {
+		return nil, errors.New("isolate: nil command")
+	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -231,7 +234,7 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 
 	hello := make(chan error, 1)
 	var h response
-	go func() { hello <- readFrame(br, maxResponseFrame, &h) }()
+	go func() { hello <- readFrame(br, maxHelloFrame, &h) }()
 	select {
 	case err = <-hello:
 	case <-ctx.Done():
