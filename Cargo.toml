@@ -2,6 +2,7 @@
 members = [
     "crates/gusset",
     "crates/gusset-example",
+    "bench/seed/rs",
 ]
 resolver = "2"
 

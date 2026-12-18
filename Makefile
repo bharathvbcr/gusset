@@ -193,8 +193,8 @@ bench: linked-target-dir
 # take minutes to no extra effect.
 CROSS_SUFFIX ?= $(shell go env GOOS)-$(shell go env GOARCH)-go$(shell go env GOVERSION | sed 's/^go//')-rust$(shell rustc --version | cut -d' ' -f2).txt
 bench-crossover: linked-target-dir
-	cargo build --locked --release
-	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	cargo build --locked --release -p gusset
+	CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
 	go generate ./internal/ffi
 	@# Each (shape, transport) arm in its own process.
 	@#
@@ -240,8 +240,8 @@ bench-crossover: linked-target-dir
 # withholds its absolute peak once it sees a second transport in the process, so
 # a contaminated run now fails benchplot rather than charting a false result.
 bench-scaling: linked-target-dir
-	cargo build --locked --release
-	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	cargo build --locked --release -p gusset
+	CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
 	go generate ./internal/ffi
 	@# Repeated, unlike the thread-pressure target's -count=1.
 	@#
@@ -328,7 +328,7 @@ fuzz:
 # One pipeline, shared with the CI "Lint & Boundary Audits" job: gofmt, go vet,
 # gussetvet, staticcheck, govulncheck, the forbidden-pattern audit, version parity, clippy
 # (--all-targets, so the R3 disallowed-method rules reach test code), cargo fmt
-# and cargo-deny over both the root and fuzz/ workspaces. A missing or wrongly
+# and cargo-deny across every Go module and Cargo workspace. A missing or wrongly
 # versioned tool fails the step with the command that installs it; see
 # tools/ci/lint.sh and tools/ci/versions.env.
 lint:
@@ -384,6 +384,6 @@ docs-check:
 
 clean:
 	cargo clean
-	rm -rf examples/uniffi_bindgen_go/rust/target fuzz/target
+	rm -rf examples/uniffi_bindgen_go/rust/target fuzz/target bench/seed/rs/target
 	rm -f bench/results/tmp* bench/results/*.tmp internal/ffi/zz_archive_hash.go
 

@@ -39,9 +39,21 @@ lint_not_verified=
 
 STEPS="gofmt go-vet gussetvet staticcheck govulncheck forbidden-patterns version-parity cargo-clippy cargo-fmt cargo-deny"
 
+# Explicit Go modules verified by go-vet, staticcheck, and govulncheck.
+# tests/ci/ fails if any non-testdata go.mod in the repository is unlisted.
+GO_MODS="go.mod bench/r14/host/go.mod bench/seed/go/go.mod bench/seed/esc/go.mod"
+
+# Explicit standalone Cargo workspaces outside the root Cargo.toml workspace
+# (root Cargo.toml itself is always verified). tests/ci/ fails if any
+# non-testdata Cargo.toml is neither a root workspace member nor listed here.
+STANDALONE_CARGO_MANIFESTS="bench/r14/engine_a/Cargo.toml bench/r14/engine_b/Cargo.toml examples/uniffi_bindgen_go/rust/Cargo.toml fuzz/Cargo.toml"
+
 gobin=$(go env GOBIN 2>/dev/null)
-[ -n "$gobin" ] || gobin="$(go env GOPATH 2>/dev/null)/bin"
-PATH="$PATH:$gobin"
+if [ -z "$gobin" ]; then
+	gopath=$(go env GOPATH 2>/dev/null)
+	[ -n "$gopath" ] && gobin="$gopath/bin"
+fi
+[ -n "$gobin" ] && PATH="$gobin:$PATH"
 
 # need <tool> <wanted version substring> <install command>
 need() {
@@ -128,21 +140,41 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() { go vet ./...; }
+step_go_vet() {
+	rc=0
+	for mod in $GO_MODS; do
+		dir=$(dirname "$mod")
+		echo "  go vet ($mod)"
+		(cd "$dir" && go vet ./...) || rc=1
+	done
+	return $rc
+}
 
-# R5 enforcer.
+# R5 enforcer (scoped to root internal/ffi).
 step_gussetvet() { go run ./tools/gussetvet; }
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
 	# The version in the log is what a future "export data" failure is read against.
 	staticcheck -version
-	staticcheck ./...
+	rc=0
+	for mod in $GO_MODS; do
+		dir=$(dirname "$mod")
+		echo "  staticcheck ($mod)"
+		(cd "$dir" && staticcheck ./...) || rc=1
+	done
+	return $rc
 }
 
 step_govulncheck() {
 	need govulncheck "govulncheck@$GOVULNCHECK_VERSION" "go install golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" -version || return 1
-	govulncheck ./...
+	rc=0
+	for mod in $GO_MODS; do
+		dir=$(dirname "$mod")
+		echo "  govulncheck ($mod)"
+		(cd "$dir" && govulncheck ./...) || rc=1
+	done
+	return $rc
 }
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
@@ -298,19 +330,45 @@ vp_baked_commit() {
 
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
-# reach for unwrap.
-step_cargo_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
+# reach for unwrap. Every workspace always runs so a failure in one does not
+# hide another's verdict.
+step_cargo_clippy() {
+	rc=0
+	echo "  cargo clippy (Cargo.toml)"
+	cargo clippy --locked --workspace --all-targets -- -D warnings || rc=1
+	for m in $STANDALONE_CARGO_MANIFESTS; do
+		echo "  cargo clippy ($m)"
+		if [ "$m" = "examples/uniffi_bindgen_go/rust/Cargo.toml" ]; then
+			cargo clippy --locked --manifest-path "$m" --target-dir examples/uniffi_bindgen_go/rust/target --workspace --all-targets -- -D warnings || rc=1
+		else
+			cargo clippy --locked --manifest-path "$m" --workspace --all-targets -- -D warnings || rc=1
+		fi
+	done
+	return $rc
+}
 
-step_cargo_fmt() { cargo fmt --all -- --check; }
+step_cargo_fmt() {
+	rc=0
+	echo "  cargo fmt (Cargo.toml)"
+	cargo fmt --all -- --check || rc=1
+	for m in $STANDALONE_CARGO_MANIFESTS; do
+		echo "  cargo fmt ($m)"
+		cargo fmt --manifest-path "$m" --all -- --check || rc=1
+	done
+	return $rc
+}
 
-# fuzz/ is its own workspace, so the root check never sees its dependencies.
+# Standalone workspaces have their own Cargo.lock and dependencies, so the root
+# check never sees them; every workspace always runs.
 step_cargo_deny() {
 	need cargo-deny "cargo-deny $CARGO_DENY_VERSION" "cargo install cargo-deny --locked --version $CARGO_DENY_VERSION" --version || return 1
-	# Both workspaces always run: a failure in the root must not hide the fuzz
-	# workspace's verdict, which is the point of the second invocation.
 	deny_rc=0
+	echo "  cargo deny (Cargo.toml)"
 	cargo deny check || deny_rc=1
-	cargo deny --manifest-path fuzz/Cargo.toml check || deny_rc=1
+	for m in $STANDALONE_CARGO_MANIFESTS; do
+		echo "  cargo deny ($m)"
+		cargo deny --manifest-path "$m" check || deny_rc=1
+	done
 	return $deny_rc
 }
 
