@@ -1,5 +1,7 @@
 package bench_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
+
 import (
 	"context"
 	"fmt"

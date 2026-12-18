@@ -32,6 +32,89 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	return s.wait(ctx, ticket)
 }
 
+// CallBytes executes a unit of work synchronously for a byte slice of any
+// supported size (up to [MaxBufferBytes]).
+//
+// Inputs up to 4 KiB take the inline [Handle.Call] path without allocating a
+// Rust buffer. Larger inputs allocate a temporary Rust-owned buffer (charging
+// [WithBufferBudget]), copy in under the handle's cgo read lock, submit by
+// buffer ID, wait for completion, and free the temporary buffer before
+// returning. Unlike [Handle.Call], which strictly refuses payloads above 4 KiB
+// with [ErrInputTooLarge], CallBytes opts into automatic spilling.
+func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error) {
+	if h == nil || h.state == nil {
+		return nil, ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	var res []byte
+	var err error
+	if len(in) <= inlineResultBytes {
+		res, err = h.state.call(ctx, in)
+	} else {
+		res, err = h.state.callBytesLarge(ctx, in)
+	}
+	runtime.KeepAlive(h)
+	return res, err
+}
+
+func (s *handleState) callBytesLarge(ctx context.Context, in []byte) ([]byte, error) {
+	n := len(in)
+	if n > MaxBufferBytes {
+		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer size exceeds maximum %d bytes", MaxBufferBytes)}
+	}
+	if s.closed.Load() || s.drainExited.Load() {
+		return nil, s.closedErr()
+	}
+	if s.poisoned.Load() {
+		return nil, errHandlePoisoned
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var charge int64
+	if s.bufBudget > 0 {
+		if !s.reserveBudget(int64(n)) {
+			return nil, ErrBufferBudget
+		}
+		charge = int64(n)
+	}
+
+	if !s.enterCgo() {
+		s.releaseBudget(charge)
+		return nil, ErrClosed
+	}
+	if s.poisoned.Load() {
+		s.cgoMu.RUnlock()
+		s.releaseBudget(charge)
+		return nil, errHandlePoisoned
+	}
+	id, slice, err := ffi.BufAlloc(s.ptr, n)
+	if err != nil {
+		s.cgoMu.RUnlock()
+		s.releaseBudget(charge)
+		if errors.Is(err, ErrPoisoned) || errors.Is(err, ErrPanic) {
+			s.poisoned.Store(true)
+		}
+		return nil, err
+	}
+	copy(slice, in)
+	s.cgoMu.RUnlock()
+
+	defer func() {
+		_ = s.bufFree(id)
+		s.releaseBudget(charge)
+	}()
+
+	ticket, err := s.submitPrepared(ctx, nil, id, nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.wait(ctx, ticket)
+}
+
 // CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
 // the whole zero-copy round trip in one call. The output is Rust-owned when it
 // is over 4 KiB or is the engine's own buffer, and 64-byte aligned Go memory
@@ -189,6 +272,10 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		}
 	}
 
+	return s.submitPrepared(ctx, rawInput, bufferID, buf)
+}
+
+func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
 	// Trace carrier and opcode before the permit: the carrier is caller code,
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
 	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
@@ -262,6 +349,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		s.cgoMu.RUnlock()
 		<-s.sem
 		return 0, errHandlePoisoned
+	}
+	if buf != nil {
+		buf.sealed.Store(true)
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {

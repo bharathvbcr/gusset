@@ -2,6 +2,8 @@
 
 package pitfalls_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
+
 import (
 	"bytes"
 	"context"

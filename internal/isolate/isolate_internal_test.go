@@ -1,5 +1,7 @@
 package isolate
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
+
 import (
 	"bufio"
 	"bytes"
