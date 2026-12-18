@@ -91,6 +91,9 @@ type ticketReader struct {
 	// yieldEachPoll reports whether a poll must yield its P (see pollPause).
 	// nil means always, for a reader that is not attached to a handle.
 	yieldEachPoll func() bool
+	// hotPoll reports whether the host has spare Ps for a short non-yielding
+	// hot-poll window before pollPause calls runtime.Gosched.
+	hotPoll func() bool
 }
 
 // readOnce behaviours on EAGAIN.
@@ -210,14 +213,18 @@ func (tr *ticketReader) overflowPending() bool {
 func (tr *ticketReader) waitRing() error {
 	if !tr.lastTicket.IsZero() {
 		budget := tr.spinBudget()
+		yieldEach := tr.yieldsEachPoll()
+		canHotPoll := yieldEach && tr.hotPoll != nil && tr.hotPoll()
 		for i := 0; ; i++ {
 			if tr.ringReady() || tr.overflowPending() {
 				return nil
 			}
-			if i&7 == 7 && time.Since(tr.lastTicket) >= budget {
+			if i&31 == 31 && time.Since(tr.lastTicket) >= budget {
 				break
 			}
-			tr.pollPause()
+			if yieldEach && (!canHotPoll || i >= ticketReaderHotPolls) {
+				runtime.Gosched()
+			}
 		}
 	}
 	waiting := (*uint32)(unsafe.Add(tr.ring.Shared, ffi.RingOffWaiting))
@@ -344,10 +351,21 @@ func (tr *ticketReader) fill(p []byte) (int, error) {
 // goroutine waited for a preemption. Under parallel load quiet polling held up
 // the callers the reader readies (0.7 us and 7 us jobs on 18 Ps regressed), so
 // it yields there as before.
-func (tr *ticketReader) pollPause() {
-	if tr.yieldsEachPoll() {
-		runtime.Gosched()
+// ticketReaderHotPolls is the number of non-yielding ring polls waitRing
+// performs before calling runtime.Gosched when yieldEachPoll is true and spare
+// Ps are available. Under fast concurrent calls, the next completion typically
+// arrives within a couple of microseconds; catching it before yielding avoids a
+// scheduler round-trip while slower jobs still yield promptly.
+const ticketReaderHotPolls = 16
+
+func (tr *ticketReader) pollPause(iter int) {
+	if !tr.yieldsEachPoll() {
+		return
 	}
+	if iter < ticketReaderHotPolls && tr.hotPoll != nil && tr.hotPoll() {
+		return
+	}
+	runtime.Gosched()
 }
 
 // yieldsEachPoll reports whether pollPause yields.
@@ -396,7 +414,7 @@ func (tr *ticketReader) readOnce(fd uintptr) bool {
 				return false
 			}
 			if !tr.lastTicket.IsZero() && time.Since(tr.lastTicket) < tr.spinBudget() {
-				tr.pollPause()
+				tr.pollPause(ticketReaderHotPolls)
 				continue
 			}
 			return false // park until readable

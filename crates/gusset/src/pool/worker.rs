@@ -189,7 +189,7 @@ fn deliver(
     if trace == super::tests::DELIVER_PANIC_TRACE {
         panic!("injected deliver panic (test)");
     }
-    lock_recover(&h.cancel_flags).remove(&ticket);
+    lock_recover(h.cancel_shard(ticket)).remove(&ticket);
 }
 
 impl Handle {
@@ -462,7 +462,7 @@ impl Handle {
                             }
                             // `deliver` may not have reached its own removal.
                             if let Some(h) = weak_clone.upgrade() {
-                                lock_recover(&h.cancel_flags).remove(&ticket);
+                                lock_recover(h.cancel_shard(ticket)).remove(&ticket);
                             }
                         }
                         // Test-only worker death (see tests::KILL_TRACE):

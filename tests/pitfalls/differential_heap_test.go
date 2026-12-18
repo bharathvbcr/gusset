@@ -460,7 +460,7 @@ func TestDifferentialHeap_PprofZeroObjectAccumulation(t *testing.T) {
 		"newHeapBuffer",
 		"adoptHeapBuffer",
 		"newTicketReader",
-		"waitChanLocked",
+		"waitChan",
 		"make(chan callResult)",
 		"Open",
 	}

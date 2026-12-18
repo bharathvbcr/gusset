@@ -19,15 +19,22 @@ func drainPipe(s *handleState) {
 		// time it returns nothing reads the ring any more.
 		defer ffi.RingRelease(s.ring.Owner)
 	}
-	// Only a lone in-flight job earns the longer poll: under parallel load a
-	// completion is always pending, and polling between them took a core the
-	// workers needed (1 ms parallel jobs +18% on 4 vCPUs).
-	tr.inFlight = func() bool { return len(s.sem) == 1 }
-	// At most one call in flight with a P to spare is the case the poll is
-	// quiet for (see ticketReader.pollPause and quietAt): a serial caller's
-	// next call comes while the reader still polls after the last. Otherwise
-	// the reader yields on every poll.
-	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
+	// In-flight calls within the proc-aware budget earn the longer adaptive
+	// poll; under heavier parallel load (e.g. 4x 1ms jobs on 4 vCPUs), keeping
+	// the short spin budget avoids stealing a core from workers.
+	tr.inFlight = func() bool {
+		n := len(s.sem)
+		return n > 0 && n <= int(s.maxSpinners.Load())
+	}
+	// With spare Ps and in-flight calls within the proc-aware budget, the
+	// reader polls quietly without yielding on every iteration. Beyond that
+	// budget it yields after a brief hot-poll window (when spare Ps exist) or
+	// immediately (on <=2 Ps).
+	tr.yieldEachPoll = func() bool {
+		limit := int(s.maxSpinners.Load())
+		return limit == 0 || len(s.sem) > limit
+	}
+	tr.hotPoll = s.quietProcs.Load
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
 	handOff := func(ticket uint64, res callResult, takeID uint64) {
@@ -41,7 +48,7 @@ func drainPipe(s *handleState) {
 		ticket, inlineData, inline, err := tr.next()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
-			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+			s.setProcs(runtime.GOMAXPROCS(0))
 		}
 		if err != nil {
 			// Close sets closed before it stops the reader, so an error with
@@ -60,6 +67,17 @@ func drainPipe(s *handleState) {
 					ch <- callResult{err: waiterErr}
 				}
 			}
+			releasedSyncPermits := 0
+			for t, ch := range s.syncPending {
+				if ch != nil {
+					delete(s.syncPending, t)
+					if _, held := s.semTickets[t]; held {
+						delete(s.semTickets, t)
+						releasedSyncPermits++
+					}
+					ch <- callResult{err: waiterErr}
+				}
+			}
 			var toFree []uint64
 			if !s.closed.Load() {
 				toFree = s.takeUnclaimedLocked()
@@ -71,6 +89,9 @@ func drainPipe(s *handleState) {
 			// reader has already given up on the pipe.
 			s.abandoned = make(map[uint64]struct{})
 			s.mu.Unlock()
+			for i := 0; i < releasedSyncPermits; i++ {
+				<-s.sem
+			}
 
 			if exit != nil {
 				slog.Warn("gusset: completion reader stopped while the handle was open; "+
@@ -169,6 +190,20 @@ const quietMinProcs = 3
 // quietAt reports whether a lone call's handoff runs quietly at procs Ps.
 func quietAt(procs int) bool { return procs >= quietMinProcs }
 
+// maxWaiterSpinners returns the maximum concurrent polling waiters allowed at
+// procs Ps: max(0, procs-2), leaving Ps for the completion reader and scheduler.
+func maxWaiterSpinners(procs int) int32 {
+	if procs <= 2 {
+		return 0
+	}
+	return int32(procs - 2)
+}
+
+func (s *handleState) setProcs(procs int) {
+	s.quietProcs.Store(quietAt(procs))
+	s.maxSpinners.Store(maxWaiterSpinners(procs))
+}
+
 // deliver routes one completion: to its waiter, to the completed map for a
 // waiter yet to arrive, or straight to the bin when the owner has abandoned the
 // ticket.
@@ -208,8 +243,32 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		return heldPermit
 	}
 
+	if ch := s.syncPending[ticket]; ch != nil {
+		if takeID == 0 {
+			delete(s.syncPending, ticket)
+			heldPermit := false
+			if _, held := s.semTickets[ticket]; held {
+				delete(s.semTickets, ticket)
+				heldPermit = true
+			}
+			ch <- res
+			s.mu.Unlock()
+			if heldPermit {
+				<-s.sem
+			}
+			return s.parkedWaiters.Load() > 0
+		}
+		s.takeIDs[ticket] = takeID
+		s.pendingTakes.Store(int32(len(s.takeIDs)))
+		s.syncPending[ticket] = nil
+		ch <- res
+		s.mu.Unlock()
+		return s.parkedWaiters.Load() > 0
+	}
+
 	if takeID != 0 {
 		s.takeIDs[ticket] = takeID
+		s.pendingTakes.Store(int32(len(s.takeIDs)))
 	}
 	if ch := s.pending[ticket]; ch != nil {
 		// The entry stays, nil, until the waiter has collected: popped its take
@@ -224,6 +283,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		return s.parkedWaiters.Load() > 0
 	}
 	s.completed[ticket] = res
+	s.completedCount.Store(int64(len(s.completed)))
 	// The worker is done and no waiter is registered. The result stays until
 	// Wait or Close. The permit does not: leaving it in semTickets wedged the
 	// handle after pool_size Submits that nobody waited on.
