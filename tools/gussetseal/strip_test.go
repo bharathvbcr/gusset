@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
@@ -70,6 +72,26 @@ func TestStripLTOMain_UsageErrors(t *testing.T) {
 	} {
 		if code := stripLTOMain(c.out, c.tree, c.args); code != 2 {
 			t.Errorf("%s: exit %d, want 2", name, code)
+		}
+	}
+}
+
+func TestStripLTO_RejectsConflictingFlags(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out.a")
+	in := filepath.Join(dir, "in.a")
+	cases := map[string][]string{
+		"strip-lto with prefix":            {"-strip-lto", "-prefix", "ea_", "-o", out, in},
+		"strip-lto with verify":            {"-strip-lto", "-verify", "-o", out, in},
+		"strip-lto with prefix and verify": {"-strip-lto", "-prefix", "ea_", "-verify", "-tree", dir},
+	}
+	for name, args := range cases {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI(args, &stdout, &stderr); code != 2 {
+			t.Errorf("%s: exit %d, want 2 (stderr: %s)", name, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "-strip-lto cannot be combined") {
+			t.Errorf("%s: stderr = %q, want clear conflict message", name, stderr.String())
 		}
 	}
 }

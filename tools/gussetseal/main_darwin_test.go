@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"debug/macho"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
 // On ELF the architecture is the configured LD's own, so this file is
@@ -26,7 +29,11 @@ func TestSealKeepsTheArchiveArchitecture(t *testing.T) {
 			if err := seal(in, "ea_", out); err != nil {
 				t.Fatalf("seal: %v", err)
 			}
-			f, err := macho.Open(filepath.Join(dir, "sealed.o"))
+			members, err := ltostrip.ReadArchive(out)
+			if err != nil || len(members) != 1 {
+				t.Fatalf("ReadArchive(%s) = %d members, err = %v", out, len(members), err)
+			}
+			f, err := macho.NewFile(bytes.NewReader(members[0].Data))
 			if err != nil {
 				t.Fatal(err)
 			}

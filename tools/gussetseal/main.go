@@ -40,6 +40,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,46 +62,63 @@ const toolTimeout = 10 * time.Minute
 const maxReported = 20
 
 func main() {
-	prefix := flag.String("prefix", "", "the engine's C ABI prefix; the only names left global (required)")
-	out := flag.String("o", "", "output archive (seal mode)")
-	verify := flag.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
-	stripLTO := flag.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
-	tree := flag.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
-	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: gussetseal -prefix PREFIX -o OUT.a IN.a")
-		fmt.Fprintln(os.Stderr, "       gussetseal -prefix PREFIX -verify OBJ.o")
-		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -o OUT.a IN.a")
-		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -tree DIR")
-		flag.PrintDefaults()
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runCLI(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("gussetseal", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	prefix := fs.String("prefix", "", "the engine's C ABI prefix; the only names left global (required)")
+	out := fs.String("o", "", "output archive (seal mode)")
+	verify := fs.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
+	stripLTO := fs.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
+	tree := fs.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "usage: gussetseal -prefix PREFIX -o OUT.a IN.a")
+		fmt.Fprintln(stderr, "       gussetseal -prefix PREFIX -verify OBJ.o")
+		fmt.Fprintln(stderr, "       gussetseal -strip-lto -o OUT.a IN.a")
+		fmt.Fprintln(stderr, "       gussetseal -strip-lto -tree DIR")
+		fs.PrintDefaults()
 	}
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	if *stripLTO {
-		os.Exit(stripLTOMain(*out, *tree, flag.Args()))
+		if *prefix != "" || *verify {
+			fmt.Fprintln(stderr, "gussetseal: -strip-lto cannot be combined with -prefix or -verify")
+			fs.Usage()
+			return 2
+		}
+		return stripLTOMain(*out, *tree, fs.Args())
 	}
 	if *tree != "" {
-		flag.Usage()
-		os.Exit(2)
+		fs.Usage()
+		return 2
 	}
-	if flag.NArg() != 1 || (*verify == (*out != "")) {
-		flag.Usage()
-		os.Exit(2)
+	if fs.NArg() != 1 || (*verify == (*out != "")) {
+		fs.Usage()
+		return 2
 	}
 
 	var err error
 	if *verify {
-		err = verifyObject(flag.Arg(0), *prefix)
+		err = verifyObject(fs.Arg(0), *prefix)
 	} else {
-		err = seal(flag.Arg(0), *prefix, *out)
+		err = seal(fs.Arg(0), *prefix, *out)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gussetseal: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "gussetseal: %v\n", err)
+		return 1
 	}
 	if *verify {
-		fmt.Printf("gussetseal: %s is sealed: only %s* is global\n", flag.Arg(0), *prefix)
+		fmt.Fprintf(stdout, "gussetseal: %s is sealed: only %s* is global\n", fs.Arg(0), *prefix)
 	} else {
-		fmt.Printf("gussetseal: sealed %s into %s: only %s* is global\n", flag.Arg(0), *out, *prefix)
+		fmt.Fprintf(stdout, "gussetseal: sealed %s into %s: only %s* is global\n", fs.Arg(0), *out, *prefix)
 	}
+	return 0
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -143,6 +161,14 @@ func checkPrefix(prefix string) error {
 	return nil
 }
 
+func darwinSealArgs(arch, archive, list, obj string) []string {
+	return []string{
+		"-arch", arch, "-r", "-nostdlib", "-o", obj,
+		"-Xlinker", "-force_load", "-Xlinker", archive,
+		"-Xlinker", "-exported_symbols_list", "-Xlinker", list,
+	}
+}
+
 func seal(archive, prefix, out string) error {
 	if err := checkPrefix(prefix); err != nil {
 		return err
@@ -150,33 +176,44 @@ func seal(archive, prefix, out string) error {
 	if !strings.HasSuffix(out, ".a") {
 		return fmt.Errorf("output %q must end in .a", out)
 	}
-	if _, err := os.Stat(archive); err != nil {
+	absArchive, err := ltostrip.SafeToolPath(archive)
+	if err != nil {
 		return err
 	}
-	obj := strings.TrimSuffix(out, ".a") + ".o"
+	if _, err := os.Stat(absArchive); err != nil {
+		return err
+	}
+	stage, err := ltostrip.NewStage(out)
+	if err != nil {
+		return err
+	}
+	defer stage.Cleanup()
+
+	base := strings.TrimSuffix(filepath.Base(out), ".a")
+	obj := stage.Path(base + ".o")
+	stagedOut := stage.Path(filepath.Base(out))
 
 	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
 	defer cancel()
 
 	switch runtime.GOOS {
 	case "darwin":
-		list := strings.TrimSuffix(out, ".a") + ".exports"
+		list := stage.Path(base + ".exports")
 		if err := os.WriteFile(list, []byte("_"+prefix+"*\n"), 0o644); err != nil {
 			return err
 		}
-		arch, err := archiveArch(ctx, archive)
+		arch, err := archiveArch(ctx, absArchive)
 		if err != nil {
 			return err
 		}
 		// The compiler driver rather than bare ld, so ld64 gets -platform_version,
 		// and -arch from the archive itself: left to default, the driver assumes
 		// the host's, and an x86_64 archive sealed on arm64 comes out empty.
-		if err := run(ctx, env("CC", "cc"), "-arch", arch, "-r", "-nostdlib", "-o", obj,
-			"-Wl,-force_load,"+archive, "-Wl,-exported_symbols_list,"+list); err != nil {
+		if err := run(ctx, env("CC", "cc"), darwinSealArgs(arch, absArchive, list, obj)...); err != nil {
 			return err
 		}
 	case "linux":
-		if err := run(ctx, env("LD", "ld"), "-r", "--whole-archive", archive, "-o", obj); err != nil {
+		if err := run(ctx, env("LD", "ld"), "-r", "--whole-archive", absArchive, "-o", obj); err != nil {
 			return err
 		}
 		groups, commons, err := elfSharedNames(obj)
@@ -212,23 +249,22 @@ func seal(archive, prefix, out string) error {
 		return fmt.Errorf("no sealing recipe for %s; R14 allows only the single unsealed archive there", runtime.GOOS)
 	}
 
+	if _, err := ltostrip.StripObject(ctx, obj); err != nil {
+		return fmt.Errorf("stripping LTO sections from sealed object, %s not written: %w", out, err)
+	}
 	if err := verifyObject(obj, prefix); err != nil {
 		return fmt.Errorf("sealed object failed verification, %s not written: %w", out, err)
 	}
-	if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := run(ctx, env("AR", "ar"), "rcs", out, obj); err != nil {
+	if err := run(ctx, env("AR", "ar"), "rcs", stagedOut, obj); err != nil {
 		return err
 	}
 	// Verify what ships, not only what was verified: the archive must hold
 	// exactly the object that passed, byte for byte, plus only the padding
 	// Apple's ar writes.
-	if err := archiveHoldsExactly(out, obj); err != nil {
-		os.Remove(out)
-		return fmt.Errorf("%s does not hold the verified object, removed: %w", out, err)
+	if err := archiveHoldsExactly(stagedOut, obj); err != nil {
+		return fmt.Errorf("%s does not hold the verified object, %s not written: %w", stagedOut, out, err)
 	}
-	return nil
+	return stage.Publish(stagedOut)
 }
 
 // archiveHoldsExactly fails unless archive's only member, symbol tables aside,
@@ -283,10 +319,14 @@ func archiveMembers(archive string) ([]arMember, error) {
 // archive is refused: each slice needs its own seal (lipo -thin, seal, lipo
 // -create), and sealing only the host's slice would silently drop the rest.
 func archiveArch(ctx context.Context, archive string) (string, error) {
-	cmd := exec.CommandContext(ctx, env("LIPO", "lipo"), "-archs", archive)
+	absArchive, err := ltostrip.SafeToolPath(archive)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, env("LIPO", "lipo"), "-archs", absArchive)
 	output, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("lipo -archs %s: %w", archive, err)
+		return "", fmt.Errorf("lipo -archs %s: %w", absArchive, err)
 	}
 	archs := strings.Fields(string(output))
 	if len(archs) != 1 {
@@ -377,6 +417,9 @@ func verifyObject(obj, prefix string) error {
 	}
 	if len(exported) == 0 {
 		problems = append(problems, fmt.Sprintf("no global named %s*: the engine would export nothing", prefix))
+	}
+	if err := ltostrip.VerifyObjectClean(obj); err != nil {
+		problems = append(problems, err.Error())
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("%s is not sealed: %s", obj, strings.Join(problems, "; "))
