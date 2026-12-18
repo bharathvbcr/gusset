@@ -27,6 +27,7 @@ pub use engine::{
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
 
+use crate::continuation::ContinuationStore;
 use crate::ffi::guard::install_panic_hook;
 use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
 use buffers::BufferSlot;
@@ -261,6 +262,9 @@ pub struct Handle {
     /// (`gusset_handle_ring`). Until then, and for any host that never does,
     /// completions go through the pipe.
     ring: std::sync::OnceLock<Arc<ring::Ring>>,
+    /// Handle-scoped table of suspended yield-resume continuations.
+    /// Cleared deterministically on handle poison or close.
+    continuations: Arc<ContinuationStore>,
 }
 
 /// Default worker count when the caller passes 0.
@@ -427,6 +431,7 @@ impl Handle {
             respawn_lock: Mutex::new(()),
             inline_ok,
             ring: std::sync::OnceLock::new(),
+            continuations: Arc::new(ContinuationStore::default()),
         });
 
         // Store weak self reference for worker threads. If this were skipped the
@@ -541,7 +546,11 @@ impl Handle {
         let ticket = reserve_id(&NEXT_TICKET)?;
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        let ctx = JobContext::new(header, Arc::clone(&cancel_flag));
+        let ctx = JobContext::with_continuations(
+            header,
+            Arc::clone(&cancel_flag),
+            Arc::clone(&self.continuations),
+        );
         let unit = WorkUnit {
             ticket,
             ctx,
@@ -617,8 +626,16 @@ impl Handle {
     }
 
     /// Latches the poison flag: a panic was caught on this handle's behalf (I2).
+    /// Also closes and clears all handle-scoped continuations so suspended state
+    /// never leaks after a panic during any turn.
     pub(crate) fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
+        self.continuations.close_and_clear();
+    }
+
+    /// Returns a reference to this handle's continuation store.
+    pub fn continuations(&self) -> &ContinuationStore {
+        &self.continuations
     }
 
     /// Checks whether the handle is currently poisoned.

@@ -79,6 +79,10 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip": "seed study; see BenchmarkBatch16.",
 	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
+
+	"examples/uniffi_bindgen_go:BenchmarkYieldResumeStream":     "requires the gusset_uniffi_engine build tag and the compiled umbrella archive in examples/uniffi_bindgen_go/rust/target/release; run via make test-uniffi-link or go test -tags gusset_uniffi_engine.",
+	"examples/uniffi_bindgen_go:BenchmarkSingleShotCallBuffer":  "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"examples/uniffi_bindgen_go:BenchmarkHostCallbackRoundTrip": "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a

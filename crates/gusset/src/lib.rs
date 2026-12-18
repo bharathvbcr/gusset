@@ -38,6 +38,8 @@ compile_error!(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod alloc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod continuation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod ffi;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod header;
@@ -47,6 +49,11 @@ pub mod pool;
 // Convenient re-exports
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use alloc::{get_alloc_stats, AllocStats, BufferAlloc, Counting, ALLOCATOR_API, BUFFER_ALIGN};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use continuation::{
+    component_opcode, dispatch_framed, encode_turn_output, Continuation, ContinuationStore,
+    TurnOutput,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
