@@ -36,6 +36,13 @@ var (
 	_ Caller = (*Supervisor)(nil)
 )
 
+type submitJob struct {
+	id     uint64
+	in     []byte
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // Serve is the worker half. It announces poolSize, then runs each submit
 // frame read from r on h and writes its result to w, in completion order. It
 // returns when r ends — the host closed the pipe or exited — after cancelling
@@ -45,6 +52,15 @@ var (
 // poolSize must be h's pool size: the host bounds its in-flight submissions
 // by it, so the worker's own semaphore never queues (R11).
 func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
+	if r == nil {
+		return errors.New("isolate: nil reader")
+	}
+	if w == nil {
+		return errors.New("isolate: nil writer")
+	}
+	if h == nil {
+		return errors.New("isolate: nil caller")
+	}
 	if poolSize < 1 || poolSize > gusset.MaxPoolSize {
 		return fmt.Errorf("isolate: pool size %d outside [1, %d]", poolSize, gusset.MaxPoolSize)
 	}
@@ -54,22 +70,46 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 		defer wmu.Unlock()
 		return writeFrame(w, resp, maxResponseFrame)
 	}
-	if err := send(&response{Op: opHello, Version: protocolVersion, PoolSize: poolSize}); err != nil {
+	if err := writeFrame(w, &response{Op: opHello, Version: protocolVersion, PoolSize: poolSize}, maxHelloFrame); err != nil {
 		return err
 	}
 
 	var (
 		mu      sync.Mutex
-		cancels = make(map[uint64]context.CancelFunc)
+		cancels = make(map[uint64]context.CancelFunc, poolSize)
 		wg      sync.WaitGroup
 		sendErr error
 	)
+	// Fixed worker pool of poolSize goroutines. Every queued job is registered
+	// in cancels before being sent to jobs and deleted only after a worker
+	// dequeues and finishes run, so len(jobs) <= len(cancels) < poolSize at
+	// every send and sending to jobs never blocks.
+	jobs := make(chan submitJob, poolSize)
+	for range poolSize {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				out, err := run(job.ctx, h, job.in)
+				mu.Lock()
+				delete(cancels, job.id)
+				mu.Unlock()
+				job.cancel()
+				if err := send(&response{ID: job.id, Out: out, Err: encodeError(err)}); err != nil {
+					mu.Lock()
+					sendErr = errors.Join(sendErr, err)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
 	stop := func() {
 		mu.Lock()
 		for _, cancel := range cancels {
 			cancel()
 		}
 		mu.Unlock()
+		close(jobs)
 		wg.Wait()
 	}
 
@@ -93,22 +133,15 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 				stop()
 				return fmt.Errorf("isolate: duplicate in-flight id %d", req.ID)
 			}
-			cancels[req.ID] = cancel
-			mu.Unlock()
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				out, err := run(ctx, h, req.In)
-				mu.Lock()
-				delete(cancels, req.ID)
+			if len(cancels) >= poolSize {
 				mu.Unlock()
 				cancel()
-				if err := send(&response{ID: req.ID, Out: out, Err: encodeError(err)}); err != nil {
-					mu.Lock()
-					sendErr = errors.Join(sendErr, err)
-					mu.Unlock()
-				}
-			}()
+				stop()
+				return fmt.Errorf("isolate: concurrent submissions exceed pool size %d", poolSize)
+			}
+			cancels[req.ID] = cancel
+			mu.Unlock()
+			jobs <- submitJob{id: req.ID, in: req.In, ctx: ctx, cancel: cancel}
 		case opCancel:
 			mu.Lock()
 			if cancel, ok := cancels[req.ID]; ok {

@@ -221,7 +221,7 @@ func supervisedRefusal(err error) error {
 	if !found || advice == "" {
 		return err
 	}
-	return &remoteError{msg: msg + "; the supervisor replaces a retired worker on the next call", base: err}
+	return &remoteError{msg: msg + "; the supervisor replaces a retired worker on the next call", causes: []error{err}}
 }
 
 // Call submits in and waits. The generation it submits to is the one ensure

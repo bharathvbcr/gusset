@@ -209,6 +209,14 @@ func misbehave(mode string, out *os.File) int {
 		time.Sleep(time.Minute)
 		return 0
 	}
+	if mode == "oversize-hello" {
+		// A hello frame over the 4 KiB handshake ceiling: header plus payload.
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], (4<<10)+1)
+		_, _ = out.Write(hdr[:])
+		time.Sleep(time.Minute)
+		return 0
+	}
 	if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: workerPool}, maxResponseFrame); err != nil {
 		return 1
 	}
