@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"debug/elf"
+	"debug/macho"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
 // engineC exports one prefixed function and leaks one helper, the shape of a
@@ -67,8 +72,9 @@ func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	sealable(t)
 	dir := t.TempDir()
 	in := archive(t, dir, engineC)
-	out := filepath.Join(dir, "sealed", "libengine.a")
-	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+	outDir := filepath.Join(dir, "sealed")
+	out := filepath.Join(outDir, "libengine.a")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := seal(in, "ea_", out); err != nil {
@@ -77,9 +83,33 @@ func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("no archive written: %v", err)
 	}
-	if err := verifyObject(strings.TrimSuffix(out, ".a")+".o", "ea_"); err != nil {
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "libengine.a" {
+		t.Fatalf("unexpected sidecar or temp files in %s: %v", outDir, entries)
+	}
+	obj := extractSingleMember(t, out)
+	if err := verifyObject(obj, "ea_"); err != nil {
 		t.Fatalf("sealed object does not verify: %v", err)
 	}
+}
+
+func extractSingleMember(t *testing.T, archivePath string) string {
+	t.Helper()
+	members, err := ltostrip.ReadArchive(archivePath)
+	if err != nil {
+		t.Fatalf("ReadArchive(%s): %v", archivePath, err)
+	}
+	if len(members) != 1 {
+		t.Fatalf("ReadArchive(%s) returned %d members, want 1", archivePath, len(members))
+	}
+	obj := filepath.Join(t.TempDir(), "member.o")
+	if err := os.WriteFile(obj, members[0].Data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return obj
 }
 
 func TestVerifyRejectsAnUnsealedObject(t *testing.T) {
@@ -145,7 +175,11 @@ func TestCommonSymbolsDoNotCrossTheSeal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seal: %v", err)
 		}
-		f, ferr := elf.Open(filepath.Join(dir, "sealed.o"))
+		members, rerr := ltostrip.ReadArchive(out)
+		if rerr != nil || len(members) != 1 {
+			t.Fatalf("ReadArchive(%s) = %d members, err = %v", out, len(members), rerr)
+		}
+		f, ferr := elf.NewFile(bytes.NewReader(members[0].Data))
 		if ferr != nil {
 			t.Fatal(ferr)
 		}
@@ -371,4 +405,231 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 	if _, err := archiveMembers(arFile(t, "#1/zz", []byte("abcdefgh"))); err == nil {
 		t.Error("a non-numeric BSD name length was accepted")
 	}
+}
+
+func TestSealPreservesExistingOutputOnFailureAndLeavesNoSidecars(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	in := archive(t, dir, engineC)
+	outDir := mkdirAll(t, dir, "out")
+	out := filepath.Join(outDir, "libengine.a")
+	const sentinel = "existing valid archive"
+	if err := os.WriteFile(out, []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail after verification during ar packing: existing out must remain intact.
+	t.Setenv("AR", "false")
+	if err := seal(in, "ea_", out); err == nil {
+		t.Fatal("seal with AR=false succeeded, want error")
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("existing out was removed on failure: %v", err)
+	}
+	if string(got) != sentinel {
+		t.Fatalf("existing out changed on failure: got %q, want %q", got, sentinel)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "libengine.a" {
+		t.Fatalf("leftover files in %s after failed seal: %v", outDir, entries)
+	}
+}
+
+func TestSealPathsWithLeadingHyphenAndCommas(t *testing.T) {
+	sealable(t)
+	dir := filepath.Join(t.TempDir(), "dir,with,commas")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inSrc := archive(t, dir, engineC)
+	hyphenIn := filepath.Join(dir, "-in.a")
+	if err := os.Rename(inSrc, hyphenIn); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	if err := seal("-in.a", "ea_", "-out.a"); err != nil {
+		t.Fatalf("seal with leading-hyphen relative paths in comma dir: %v", err)
+	}
+	obj := extractSingleMember(t, filepath.Join(dir, "-out.a"))
+	if err := verifyObject(obj, "ea_"); err != nil {
+		t.Fatalf("sealed object does not verify: %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.tmp")); len(left) != 0 {
+		t.Fatalf("temporary files left behind: %v", left)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "-out.o")); !os.IsNotExist(err) {
+		t.Fatalf("sidecar -out.o left behind")
+	}
+}
+
+func TestDarwinSealArgsUsesXlinkerForCommaPaths(t *testing.T) {
+	args := darwinSealArgs("arm64", "/tmp/a,b/-in.a", "/tmp/a,b/-out.exports", "/tmp/a,b/-out.o")
+	want := []string{
+		"-arch", "arm64", "-r", "-nostdlib", "-o", "/tmp/a,b/-out.o",
+		"-Xlinker", "-force_load", "-Xlinker", "/tmp/a,b/-in.a",
+		"-Xlinker", "-exported_symbols_list", "-Xlinker", "/tmp/a,b/-out.exports",
+	}
+	if !slices.Equal(args, want) {
+		t.Fatalf("darwinSealArgs = %v, want %v", args, want)
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "-Wl,") {
+			t.Fatalf("darwinSealArgs must not use comma-split -Wl,: %v", args)
+		}
+	}
+}
+
+func TestVerifyRejectsDisallowedLTOSections(t *testing.T) {
+	need(t, "cc")
+	dir := t.TempDir()
+
+	// Host object (ELF on Linux, Mach-O on darwin) carrying a disallowed LTO IR section.
+	asm := `.section .llvmbc,\"\",%progbits\n.byte 1,2,3,4\n.text\n`
+	wantSec := ".llvmbc"
+	if runtime.GOOS == "darwin" {
+		asm = `.section __LLVM,__bitcode\n.byte 1,2,3,4\n.text\n`
+		wantSec = "__LLVM,__bitcode"
+	}
+	src := "int ea_call(int x) { return x + 1; }\n__asm__(\"" + asm + "\");\n"
+	archive(t, dir, src)
+	err := verifyObject(filepath.Join(dir, "engine_member.o"), "ea_")
+	if err == nil || !strings.Contains(err.Error(), wantSec) {
+		t.Fatalf("verifyObject with %s: err = %v, want refusal naming %s", wantSec, err, wantSec)
+	}
+
+	// Synthetic Mach-O object carrying __LLVM,__bitcode (exercises Mach-O LTO check on all hosts).
+	machoObj := filepath.Join(dir, "macho_lto.o")
+	if err := os.WriteFile(machoObj, syntheticMachOWithLLVM("_ea_call"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = verifyObject(machoObj, "ea_")
+	if err == nil || !strings.Contains(err.Error(), "__LLVM,__bitcode") {
+		t.Fatalf("verifyObject on Mach-O with __LLVM,__bitcode: err = %v, want refusal naming __LLVM,__bitcode", err)
+	}
+}
+
+func TestSealStripsDisallowedLTOSections(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	src := engineC + ltoSource("ea_lto_sym")
+	if runtime.GOOS == "linux" {
+		src += `__asm__(".section .gnu.lto_inline,\"\",%progbits\n.byte 1,2,3,4\n.text\n");` + "\n"
+	}
+	in := archive(t, dir, src)
+	out := filepath.Join(dir, "sealed.a")
+	if err := seal(in, "ea_", out); err != nil {
+		t.Fatalf("seal of archive with LTO sections: %v", err)
+	}
+	if findings, err := ltostrip.Scan(out); err != nil || len(findings) != 0 {
+		t.Fatalf("Scan(sealed.a) = %v, %v; want clean", findings, err)
+	}
+}
+
+// syntheticMachOWithLLVM builds a minimal 64-bit little-endian Mach-O object
+// exporting sym with a __LLVM,__bitcode section so Mach-O LTO verification is
+// tested on every host OS.
+func syntheticMachOWithLLVM(sym string) []byte {
+	const (
+		headerSize = 32
+		segCmdSize = 72 + 2*80 // LC_SEGMENT_64 + 2 Section64 headers
+		symCmdSize = 24        // LC_SYMTAB
+		dataOff    = headerSize + segCmdSize + symCmdSize
+		textSize   = 4
+		ltoSize    = 4
+		symOff     = dataOff + textSize + ltoSize
+		strOff     = symOff + 16
+	)
+	strtab := append([]byte{0}, append([]byte(sym), 0)...)
+	var buf bytes.Buffer
+	write := func(v any) { _ = binary.Write(&buf, binary.LittleEndian, v) }
+
+	// mach_header_64
+	write(uint32(macho.Magic64))
+	write(uint32(macho.CpuAmd64))
+	write(uint32(3))
+	write(uint32(macho.TypeObj))
+	write(uint32(2)) // ncmds
+	write(uint32(segCmdSize + symCmdSize))
+	write(uint32(0)) // flags
+	write(uint32(0)) // reserved
+
+	// LC_SEGMENT_64
+	write(uint32(macho.LoadCmdSegment64))
+	write(uint32(segCmdSize))
+	buf.Write(make([]byte, 16)) // segname
+	write(uint64(0))            // vmaddr
+	write(uint64(textSize + ltoSize))
+	write(uint64(dataOff))
+	write(uint64(textSize + ltoSize))
+	write(uint32(7)) // maxprot
+	write(uint32(7)) // initprot
+	write(uint32(2)) // nsects
+	write(uint32(0)) // flags
+
+	writeFixed16 := func(s string) {
+		var b [16]byte
+		copy(b[:], s)
+		buf.Write(b[:])
+	}
+	// Section 1: __TEXT,__text
+	writeFixed16("__text")
+	writeFixed16("__TEXT")
+	write(uint64(0))
+	write(uint64(textSize))
+	write(uint32(dataOff))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+
+	// Section 2: __LLVM,__bitcode
+	writeFixed16("__bitcode")
+	writeFixed16("__LLVM")
+	write(uint64(textSize))
+	write(uint64(ltoSize))
+	write(uint32(dataOff + textSize))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+	write(uint32(0))
+
+	// LC_SYMTAB
+	write(uint32(macho.LoadCmdSymtab))
+	write(uint32(symCmdSize))
+	write(uint32(symOff))
+	write(uint32(1))
+	write(uint32(strOff))
+	write(uint32(len(strtab)))
+
+	// Section payloads
+	buf.Write([]byte{0xc3, 0, 0, 0})
+	buf.Write([]byte{1, 2, 3, 4})
+
+	// nlist_64
+	write(uint32(1))   // n_strx
+	write(uint8(0x0f)) // N_SECT | N_EXT
+	write(uint8(1))    // n_sect (__TEXT,__text)
+	write(uint16(0))   // n_desc
+	write(uint64(0))   // n_value
+	buf.Write(strtab)
+	return buf.Bytes()
 }

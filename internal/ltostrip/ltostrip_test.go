@@ -326,3 +326,139 @@ func TestReadArchive_ResolvesGNULongNames(t *testing.T) {
 		t.Error("a non-numeric long-name reference was accepted")
 	}
 }
+
+func TestSafeToolPath(t *testing.T) {
+	if _, err := SafeToolPath(""); err == nil {
+		t.Fatal("SafeToolPath(\"\") = nil, want error")
+	}
+	got, err := SafeToolPath("-leading-hyphen.a")
+	if err != nil {
+		t.Fatalf("SafeToolPath: %v", err)
+	}
+	if !filepath.IsAbs(got) || strings.HasPrefix(got, "-") {
+		t.Fatalf("SafeToolPath returned %q; want absolute path without leading '-'", got)
+	}
+}
+
+func TestStage_AtomicPublishAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "libout.a")
+	if err := os.WriteFile(out, []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Aborted stage preserves existing destination and cleans up all temp files.
+	stage, err := NewStage(out)
+	if err != nil {
+		t.Fatalf("NewStage: %v", err)
+	}
+	if err := os.WriteFile(stage.Path("partial.a"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Cleanup(); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if got := string(read(t, out)); got != "existing" {
+		t.Fatalf("aborted stage modified out: got %q, want %q", got, "existing")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "libout.a" {
+		t.Fatalf("entries after aborted stage = %v, want only [libout.a]", entries)
+	}
+
+	// Published stage replaces destination with 0o644 and leaves no temp dir.
+	stage, err = NewStage(out)
+	if err != nil {
+		t.Fatalf("NewStage: %v", err)
+	}
+	staged := stage.Path("libout.a")
+	if err := os.WriteFile(staged, []byte("published"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Publish(staged); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := stage.Cleanup(); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if got := string(read(t, out)); got != "published" {
+		t.Fatalf("published out = %q, want %q", got, "published")
+	}
+	info, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("published mode = %o, want 0644", info.Mode().Perm())
+	}
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "libout.a" {
+		t.Fatalf("entries after publish = %v, want only [libout.a]", entries)
+	}
+}
+
+func TestStrip_PathsWithLeadingHyphenAndCommas(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dir,with,commas")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	obj := object(t, dir, "a", "a_sym", true)
+	archive(t, dir, "-in.a", obj)
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	if _, err := Strip(context.Background(), "-in.a", "-out.a"); err != nil {
+		t.Fatalf("Strip with leading-hyphen relative paths in comma dir: %v", err)
+	}
+	if f, err := Scan("-out.a"); err != nil || len(f) != 0 {
+		t.Fatalf("Scan(-out.a) = %v, %v; want clean", f, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.tmp")); len(left) != 0 {
+		t.Fatalf("temporary files left behind: %v", left)
+	}
+}
+
+func TestVerifyObjectClean_AndStripObject(t *testing.T) {
+	dir := t.TempDir()
+	dirty := object(t, dir, "dirty", "dirty_sym", true)
+	clean := object(t, dir, "clean", "clean_sym", false)
+	wantSec, _ := ltoSection()
+
+	if err := VerifyObjectClean(clean); err != nil {
+		t.Fatalf("VerifyObjectClean(clean) = %v, want nil", err)
+	}
+	if err := VerifyObjectClean(dirty); err == nil || !strings.Contains(err.Error(), wantSec) {
+		t.Fatalf("VerifyObjectClean(dirty) = %v, want error naming %s", err, wantSec)
+	}
+
+	removed, err := StripObject(context.Background(), dirty)
+	if err != nil {
+		t.Fatalf("StripObject(dirty): %v", err)
+	}
+	if !slices.Equal(removed, []string{wantSec}) {
+		t.Fatalf("StripObject removed = %v, want [%s]", removed, wantSec)
+	}
+	if err := VerifyObjectClean(dirty); err != nil {
+		t.Fatalf("VerifyObjectClean after StripObject = %v, want nil", err)
+	}
+
+	// Stripping an already-clean object must be a no-op needing no tool.
+	t.Setenv("OBJCOPY", filepath.Join(dir, "no-such-objcopy"))
+	removed, err = StripObject(context.Background(), dirty)
+	if err != nil || len(removed) != 0 {
+		t.Fatalf("StripObject on clean object = %v, %v; want nil, nil", removed, err)
+	}
+}

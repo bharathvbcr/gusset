@@ -283,6 +283,171 @@ func findings(member string, sections []string) []Finding {
 	return out
 }
 
+// SafeToolPath resolves path to an absolute path so external tools (objcopy,
+// ld, cc, ar, lipo) never interpret a leading '-' as a command-line option.
+func SafeToolPath(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("empty path")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve path %q: %w", path, err)
+	}
+	return abs, nil
+}
+
+// Stage manages a same-directory temporary directory for building, verifying,
+// and atomically publishing an output file.
+type Stage struct {
+	dir string
+	out string
+}
+
+// NewStage creates a temporary staging directory next to out. Callers should
+// defer s.Cleanup().
+func NewStage(out string) (*Stage, error) {
+	absOut, err := SafeToolPath(out)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(absOut), "."+filepath.Base(absOut)+".*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("cannot create staging directory next to %s: %w", out, err)
+	}
+	return &Stage{dir: dir, out: absOut}, nil
+}
+
+// Dir returns the absolute path of the staging directory.
+func (s *Stage) Dir() string { return s.dir }
+
+// Path returns an absolute path for name inside the staging directory.
+func (s *Stage) Path(name string) string { return filepath.Join(s.dir, name) }
+
+// Cleanup removes the staging directory and any remaining temporary files.
+func (s *Stage) Cleanup() error {
+	if s == nil || s.dir == "" {
+		return nil
+	}
+	return os.RemoveAll(s.dir)
+}
+
+// Publish sets 0o644 permissions, syncs stagedPath to disk, and atomically
+// renames it over the stage's destination path.
+func (s *Stage) Publish(stagedPath string) error {
+	if err := os.Chmod(stagedPath, 0o644); err != nil {
+		return fmt.Errorf("cannot chmod %s: %w", stagedPath, err)
+	}
+	f, err := os.OpenFile(stagedPath, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("cannot open %s for sync: %w", stagedPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("cannot sync %s: %w", stagedPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("cannot close %s: %w", stagedPath, err)
+	}
+	if err := os.Rename(stagedPath, s.out); err != nil {
+		return fmt.Errorf("cannot replace %s: %w", s.out, err)
+	}
+	return nil
+}
+
+// VerifyObjectClean fails if the object file at path cannot be inspected as
+// ELF or Mach-O or carries any disallowed LTO IR section.
+func VerifyObjectClean(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	secs, err := ObjectSections(data)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if len(secs) > 0 {
+		return fmt.Errorf("%s carries disallowed LTO IR section(s): %s", path, strings.Join(secs, ", "))
+	}
+	return nil
+}
+
+// StripObject removes disallowed LTO IR sections from a single ELF or Mach-O
+// object file in place using an atomic staging directory, returning the sorted
+// distinct section names removed. An already-clean object needs no objcopy.
+func StripObject(ctx context.Context, path string) ([]string, error) {
+	absPath, err := SafeToolPath(path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil, err
+	}
+	secs, err := ObjectSections(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if len(secs) == 0 {
+		return nil, nil
+	}
+	before, err := definedGlobals(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	seen := make(map[string]bool, len(secs))
+	var removed []string
+	for _, s := range secs {
+		if !seen[s] {
+			seen[s] = true
+			removed = append(removed, s)
+		}
+	}
+	sort.Strings(removed)
+
+	stage, err := NewStage(absPath)
+	if err != nil {
+		return nil, err
+	}
+	defer stage.Cleanup()
+
+	staged := stage.Path(filepath.Base(absPath))
+	if err := os.WriteFile(staged, data, 0o644); err != nil {
+		return nil, fmt.Errorf("cannot write %s: %w", staged, err)
+	}
+	tool, err := FindTool(ctx)
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, len(removed)+1)
+	for _, s := range removed {
+		args = append(args, "--remove-section="+s)
+	}
+	args = append(args, staged)
+	rctx, cancel := context.WithTimeout(ctx, toolTimeout)
+	defer cancel()
+	if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
+	}
+	if err := VerifyObjectClean(staged); err != nil {
+		return nil, fmt.Errorf("%s did not produce a clean object, %s not written: %w", filepath.Base(tool), path, err)
+	}
+	afterData, err := os.ReadFile(staged)
+	if err != nil {
+		return nil, err
+	}
+	after, err := definedGlobals(afterData)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if strings.Join(after, "\x00") != strings.Join(before, "\x00") {
+		return nil, fmt.Errorf("%s changed the globals %s defines (%d before, %d after)", filepath.Base(tool), path, len(before), len(after))
+	}
+	if err := stage.Publish(staged); err != nil {
+		return nil, err
+	}
+	return removed, nil
+}
+
 // Result says what a Strip did.
 type Result struct {
 	Members  int      // members in the archive
@@ -327,17 +492,15 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 	}
 	sort.Strings(res.Removed)
 
-	tmp, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".*.tmp")
+	stage, err := NewStage(out)
 	if err != nil {
-		return res, fmt.Errorf("cannot create a temporary file next to %s: %w", out, err)
+		return res, err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return res, fmt.Errorf("cannot write %s: %w", tmp.Name(), err)
-	}
-	if err := tmp.Close(); err != nil {
-		return res, fmt.Errorf("cannot close %s: %w", tmp.Name(), err)
+	defer stage.Cleanup()
+
+	staged := stage.Path(filepath.Base(out))
+	if err := os.WriteFile(staged, data, 0o644); err != nil {
+		return res, fmt.Errorf("cannot write %s: %w", staged, err)
 	}
 
 	if len(removed) > 0 {
@@ -350,21 +513,18 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 		for _, s := range res.Removed {
 			args = append(args, "--remove-section="+s)
 		}
-		args = append(args, tmp.Name())
+		args = append(args, staged)
 		rctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
 		if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
 			return res, fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
 		}
-		if err := verifyStripped(tmp.Name(), members, before); err != nil {
+		if err := verifyStripped(staged, members, before); err != nil {
 			return res, fmt.Errorf("%s did not produce a clean archive, %s not written: %w", filepath.Base(tool), out, err)
 		}
 	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
-		return res, fmt.Errorf("cannot chmod %s: %w", tmp.Name(), err)
-	}
-	if err := os.Rename(tmp.Name(), out); err != nil {
-		return res, fmt.Errorf("cannot replace %s: %w", out, err)
+	if err := stage.Publish(staged); err != nil {
+		return res, err
 	}
 	return res, nil
 }
