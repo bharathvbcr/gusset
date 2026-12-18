@@ -294,7 +294,6 @@ func (s *readerMachineState) numGoroutines() int {
 }
 
 func (s *readerMachineState) readerGID() int { return len(s.producers) }
-func (s *readerMachineState) closerGID() int { return len(s.producers) + 1 }
 
 func (s *readerMachineState) isEnabled(gid int, cfg readerModelConfig) bool {
 	if gid < len(s.producers) {
