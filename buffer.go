@@ -74,9 +74,11 @@ func (s *handleState) newBuffer(n int) (*Buffer, error) {
 	return s.allocBuffer(n)
 }
 
-// reserveBudget claims n bytes of the handle's buffer budget, if one is set.
+// reserveBudget claims n bytes of the handle's buffer accounting and enforces
+// bufBudget if one is set.
 func (s *handleState) reserveBudget(n int64) bool {
 	if s.bufBudget <= 0 {
+		s.bufBytes.Add(n)
 		return true
 	}
 	for {
@@ -119,13 +121,10 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, errHandlePoisoned
 	}
 
-	var charge int64
-	if s.bufBudget > 0 {
-		if !s.reserveBudget(int64(n)) {
-			return nil, ErrBufferBudget
-		}
-		charge = int64(n)
+	if !s.reserveBudget(int64(n)) {
+		return nil, ErrBufferBudget
 	}
+	charge := int64(n)
 	if !s.enterCgo() {
 		s.releaseBudget(charge)
 		return nil, ErrClosed

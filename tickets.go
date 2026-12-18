@@ -27,6 +27,18 @@ func (s *handleState) popTakeIDLocked(ticket uint64) uint64 {
 	return id
 }
 
+func (s *handleState) popCallTimingLocked(ticket uint64) callTiming {
+	if s.callTimings == nil {
+		return callTiming{}
+	}
+	t, ok := s.callTimings[ticket]
+	if ok {
+		delete(s.callTimings, ticket)
+		t.valid = true
+	}
+	return t
+}
+
 // takeUnclaimedLocked drops every result no waiter has claimed (the completed
 // map) and returns the take buffer ids among them for the caller to free.
 //
@@ -41,6 +53,9 @@ func (s *handleState) takeUnclaimedLocked() []uint64 {
 	for ticket := range s.completed {
 		if id := s.popTakeIDLocked(ticket); id != 0 {
 			ids = append(ids, id)
+		}
+		if s.callTimings != nil {
+			delete(s.callTimings, ticket)
 		}
 	}
 	s.completed = make(map[uint64]callResult)

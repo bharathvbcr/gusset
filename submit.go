@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -134,13 +135,22 @@ func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 
 // submitInput submits either inline bytes (buf == nil) or a Buffer.
 func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) (uint64, error) {
+	obs := s.observer != nil
+
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
 	if s.closed.Load() || s.drainExited.Load() {
-		return 0, s.closedErr()
+		err := s.closedErr()
+		if obs {
+			s.emitSubmitError(0, err)
+		}
+		return 0, err
 	}
 	if s.poisoned.Load() {
+		if obs {
+			s.emitSubmitError(0, errHandlePoisoned)
+		}
 		return 0, errHandlePoisoned
 	}
 
@@ -149,25 +159,43 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 
 	if buf == nil {
 		if len(raw) > inlineResultBytes {
+			if obs {
+				s.emitSubmitError(0, ErrInputTooLarge)
+			}
 			return 0, ErrInputTooLarge
 		}
 		rawInput = raw
 	} else {
 		v := buf
 		if v.state == nil {
-			return 0, errors.New("gusset: buffer is not initialized")
+			err := errors.New("gusset: buffer is not initialized")
+			if obs {
+				s.emitSubmitError(0, err)
+			}
+			return 0, err
 		}
 		if v.freed.Load() || v.state.closed.Load() {
 			// This handle closed since the check above: that is ErrClosed. A
 			// freed buffer, or one from another closed handle, is not: the
 			// handle being called is still open.
 			if v.state == s && s.closed.Load() {
+				if obs {
+					s.emitSubmitError(0, errBufferClosed)
+				}
 				return 0, errBufferClosed
 			}
-			return 0, errors.New("gusset: buffer is freed or closed")
+			err := errors.New("gusset: buffer is freed or closed")
+			if obs {
+				s.emitSubmitError(0, err)
+			}
+			return 0, err
 		}
 		if v.state != s {
-			return 0, errors.New("gusset: buffer belongs to a different handle")
+			err := errors.New("gusset: buffer belongs to a different handle")
+			if obs {
+				s.emitSubmitError(0, err)
+			}
+			return 0, err
 		}
 		bufferID = v.id
 		if bufferID == 0 {
@@ -183,6 +211,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 			// (SubmitWait 2 -> 3 allocs/op).
 			data := v.data
 			if len(data) > inlineResultBytes {
+				if obs {
+					s.emitSubmitError(0, errBufferInputTooLarge)
+				}
 				return 0, errBufferInputTooLarge
 			}
 			rawInput = data
@@ -193,6 +224,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
 	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
 	if err != nil {
+		if obs {
+			s.emitSubmitError(0, err)
+		}
 		return 0, err
 	}
 
@@ -200,18 +234,37 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// after that no completion can be delivered, and a submitter parked here
 	// on a full pool used to stay parked until Close — forever, with a
 	// context that has no deadline.
+	var semStart time.Time
+	if obs {
+		semStart = time.Now()
+	}
 	select {
 	case s.sem <- struct{}{}:
 	case <-ctx.Done():
-		return 0, ctx.Err()
+		err := ctx.Err()
+		if obs {
+			s.emitSubmitError(time.Since(semStart), err)
+		}
+		return 0, err
 	case <-s.drainDone:
-		return 0, s.closedErr()
+		err := s.closedErr()
+		if obs {
+			s.emitSubmitError(time.Since(semStart), err)
+		}
+		return 0, err
+	}
+	var semWait time.Duration
+	if obs {
+		semWait = time.Since(semStart)
 	}
 
 	// In Go, select chooses pseudo-randomly when multiple channels are ready.
 	// If the context is already cancelled or expired, fail fast and release permit.
 	if err := ctx.Err(); err != nil {
 		<-s.sem
+		if obs {
+			s.emitSubmitError(semWait, err)
+		}
 		return 0, err
 	}
 
@@ -220,10 +273,17 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// a job whose completion nobody would ever read.
 	if s.closed.Load() || s.drainExited.Load() {
 		<-s.sem
-		return 0, s.closedErr()
+		err := s.closedErr()
+		if obs {
+			s.emitSubmitError(semWait, err)
+		}
+		return 0, err
 	}
 	if s.poisoned.Load() {
 		<-s.sem
+		if obs {
+			s.emitSubmitError(semWait, errHandlePoisoned)
+		}
 		return 0, errHandlePoisoned
 	}
 
@@ -236,16 +296,28 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 				s.mu.Lock()
 			case <-ctx.Done():
 				<-s.sem
-				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
+				err := fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
+				if obs {
+					s.emitSubmitError(semWait, err)
+				}
+				return 0, err
 			case <-s.drainDone:
 				<-s.sem
-				return 0, s.closedErr()
+				err := s.closedErr()
+				if obs {
+					s.emitSubmitError(semWait, err)
+				}
+				return 0, err
 			}
 		}
 		if s.closed.Load() || s.drainExited.Load() {
 			s.mu.Unlock()
 			<-s.sem
-			return 0, s.closedErr()
+			err := s.closedErr()
+			if obs {
+				s.emitSubmitError(semWait, err)
+			}
+			return 0, err
 		}
 		if len(s.completed)+1 < s.maxUncollected {
 			s.notifyUncollectedLocked()
@@ -256,12 +328,22 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	stampTimeout(ctx, &header)
 	if !s.enterCgo() {
 		<-s.sem
+		if obs {
+			s.emitSubmitError(semWait, ErrClosed)
+		}
 		return 0, ErrClosed
 	}
 	if s.poisoned.Load() {
 		s.cgoMu.RUnlock()
 		<-s.sem
+		if obs {
+			s.emitSubmitError(semWait, errHandlePoisoned)
+		}
 		return 0, errHandlePoisoned
+	}
+	var submittedAt time.Time
+	if obs {
+		submittedAt = time.Now()
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
@@ -270,11 +352,20 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
 			s.poisoned.Store(true)
 		}
+		if obs {
+			s.emitSubmitError(semWait, err)
+		}
 		return 0, err
 	}
 
 	s.mu.Lock()
 	s.semTickets[ticket] = struct{}{}
+	if obs {
+		t := s.callTimings[ticket]
+		t.semWait = semWait
+		t.submittedAt = submittedAt
+		s.callTimings[ticket] = t
+	}
 	// The reader can deliver this ticket before we get here: the worker ran
 	// between gusset_submit returning and this insert. deliver stored the
 	// result and left the permit, because the ticket was not in semTickets

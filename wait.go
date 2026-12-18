@@ -62,9 +62,18 @@ func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
 }
 
 func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
-	res, takeID, err := s.waitInternal(ctx, ticket)
+	var timing callTiming
+	var timingPtr *callTiming
+	if s.observer != nil {
+		timingPtr = &timing
+	}
+	res, takeID, err := s.waitInternalTimed(ctx, ticket, timingPtr)
 	if err != nil {
-		return nil, shutdownCause(ctx, err)
+		finalErr := shutdownCause(ctx, err)
+		if timing.valid {
+			s.emitCallEvent(ticket, timing, finalErr)
+		}
+		return nil, finalErr
 	}
 	if takeID != 0 {
 		// Close takes cgoMu exclusively before HandleClose frees Rust memory.
@@ -72,6 +81,9 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		// the destination was filled from freed pages (GOGC=1
 		// TestStress_ConcurrentCallAndCloseRace).
 		if !s.enterCgo() {
+			if timing.valid {
+				s.emitCallEvent(ticket, timing, ErrClosed)
+			}
 			return nil, ErrClosed
 		}
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
@@ -81,7 +93,13 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		copy(out, res.data)
 		s.cgoMu.RUnlock()
 		_ = s.bufFree(takeID)
+		if timing.valid {
+			s.emitCallEvent(ticket, timing, nil)
+		}
 		return out, nil
+	}
+	if timing.valid {
+		s.emitCallEvent(ticket, timing, nil)
 	}
 	return res.data, nil
 }
@@ -107,9 +125,18 @@ var testHookBeforeResultFill atomic.Pointer[func(*handleState)]
 var testHookBeforeTakeView atomic.Pointer[func(*handleState)]
 
 func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, error) {
-	res, takeID, err := s.waitInternal(ctx, ticket)
+	var timing callTiming
+	var timingPtr *callTiming
+	if s.observer != nil {
+		timingPtr = &timing
+	}
+	res, takeID, err := s.waitInternalTimed(ctx, ticket, timingPtr)
 	if err != nil {
-		return nil, shutdownCause(ctx, err)
+		finalErr := shutdownCause(ctx, err)
+		if timing.valid {
+			s.emitCallEvent(ticket, timing, finalErr)
+		}
+		return nil, finalErr
 	}
 
 	if takeID != 0 {
@@ -117,6 +144,9 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		// waitInternal returning the view and newBufferFromRaw installing it.
 		if !s.enterCgo() {
 			s.discardTake(takeID)
+			if timing.valid {
+				s.emitCallEvent(ticket, timing, ErrClosed)
+			}
 			return nil, ErrClosed
 		}
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
@@ -124,6 +154,9 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		}
 		buf := newBufferFromRaw(s, takeID, res.data)
 		s.cgoMu.RUnlock()
+		if timing.valid {
+			s.emitCallEvent(ticket, timing, nil)
+		}
 		return buf, nil
 	}
 
@@ -138,10 +171,16 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	// claimLocked hands out a stored result before it looks at closed, so a
 	// Close that has begun is refused here, the same answer the take path gives.
 	if s.closed.Load() {
+		if timing.valid {
+			s.emitCallEvent(ticket, timing, ErrClosed)
+		}
 		return nil, ErrClosed
 	}
 	if len(res.data) == 0 {
 		// A job returning an empty output (0 bytes) produces a valid empty Buffer
+		if timing.valid {
+			s.emitCallEvent(ticket, timing, nil)
+		}
 		return newBufferFromRaw(s, 0, nil), nil
 	}
 	if hook := testHookBeforeResultFill.Load(); hook != nil {
@@ -170,7 +209,11 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 	//     or Discard, never two of them.
 	//   - Wait already returns res.data to its caller with no copy, so this
 	//     hands WaitBuffer's caller the same ownership Wait's caller has.
-	return adoptHeapBuffer(s, res.data), nil
+	buf := adoptHeapBuffer(s, res.data)
+	if timing.valid {
+		s.emitCallEvent(ticket, timing, nil)
+	}
+	return buf, nil
 }
 
 // claimLocked is the front half of Wait and Discard, the two ways a ticket's
@@ -257,6 +300,11 @@ func (s *handleState) discard(ticket uint64) error {
 	}
 	s.mu.Lock()
 	_, takeID, done, err := s.claimLocked(ticket)
+	if done || err == nil {
+		if s.callTimings != nil {
+			delete(s.callTimings, ticket)
+		}
+	}
 	if !done && err == nil {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
@@ -268,8 +316,15 @@ func (s *handleState) discard(ticket uint64) error {
 }
 
 func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResult, uint64, error) {
+	return s.waitInternalTimed(ctx, ticket, nil)
+}
+
+func (s *handleState) waitInternalTimed(ctx context.Context, ticket uint64, outTiming *callTiming) (callResult, uint64, error) {
 	s.mu.Lock()
 	if res, takeID, done, err := s.claimLocked(ticket); done || err != nil {
+		if outTiming != nil && done {
+			*outTiming = s.popCallTimingLocked(ticket)
+		}
 		s.mu.Unlock()
 		if err != nil {
 			return callResult{}, 0, err
@@ -311,6 +366,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		s.mu.Lock()
 		s.recycleWaitChanLocked(ticketCh)
 		takeID := s.collectLocked(ticket)
+		if outTiming != nil {
+			*outTiming = s.popCallTimingLocked(ticket)
+		}
 		s.mu.Unlock()
 		if res.err != nil {
 			s.discardTake(takeID)
@@ -351,6 +409,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		// there is nothing to abandon and the permit is free now.
 		s.recycleWaitChanLocked(ticketCh)
 		takeID := s.collectLocked(ticket)
+		if outTiming != nil {
+			*outTiming = s.popCallTimingLocked(ticket)
+		}
 		s.mu.Unlock()
 		s.discardTake(takeID)
 		// A panic that arrived in the race window is reported as the panic,
@@ -367,6 +428,9 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		s.recycleWaitChanLocked(ticketCh)
 	}
 	s.abandoned[ticket] = struct{}{}
+	if outTiming != nil {
+		*outTiming = s.popCallTimingLocked(ticket)
+	}
 	s.mu.Unlock()
 	return callResult{}, 0, ctx.Err()
 }
