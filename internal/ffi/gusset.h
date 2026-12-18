@@ -18,8 +18,8 @@ extern "C" {
  * again. These refusals return it, and no others do:
  *   - any export that returns a status code, given a NULL pointer it requires
  *     (a NULL status is allowed);
- *   - gusset_handle_open: pool_size above GUSSET_MAX_POOL_SIZE, a negative
- *     pipe_write_fd, or a descriptor that is not the write end of an open pipe;
+ *   - gusset_handle_open: pool_size above GUSSET_MAX_POOL_SIZE, an invalid
+ *     wake_handle, or a handle that is not the write end of an open pipe;
  *   - gusset_submit: an inline input over GUSSET_MAX_INLINE_INPUT, a NULL
  *     input_ptr with a nonzero input_len, or CallHeader flag bits this library
  *     does not know (checked after the handle's state: a poisoned, closed or
@@ -163,7 +163,7 @@ int32_t gusset_init(void);
 /* FFI_OK: drained. FFI_ERR: drain budget expired with work in flight.
  * FFI_PANIC: shutdown itself panicked; drain state unknown. */
 int32_t gusset_shutdown(uint32_t drain_ms);
-int32_t gusset_handle_open(uint32_t pool_size, int32_t pipe_write_fd, GussetHandle** out_handle, FfiStatus* status);
+int32_t gusset_handle_open(uint32_t pool_size, uintptr_t wake_handle, GussetHandle** out_handle, FfiStatus* status);
 int32_t gusset_handle_close(GussetHandle* handle, FfiStatus* status);
 int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint8_t* input_ptr, size_t input_len, uint64_t buffer_id, uint64_t* out_ticket, FfiStatus* status);
 /* Takes the result of a completed ticket. On FFI_OK, *out_buf_id is 0 or the id

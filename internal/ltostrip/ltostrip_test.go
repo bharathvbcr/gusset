@@ -326,3 +326,104 @@ func TestReadArchive_ResolvesGNULongNames(t *testing.T) {
 		t.Error("a non-numeric long-name reference was accepted")
 	}
 }
+
+func TestReadArchive_MSVCNULTerminatedLongNames(t *testing.T) {
+	long1, long2 := "very_long_windows_member_one.obj", "very_long_windows_member_two.obj"
+	var b bytes.Buffer
+	b.WriteString("!<arch>\n")
+	member := func(field, body string) {
+		fmt.Fprintf(&b, "%-16s%-12d%-6d%-6d%-8s%-10d`\n", field, 0, 0, 0, "644", len(body))
+		b.WriteString(body)
+		if len(body)%2 == 1 {
+			b.WriteByte('\n')
+		}
+	}
+	table := long1 + "\x00" + long2 + "\x00"
+	member("//", table)
+	member("/0", "body0")
+	member(fmt.Sprintf("/%d", len(long1)+1), "body1")
+
+	path := filepath.Join(t.TempDir(), "msvc.lib")
+	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	members, err := ReadArchive(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, m := range members {
+		got = append(got, m.Name)
+	}
+	if want := []string{long1, long2}; !slices.Equal(got, want) {
+		t.Errorf("names = %q, want %q", got, want)
+	}
+}
+
+func TestPECOFF_ScanAndStrip(t *testing.T) {
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skipf("no clang: %v", err)
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "pe_member.c")
+	obj := filepath.Join(dir, "pe_member.o")
+	code := `
+int pe_sym(int x) { return x + 1; }
+static const char bc[] __attribute__((section(".llvmbc"), used)) = "fake bitcode";
+static const char cmd[] __attribute__((section(".llvmcmd"), used)) = "-O2";
+`
+	if err := os.WriteFile(src, []byte(code), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(clang, "--target=x86_64-pc-windows-gnu", "-c", "-o", obj, src)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("clang cannot emit x86_64-pc-windows-gnu COFF: %v\n%s", err, out)
+	}
+
+	// Single PE/COFF object scan.
+	found, err := Scan(obj)
+	if err != nil {
+		t.Fatalf("Scan(PE/COFF obj): %v", err)
+	}
+	var secs []string
+	for _, f := range found {
+		secs = append(secs, f.Section)
+	}
+	slices.Sort(secs)
+	if want := []string{".llvmbc", ".llvmcmd"}; !slices.Equal(secs, want) {
+		t.Fatalf("Scan(PE/COFF obj) = %v, want %v", secs, want)
+	}
+
+	// Archive containing the PE/COFF object.
+	in := filepath.Join(dir, "pe_in.a")
+	rawArchive(t, in, Member{Name: "pe_member.o", Data: read(t, obj)})
+	out := filepath.Join(dir, "pe_out.a")
+	res, err := Strip(context.Background(), in, out)
+	if err != nil {
+		// On hosts whose system GNU objcopy was built without PE/COFF target support,
+		// skip only if no COFF-capable objcopy is available.
+		if strings.Contains(err.Error(), "file format not recognized") {
+			t.Skipf("host objcopy lacks PE/COFF target support: %v", err)
+		}
+		t.Fatalf("Strip(PE/COFF archive): %v", err)
+	}
+	if res.Members != 1 || res.Stripped != 1 {
+		t.Fatalf("Strip result = %+v, want Members=1 Stripped=1", res)
+	}
+	after, err := Scan(out)
+	if err != nil || len(after) != 0 {
+		t.Fatalf("Scan after PE/COFF Strip = %v, %v; want clean", after, err)
+	}
+	members, err := ReadArchive(out)
+	if err != nil || len(members) != 1 {
+		t.Fatalf("ReadArchive(out) = %d (%v)", len(members), err)
+	}
+	syms, err := definedGlobals(members[0].Data)
+	if err != nil {
+		t.Fatalf("definedGlobals(out): %v", err)
+	}
+	if !slices.Contains(syms, "pe_sym") {
+		t.Fatalf("definedGlobals lost pe_sym: %v", syms)
+	}
+}

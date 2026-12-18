@@ -45,13 +45,15 @@ fn closing_a_handle_never_closes_a_reused_descriptor_number() {
 
     // The handle has released `handle_w`. Give that exact number to the other
     // pipe's write end.
+    let handle_w_fd = handle_w as i32;
+    let other_w_fd = other_w as i32;
     // SAFETY: both descriptors are open and owned by this test.
-    let placed = unsafe { libc::dup2(other_w, handle_w) };
-    assert_eq!(placed, handle_w, "dup2 onto the released number failed");
+    let placed = unsafe { libc::dup2(other_w_fd, handle_w_fd) };
+    assert_eq!(placed, handle_w_fd, "dup2 onto the released number failed");
     // SAFETY: the original is now redundant.
-    unsafe { libc::close(other_w) };
+    unsafe { libc::close(other_w_fd) };
     assert!(
-        same_pipe(handle_w, other_r),
+        same_pipe(handle_w_fd, other_r),
         "test setup: the reused number must be the other pipe"
     );
 
@@ -62,13 +64,13 @@ fn closing_a_handle_never_closes_a_reused_descriptor_number() {
     drop(handle);
 
     assert!(
-        same_pipe(handle_w, other_r),
-        "a closed handle closed descriptor {handle_w} again after it was reused for another file"
+        same_pipe(handle_w_fd, other_r),
+        "a closed handle closed descriptor {handle_w_fd} again after it was reused for another file"
     );
 
     // SAFETY: every remaining descriptor is owned by this test.
     unsafe {
-        libc::close(handle_w);
+        libc::close(handle_w_fd);
         libc::close(handle_r);
         libc::close(other_r);
     }

@@ -78,10 +78,10 @@ pub(super) fn spawn_should_fail() -> bool {
 /// can be handed straight back out by a later `open` in another thread, and the
 /// check would then pass against exactly the bug it exists to catch. Writing a
 /// sentinel and reading it off the far end tests identity, not just liveness.
-fn still_the_same_pipe(write_fd: i32, read_fd: i32) -> bool {
+fn still_the_same_pipe(write_fd: sys::WakeHandle, read_fd: i32) -> bool {
     let out: [u8; 1] = [0xA5];
     // SAFETY: writing one byte from a valid stack buffer to a candidate fd.
-    let n = unsafe { libc::write(write_fd, out.as_ptr() as *const libc::c_void, 1) };
+    let n = unsafe { libc::write(write_fd as i32, out.as_ptr() as *const libc::c_void, 1) };
     if n != 1 {
         return false;
     }
@@ -131,7 +131,7 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
 
     // SAFETY: both descriptors are still owned by this test.
     unsafe {
-        libc::close(w);
+        libc::close(w as i32);
         libc::close(r);
     }
 }
@@ -147,11 +147,11 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
 
-    let mut closes: Vec<i32> = Vec::new();
+    let mut closes: Vec<sys::WakeHandle> = Vec::new();
     for _ in 0..3 {
         handle.release_pipe_with(|fd| {
-            sys::close_fd_with(fd, |f| {
-                closes.push(f);
+            sys::close_fd_with(fd as i32, |f| {
+                closes.push(f as sys::WakeHandle);
                 // SAFETY: `f` is the descriptor this handle owns.
                 unsafe { libc::close(f) }
             })
@@ -200,7 +200,7 @@ fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
         "the first release must hand back the descriptor the handle owned"
     );
 
-    handle.release_pipe_with(sys::close_fd);
+    handle.release_pipe_with(sys::close_wake_handle);
     assert!(
         still_the_same_pipe(w, r),
         "a second release closed the descriptor the first one gave up: the handle \
@@ -210,14 +210,15 @@ fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
     // SAFETY: `w` was never closed by the handle, so this test still owns it,
     // as it does the read end.
     unsafe {
-        libc::close(w);
+        libc::close(w as i32);
         libc::close(r);
     }
 }
 
 /// Fails if `fd` carries O_NONBLOCK, or (on Darwin) F_SETNOSIGPIPE: the two
 /// flags `open` sets on a descriptor it takes ownership of.
-fn assert_fd_flags_untouched(fd: i32, what: &str) {
+fn assert_fd_flags_untouched(fd: sys::WakeHandle, what: &str) {
+    let fd = fd as i32;
     // SAFETY: F_GETFL on a descriptor the caller owns reads its status flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     assert!(flags >= 0, "F_GETFL failed on the caller's descriptor");
@@ -270,7 +271,7 @@ fn refused_open_does_not_mutate_the_callers_descriptor() {
 
     // SAFETY: both descriptors are still owned by this test.
     unsafe {
-        libc::close(w);
+        libc::close(w as i32);
         libc::close(r);
     }
 }
@@ -607,7 +608,7 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
         );
         // SAFETY: both ends are still this test's.
         unsafe {
-            libc::close(w);
+            libc::close(w as i32);
             libc::close(r);
         }
     };
@@ -664,18 +665,21 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 #[cfg_attr(miri, ignore)]
 fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
     let (r, w) = make_pipe();
-    let res = Handle::open(1, r);
+    let res = Handle::open(1, r as sys::WakeHandle);
     assert!(res.is_err(), "the read end of a pipe was accepted");
     // SAFETY: both ends are still this test's.
     unsafe {
         libc::close(r);
-        libc::close(w);
+        libc::close(w as i32);
     }
 
     // A regular file opened for writing: open, writable, not a pipe.
     let path = std::env::temp_dir().join(format!("gusset-fdkind-{}", std::process::id()));
     let scratch = std::fs::File::create(&path).must("create a scratch file");
-    let res = Handle::open(1, std::os::fd::AsRawFd::as_raw_fd(&scratch));
+    let res = Handle::open(
+        1,
+        std::os::fd::AsRawFd::as_raw_fd(&scratch) as sys::WakeHandle,
+    );
     drop(scratch);
     let _ = std::fs::remove_file(&path);
     assert!(res.is_err(), "a regular file was accepted");
@@ -687,7 +691,7 @@ fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
         unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
         0
     );
-    let res = Handle::open(1, sv[0]);
+    let res = Handle::open(1, sv[0] as sys::WakeHandle);
     // SAFETY: both ends are this test's.
     unsafe {
         libc::close(sv[0]);

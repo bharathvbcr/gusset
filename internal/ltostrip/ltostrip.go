@@ -13,9 +13,9 @@
 // isDisallowedLTOSection and the ELF and Mach-O checks), restated so that a
 // check on this repository does not depend on which Go patch release ran it.
 // Stripping is done member by member by the host's objcopy, and the result is
-// re-read with debug/elf and debug/macho: it is written only when no member
-// carries a disallowed section and every global symbol the input defined is
-// still defined.
+// re-read with debug/elf, debug/macho, or debug/pe: it is written only when no
+// member carries a disallowed section and every global symbol the input defined
+// is still defined.
 package ltostrip
 
 import (
@@ -23,6 +23,8 @@ import (
 	"context"
 	"debug/elf"
 	"debug/macho"
+	"debug/pe"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -66,8 +68,8 @@ func disallowedName(name string) bool {
 func disallowedSegment(name string) bool { return name == "__LLVM" || name == "__GNU_LTO" }
 
 // ObjectSections returns the disallowed sections of one object file, in the
-// form objcopy takes them. An object that is neither ELF nor Mach-O is an
-// error, not a clean result: a check that could not read a file must not
+// form objcopy takes them. An object that is neither ELF, Mach-O, nor PE/COFF
+// is an error, not a clean result: a check that could not read a file must not
 // report what a check that read it and found nothing reports.
 func ObjectSections(data []byte) ([]string, error) {
 	switch {
@@ -103,10 +105,42 @@ func ObjectSections(data []byte) ([]string, error) {
 			}
 		}
 		return out, nil
+	case isPECOFF(data):
+		f, err := pe.NewFile(bytes.NewReader(data))
+		if err != nil {
+			return nil, fmt.Errorf("unreadable PE/COFF object: %w", err)
+		}
+		defer f.Close()
+		var out []string
+		for _, s := range f.Sections {
+			if disallowedName(s.Name) {
+				out = append(out, s.Name)
+			}
+		}
+		return out, nil
 	case bytes.HasPrefix(data, []byte("BC\xc0\xde")), bytes.HasPrefix(data, []byte{0xde, 0xc0, 0x17, 0x0b}):
 		return nil, errors.New("raw LLVM bitcode member; it has no sections to remove (built with -C linker-plugin-lto?)")
 	}
-	return nil, errors.New("member is neither ELF nor Mach-O, so it cannot be inspected")
+	return nil, errors.New("member is neither ELF, Mach-O, nor PE/COFF, so it cannot be inspected")
+}
+
+// isPECOFF reports a PE image ("MZ") or a relocatable COFF object whose
+// leading 20-byte file header starts with a known COFF machine identifier.
+func isPECOFF(data []byte) bool {
+	if len(data) < 20 {
+		return false
+	}
+	if data[0] == 'M' && data[1] == 'Z' {
+		return true
+	}
+	switch binary.LittleEndian.Uint16(data[:2]) {
+	case pe.IMAGE_FILE_MACHINE_AMD64,
+		pe.IMAGE_FILE_MACHINE_I386,
+		pe.IMAGE_FILE_MACHINE_ARM64,
+		pe.IMAGE_FILE_MACHINE_ARMNT:
+		return true
+	}
+	return false
 }
 
 // isMachO reports a thin Mach-O object. A universal (fat) object is left out on
@@ -161,8 +195,23 @@ func definedGlobals(data []byte) ([]string, error) {
 				}
 			}
 		}
+	case isPECOFF(data):
+		f, err := pe.NewFile(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		const imageSymClassExternal = 2
+		for _, s := range f.Symbols {
+			if s.StorageClass != imageSymClassExternal {
+				continue
+			}
+			if s.SectionNumber > 0 || (s.SectionNumber == 0 && s.Value > 0) { // defined, or a common
+				names = append(names, s.Name)
+			}
+		}
 	default:
-		return nil, errors.New("member is neither ELF nor Mach-O")
+		return nil, errors.New("member is neither ELF, Mach-O, nor PE/COFF")
 	}
 	sort.Strings(names)
 	return names, nil
@@ -238,6 +287,10 @@ func gnuName(field string, table []byte) (string, error) {
 			return "", fmt.Errorf("long name reference %q is outside the %d-byte name table", field, len(table))
 		}
 		end := bytes.Index(table[off:], []byte("/\n"))
+		if end < 0 {
+			// MSVC / llvm-lib archives NUL-terminate entries in the "//" table.
+			end = bytes.IndexByte(table[off:], 0)
+		}
 		if end < 0 {
 			return "", fmt.Errorf("long name at %d in the name table is unterminated", off)
 		}
@@ -496,7 +549,11 @@ func rustObjcopy(ctx context.Context) string {
 	if host == "" {
 		return ""
 	}
-	p := filepath.Join(strings.TrimSpace(string(sysroot)), "lib", "rustlib", host, "bin", "rust-objcopy")
+	name := "rust-objcopy"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	p := filepath.Join(strings.TrimSpace(string(sysroot)), "lib", "rustlib", host, "bin", name)
 	if _, err := os.Stat(p); err != nil {
 		return ""
 	}

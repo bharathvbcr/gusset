@@ -132,19 +132,19 @@ fn handles_release_descriptors_threads_and_mappings() {
         // It must not change the descriptor it never took, either.
         let (r, w) = make_pipe();
         assert!(Handle::open(MAX_POOL_SIZE as u32 + 1, w).is_err());
-        let flags = unsafe { libc::fcntl(w, libc::F_GETFL) };
+        let flags = unsafe { libc::fcntl(w as i32, libc::F_GETFL) };
         assert_eq!(
             flags & libc::O_NONBLOCK,
             0,
             "a refused open left the caller's descriptor O_NONBLOCK"
         );
-        close(w);
+        close(w as i32);
         close(r);
 
         // Invalid descriptors: refused before any allocation.
-        assert!(Handle::open(2, -1).is_err());
+        assert!(Handle::open(2, usize::MAX).is_err());
         let (r, w) = make_pipe();
-        close(w);
+        close(w as i32);
         close(r);
         assert!(Handle::open(2, w).is_err(), "a closed fd must be refused");
     }

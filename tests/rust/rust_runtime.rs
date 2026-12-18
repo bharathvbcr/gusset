@@ -43,12 +43,15 @@ fn open_rejects_pool_size_above_maximum() {
     }
 
     // The refusal must leave the caller's descriptors untouched.
-    assert!(fd_is_open(w), "refused open must not close the write fd");
+    assert!(
+        fd_is_open(w as i32),
+        "refused open must not close the write fd"
+    );
     assert!(fd_is_open(r), "refused open must not close the read fd");
 
     unsafe {
         libc::close(r);
-        libc::close(w);
+        libc::close(w as i32);
     }
 }
 
@@ -65,12 +68,12 @@ fn descriptor_ownership_transfers_only_on_successful_open() {
     let (r1, w1) = make_pipe();
     assert!(Handle::open((MAX_POOL_SIZE + 1) as u32, w1).is_err());
     assert!(
-        fd_is_open(w1),
+        fd_is_open(w1 as i32),
         "a handle that never opened must not close the caller's descriptor"
     );
     unsafe {
         libc::close(r1);
-        libc::close(w1);
+        libc::close(w1 as i32);
     }
 
     // A successful open takes ownership, and close releases it exactly once.
@@ -79,11 +82,14 @@ fn descriptor_ownership_transfers_only_on_successful_open() {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
-    assert!(fd_is_open(w2), "an open handle owns a live descriptor");
+    assert!(
+        fd_is_open(w2 as i32),
+        "an open handle owns a live descriptor"
+    );
 
     assert!(handle.close().is_ok());
     assert!(
-        !fd_is_open(w2),
+        !fd_is_open(w2 as i32),
         "close must release the completion pipe descriptor"
     );
 
@@ -91,7 +97,7 @@ fn descriptor_ownership_transfers_only_on_successful_open() {
     assert!(handle.close().is_ok());
     drop(handle);
     assert!(
-        !fd_is_open(w2),
+        !fd_is_open(w2 as i32),
         "descriptor must stay closed, not be closed twice"
     );
 
@@ -324,7 +330,7 @@ fn a_worker_holding_the_last_reference_closes_the_handle_cleanly() {
     let junk = [0xEEu8; 4096];
     let mut filled = 0usize;
     loop {
-        let n = unsafe { libc::write(w, junk.as_ptr() as *const libc::c_void, junk.len()) };
+        let n = unsafe { libc::write(w as i32, junk.as_ptr() as *const libc::c_void, junk.len()) };
         if n <= 0 {
             break;
         }
@@ -420,7 +426,7 @@ fn submit_validates_inline_input_before_building_a_slice() {
 #[test]
 fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
     let (r, w) = make_pipe();
-    let page = unsafe { libc::fcntl(w, libc::F_SETPIPE_SZ, 4096) };
+    let page = unsafe { libc::fcntl(w as i32, libc::F_SETPIPE_SZ, 4096) };
     assert!(page >= 4096, "could not shrink the test pipe");
     let pool = (page as usize / 8) + 8;
     assert!(pool <= MAX_POOL_SIZE);
@@ -439,11 +445,11 @@ fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
 }
 
 /// Fills the (non-blocking) write end until it refuses; returns bytes written.
-fn fill_pipe(w: i32) -> usize {
+fn fill_pipe(w: usize) -> usize {
     let junk = [0xEEu8; 4096];
     let mut filled = 0usize;
     loop {
-        let n = unsafe { libc::write(w, junk.as_ptr() as *const libc::c_void, junk.len()) };
+        let n = unsafe { libc::write(w as i32, junk.as_ptr() as *const libc::c_void, junk.len()) };
         if n <= 0 {
             return filled;
         }
@@ -596,7 +602,7 @@ fn shared_ticket_reader_gives_up_at_its_deadline() {
     );
     unsafe {
         libc::close(r);
-        libc::close(w);
+        libc::close(w as i32);
     }
 }
 
@@ -609,14 +615,15 @@ fn shared_ticket_reader_reassembles_a_split_ticket_and_refuses_a_torn_one() {
     let (r, w) = make_pipe();
     let writer = std::thread::spawn(move || {
         for half in bytes.chunks(4) {
-            let n = unsafe { libc::write(w, half.as_ptr() as *const libc::c_void, half.len()) };
+            let n =
+                unsafe { libc::write(w as i32, half.as_ptr() as *const libc::c_void, half.len()) };
             assert_eq!(n, 4, "write of a ticket half failed");
             std::thread::sleep(Duration::from_millis(20));
         }
         // Half a ticket, then end-of-file.
-        let n = unsafe { libc::write(w, bytes.as_ptr() as *const libc::c_void, 4) };
+        let n = unsafe { libc::write(w as i32, bytes.as_ptr() as *const libc::c_void, 4) };
         assert_eq!(n, 4, "write of the torn half failed");
-        unsafe { libc::close(w) };
+        unsafe { libc::close(w as i32) };
     });
     assert_eq!(read_ticket_within(r, Duration::from_secs(5)), Some(ticket));
     assert!(writer.join().is_ok());

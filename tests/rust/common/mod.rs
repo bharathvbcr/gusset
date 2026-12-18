@@ -60,12 +60,12 @@ impl<T> Must<T> for Option<T> {
 /// The write end is handed to `Handle::open`, which takes ownership of it and
 /// closes it in `close()`. The read end stays with the caller, which must close
 /// it itself.
-pub fn make_pipe() -> (i32, i32) {
+pub fn make_pipe() -> (i32, usize) {
     let mut fds = [0i32; 2];
     // SAFETY: `fds` is a valid two-element array for pipe(2) to fill.
     let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
     assert_eq!(rc, 0, "pipe() failed");
-    (fds[0], fds[1])
+    (fds[0], fds[1] as usize)
 }
 
 /// Reads one completion ticket, failing the test if none arrives within

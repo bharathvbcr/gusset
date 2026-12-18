@@ -253,19 +253,21 @@ impl Handle {
         }
     }
 
-    /// Closes the completion-pipe write end once. A second call finds -1.
+    /// Closes the completion-pipe write end once. A second call finds `INVALID_WAKE_HANDLE`.
     ///
-    /// Under `pipe_write_lock`, so no writer holds a loaded copy of the number
+    /// Under `pipe_write_lock`, so no writer holds a loaded copy of the handle
     /// while it is closed and possibly reused.
     fn release_pipe(&self) {
-        self.release_pipe_with(sys::close_fd);
+        self.release_pipe_with(sys::close_wake_handle);
     }
 
     /// [`release_pipe`](Self::release_pipe) with the close supplied; see
-    /// [`sys::close_fd_with`].
-    pub(super) fn release_pipe_with(&self, close: impl FnOnce(i32)) {
+    /// [`sys::close_wake_handle`].
+    pub(super) fn release_pipe_with(&self, close: impl FnOnce(sys::WakeHandle)) {
         let _w = lock_recover(&self.pipe_write_lock);
-        let fd = self.pipe_write_fd.swap(-1, Ordering::AcqRel);
+        let fd = self
+            .pipe_write_fd
+            .swap(sys::INVALID_WAKE_HANDLE, Ordering::AcqRel);
         close(fd);
     }
 }

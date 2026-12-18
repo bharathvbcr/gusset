@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -24,18 +23,14 @@ import (
 // the Handle machinery, so a test can hold completions unread.
 func rawRingHandle(t *testing.T) (unsafe.Pointer, ffi.Ring, *os.File) {
 	t.Helper()
-	r, w, err := os.Pipe()
+	r, wakeHandle, closeWrite, err := openWakePipe(1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wfd, err := syscall.Dup(int(w.Fd()))
+	h, err := ffi.HandleOpen(1, wakeHandle)
 	if err != nil {
-		t.Fatal(err)
-	}
-	_ = w.Close()
-	_ = syscall.SetNonblock(wfd, true)
-	h, err := ffi.HandleOpen(1, wfd)
-	if err != nil {
+		_ = r.Close()
+		closeWrite()
 		t.Fatal(err)
 	}
 	ring, err := ffi.HandleRing(h)

@@ -35,7 +35,7 @@ use lifecycle::LIVE_HANDLES;
 use queue::{JobQueue, PushError, QueueSender};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use sys::RawBuffer;
@@ -212,14 +212,15 @@ fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Represents an active Gusset runtime handle (I4).
 pub struct Handle {
     pool_size: usize,
-    /// Completion-pipe write descriptor, or -1 when this handle does not own one.
+    /// Completion-pipe write handle, or `INVALID_WAKE_HANDLE` when this handle
+    /// does not own one.
     ///
     /// Held as an atomic so ownership transfers at a single point: `open` publishes
-    /// the descriptor only after the handle is fully constructed, and `close` takes
+    /// the handle only after the handle is fully constructed, and `close` takes
     /// it back with a swap. A handle that fails to open therefore never closes a
-    /// descriptor the caller is still responsible for, and no descriptor is closed
+    /// handle the caller is still responsible for, and no handle is closed
     /// twice — which would otherwise shut an unrelated file that reused the number.
-    pipe_write_fd: AtomicI32,
+    pipe_write_fd: AtomicUsize,
     pipe_write_lock: Mutex<()>,
     poisoned: AtomicBool,
     closed: AtomicBool,
@@ -344,16 +345,16 @@ impl Handle {
     /// saved flags fails too, `O_NONBLOCK` stays set, and the error names both
     /// failures (`sys::set_nonblocking`). On success Gusset owns it and has made
     /// it non-blocking (and NOSIGPIPE on Darwin).
-    pub fn open(pool_size: u32, pipe_write_fd: i32) -> Result<Arc<Self>, String> {
-        Self::open_classified(pool_size, pipe_write_fd).map_err(PoolError::into_message)
+    pub fn open(pool_size: u32, wake_handle: sys::WakeHandle) -> Result<Arc<Self>, String> {
+        Self::open_classified(pool_size, wake_handle).map_err(PoolError::into_message)
     }
 
     /// [`Handle::open`] with the refusal classified: a pool size over the
-    /// ceiling, a negative descriptor and a descriptor that is not the write
+    /// ceiling, an invalid wake handle and a handle that is not the write
     /// end of a pipe are [`PoolError::BadArg`].
     pub(crate) fn open_classified(
         pool_size: u32,
-        pipe_write_fd: i32,
+        wake_handle: sys::WakeHandle,
     ) -> Result<Arc<Self>, PoolError> {
         install_panic_hook();
 
@@ -363,15 +364,20 @@ impl Handle {
             pool_size as usize
         };
 
-        // Every argument is checked before anything changes. The descriptor is
+        // Every argument is checked before anything changes. The handle is
         // the caller's until the pool is up, so a refusal must leave it exactly
         // as it was handed in: set_nonblocking used to run first, and an open
         // refused for its pool size still left the caller's pipe O_NONBLOCK
         // (and NOSIGPIPE on Darwin).
-        if pipe_write_fd < 0 {
+        #[cfg(unix)]
+        if wake_handle == sys::INVALID_WAKE_HANDLE || i32::try_from(wake_handle).is_err() {
             return Err(PoolError::BadArg(
-                "pipe_write_fd must be non-negative".to_string(),
+                "wake_handle must be a non-negative file descriptor".to_string(),
             ));
+        }
+        #[cfg(windows)]
+        if wake_handle == 0 || wake_handle == sys::INVALID_WAKE_HANDLE {
+            return Err(PoolError::BadArg("wake_handle is invalid".to_string()));
         }
         if pool_size > MAX_POOL_SIZE {
             return Err(PoolError::BadArg(format!(
@@ -379,28 +385,14 @@ impl Handle {
                 pool_size, MAX_POOL_SIZE
             )));
         }
-        sys::check_pipe_write_end(pipe_write_fd).map_err(|e| {
+        sys::check_pipe_write_end(wake_handle).map_err(|e| {
             PoolError::BadArg(format!(
-                "pipe write fd {} is not the write end of an open pipe: {}",
-                pipe_write_fd, e
+                "wake handle {} is not the write end of an open pipe: {}",
+                wake_handle, e
             ))
         })?;
-        // I4 keeps unread tickets at or under pool_size, which is only a
-        // "the pipe never fills" guarantee if the pipe holds that many. Linux
-        // shrinks new pipes to one page (512 tickets) once a user passes
-        // pipe-user-pages-soft, so a 1024-worker pool could stall its
-        // completions for the 10 s write timeout and then drop them. Grow the
-        // pipe to fit, or refuse the pool size instead of discovering it later.
-        //
-        // Inline completion records (up to INLINE_RECORD_MAX bytes each) need
-        // pool_size of those. When the pipe cannot grow that far, fall back to
-        // 8-byte tickets for every result rather than refuse the pool.
-        //
-        // Growing the pipe is the one change made before the pool is up. It only
-        // ever adds capacity, so a later failure leaves the caller a pipe that
-        // holds more, never one that behaves differently.
         let inline_ok = size_completion_pipe(pool_size, cfg!(target_os = "linux"), |bytes| {
-            sys::ensure_pipe_capacity(pipe_write_fd, bytes)
+            sys::ensure_pipe_capacity(wake_handle, bytes)
         })?;
         #[cfg(test)]
         let inline_ok = inline_ok && !tests::force_ticket_only();
@@ -410,7 +402,7 @@ impl Handle {
         let handle = Arc::new(Self {
             pool_size,
             // Not owned yet: published below, only once the pool is fully up.
-            pipe_write_fd: AtomicI32::new(-1),
+            pipe_write_fd: AtomicUsize::new(sys::INVALID_WAKE_HANDLE),
             pipe_write_lock: Mutex::new(()),
             poisoned: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -436,21 +428,21 @@ impl Handle {
 
         // Spawn pool worker threads. Workers park in recv() until the first submit,
         // which cannot happen before this function returns, so publishing the
-        // descriptor after the spawn cannot race a completion write.
+        // handle after the spawn cannot race a completion write.
         let pool: &Handle = &handle;
         pool.spawn_workers(pool_size)?;
 
-        // Only now that nothing else can fail does the descriptor change mode.
+        // Only now that nothing else can fail does the handle change mode.
         // Workers write it only after the store below, so nothing writes it
         // blocking in between. Should this fail, dropping `handle` joins the
-        // workers and closes nothing: the descriptor is not published yet.
-        sys::set_nonblocking(pipe_write_fd)
-            .map_err(|e| format!("failed to set non-blocking on pipe write fd: {}", e))?;
+        // workers and closes nothing: the handle is not published yet.
+        sys::set_nonblocking(wake_handle)
+            .map_err(|e| format!("failed to set non-blocking on wake handle: {}", e))?;
 
         // Take ownership of the completion pipe only now that opening has
-        // succeeded. On any error path above, the descriptor stays the caller's and
+        // succeeded. On any error path above, the handle stays the caller's and
         // Drop closes nothing.
-        handle.pipe_write_fd.store(pipe_write_fd, Ordering::Release);
+        handle.pipe_write_fd.store(wake_handle, Ordering::Release);
 
         // Register for gusset_shutdown. Registered last so a handle that failed to
         // open never appears, and pruned here so the list cannot grow without bound

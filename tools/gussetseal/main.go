@@ -22,14 +22,15 @@
 // left alone, DW.ref.rust_eh_personality sends the second engine's first panic
 // to a garbage address.
 //
-// The result is then re-read with debug/elf or debug/macho, never trusted from
-// the tools' exit codes. The archive is written only when that check passes.
+// The result is then re-read with debug/elf, debug/macho, or debug/pe, never
+// trusted from the tools' exit codes. The archive is written only when that
+// check passes.
 //
 // The external tools are the host's own: CC and LIPO (defaults cc, lipo) on
-// darwin, LD and OBJCOPY (defaults ld, objcopy) on Linux, and AR (default ar)
-// for the output archive. On Linux, a cross target's binutils go in LD, OBJCOPY
-// and AR (x86_64-linux-gnu-ld, …); on darwin the architecture comes from the
-// archive.
+// darwin, LD and OBJCOPY (defaults ld, objcopy) on Linux and Windows, and AR
+// (default ar) for the output archive. On Linux and Windows, a cross target's
+// binutils go in LD, OBJCOPY and AR (x86_64-linux-gnu-ld, …); on darwin the
+// architecture comes from the archive.
 package main
 
 import (
@@ -37,6 +38,7 @@ import (
 	"context"
 	"debug/elf"
 	"debug/macho"
+	"debug/pe"
 	"errors"
 	"flag"
 	"fmt"
@@ -208,6 +210,32 @@ func seal(archive, prefix, out string) error {
 		if err := run(ctx, env("OBJCOPY", "objcopy"), append(args, obj)...); err != nil {
 			return err
 		}
+	case "windows":
+		if err := run(ctx, env("LD", "ld"), "-r", "--whole-archive", archive, "-o", obj); err != nil {
+			return err
+		}
+		comdats, commons, err := coffSharedNames(obj)
+		if err != nil {
+			return err
+		}
+		args := []string{"--wildcard", "--keep-global-symbol=" + prefix + "*",
+			"--remove-section=.llvmbc", "--remove-section=.llvmcmd"}
+		for _, g := range comdats {
+			if !engineOwned(g, prefix) {
+				args = append(args, "--redefine-sym", g+"="+g+"."+prefix)
+			}
+		}
+		for _, c := range commons {
+			switch {
+			case isImageShared(c):
+				args = append(args, "--keep-global-symbol="+c)
+			case !engineOwned(c, prefix):
+				args = append(args, "--redefine-sym", c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
+			}
+		}
+		if err := run(ctx, env("OBJCOPY", "objcopy"), append(args, obj)...); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("no sealing recipe for %s; R14 allows only the single unsealed archive there", runtime.GOOS)
 	}
@@ -302,7 +330,8 @@ func engineOwned(sig, prefix string) bool {
 }
 
 // verifyObject fails unless obj exports at least one PREFIX* name and nothing
-// else, and (ELF) every COMDAT group it carries is named for this engine alone.
+// else, and (ELF or PE/COFF) every COMDAT group/section it carries is named for
+// this engine alone.
 func verifyObject(obj, prefix string) error {
 	if err := checkPrefix(prefix); err != nil {
 		return err
@@ -364,8 +393,40 @@ func verifyObject(obj, prefix string) error {
 				leaked = append(leaked, name)
 			}
 		}
+	} else if f, perr := pe.Open(obj); perr == nil {
+		defer f.Close()
+		const (
+			imageSymClassExternal = 2
+			imageScnLnkComdat     = 0x00001000
+		)
+		for _, s := range f.Symbols {
+			if s.StorageClass != imageSymClassExternal {
+				continue
+			}
+			// SectionNumber < 0 is IMAGE_SYM_ABSOLUTE or IMAGE_SYM_DEBUG;
+			// SectionNumber == 0 with Value == 0 is an undefined reference.
+			if s.SectionNumber < 0 || (s.SectionNumber == 0 && s.Value == 0) {
+				continue
+			}
+			isCommon := s.SectionNumber == 0 && s.Value > 0
+			if !isCommon && int(s.SectionNumber) <= len(f.Sections) {
+				sec := f.Sections[s.SectionNumber-1]
+				if sec.Characteristics&imageScnLnkComdat != 0 && !engineOwned(s.Name, prefix) {
+					shared = append(shared, s.Name)
+				}
+			}
+			switch {
+			case strings.HasPrefix(s.Name, prefix):
+				exported = append(exported, s.Name)
+			case isCommon && (isImageShared(s.Name) || engineOwned(s.Name, prefix)):
+				// A protocol common meant to merge image-wide, or a common renamed
+				// for this engine alone.
+			default:
+				leaked = append(leaked, s.Name)
+			}
+		}
 	} else {
-		return fmt.Errorf("%s is neither ELF (%v) nor Mach-O (%v)", obj, err, merr)
+		return fmt.Errorf("%s is neither ELF (%v), Mach-O (%v), nor PE/COFF (%v)", obj, err, merr, perr)
 	}
 
 	var problems []string
@@ -405,6 +466,42 @@ func elfSharedNames(obj string) (groups, commons []string, err error) {
 		}
 	}
 	return groups, commons, nil
+}
+
+// coffSharedNames returns the names in a PE/COFF object the final link could
+// merge with another object's: COMDAT section symbols and global common symbols.
+func coffSharedNames(obj string) (comdats, commons []string, err error) {
+	f, err := pe.Open(obj)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	const (
+		imageSymClassExternal = 2
+		imageScnLnkComdat     = 0x00001000
+	)
+	seenComdat := map[string]bool{}
+	seenCommon := map[string]bool{}
+	for _, s := range f.Symbols {
+		if s.StorageClass != imageSymClassExternal {
+			continue
+		}
+		if s.SectionNumber == 0 && s.Value > 0 {
+			if !seenCommon[s.Name] {
+				seenCommon[s.Name] = true
+				commons = append(commons, s.Name)
+			}
+			continue
+		}
+		if s.SectionNumber > 0 && int(s.SectionNumber) <= len(f.Sections) {
+			sec := f.Sections[s.SectionNumber-1]
+			if sec.Characteristics&imageScnLnkComdat != 0 && !seenComdat[s.Name] {
+				seenComdat[s.Name] = true
+				comdats = append(comdats, s.Name)
+			}
+		}
+	}
+	return comdats, commons, nil
 }
 
 // groupSignatures returns the signature symbol of every SHT_GROUP section. The

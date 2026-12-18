@@ -155,14 +155,15 @@ var errHandlePoisoned = &ffi.Error{
 
 // Expected ABI constants compiled into Go (I6).
 //
-// AllocStats joined the verified set in ABI version 2. gusset_alloc_stats writes it
-// directly into Go memory, so a size or alignment disagreement corrupts the Go heap;
-// before version 2 nothing checked it. internal/ffi/gusset.h is hand-maintained
-// rather than generated, which makes this runtime check the only guard against the
-// header drifting from the Rust structs.
+// AllocStats joined the verified set in ABI version 2. ABI version 3 replaced
+// `int32_t pipe_write_fd` in `gusset_handle_open` with `uintptr_t wake_handle`
+// so Windows can pass an overlapped named-pipe `HANDLE` alongside Unix file
+// descriptors. internal/ffi/gusset.h is hand-maintained rather than generated,
+// which makes this runtime check the only guard against the header drifting
+// from the Rust structs.
 const (
 	// ExpectedAbiVersion is the version gusset_abi_layout must report.
-	ExpectedAbiVersion = 2
+	ExpectedAbiVersion = 3
 	// ExpectedHeaderSize is size_of CallHeader, in bytes.
 	ExpectedHeaderSize = 40
 	// ExpectedStatusSize is size_of FfiStatus, in bytes.

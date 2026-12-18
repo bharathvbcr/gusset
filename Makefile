@@ -295,12 +295,15 @@ bench-alloc-counters:
 # call it supported; it was the one claim `make cross` never compiled. Adding a
 # target that cannot be installed is an error, not a skip: a platform that was
 # not compiled must not read as one that was.
-CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin
+CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnu x86_64-pc-windows-msvc
 cross:
 	@for t in $(CROSS_TARGETS); do \
 		echo "== cargo check --target $$t"; \
 		rustup target add $$t || { echo "cross: could not install target $$t"; exit 1; }; \
-		cargo check --locked -p gusset --target $$t --all-targets || exit 1; \
+		case $$t in \
+			*-windows-*) cargo check --locked -p gusset --target $$t --lib || exit 1 ;; \
+			*) cargo check --locked -p gusset --target $$t --all-targets || exit 1 ;; \
+		esac; \
 	done
 	@echo "cross: all supported targets compile"
 

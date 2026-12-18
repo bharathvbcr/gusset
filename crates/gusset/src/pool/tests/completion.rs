@@ -5,18 +5,25 @@ use crate::pool::{
     lock_recover, sys, Handle, IdMap, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX,
     INLINE_RESULT_MAX,
 };
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// A non-blocking pipe whose buffer is full, returning `(read_fd, write_fd)`.
-fn full_pipe() -> (i32, i32) {
+/// A non-blocking pipe whose buffer is full, returning `(read_fd, write_handle)`.
+fn full_pipe() -> (i32, sys::WakeHandle) {
     let (r, w) = make_pipe();
     sys::set_nonblocking(w).must("set_nonblocking");
     let filler = [0u8; 4096];
     // SAFETY: writing from a valid stack buffer until the kernel refuses.
-    while unsafe { libc::write(w, filler.as_ptr() as *const libc::c_void, filler.len()) } > 0 {}
+    while unsafe {
+        libc::write(
+            w as i32,
+            filler.as_ptr() as *const libc::c_void,
+            filler.len(),
+        )
+    } > 0
+    {}
     (r, w)
 }
 
@@ -32,7 +39,7 @@ fn full_pipe() -> (i32, i32) {
 fn write_completion_gives_up_on_a_full_pipe_once_the_handle_closes() {
     let (r, w) = full_pipe();
     let lock = Mutex::new(());
-    let fd = AtomicI32::new(w);
+    let fd = AtomicUsize::new(w);
     let closed = Arc::new(AtomicBool::new(false));
 
     // Before the spawn: the closer's 200 ms starts when it runs, which can be
@@ -66,7 +73,7 @@ fn write_completion_gives_up_on_a_full_pipe_once_the_handle_closes() {
     // SAFETY: both ends are owned by this test.
     unsafe {
         libc::close(r);
-        libc::close(w);
+        libc::close(w as i32);
     }
 }
 
@@ -90,8 +97,10 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     // SAFETY: creating a socket this test owns.
     let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(sock >= 0, "socket: {}", std::io::Error::last_os_error());
-    sys::set_nonblocking(sock).must("set_nonblocking");
-    let pipe_end = handle.pipe_write_fd.swap(sock, Ordering::AcqRel);
+    sys::set_nonblocking(sock as sys::WakeHandle).must("set_nonblocking");
+    let pipe_end = handle
+        .pipe_write_fd
+        .swap(sock as sys::WakeHandle, Ordering::AcqRel);
     assert_eq!(pipe_end, w);
     assert!(!handle.is_poisoned());
 
@@ -140,7 +149,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
 fn write_completion_succeeds_once_a_stalled_reader_drains() {
     let (r, w) = full_pipe();
     let lock = Mutex::new(());
-    let fd = AtomicI32::new(w);
+    let fd = AtomicUsize::new(w);
     let closed = AtomicBool::new(false);
 
     let reader = thread::spawn(move || {
@@ -166,7 +175,7 @@ fn write_completion_succeeds_once_a_stalled_reader_drains() {
     // SAFETY: both ends are owned by this test.
     unsafe {
         libc::close(r);
-        libc::close(w);
+        libc::close(w as i32);
     }
 }
 
@@ -701,7 +710,7 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
         loop {
             // SAFETY: writing from a valid buffer to a descriptor this
             // test created; the handle has not closed it yet.
-            let n = unsafe { libc::write(w, junk.as_ptr() as *const libc::c_void, chunk) };
+            let n = unsafe { libc::write(w as i32, junk.as_ptr() as *const libc::c_void, chunk) };
             if n < 0 {
                 break;
             }

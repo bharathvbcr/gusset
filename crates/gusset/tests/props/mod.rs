@@ -435,7 +435,7 @@ fn rig(with_ring: bool) -> &'static Mutex<Rig> {
     cell.get_or_init(|| {
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let handle = Handle::open(1, fds[1]).unwrap_or_else(|e| panic!("open: {e}"));
+        let handle = Handle::open(1, fds[1] as usize).unwrap_or_else(|e| panic!("open: {e}"));
         let ring = with_ring.then(|| handle.attach_ring().unwrap_or_else(|e| panic!("ring: {e}")));
         Mutex::new(Rig {
             handle,
