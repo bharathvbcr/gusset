@@ -130,8 +130,17 @@ step_gofmt() {
 
 step_go_vet() { go vet ./...; }
 
-# R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+# R5/R4/R1/Buffer/Submit enforcer (go/analysis vettool).
+step_gussetvet() {
+	tmpbin=$(mktemp "${TMPDIR:-/tmp}/gussetvet.XXXXXX") || return 1
+	trap 'rm -f "$tmpbin"' EXIT
+	(cd tools/gussetvet && go build -o "$tmpbin" .) || { rm -f "$tmpbin"; return 1; }
+	go vet -vettool="$tmpbin" ./...
+	rc=$?
+	rm -f "$tmpbin"
+	trap - EXIT
+	return $rc
+}
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
