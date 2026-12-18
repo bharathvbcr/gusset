@@ -45,10 +45,11 @@ const supervisorIDCeiling uint64 = 1 << 63
 // 30 seconds (defaultStallTimeout). A caller that passes context.Background
 // and never abandons is not bounded by this rule; Close is its bound.
 type Policy struct {
-	MaxRestarts  int
-	Window       time.Duration
-	StartTimeout time.Duration
-	StallTimeout time.Duration
+	MaxRestarts   int
+	Window        time.Duration
+	StartTimeout  time.Duration
+	StallTimeout  time.Duration
+	MaxInputBytes int
 }
 
 const (
@@ -66,6 +67,7 @@ var (
 	errNegRestarts = errors.New("isolate: MaxRestarts must not be negative")
 	errZeroWindow  = errors.New("isolate: Window must be positive")
 	errNegTimeout  = errors.New("isolate: StartTimeout and StallTimeout must not be negative")
+	errBadMaxInput = errors.New("isolate: MaxInputBytes must be in [0, gusset.MaxBufferBytes]")
 	errNilFactory  = errors.New("isolate: nil factory")
 	errNoCommand   = errors.New("isolate: factory returned no command")
 	errTicketSpace = errors.New("isolate: ticket id space exhausted; refusing to wrap onto a live id")
@@ -168,11 +170,17 @@ func Supervise(ctx context.Context, factory Factory, policy Policy) (*Supervisor
 	if policy.StartTimeout < 0 || policy.StallTimeout < 0 {
 		return nil, errNegTimeout
 	}
+	if policy.MaxInputBytes < 0 || policy.MaxInputBytes > gusset.MaxBufferBytes {
+		return nil, errBadMaxInput
+	}
 	if policy.StartTimeout == 0 {
 		policy.StartTimeout = defaultStartTimeout
 	}
 	if policy.StallTimeout == 0 {
 		policy.StallTimeout = defaultStallTimeout
+	}
+	if policy.MaxInputBytes == 0 {
+		policy.MaxInputBytes = defaultMaxInlineInput
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &Supervisor{
@@ -253,7 +261,7 @@ func (s *Supervisor) Submit(ctx context.Context, in any) (uint64, error) {
 	if ctx == nil {
 		return 0, gusset.ErrNilContext
 	}
-	if err := validateInput(in); err != nil {
+	if err := s.validateInput(in); err != nil {
 		return 0, err
 	}
 	g, err := s.ensure(ctx)
@@ -297,10 +305,10 @@ func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation) (uint
 	return id, nil
 }
 
-func validateInput(in any) error {
+func (s *Supervisor) validateInput(in any) error {
 	switch v := in.(type) {
 	case []byte:
-		if len(v) > maxInlineInput {
+		if len(v) > s.policy.MaxInputBytes {
 			return gusset.ErrInputTooLarge
 		}
 		return nil
@@ -314,6 +322,21 @@ func validateInput(in any) error {
 	default:
 		return errors.New("gusset: input must be []byte or *Buffer")
 	}
+}
+
+// AllocStats returns the live worker generation's current Rust allocator
+// statistics, or a zero AllocStats if no worker generation is currently live.
+func (s *Supervisor) AllocStats() gusset.AllocStats {
+	if s == nil {
+		return gusset.AllocStats{}
+	}
+	s.mu.Lock()
+	g := s.live
+	s.mu.Unlock()
+	if g == nil || g.proc == nil {
+		return gusset.AllocStats{}
+	}
+	return g.proc.AllocStats()
 }
 
 // Wait waits for the supervisor ticket. A result stored on a retired
@@ -560,7 +583,7 @@ func (s *Supervisor) finishAttempt(att *startAttempt) {
 	// Close still aborts a handshake, and a timeout is a failed hello that
 	// spends a restart where a cancelled lifetime does not.
 	sctx, cancel := context.WithTimeout(s.ctx, s.policy.StartTimeout)
-	p, err := start(sctx, cmd, notice, s.policy.StallTimeout)
+	p, err := start(sctx, cmd, notice, s.policy.StallTimeout, WithMaxInputBytes(s.policy.MaxInputBytes))
 	cancel()
 	if err != nil {
 		// A lifetime cancellation is Close (or the caller's ctx ending the
