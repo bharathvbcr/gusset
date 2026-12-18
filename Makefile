@@ -58,7 +58,7 @@ build: linked-target-dir
 	go generate ./internal/ffi
 	go build ./...
 
-# Installing builds the archive and gussetvet only. `build` is not a
+# Installing builds the archive, gussetvet, and gusset-gate only. `build` is not a
 # dependency: an install needs the archive, not a Go tree linked against it,
 # and it honours a CARGO_TARGET_DIR that `build` refuses. It also runs no
 # `go generate`, so it writes nothing into the source tree.
@@ -81,11 +81,13 @@ install: $(INSTALL_BUILD)
 	done; \
 	[ -f $(call shq,$(ARCHIVE)) ] || { echo "install: archive $(call shq,$(ARCHIVE)) does not exist" >&2; exit 1; }; \
 	go build -o $(call shq,$(TARGET_DIR))/gussetvet ./tools/gussetvet || exit 1; \
+	go build -o $(call shq,$(TARGET_DIR))/gusset-gate ./tools/gusset-gate || exit 1; \
 	install -d $(call shq,$(DESTDIR)$(LIBDIR)) $(call shq,$(DESTDIR)$(INCLUDEDIR)) \
 		$(call shq,$(DESTDIR)$(BINDIR)) $(call shq,$(DESTDIR)$(PKGCONFIGDIR)) || exit 1; \
 	install -m 644 $(call shq,$(ARCHIVE)) $(call shq,$(DESTDIR)$(LIBDIR))/libgusset.a || exit 1; \
 	install -m 644 internal/ffi/gusset.h $(call shq,$(DESTDIR)$(INCLUDEDIR))/gusset.h || exit 1; \
 	install -m 755 $(call shq,$(TARGET_DIR))/gussetvet $(call shq,$(DESTDIR)$(BINDIR))/gussetvet || exit 1; \
+	install -m 755 $(call shq,$(TARGET_DIR))/gusset-gate $(call shq,$(DESTDIR)$(BINDIR))/gusset-gate || exit 1; \
 	GUSSET_PC_LIBDIR=$(call shq,$(LIBDIR)) GUSSET_PC_INCLUDEDIR=$(call shq,$(INCLUDEDIR)) GUSSET_PC_VERSION="$$version" \
 	awk 'function repl(s, from, to,   out, i) { out = ""; while ((i = index(s, from)) > 0) { out = out substr(s, 1, i - 1) to; s = substr(s, i + length(from)) } return out s } \
 		{ $$0 = repl($$0, "@LIBDIR@", ENVIRON["GUSSET_PC_LIBDIR"]); $$0 = repl($$0, "@INCLUDEDIR@", ENVIRON["GUSSET_PC_INCLUDEDIR"]); \
@@ -99,6 +101,7 @@ uninstall:
 	@rm -f $(call shq,$(DESTDIR)$(INCLUDEDIR))/gusset.h
 	@rm -f $(call shq,$(DESTDIR)$(PKGCONFIGDIR))/gusset.pc
 	@rm -f $(call shq,$(DESTDIR)$(BINDIR))/gussetvet
+	@rm -f $(call shq,$(DESTDIR)$(BINDIR))/gusset-gate
 	@echo Gusset uninstalled from $(call shq,$(DESTDIR)$(PREFIX))
 
 test: linked-target-dir
@@ -144,7 +147,9 @@ test-uniffi-link:
 	go run ./tools/gussetvet -tags gusset_uniffi_engine examples/uniffi_bindgen_go
 	umbrella_sha=$$( { sha256sum $(UNIFFI_UMBRELLA) 2>/dev/null || shasum -a 256 $(UNIFFI_UMBRELLA); } | cut -d' ' -f1 ); \
 	test $${#umbrella_sha} -eq 64 || { echo "cannot hash $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
-	CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/debug" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
+	gate_dir=$$(mktemp -d) && trap 'rm -rf "$$gate_dir"' EXIT && \
+	go build -o "$$gate_dir/gusset-gate" ./tools/gusset-gate && \
+	CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/debug" go test -toolexec="$$gate_dir/gusset-gate" -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
 
 # -count=10: benchstat refuses to quote a confidence interval below 6 samples, and
 # the committed data used to have 5 — so every README figure was a point estimate

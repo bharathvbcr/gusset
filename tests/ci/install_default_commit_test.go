@@ -86,7 +86,7 @@ func (f installFixture) run(t *testing.T, env ...string) (out string, built bool
 	for name, body := range map[string]string{
 		"cargo": "exit 0\n",
 		"go":    "exit 0\n",
-		"make":  `echo make >>"` + log + `"; mkdir -p "$DESTDIR$GUSSET_PREFIX/bin"; printf '#!/bin/sh\n' >"$DESTDIR$GUSSET_PREFIX/bin/gussetvet"; chmod +x "$DESTDIR$GUSSET_PREFIX/bin/gussetvet"` + "\n",
+		"make":  `echo make >>"` + log + `"; mkdir -p "$DESTDIR$GUSSET_PREFIX/bin"; printf '#!/bin/sh\n' >"$DESTDIR$GUSSET_PREFIX/bin/gussetvet"; printf '#!/bin/sh\n' >"$DESTDIR$GUSSET_PREFIX/bin/gusset-gate"; chmod +x "$DESTDIR$GUSSET_PREFIX/bin/gussetvet" "$DESTDIR$GUSSET_PREFIX/bin/gusset-gate"` + "\n",
 	} {
 		if err := os.WriteFile(filepath.Join(shims, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
 			t.Fatal(err)

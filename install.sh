@@ -151,9 +151,11 @@ make -C "$SRC" install \
 	PREFIX="$PREFIX" LIBDIR="$LIBDIR" INCLUDEDIR="$INCLUDEDIR" BINDIR="$BINDIR" \
 	PKGCONFIGDIR="$PKGCONFIGDIR" DESTDIR="$DESTDIR"
 
-# 5. Verification: the installed linter checks the source it was built from.
+# 5. Verification: the installed linter and compile gate check the source they were built from.
 info "Running installation verification..."
 "$DESTDIR$BINDIR/gussetvet" "$SRC/internal/ffi" >/dev/null
+"$DESTDIR$BINDIR/gussetvet" -tags gusset_pkgconfig "$SRC/internal/ffi" >/dev/null
+"$DESTDIR$BINDIR/gusset-gate" -h >/dev/null
 
 success "Gusset installed successfully!"
 
@@ -165,6 +167,7 @@ printf '  Static Library : %s\n' "$LIBDIR/libgusset.a"
 printf '  C Header       : %s\n' "$INCLUDEDIR/gusset.h"
 printf '  Pkg-config     : %s\n' "$PKGCONFIGDIR/gusset.pc"
 printf '  Linter Tool    : %s\n' "$BINDIR/gussetvet"
+printf '  Compile Gate   : %s\n' "$BINDIR/gusset-gate"
 printf '%s================================================================%s\n\n' "$BOLD" "$RESET"
 
 if [[ ":$PATH:" != *":$BINDIR:"* ]]; then
