@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"debug/macho"
 	"path/filepath"
@@ -26,7 +27,7 @@ func TestSealKeepsTheArchiveArchitecture(t *testing.T) {
 			if err := seal(in, "ea_", out); err != nil {
 				t.Fatalf("seal: %v", err)
 			}
-			f, err := macho.Open(filepath.Join(dir, "sealed.o"))
+			f, err := macho.NewFile(bytes.NewReader(sealedObjectBytes(t, out)))
 			if err != nil {
 				t.Fatal(err)
 			}

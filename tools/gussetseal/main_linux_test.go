@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"debug/elf"
 	"os"
@@ -49,7 +50,7 @@ func TestPersonalityComdatIsRenamedPerEngine(t *testing.T) {
 	if err := seal(in, "ea_", out); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
-	f, err := elf.Open(filepath.Join(dir, "sealed.o"))
+	f, err := elf.NewFile(bytes.NewReader(sealedObjectBytes(t, out)))
 	if err != nil {
 		t.Fatal(err)
 	}
