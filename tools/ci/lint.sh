@@ -130,8 +130,27 @@ step_gofmt() {
 
 step_go_vet() { go vet ./...; }
 
-# R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+# R1, R4, R5 enforcer across all supported build-tag slices, plus a
+# compile-gated build with -toolexec and an isolated GOCACHE.
+step_gussetvet() {
+	vet_tmp=$(mktemp -d) || {
+		echo "gussetvet: cannot create a temp dir; the step did not run" >&2
+		return 1
+	}
+	vet_bin="$vet_tmp/gussetvet"
+	vet_cache="$vet_tmp/gocache"
+	rc=0
+	if ! go build -o "$vet_bin" ./tools/gussetvet; then
+		rm -rf "$vet_tmp"
+		return 1
+	fi
+	"$vet_bin" || rc=1
+	"$vet_bin" -tags gusset_pkgconfig || rc=1
+	"$vet_bin" -tags gusset_uniffi_engine examples/uniffi_bindgen_go || rc=1
+	GOCACHE="$vet_cache" go build -toolexec="$vet_bin -gate" -a ./... || rc=1
+	rm -rf "$vet_tmp"
+	return $rc
+}
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
