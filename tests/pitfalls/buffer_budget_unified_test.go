@@ -11,15 +11,15 @@ import (
 )
 
 // TestUnifiedBufferBudget_ResultBuffersBackpressureSubmissions verifies that:
-// 1. Worker BufferAlloc allocations over the handle budget fail cleanly with
-//    gusset.ErrBufferBudget (diagnostic mode 16).
-// 2. Promoted (> 4 KiB) result buffers returned by CallBuffer/WaitBuffer are
-//    never silently discarded even when they push live bytes past the budget.
-// 3. Result buffers count toward the handle's buffer budget and apply
-//    admission backpressure to subsequent submissions until freed.
-// 4. If a waiting submission's context expires while over budget, it returns
-//    an error matching both gusset.ErrBufferBudget and context.DeadlineExceeded.
-// 5. Submitting a single NewBuffer(budget) via CallBuffer does not self-deadlock.
+//  1. Worker BufferAlloc allocations over the handle budget fail cleanly with
+//     gusset.ErrBufferBudget (diagnostic mode 16).
+//  2. Promoted (> 4 KiB) result buffers returned by CallBuffer/WaitBuffer are
+//     never silently discarded even when they push live bytes past the budget.
+//  3. Result buffers count toward the handle's buffer budget and apply
+//     admission backpressure to subsequent submissions until freed.
+//  4. If a waiting submission's context expires while over budget, it returns
+//     an error matching both gusset.ErrBufferBudget and context.DeadlineExceeded.
+//  5. Submitting a single NewBuffer(budget) via CallBuffer does not self-deadlock.
 func TestUnifiedBufferBudget_ResultBuffersBackpressureSubmissions(t *testing.T) {
 	const budget = 16 * 1024
 
