@@ -130,8 +130,13 @@ step_gofmt() {
 
 step_go_vet() { go vet ./...; }
 
-# R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+# R5 enforcer (default and gusset_pkgconfig build tags).
+step_gussetvet() {
+	vet_rc=0
+	go run ./tools/gussetvet || vet_rc=1
+	go run ./tools/gussetvet -tags gusset_pkgconfig || vet_rc=1
+	return $vet_rc
+}
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1

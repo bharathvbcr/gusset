@@ -168,3 +168,121 @@ func TestWalkMatchesGoList(t *testing.T) {
 		}
 	}
 }
+
+func TestWalkSymlinkContainment(t *testing.T) {
+	t.Run("in-tree file and directory symlinks are allowed", func(t *testing.T) {
+		root := tree(t, map[string]string{
+			"go.mod":     "module example.com/app\n\ngo 1.26\n",
+			"sub/a.go":   "package sub\n",
+			"other/b.go": "package other\n",
+		})
+		if err := os.Symlink(filepath.Join(root, "sub", "a.go"), filepath.Join(root, "other", "link.go")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "sub"), filepath.Join(root, "linkdir")); err != nil {
+			t.Fatal(err)
+		}
+		var seen []string
+		err := walkGo(root, func(rel string, _ *token.FileSet, _ *ast.File) {
+			seen = append(seen, filepath.ToSlash(rel))
+		})
+		if err != nil {
+			t.Fatalf("in-tree symlinks rejected: %v", err)
+		}
+		sort.Strings(seen)
+		want := []string{"other/b.go", "other/link.go", "sub/a.go"}
+		if !eq(seen, want) {
+			t.Fatalf("visited %v, want %v", seen, want)
+		}
+	})
+
+	t.Run("escaping .go symlink is rejected", func(t *testing.T) {
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "bad.go"), []byte(crossFreeSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root := tree(t, map[string]string{
+			"go.mod": "module example.com/app\n\ngo 1.26\n",
+			"a.go":   "package app\n",
+		})
+		if err := os.Symlink(filepath.Join(outside, "bad.go"), filepath.Join(root, "escape.go")); err != nil {
+			t.Fatal(err)
+		}
+		if err := walkGo(root, func(string, *token.FileSet, *ast.File) {}); err == nil {
+			t.Fatal("escaping .go symlink was accepted")
+		}
+	})
+
+	t.Run("escaping directory symlink is rejected", func(t *testing.T) {
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "bad.go"), []byte(crossFreeSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root := tree(t, map[string]string{
+			"go.mod": "module example.com/app\n\ngo 1.26\n",
+			"a.go":   "package app\n",
+		})
+		if err := os.Symlink(outside, filepath.Join(root, "escapedir")); err != nil {
+			t.Fatal(err)
+		}
+		if err := walkGo(root, func(string, *token.FileSet, *ast.File) {}); err == nil {
+			t.Fatal("escaping directory symlink was accepted")
+		}
+	})
+
+	t.Run("broken .go symlink is rejected", func(t *testing.T) {
+		root := tree(t, map[string]string{
+			"go.mod": "module example.com/app\n\ngo 1.26\n",
+			"a.go":   "package app\n",
+		})
+		if err := os.Symlink(filepath.Join(root, "nonexistent.go"), filepath.Join(root, "broken.go")); err != nil {
+			t.Fatal(err)
+		}
+		if err := walkGo(root, func(string, *token.FileSet, *ast.File) {}); err == nil {
+			t.Fatal("broken .go symlink was accepted")
+		}
+	})
+
+	t.Run("broken directory symlink is rejected", func(t *testing.T) {
+		root := tree(t, map[string]string{
+			"go.mod": "module example.com/app\n\ngo 1.26\n",
+			"a.go":   "package app\n",
+		})
+		if err := os.Symlink(filepath.Join(root, "nonexistent_dir"), filepath.Join(root, "brokendir")); err != nil {
+			t.Fatal(err)
+		}
+		if err := walkGo(root, func(string, *token.FileSet, *ast.File) {}); err == nil {
+			t.Fatal("broken directory symlink was accepted")
+		}
+	})
+
+	t.Run("local replace target outside root is allowed", func(t *testing.T) {
+		parent := t.TempDir()
+		dep := filepath.Join(parent, "dep")
+		if err := os.MkdirAll(dep, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dep, "go.mod"), []byte("module example.com/dep\n\ngo 1.26\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dep, "dep.go"), []byte("package dep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root := filepath.Join(parent, "app")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/app\n\ngo 1.26\n\nreplace example.com/dep => ../dep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package app\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dep, filepath.Join(root, "dep_link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := walkGo(root, func(string, *token.FileSet, *ast.File) {}); err != nil {
+			t.Fatalf("symlink to go.mod local replace target was rejected: %v", err)
+		}
+	})
+}

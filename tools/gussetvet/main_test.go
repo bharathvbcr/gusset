@@ -672,3 +672,199 @@ func Init() { C.myservice_engine_init() }
 		t.Fatalf("a wrapper in wrap_%s.go: exit %d, want 0; stderr: %s", runtime.GOOS, code, stderr.String())
 	}
 }
+
+// cmd/cgo ignores // lines inside a /* ... */ block comment. checkDirectives
+// used to strip // from every preamble line regardless of comment kind, so a
+// commented-out `#cgo noescape` inside /* */ satisfied R5 even though cgo
+// dropped it. Prose // comments inside /* */ (like ffi.go's header) must still
+// be left alone.
+func TestR5CommentedDirectiveInBlockCommentIsRejected(t *testing.T) {
+	exports := []string{"gusset_a"}
+
+	t.Run("commented noescape alongside active directives", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "ffi.go", `package ffi
+/*
+// Linking modes prose: mentions #cgo noescape in prose only.
+#cgo LDFLAGS: -lgusset
+// #cgo noescape gusset_a
+#cgo nocallback gusset_a
+*/
+import "C"
+func A() { C.gusset_a() }
+`)
+		v, err := checkDirectives(buildContext(nil), dir, exports)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(v, "\n")
+		if !strings.Contains(got, "ffi.go:5:") || !strings.Contains(got, "commented-out '#cgo noescape gusset_a'") {
+			t.Errorf("want commented-out directive reported at ffi.go:5, got:\n%s", got)
+		}
+		if !strings.Contains(got, "missing '#cgo noescape gusset_a'") {
+			t.Errorf("commented-out directive must not satisfy R5; got:\n%s", got)
+		}
+		if strings.Contains(got, "ffi.go:3:") {
+			t.Errorf("prose // comment inside /* */ must not be flagged, got:\n%s", got)
+		}
+	})
+
+	t.Run("only commented directives in block comment", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "ffi.go", `package ffi
+/*
+// #cgo noescape gusset_a
+// #cgo nocallback gusset_a
+*/
+import "C"
+func A() { C.gusset_a() }
+`)
+		v, err := checkDirectives(buildContext(nil), dir, exports)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(v, "\n")
+		for _, want := range []string{
+			"ffi.go:3:",
+			"ffi.go:4:",
+			"missing '#cgo noescape gusset_a'",
+			"missing '#cgo nocallback gusset_a'",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q in:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("prose // inside block comment is allowed", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "ffi.go", `package ffi
+/*
+// Linking modes.
+// Uses -tags gusset_pkgconfig.
+#cgo noescape gusset_a
+#cgo nocallback gusset_a
+*/
+import "C"
+func A() { C.gusset_a() }
+`)
+		if v, err := checkDirectives(buildContext(nil), dir, exports); err != nil || len(v) != 0 {
+			t.Fatalf("valid block preamble with // prose failed: v=%v err=%v", v, err)
+		}
+	})
+}
+
+func TestR5LineCommentAndSingleLineBlockPreambles(t *testing.T) {
+	exports := []string{"gusset_a"}
+
+	t.Run("line comment preamble", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "ffi.go", `package ffi
+// #cgo LDFLAGS: -lgusset
+// #cgo noescape gusset_a
+// #cgo nocallback gusset_a
+import "C"
+func A() { C.gusset_a() }
+`)
+		if v, err := checkDirectives(buildContext(nil), dir, exports); err != nil || len(v) != 0 {
+			t.Fatalf("valid // #cgo preamble failed: v=%v err=%v", v, err)
+		}
+	})
+
+	t.Run("single-line block comment preamble", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "ffi.go", `package ffi
+/* #cgo noescape gusset_a */
+/* #cgo nocallback gusset_a */
+import "C"
+func A() { C.gusset_a() }
+`)
+		if v, err := checkDirectives(buildContext(nil), dir, exports); err != nil || len(v) != 0 {
+			t.Fatalf("valid single-line /* #cgo ... */ preamble failed: v=%v err=%v", v, err)
+		}
+	})
+}
+
+// Stale #cgo noescape / nocallback directives for removed exports must be
+// reported with file and line, while compiler/linker lines stay untouched.
+func TestR5StaleDirectivesAreReported(t *testing.T) {
+	exports := []string{"gusset_a"}
+	dir := t.TempDir()
+	write(t, dir, "ffi.go", `package ffi
+/*
+#cgo CFLAGS: -I${SRCDIR}
+#cgo LDFLAGS: -lgusset
+#cgo gusset_pkgconfig pkg-config: gusset
+#cgo noescape gusset_a
+#cgo nocallback gusset_a
+#cgo noescape gusset_removed
+#cgo nocallback gusset_removed
+*/
+import "C"
+func A() { C.gusset_a() }
+`)
+	v, err := checkDirectives(buildContext(nil), dir, exports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(v, "\n")
+	if len(v) != 2 {
+		t.Fatalf("want exactly 2 stale directive violations, got %d:\n%s", len(v), got)
+	}
+	for _, want := range []string{
+		"ffi.go:8:",
+		"stale '#cgo noescape gusset_removed'",
+		"ffi.go:9:",
+		"stale '#cgo nocallback gusset_removed'",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	for _, untouched := range []string{"CFLAGS", "LDFLAGS", "pkg-config"} {
+		if strings.Contains(got, untouched) {
+			t.Errorf("compiler/linker directive %q must not be flagged:\n%s", untouched, got)
+		}
+	}
+}
+
+func TestPackageFilesSymlinkContainment(t *testing.T) {
+	t.Run("in-tree symlink is allowed", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "real.go", "package ffi\n")
+		if err := os.Symlink(filepath.Join(dir, "real.go"), filepath.Join(dir, "link.go")); err != nil {
+			t.Fatal(err)
+		}
+		files, err := packageFiles(buildContext(nil), dir)
+		if err != nil {
+			t.Fatalf("in-tree symlink rejected: %v", err)
+		}
+		if len(files) != 2 {
+			t.Fatalf("want 2 files (real.go and link.go), got %v", files)
+		}
+	})
+
+	t.Run("escaping .go symlink is rejected", func(t *testing.T) {
+		outside := t.TempDir()
+		write(t, outside, "secret.go", "package ffi\n")
+		dir := t.TempDir()
+		write(t, dir, "real.go", "package ffi\n")
+		if err := os.Symlink(filepath.Join(outside, "secret.go"), filepath.Join(dir, "escape.go")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := packageFiles(buildContext(nil), dir); err == nil {
+			t.Fatal("escaping .go symlink was accepted")
+		}
+	})
+
+	t.Run("broken .go symlink is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "real.go", "package ffi\n")
+		if err := os.Symlink(filepath.Join(dir, "missing.go"), filepath.Join(dir, "broken.go")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := packageFiles(buildContext(nil), dir); err == nil {
+			t.Fatal("broken .go symlink was accepted")
+		}
+	})
+}
