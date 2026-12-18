@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -166,4 +169,93 @@ func TestTransportOrderingAcceptsRealMeasurement(t *testing.T) {
 	if err := checkTransportOrdering(m, works); err != nil {
 		t.Fatalf("real measurement rejected: %v", err)
 	}
+}
+
+func TestRealMainExitCodes(t *testing.T) {
+	// Exit 0: -h / -help / --help.
+	for _, flagName := range []string{"-h", "-help", "--help"} {
+		var stdout, stderr bytes.Buffer
+		if code := realMain([]string{flagName}, &stdout, &stderr); code != 0 {
+			t.Errorf("%s: exit %d, want 0; stderr=%q", flagName, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "usage: benchplot") {
+			t.Errorf("%s: stdout missing usage: %q", flagName, stdout.String())
+		}
+	}
+
+	// Exit 2: unknown flag and unexpected positional arguments.
+	for _, args := range [][]string{
+		{"-nope"},
+		{"extra.txt"},
+		{"-check", "extra.txt"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := realMain(args, &stdout, &stderr); code != 2 {
+			t.Errorf("%v: exit %d, want 2; stderr=%q", args, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "usage: benchplot") {
+			t.Errorf("%v: stderr missing usage: %q", args, stderr.String())
+		}
+	}
+
+	// Exit 1: operational error (missing bench/results/crossover).
+	t.Run("operational error", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		var stdout, stderr bytes.Buffer
+		if code := realMain([]string{"-check"}, &stdout, &stderr); code != 1 {
+			t.Fatalf("missing results dir: exit %d, want 1; stderr=%q", code, stderr.String())
+		}
+	})
+
+	// Exit 0 on clean -check, exit 3 on stale -check.
+	t.Run("check clean and stale", func(t *testing.T) {
+		repoRoot, err := filepath.Abs("../..")
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(work, "bench"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(repoRoot, "bench", "results"), filepath.Join(work, "bench", "results")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(work, "docs", "img"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		choosing, err := os.ReadFile(filepath.Join(repoRoot, "docs", "choosing.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "docs", "choosing.md"), choosing, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(work)
+
+		// Generate fresh charts and tables into the temp workdir.
+		var stdout, stderr bytes.Buffer
+		if code := realMain(nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("generate: exit %d, want 0; stderr=%q", code, stderr.String())
+		}
+
+		// Clean -check exits 0.
+		stdout.Reset()
+		stderr.Reset()
+		if code := realMain([]string{"-check"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("clean -check: exit %d, want 0; stderr=%q", code, stderr.String())
+		}
+
+		// Stale chart exits 3.
+		if err := os.WriteFile(filepath.Join(work, "docs", "img", "crossover.svg"), []byte("<svg>stale</svg>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := realMain([]string{"-check"}, &stdout, &stderr); code != 3 {
+			t.Fatalf("stale -check: exit %d, want 3; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "is stale") {
+			t.Errorf("stale -check stderr missing stale message: %q", stderr.String())
+		}
+	})
 }

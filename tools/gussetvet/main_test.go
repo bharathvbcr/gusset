@@ -567,8 +567,8 @@ func Init() { C.myservice_engine_init() }
 			var stdout, stderr strings.Builder
 			code := realMain([]string{"-tags", tags, "-exports", list, ffi}, &stdout, &stderr)
 			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("-tags %s: exit %d, want 1 (a violation); stderr: %s", tags, code, got)
+			if code != 3 {
+				t.Fatalf("-tags %s: exit %d, want 3 (a violation); stderr: %s", tags, code, got)
 			}
 			if !strings.Contains(got, "shim_pkgconfig.go: missing '#cgo noescape myservice_engine_init'") {
 				t.Errorf("the gated shim's missing noescape is not reported:\n%s", got)
@@ -605,9 +605,9 @@ func Init() { C.myservice_engine_init() }
 `,
 	})
 	var out1, err1 strings.Builder
-	if code := realMain([]string{"-exports", list, ffi}, &out1, &err1); code != 1 ||
+	if code := realMain([]string{"-exports", list, ffi}, &out1, &err1); code != 3 ||
 		!strings.Contains(err1.String(), "R1: export myservice_engine_init has no Go wrapper") {
-		t.Fatalf("default build: want the R1 violation (exit 1), got exit %d: %s", code, err1.String())
+		t.Fatalf("default build: want the R1 violation (exit 3), got exit %d: %s", code, err1.String())
 	}
 	var out2, err2 strings.Builder
 	if code := realMain([]string{"-tags", "gusset_pkgconfig", "-exports", list, ffi}, &out2, &err2); code != 0 {
@@ -654,8 +654,8 @@ func Init() { C.myservice_engine_init() }
 			var stdout, stderr strings.Builder
 			code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
 			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("exit %d, want 1: a reference only in %s satisfied R1\nstdout: %s\nstderr: %s",
+			if code != 3 {
+				t.Fatalf("exit %d, want 3: a reference only in %s satisfied R1\nstdout: %s\nstderr: %s",
 					code, tc.file, stdout.String(), got)
 			}
 			if !strings.Contains(got, "R1: export myservice_engine_init has no Go wrapper") {
@@ -670,5 +670,57 @@ func Init() { C.myservice_engine_init() }
 	var stdout, stderr strings.Builder
 	if code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr); code != 0 {
 		t.Fatalf("a wrapper in wrap_%s.go: exit %d, want 0; stderr: %s", runtime.GOOS, code, stderr.String())
+	}
+}
+
+func TestExitCodeContract(t *testing.T) {
+	// Exit 1: operational error (missing exports file).
+	ffi := writeAdopterFFI(t, "")
+	var stdout, stderr strings.Builder
+	if code := realMain([]string{ffi}, &stdout, &stderr); code != 1 {
+		t.Fatalf("missing exports.txt: exit %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	// Exit 1: operational error (no go.mod above targetDir).
+	bare := t.TempDir()
+	write(t, bare, "exports.txt", "gusset_a\n")
+	write(t, bare, "ffi.go", `package ffi
+/*
+#cgo noescape gusset_a
+#cgo nocallback gusset_a
+*/
+import "C"
+func A() { C.gusset_a() }
+`)
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{bare}, &stdout, &stderr); code != 1 {
+		t.Fatalf("missing go.mod: exit %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	// Exit 3: R4 violation.
+	ffiR4 := writeAdopterFFI(t, "myservice_engine_init\n")
+	write(t, filepath.Dir(ffiR4), "bad_r4.go", `package adopter
+import "C"
+import "unsafe"
+func bad(p unsafe.Pointer) { C.free(p) }
+`)
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{ffiR4}, &stdout, &stderr); code != 3 {
+		t.Fatalf("R4 violation: exit %d, want 3; stderr: %s", code, stderr.String())
+	}
+
+	// Exit 3: R5 //export callback violation.
+	ffiR5 := writeAdopterFFI(t, "myservice_engine_init\n")
+	write(t, filepath.Dir(ffiR5), "bad_r5.go", `package adopter
+import "C"
+//export cb
+func cb() {}
+`)
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{ffiR5}, &stdout, &stderr); code != 3 {
+		t.Fatalf("R5 callback violation: exit %d, want 3; stderr: %s", code, stderr.String())
 	}
 }

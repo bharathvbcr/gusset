@@ -69,6 +69,19 @@ func TestBoundsRejectsMalformed(t *testing.T) {
 	}
 }
 
+func TestBoundsRejectsDuplicateKey(t *testing.T) {
+	b := bounds{}
+	if err := b.Set("ChannelHop=0"); err != nil {
+		t.Fatalf("first Set failed: %v", err)
+	}
+	if err := b.Set("ChannelHop=5"); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("duplicate Set: err = %v, want duplicate error", err)
+	}
+	if b["ChannelHop"] != 0 {
+		t.Errorf("duplicate Set overwrote bound: got %v, want 0", b["ChannelHop"])
+	}
+}
+
 // Shapes are copied from a real `benchstat -format csv old new`.
 const csvHeader = `goos: darwin
 pkg: x
@@ -139,16 +152,89 @@ func TestRunExitCodes(t *testing.T) {
 		return []string{"allocs", "-max", "ChannelHop=0", "-max", "GussetCallNoop=1", f}
 	}
 	if code := run(args(good), &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
-		t.Errorf("clean file exit %d", code)
+		t.Errorf("clean file exit %d, want 0", code)
 	}
-	if code := run(args(bad), &bytes.Buffer{}, &bytes.Buffer{}); code != 1 {
-		t.Errorf("allocating file exit %d, want 1", code)
+	if code := run(args(bad), &bytes.Buffer{}, &bytes.Buffer{}); code != 3 {
+		t.Errorf("allocating file exit %d, want 3", code)
 	}
 	if code := run(args(filepath.Join(dir, "missing")), &bytes.Buffer{}, &bytes.Buffer{}); code != 1 {
 		t.Errorf("missing file exit %d, want 1", code)
 	}
 	if code := run(nil, &bytes.Buffer{}, &bytes.Buffer{}); code != 2 {
 		t.Errorf("no subcommand exit %d, want 2", code)
+	}
+}
+
+func TestRunExitCodeContract(t *testing.T) {
+	dir := t.TempDir()
+	goodAllocs := filepath.Join(dir, "good.txt")
+	if err := os.WriteFile(goodAllocs, []byte(zeroAllocs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goodCSV := filepath.Join(dir, "good.csv")
+	if err := os.WriteFile(goodCSV, []byte(csvHeader+"A-18,1.0,2%,1.01,2%,~,p=0.5 n=10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	regressCSV := filepath.Join(dir, "regress.csv")
+	if err := os.WriteFile(regressCSV, []byte(csvHeader+"A-18,1.0,2%,1.5,2%,+50.00%,p=0.000 n=10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyCSV := filepath.Join(dir, "empty.csv")
+	if err := os.WriteFile(emptyCSV, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exit 0: -help at top-level and subcommands.
+	for _, args := range [][]string{
+		{"-h"}, {"-help"}, {"--help"},
+		{"allocs", "-h"}, {"allocs", "-help"}, {"allocs", "--help"},
+		{"regress", "-h"}, {"regress", "-help"}, {"regress", "--help"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Errorf("%v: exit %d, want 0; stderr=%q", args, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "usage:") {
+			t.Errorf("%v: stdout missing usage: %q", args, stdout.String())
+		}
+	}
+
+	// Exit 2: usage errors, unknown flags, duplicate -max, bad args.
+	for _, args := range [][]string{
+		{"unknown"},
+		{"allocs"},
+		{"allocs", goodAllocs},
+		{"allocs", "-nope", goodAllocs},
+		{"allocs", "-max", "ChannelHop=0", "-max", "ChannelHop=1", goodAllocs},
+		{"allocs", "-max", "ChannelHop=0", goodAllocs, "extra.txt"},
+		{"regress"},
+		{"regress", "-nope", goodCSV},
+		{"regress", "-min-samples", "0", goodCSV},
+		{"regress", "-allow-one-sided", "", goodCSV},
+		{"regress", goodCSV, "extra.csv"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Errorf("%v: exit %d, want 2; stderr=%q", args, code, stderr.String())
+		}
+	}
+
+	// Exit 1: operational I/O or empty/unparseable CSV errors.
+	for _, args := range [][]string{
+		{"allocs", "-max", "ChannelHop=0", filepath.Join(dir, "missing.txt")},
+		{"regress", filepath.Join(dir, "missing.csv")},
+		{"regress", emptyCSV},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 1 {
+			t.Errorf("%v: exit %d, want 1; stderr=%q", args, code, stderr.String())
+		}
+	}
+
+	// Exit 3: gate findings (regression).
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"regress", "-threshold", "10", regressCSV}, &stdout, &stderr); code != 3 {
+		t.Errorf("regression exit %d, want 3; stderr=%q", code, stderr.String())
 	}
 }
 
@@ -275,8 +361,8 @@ func TestRegressAllowOneSidedFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stderr bytes.Buffer
-	if code := run([]string{"regress", "-threshold", "10", path}, &bytes.Buffer{}, &stderr); code != 1 || !strings.Contains(stderr.String(), "RenamedAway-18") {
-		t.Fatalf("default allow-list exit want 1 naming the row, got %d\n%s", code, stderr.String())
+	if code := run([]string{"regress", "-threshold", "10", path}, &bytes.Buffer{}, &stderr); code != 3 || !strings.Contains(stderr.String(), "RenamedAway-18") {
+		t.Fatalf("default allow-list exit want 3 naming the row, got %d\n%s", code, stderr.String())
 	}
 	stderr.Reset()
 	if code := run([]string{"regress", "-threshold", "10", "-allow-one-sided", "RenamedAway-18", path}, &bytes.Buffer{}, &stderr); code != 0 {

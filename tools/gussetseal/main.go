@@ -40,6 +40,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,55 +53,107 @@ import (
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
+const (
+	exitClean    = 0 // clean run or -help
+	exitFailed   = 1 // operational error (I/O, external tool, corrupt/unreadable object)
+	exitUsage    = 2 // usage error (unknown/conflicting flags, missing/invalid -prefix, wrong args)
+	exitFindings = 3 // -verify found an unsealed object (leaked globals, shared COMDAT, or no exports)
+)
+
+// verifyError marks a -verify policy finding (exit 3) as distinct from an
+// operational error (exit 1).
+type verifyError struct{ msg string }
+
+func (e verifyError) Error() string { return e.msg }
+
 // toolTimeout bounds each external tool. A fat-LTO archive partially links in a
 // few seconds; ten minutes is a hung tool, not a slow one.
-const toolTimeout = 10 * time.Minute
+var toolTimeout = 10 * time.Minute
 
 // maxReported caps how many offending names one error lists; the count is
 // always reported in full.
 const maxReported = 20
 
 func main() {
-	prefix := flag.String("prefix", "", "the engine's C ABI prefix; the only names left global (required)")
-	out := flag.String("o", "", "output archive (seal mode)")
-	verify := flag.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
-	stripLTO := flag.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
-	tree := flag.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
-	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: gussetseal -prefix PREFIX -o OUT.a IN.a")
-		fmt.Fprintln(os.Stderr, "       gussetseal -prefix PREFIX -verify OBJ.o")
-		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -o OUT.a IN.a")
-		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -tree DIR")
-		flag.PrintDefaults()
+	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func realMain(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("gussetseal", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	prefix := fs.String("prefix", "", "the engine's C ABI prefix; the only names left global (required)")
+	out := fs.String("o", "", "output archive (seal mode)")
+	verify := fs.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
+	stripLTO := fs.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
+	tree := fs.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
+	writeUsage := func(w io.Writer) {
+		fmt.Fprintln(w, "usage: gussetseal -prefix PREFIX -o OUT.a IN.a")
+		fmt.Fprintln(w, "       gussetseal -prefix PREFIX -verify OBJ.o")
+		fmt.Fprintln(w, "       gussetseal -strip-lto -o OUT.a IN.a")
+		fmt.Fprintln(w, "       gussetseal -strip-lto -tree DIR")
+		fs.SetOutput(w)
+		fs.PrintDefaults()
+		fs.SetOutput(io.Discard)
 	}
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeUsage(stdout)
+			return exitClean
+		}
+		fmt.Fprintf(stderr, "gussetseal: %v\n", err)
+		writeUsage(stderr)
+		return exitUsage
+	}
+	prefixSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "prefix" {
+			prefixSet = true
+		}
+	})
 	if *stripLTO {
-		os.Exit(stripLTOMain(*out, *tree, flag.Args()))
+		if *verify || prefixSet {
+			fmt.Fprintln(stderr, "gussetseal: -strip-lto cannot be combined with -verify or -prefix")
+			writeUsage(stderr)
+			return exitUsage
+		}
+		return stripLTOMainWith(*out, *tree, fs.Args(), stdout, stderr, func() { writeUsage(stderr) })
 	}
 	if *tree != "" {
-		flag.Usage()
-		os.Exit(2)
+		writeUsage(stderr)
+		return exitUsage
 	}
-	if flag.NArg() != 1 || (*verify == (*out != "")) {
-		flag.Usage()
-		os.Exit(2)
+	if fs.NArg() != 1 || (*verify == (*out != "")) {
+		writeUsage(stderr)
+		return exitUsage
+	}
+	if err := checkPrefix(*prefix); err != nil {
+		fmt.Fprintf(stderr, "gussetseal: %v\n", err)
+		writeUsage(stderr)
+		return exitUsage
 	}
 
 	var err error
 	if *verify {
-		err = verifyObject(flag.Arg(0), *prefix)
+		err = verifyObject(fs.Arg(0), *prefix)
 	} else {
-		err = seal(flag.Arg(0), *prefix, *out)
+		err = seal(fs.Arg(0), *prefix, *out)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gussetseal: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "gussetseal: %v\n", err)
+		if *verify {
+			var ve verifyError
+			if errors.As(err, &ve) {
+				return exitFindings
+			}
+		}
+		return exitFailed
 	}
 	if *verify {
-		fmt.Printf("gussetseal: %s is sealed: only %s* is global\n", flag.Arg(0), *prefix)
+		fmt.Fprintf(stdout, "gussetseal: %s is sealed: only %s* is global\n", fs.Arg(0), *prefix)
 	} else {
-		fmt.Printf("gussetseal: sealed %s into %s: only %s* is global\n", flag.Arg(0), *out, *prefix)
+		fmt.Fprintf(stdout, "gussetseal: sealed %s into %s: only %s* is global\n", fs.Arg(0), *out, *prefix)
 	}
+	return exitClean
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -379,7 +432,7 @@ func verifyObject(obj, prefix string) error {
 		problems = append(problems, fmt.Sprintf("no global named %s*: the engine would export nothing", prefix))
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("%s is not sealed: %s", obj, strings.Join(problems, "; "))
+		return verifyError{msg: fmt.Sprintf("%s is not sealed: %s", obj, strings.Join(problems, "; "))}
 	}
 	return nil
 }
