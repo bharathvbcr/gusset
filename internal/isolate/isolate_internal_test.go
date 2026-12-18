@@ -57,8 +57,10 @@ const workerPool = 2
 // as Rust's abort() raises it. No diagnostic mode reaches either, and none
 // may: the fuzz targets drive every mode.
 const (
-	faultKill  = 0xFE
-	faultAbort = 0xFD
+	faultKill      = 0xFE
+	faultAbort     = 0xFD
+	testHoldAlloc  = 0xFC // test-only: allocate a 32 MiB Rust buffer in worker
+	testFreeAlloc  = 0xFB // test-only: free held Rust buffers in worker
 )
 
 // modeEnv picks a misbehaving worker for the robustness tests; empty is the
@@ -209,6 +211,16 @@ func misbehave(mode string, out *os.File) int {
 		time.Sleep(time.Minute)
 		return 0
 	}
+	if os.Getenv(EnvControlFD) != "" {
+		ctrl, err := ControlConn()
+		if err != nil {
+			return 1
+		}
+		defer func() { _ = ctrl.Close() }()
+		if err := sendControlMsg(ctrl, ctrlMsg{Type: ctrlHello, Arg1: protocolVersion}, -1); err != nil {
+			return 1
+		}
+	}
 	if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: workerPool}, maxResponseFrame); err != nil {
 		return 1
 	}
@@ -244,6 +256,8 @@ func misbehave(mode string, out *os.File) int {
 		return answerThenHold(out)
 	case "cloexec":
 		return execProtocolChild()
+	case "hang-after-first":
+		return hangAfterFirst(out)
 	}
 	time.Sleep(time.Minute)
 	return 0
@@ -306,6 +320,27 @@ func execProtocolChild() int {
 	return 0
 }
 
+// hangAfterFirst answers the first submit cleanly so the worker starts and
+// returns all permits to the pool, then hangs without answering heartbeat
+// pings on the control socket.
+func hangAfterFirst(out *os.File) int {
+	br := bufio.NewReader(os.Stdin)
+	var req request
+	if err := readFrame(br, maxRequestFrame, &req); err != nil {
+		return 1
+	}
+	if err := writeFrame(out, &response{ID: req.ID, Out: append([]byte(nil), req.In...)}, maxResponseFrame); err != nil {
+		return 1
+	}
+	time.Sleep(time.Minute)
+	return 0
+}
+
+var (
+	heldBufsMu sync.Mutex
+	heldBufs   []*gusset.Buffer
+)
+
 // faulty kills its own process on a fault byte and passes everything else to
 // the handle.
 type faulty struct{ *gusset.Handle }
@@ -338,6 +373,23 @@ func (f faulty) Submit(ctx context.Context, in any) (uint64, error) {
 		case faultAbort:
 			_ = syscall.Kill(os.Getpid(), syscall.SIGABRT)
 			select {}
+		case testHoldAlloc:
+			buf, err := f.Handle.NewBuffer(32 << 20)
+			if err != nil {
+				return 0, err
+			}
+			heldBufsMu.Lock()
+			heldBufs = append(heldBufs, buf)
+			heldBufsMu.Unlock()
+			return f.Handle.Submit(ctx, []byte{0, 1})
+		case testFreeAlloc:
+			heldBufsMu.Lock()
+			for _, buf := range heldBufs {
+				_ = buf.Free()
+			}
+			heldBufs = nil
+			heldBufsMu.Unlock()
+			return f.Handle.Submit(ctx, []byte{0, 0})
 		}
 	}
 	return f.Handle.Submit(ctx, in)
@@ -591,8 +643,17 @@ func TestParity_DiscardSpendsTheTicket(t *testing.T) {
 
 func TestParity_InputLimitAndTypes(t *testing.T) {
 	forEachMode(t, func(t *testing.T, c Caller) {
-		if _, err := c.Call(bg(t), make([]byte, maxInlineInput+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
-			t.Fatalf("Call with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
+		large := make([]byte, maxInlineInput+1)
+		large[0] = 0 // echo mode
+		if _, ok := c.(*Proc); ok {
+			out, err := c.Call(bg(t), large)
+			if err != nil || !bytes.Equal(out, large) {
+				t.Fatalf("Proc.Call with %d bytes = len %d, %v; want echo", len(large), len(out), err)
+			}
+		} else {
+			if _, err := c.Call(bg(t), large); !errors.Is(err, gusset.ErrInputTooLarge) {
+				t.Fatalf("Call with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
+			}
 		}
 		if _, err := c.Submit(bg(t), "text"); err == nil {
 			t.Fatal("Submit of a string succeeded")
@@ -830,11 +891,9 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 	}
 }
 
-// The one place the modes are meant to differ (DECISIONS 2026-10-08): a
-// *gusset.Buffer is Rust memory in the calling process, so the worker cannot
-// be handed one until a shared-memory transport exists. Proc refuses it
-// without consuming it; the handle that made it still takes it. A change
-// that makes Buffers cross must change this test, not slip past it.
+// *gusset.Buffer inputs cross Proc via the SCM_RIGHTS fd-passing bridge
+// without returning ErrBufferUnsupported, while nil *Buffer still returns
+// gusset.ErrNilBuffer.
 func TestParity_BufferInputDiverges(t *testing.T) {
 	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
 	if err != nil {
@@ -846,24 +905,36 @@ func TestParity_BufferInputDiverges(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf.Bytes()[0] = 0 // echo mode
+	buf.Bytes()[8191] = 0xAB
 
 	p := startWorker(t)
-	if _, err := p.Submit(bg(t), buf); !errors.Is(err, ErrBufferUnsupported) {
-		t.Fatalf("Proc.Submit(*Buffer) = %v; want ErrBufferUnsupported", err)
+	ticket, err := p.Submit(bg(t), buf)
+	if err != nil {
+		t.Fatalf("Proc.Submit(*Buffer) = %v; want nil", err)
+	}
+	outBuf, err := p.WaitBuffer(bg(t), ticket)
+	if err != nil {
+		t.Fatalf("Proc.WaitBuffer = %v", err)
+	}
+	if len(outBuf.Bytes()) != 8192 || outBuf.Bytes()[8191] != 0xAB {
+		t.Fatalf("Proc echo returned len %d last %x; want 8192, 0xab", len(outBuf.Bytes()), outBuf.Bytes()[len(outBuf.Bytes())-1])
+	}
+	if err := outBuf.Free(); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := p.Submit(bg(t), (*gusset.Buffer)(nil)); !errors.Is(err, gusset.ErrNilBuffer) {
 		t.Fatalf("Proc.Submit(nil *Buffer) = %v; want ErrNilBuffer", err)
 	}
-	// The refusal took no permit: the pool still runs work.
+	// The pool still runs work cleanly.
 	for range workerPool + 1 {
 		if _, err := p.Call(bg(t), []byte{0}); err != nil {
-			t.Fatalf("Proc.Call after the refusal = %v", err)
+			t.Fatalf("Proc.Call after buffer submit = %v", err)
 		}
 	}
 
 	out, err := h.CallBuffer(bg(t), buf)
 	if err != nil {
-		t.Fatalf("in-process CallBuffer of the refused buffer = %v", err)
+		t.Fatalf("in-process CallBuffer = %v", err)
 	}
 	if len(out.Bytes()) != 8192 {
 		t.Fatalf("in-process echo returned %d bytes; want 8192", len(out.Bytes()))
@@ -872,7 +943,7 @@ func TestParity_BufferInputDiverges(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := buf.Free(); err != nil {
-		t.Fatalf("Free after the refusal = %v; the refusal must not consume the buffer", err)
+		t.Fatalf("Free = %v", err)
 	}
 }
 
@@ -1978,8 +2049,8 @@ func TestRead_OverLimitLengthDoesNotDeliverFollowingFrame(t *testing.T) {
 	}
 }
 
-// A complete frame of invalid JSON latches the reader dead. The valid frame
-// behind it is not a resync point.
+// A complete frame with a corrupt binary opcode latches the reader dead. The
+// valid frame behind it is not a resync point.
 func TestRead_InvalidJSONLatchesDeadBeforeTheNextFrame(t *testing.T) {
 	payload := []byte{0x5A}
 	bad := []byte("[]")
@@ -1993,12 +2064,12 @@ func TestRead_InvalidJSONLatchesDeadBeforeTheNextFrame(t *testing.T) {
 	}
 	pr, br := queueRawPastDeadline(t, raw.Bytes(), 0)
 	got, dead := readQueuedFrames(t, pr, br, [][]byte{payload})
-	assertFollowingFrameRefused(t, payload, dead, got[0], "json")
+	assertFollowingFrameRefused(t, payload, dead, got[0], "corrupt response opcode")
 }
 
-// `{}` is a valid response (id 0, empty out). It must be delivered, including
-// when the whole frame is already buffered, not dropped as a short prefix.
-// The second frame distinguishes "dropped the prefix" from "parsed it".
+// An empty response (id 0, empty out) is a valid binary frame. It must be
+// delivered, including when the whole frame is already buffered, not dropped
+// as a short prefix.
 func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 	second := []byte{0x7E}
 	var raw bytes.Buffer
@@ -2006,8 +2077,8 @@ func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := 4 + int(binary.BigEndian.Uint32(raw.Bytes()[:4]))
-	if string(raw.Bytes()[4:first]) != "{}" {
-		t.Fatalf("empty response frame is %q", raw.Bytes()[4:first])
+	if first != 14 || raw.Bytes()[4] != binOpResult {
+		t.Fatalf("empty response frame len=%d op=%x", first, raw.Bytes()[4])
 	}
 	if err := writeFrame(&raw, &response{ID: 1, Out: second}, maxResponseFrame); err != nil {
 		t.Fatal(err)
@@ -2027,8 +2098,8 @@ func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 	}
 }
 
-// A declared length of zero is not a JSON value and not a dropped prefix.
-// The reader latches that error and does not deliver the frame behind it.
+// A declared length of zero is not a valid binary frame and not a dropped
+// prefix. The reader latches that error and does not deliver the frame behind it.
 func TestRead_ZeroLengthBodyIsFatal(t *testing.T) {
 	payload := []byte{0x7E}
 	var raw bytes.Buffer
@@ -2039,7 +2110,7 @@ func TestRead_ZeroLengthBodyIsFatal(t *testing.T) {
 	}
 	pr, br := queueRawPastDeadline(t, raw.Bytes(), 0)
 	got, dead := readQueuedFrames(t, pr, br, [][]byte{payload})
-	assertFollowingFrameRefused(t, payload, dead, got[0], "unexpected end of JSON")
+	assertFollowingFrameRefused(t, payload, dead, got[0], "empty binary response frame")
 }
 
 // queueRawPastDeadline writes raw, optionally leaving the first prefix bytes

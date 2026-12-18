@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/ipcbridge"
 )
 
 // MaxBufferBytes is the largest single Rust-owned buffer this process will
@@ -40,6 +41,37 @@ type Buffer struct {
 	// budgeted is the bytes this buffer holds against WithBufferBudget,
 	// returned exactly once by Free or the cleanup backstop.
 	budgeted int64
+	// ext backs an out-of-process fd-mapped Buffer created by internal/isolate.
+	// Nil for all in-process Rust and Go-heap buffers.
+	ext *ipcbridge.ExternalBuffer
+}
+
+func init() {
+	ipcbridge.RegisterBufferAdapter(wrapExternalBuffer, unwrapExternalBuffer)
+}
+
+func wrapExternalBuffer(ext *ipcbridge.ExternalBuffer) any {
+	if ext == nil {
+		return (*Buffer)(nil)
+	}
+	buf := &Buffer{
+		data: ext.Data,
+		ext:  ext,
+	}
+	if ext.FreeFn != nil {
+		buf.cleanup = runtime.AddCleanup(buf, func(fn func() error) {
+			_ = fn()
+		}, ext.FreeFn)
+	}
+	return buf
+}
+
+func unwrapExternalBuffer(v any) *ipcbridge.ExternalBuffer {
+	b, ok := v.(*Buffer)
+	if !ok || b == nil || b.ext == nil || b.freed.Load() {
+		return nil
+	}
+	return b.ext
 }
 
 // ErrBufferBudget is returned by NewBuffer when the handle's live
@@ -262,7 +294,18 @@ func (s *handleState) bufFree(id uint64) error {
 // an engine that validates its input and then re-reads it can act on bytes it
 // never validated. Reading is always fine.
 func (b *Buffer) Bytes() []byte {
-	if b == nil || b.state == nil {
+	if b == nil {
+		return nil
+	}
+	if b.ext != nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.freed.Load() || (b.ext.IsClosed != nil && b.ext.IsClosed()) {
+			return nil
+		}
+		return b.data
+	}
+	if b.state == nil {
 		return nil
 	}
 	// Close frees every buffer of this handle while it holds cgoMu. Observing
@@ -308,6 +351,18 @@ func (b *Buffer) Free() error {
 	b.mu.Lock()
 	if b.freed.Swap(true) {
 		b.mu.Unlock()
+		return nil
+	}
+	if b.ext != nil {
+		if b.ext.FreeFn != nil {
+			b.cleanup.Stop()
+		}
+		freeFn := b.ext.FreeFn
+		b.data = nil
+		b.mu.Unlock()
+		if freeFn != nil {
+			return freeFn()
+		}
 		return nil
 	}
 	if b.id > 0 {

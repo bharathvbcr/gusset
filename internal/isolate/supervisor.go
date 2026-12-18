@@ -49,6 +49,9 @@ type Policy struct {
 	Window       time.Duration
 	StartTimeout time.Duration
 	StallTimeout time.Duration
+	// BufferBudget caps live bytes of fd-backed buffers allocated via
+	// Supervisor.NewBuffer per generation. 0 means unlimited; negative is refused.
+	BufferBudget int64
 }
 
 const (
@@ -168,6 +171,12 @@ func Supervise(ctx context.Context, factory Factory, policy Policy) (*Supervisor
 	if policy.StartTimeout < 0 || policy.StallTimeout < 0 {
 		return nil, errNegTimeout
 	}
+	if policy.BufferBudget < 0 {
+		return nil, &gusset.Error{
+			Code: gusset.ErrBadArg.Code,
+			Msg:  fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", policy.BufferBudget),
+		}
+	}
 	if policy.StartTimeout == 0 {
 		policy.StartTimeout = defaultStartTimeout
 	}
@@ -263,18 +272,73 @@ func (s *Supervisor) Submit(ctx context.Context, in any) (uint64, error) {
 	return s.submitVia(ctx, in, g)
 }
 
+// NewBuffer allocates a page-aligned fd-backed buffer on the live generation.
+func (s *Supervisor) NewBuffer(n int) (*gusset.Buffer, error) {
+	if s == nil {
+		return nil, gusset.ErrNilHandle
+	}
+	g, err := s.ensure(s.ctx)
+	if err != nil {
+		return nil, err
+	}
+	return g.proc.NewBuffer(n)
+}
+
+// CallBuffer submits a *gusset.Buffer and returns a *gusset.Buffer result.
+func (s *Supervisor) CallBuffer(ctx context.Context, in *gusset.Buffer) (*gusset.Buffer, error) {
+	if s == nil {
+		return nil, gusset.ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, gusset.ErrNilContext
+	}
+	if in == nil {
+		return nil, gusset.ErrNilBuffer
+	}
+	id, err := s.Submit(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	return s.WaitBuffer(ctx, id)
+}
+
+// WaitBuffer waits for the supervisor ticket and returns a *gusset.Buffer.
+func (s *Supervisor) WaitBuffer(ctx context.Context, ticket uint64) (*gusset.Buffer, error) {
+	if s == nil {
+		return nil, gusset.ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, gusset.ErrNilContext
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, gusset.ErrClosed
+	}
+	ref, ok := s.tickets[ticket]
+	s.mu.Unlock()
+	if !ok {
+		return nil, gusset.ErrUnknownTicket
+	}
+	out, err := ref.gen.proc.WaitBuffer(ctx, ref.child)
+	if errors.Is(err, gusset.ErrTicketBusy) {
+		return out, err
+	}
+	s.forget(ticket)
+	return out, supervisedRefusal(err)
+}
+
 // submitVia sends in to g and registers the ticket. A generation that refuses
 // the job unsent because it is dying is replaced by one more ensure and one
 // more attempt; there is no second retry.
 func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation) (uint64, error) {
-	payload, _ := in.([]byte)
-	child, unsent, err := g.proc.submitCounted(ctx, payload)
+	child, unsent, err := g.proc.submitCountedAny(ctx, in)
 	if err != nil && unsent && errors.Is(err, gusset.ErrPoisoned) && ctx.Err() == nil {
 		var gerr error
 		if g, gerr = s.ensure(ctx); gerr != nil {
 			return 0, supervisedRefusal(gerr)
 		}
-		child, _, err = g.proc.submitCounted(ctx, payload)
+		child, _, err = g.proc.submitCountedAny(ctx, in)
 	}
 	if err != nil {
 		return 0, supervisedRefusal(err)
@@ -300,8 +364,11 @@ func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation) (uint
 func validateInput(in any) error {
 	switch v := in.(type) {
 	case []byte:
-		if len(v) > maxInlineInput {
-			return gusset.ErrInputTooLarge
+		if len(v) > gusset.MaxBufferBytes {
+			return &gusset.Error{
+				Code: gusset.ErrBadArg.Code,
+				Msg:  fmt.Sprintf("input size %d exceeds maximum %d bytes", len(v), gusset.MaxBufferBytes),
+			}
 		}
 		return nil
 	case nil:
@@ -310,7 +377,7 @@ func validateInput(in any) error {
 		if v == nil {
 			return gusset.ErrNilBuffer
 		}
-		return ErrBufferUnsupported
+		return nil
 	default:
 		return errors.New("gusset: input must be []byte or *Buffer")
 	}
@@ -560,7 +627,11 @@ func (s *Supervisor) finishAttempt(att *startAttempt) {
 	// Close still aborts a handshake, and a timeout is a failed hello that
 	// spends a restart where a cancelled lifetime does not.
 	sctx, cancel := context.WithTimeout(s.ctx, s.policy.StartTimeout)
-	p, err := start(sctx, cmd, notice, s.policy.StallTimeout)
+	var opts []ProcOption
+	if s.policy.BufferBudget > 0 {
+		opts = append(opts, WithBufferBudget(s.policy.BufferBudget))
+	}
+	p, err := start(sctx, cmd, notice, s.policy.StallTimeout, opts...)
 	cancel()
 	if err != nil {
 		// A lifetime cancellation is Close (or the caller's ctx ending the

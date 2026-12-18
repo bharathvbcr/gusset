@@ -5,6 +5,7 @@ import (
 	"runtime/debug"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/ipcbridge"
 )
 
 // AllocStats represents memory statistics exported by the Rust allocator.
@@ -47,11 +48,17 @@ func AdviseMemoryLimit(total int64) int64 {
 
 	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
 	st := Stats()
+	totalLive := st.LiveBytes
+	if remote := ipcbridge.RemoteLiveBytes(); math.MaxUint64-totalLive < remote {
+		totalLive = math.MaxUint64
+	} else {
+		totalLive += remote
+	}
 	var rustLive int64
-	if st.LiveBytes > uint64(math.MaxInt64) {
+	if totalLive > uint64(math.MaxInt64) {
 		rustLive = math.MaxInt64
 	} else {
-		rustLive = int64(st.LiveBytes)
+		rustLive = int64(totalLive)
 	}
 
 	target := total - rustLive

@@ -144,3 +144,93 @@ func BenchmarkSupervisorRestart(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(failed)/float64(b.N), "failed-calls/op")
 }
+
+// BenchmarkProcPayloadScaling measures mode-16 payload scaling across 64 B to
+// 1 MiB via Proc.Call (inline binary frames <= 4 KiB, SCM_RIGHTS fd passing
+// > 4 KiB).
+func BenchmarkProcPayloadScaling(b *testing.B) {
+	h := &supHarness{}
+	cmd, err := h.factory()
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p, err := Start(ctx, cmd)
+	if err != nil {
+		b.Fatalf("Start: %v\nworker stderr:\n%s", err, h.stderr[0].String())
+	}
+	defer func() { _ = p.close(5 * time.Second) }()
+
+	for _, tc := range []struct {
+		name string
+		size uint32
+	}{
+		{"64B", 64},
+		{"4KiB", 4 << 10},
+		{"64KiB", 64 << 10},
+		{"256KiB", 256 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			in := mode16Input(tc.size)
+			call := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out, err := p.Call(call, in)
+				if err != nil || len(out) != int(tc.size) {
+					b.Fatalf("Call(%s) = len %d, %v", tc.name, len(out), err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkProcBufferPayloadScaling measures mode-16 payload scaling via
+// Proc.Submit + Proc.WaitBuffer + Free (fd-backed *gusset.Buffer path).
+func BenchmarkProcBufferPayloadScaling(b *testing.B) {
+	h := &supHarness{}
+	cmd, err := h.factory()
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p, err := Start(ctx, cmd)
+	if err != nil {
+		b.Fatalf("Start: %v\nworker stderr:\n%s", err, h.stderr[0].String())
+	}
+	defer func() { _ = p.close(5 * time.Second) }()
+
+	for _, tc := range []struct {
+		name string
+		size uint32
+	}{
+		{"64B", 64},
+		{"4KiB", 4 << 10},
+		{"64KiB", 64 << 10},
+		{"256KiB", 256 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			in := mode16Input(tc.size)
+			call := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ticket, err := p.Submit(call, in)
+				if err != nil {
+					b.Fatalf("Submit(%s) = %v", tc.name, err)
+				}
+				buf, err := p.WaitBuffer(call, ticket)
+				if err != nil || len(buf.Bytes()) != int(tc.size) {
+					b.Fatalf("WaitBuffer(%s) = %v", tc.name, err)
+				}
+				if err := buf.Free(); err != nil {
+					b.Fatalf("Free(%s) = %v", tc.name, err)
+				}
+			}
+		})
+	}
+}
