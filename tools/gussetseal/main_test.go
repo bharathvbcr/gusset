@@ -372,3 +372,84 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 		t.Error("a non-numeric BSD name length was accepted")
 	}
 }
+
+func TestVerifyObject_PECOFF(t *testing.T) {
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skipf("no clang: %v", err)
+	}
+	compileCOFF := func(t *testing.T, name, code string) string {
+		t.Helper()
+		dir := t.TempDir()
+		src := filepath.Join(dir, name+".c")
+		obj := filepath.Join(dir, name+".o")
+		if err := os.WriteFile(src, []byte(code), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(clang, "--target=x86_64-pc-windows-gnu", "-c", "-o", obj, src)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("clang cannot emit x86_64-pc-windows-gnu COFF: %v\n%s", err, out)
+		}
+		return obj
+	}
+
+	t.Run("sealed object passes", func(t *testing.T) {
+		obj := compileCOFF(t, "sealed", `
+static int helper(int x) { return x + 1; }
+int ea_run(int x) { return helper(x); }
+`)
+		if err := verifyObject(obj, "ea_"); err != nil {
+			t.Fatalf("verifyObject(sealed PE/COFF) failed: %v", err)
+		}
+	})
+
+	t.Run("leaked global is rejected", func(t *testing.T) {
+		obj := compileCOFF(t, "leaked", `
+int leaked_helper(int x) { return x + 1; }
+int ea_run(int x) { return leaked_helper(x); }
+`)
+		err := verifyObject(obj, "ea_")
+		if err == nil || !strings.Contains(err.Error(), "leaked_helper") {
+			t.Fatalf("verifyObject(leaked PE/COFF) = %v, want error naming leaked_helper", err)
+		}
+	})
+
+	t.Run("shared COMDAT is detected and rejected", func(t *testing.T) {
+		obj := compileCOFF(t, "comdat", `
+__asm__(
+	".section .text$shared_comdat,\"xr\",discard,shared_comdat\n"
+	".globl shared_comdat\n"
+	"shared_comdat:\n"
+	"ret\n"
+	".text\n"
+);
+int ea_run(int x) { return x + 1; }
+`)
+		comdats, _, err := coffSharedNames(obj)
+		if err != nil {
+			t.Fatalf("coffSharedNames: %v", err)
+		}
+		found := false
+		for _, c := range comdats {
+			if c == "shared_comdat" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("coffSharedNames = %v, want shared_comdat", comdats)
+		}
+		err = verifyObject(obj, "ea_")
+		if err == nil || !strings.Contains(err.Error(), "COMDAT") || !strings.Contains(err.Error(), "shared_comdat") {
+			t.Fatalf("verifyObject(COMDAT PE/COFF) = %v, want error naming COMDAT shared_comdat", err)
+		}
+	})
+
+	t.Run("reserved prefixes are rejected", func(t *testing.T) {
+		obj := compileCOFF(t, "reserved", `int gusset_fake(int x) { return x; }`)
+		for _, bad := range []string{"gusset", "rust_", "__rust", "_R", "_ZN"} {
+			if err := verifyObject(obj, bad); err == nil {
+				t.Errorf("verifyObject accepted reserved prefix %q", bad)
+			}
+		}
+	})
+}

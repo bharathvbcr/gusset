@@ -40,7 +40,7 @@ fn main() {
             libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK);
         }
     }
-    let h = Handle::open(pool, fds[1]).unwrap_or_else(|e| panic!("{e}"));
+    let h = Handle::open(pool, fds[1] as usize).unwrap_or_else(|e| panic!("{e}"));
     let hdr = CallHeader {
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
         ..Default::default()

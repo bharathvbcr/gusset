@@ -10,6 +10,6 @@ package ffi
 // changes; nothing reads the constant. A checkout without it builds the same,
 // and runs `go generate` after `cargo build` to get the cache invalidation.
 //
-// The stub stays because it carries no build tag: with cgo off or on windows,
+// The stub stays because it carries no build tag: with cgo off,
 // this package still has a file to compile, and unsupported.go turns that into
 // the named refusal instead of a later missing symbol.
