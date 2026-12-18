@@ -323,6 +323,10 @@ const calibrationTolerance = 0.10
 // divergence was not an inconvenience to route around. It was the contamination
 // announcing itself in the data's own filenames.
 func checkCalibrationAgreement(m map[string][]benchfile.Sample) error {
+	return checkCalibrationAgreementTol(m, calibrationTolerance)
+}
+
+func checkCalibrationAgreementTol(m map[string][]benchfile.Sample, tol float64) error {
 	// iters -> arm -> the interval the name pins the calibration to.
 	byIters := map[int]map[string]calibration{}
 	for name := range m {
@@ -373,7 +377,7 @@ func checkCalibrationAgreement(m map[string][]benchfile.Sample) error {
 		if loMax <= hiMin || hiMin <= 0 {
 			continue // the intervals overlap: no arm contradicts another
 		}
-		if spread := loMax/hiMin - 1; spread > calibrationTolerance {
+		if spread := loMax/hiMin - 1; spread > tol {
 			return fmt.Errorf(
 				"arms disagree by %.0f%% about how long %d iterations of the same Rust loop "+
 					"take: %s calibrated %s, %s calibrated %s. The loop is deterministic, so "+
@@ -705,6 +709,14 @@ func main() {
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
 	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+
+	// Ecosystem transport baselines (bench/results/baselines/), when present.
+	if bd, ok := loadBaselines(); ok {
+		files["baselines.svg"] = baselinesChart(bd)
+		if writeBaselinesDocTables(bd, *check) {
+			stale = true
+		}
+	}
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
