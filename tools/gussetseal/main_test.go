@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"debug/elf"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -63,12 +64,26 @@ func sealable(t *testing.T) {
 	}
 }
 
+// sealedMember returns the sole object member of a sealed archive.
+func sealedMember(t *testing.T, archivePath string) []byte {
+	t.Helper()
+	members, err := archiveMembers(archivePath)
+	if err != nil {
+		t.Fatalf("archiveMembers(%s): %v", archivePath, err)
+	}
+	if len(members) != 1 {
+		t.Fatalf("%s has %d members, want 1", archivePath, len(members))
+	}
+	return members[0].data
+}
+
 func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	sealable(t)
 	dir := t.TempDir()
 	in := archive(t, dir, engineC)
-	out := filepath.Join(dir, "sealed", "libengine.a")
-	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+	outDir := filepath.Join(dir, "sealed")
+	out := filepath.Join(outDir, "libengine.a")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := seal(in, "ea_", out); err != nil {
@@ -77,7 +92,22 @@ func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("no archive written: %v", err)
 	}
-	if err := verifyObject(strings.TrimSuffix(out, ".a")+".o", "ea_"); err != nil {
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(out) {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("output dir entries = %v, want only [%s]", names, filepath.Base(out))
+	}
+	memberPath := filepath.Join(t.TempDir(), "libengine.o")
+	if err := os.WriteFile(memberPath, sealedMember(t, out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyObject(memberPath, "ea_"); err != nil {
 		t.Fatalf("sealed object does not verify: %v", err)
 	}
 }
@@ -145,7 +175,7 @@ func TestCommonSymbolsDoNotCrossTheSeal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seal: %v", err)
 		}
-		f, ferr := elf.Open(filepath.Join(dir, "sealed.o"))
+		f, ferr := elf.NewFile(bytes.NewReader(sealedMember(t, out)))
 		if ferr != nil {
 			t.Fatal(ferr)
 		}
@@ -370,5 +400,144 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 	}
 	if _, err := archiveMembers(arFile(t, "#1/zz", []byte("abcdefgh"))); err == nil {
 		t.Error("a non-numeric BSD name length was accepted")
+	}
+}
+
+func assertNoArtifacts(t *testing.T, outDir, out string) {
+	t.Helper()
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("os.Stat(%s) = %v, want os.ErrNotExist", out, err)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%s): %v", outDir, err)
+	}
+	if len(entries) != 0 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("expected %s to be empty after failed seal, found %v", outDir, names)
+	}
+}
+
+func TestSealForensicNonEmissionOnVerifyFailure(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	in := archive(t, dir, engineC)
+	outDir := mkdirAll(t, dir, "out")
+	out := filepath.Join(outDir, "libengine.a")
+
+	err := seal(in, "other_", out)
+	if err == nil || !strings.Contains(err.Error(), "export nothing") {
+		t.Fatalf("seal with non-matching prefix: err = %v, want export nothing refusal", err)
+	}
+	assertNoArtifacts(t, outDir, out)
+}
+
+func TestSealForensicNonEmissionRemovesStaleOutput(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	in := archive(t, dir, engineC)
+	outDir := mkdirAll(t, dir, "out")
+	out := filepath.Join(outDir, "libengine.a")
+
+	// Pre-populate out with a valid sealed archive from an earlier run.
+	if err := seal(in, "ea_", out); err != nil {
+		t.Fatalf("initial seal: %v", err)
+	}
+	if _, err := os.Stat(out); err != nil {
+		t.Fatalf("initial seal did not write %s: %v", out, err)
+	}
+
+	// Re-seal with a failing prefix; the stale archive must be removed and no
+	// intermediates or staging directories may remain.
+	err := seal(in, "other_", out)
+	if err == nil || !strings.Contains(err.Error(), "export nothing") {
+		t.Fatalf("re-seal with non-matching prefix: err = %v, want export nothing refusal", err)
+	}
+	assertNoArtifacts(t, outDir, out)
+}
+
+func TestSealForensicNonEmissionOnArchiveMismatch(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	in := archive(t, mkdirAll(t, dir, "in"), engineC)
+	other := archive(t, mkdirAll(t, dir, "other"), commonC)
+	outDir := mkdirAll(t, dir, "out")
+	out := filepath.Join(outDir, "libengine.a")
+
+	// Fake AR that exits 0 but writes a different archive instead of packing obj.
+	fakeAR := filepath.Join(dir, "fake-ar.sh")
+	script := fmt.Sprintf("#!/bin/sh\ncp %q \"$2\"\n", other)
+	if err := os.WriteFile(fakeAR, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AR", fakeAR)
+
+	err := seal(in, "ea_", out)
+	if err == nil || !strings.Contains(err.Error(), "does not hold the verified object") {
+		t.Fatalf("seal with mismatched ar output: err = %v, want archiveHoldsExactly refusal", err)
+	}
+	if strings.Contains(err.Error(), "removed") {
+		t.Fatalf("error %q still contains misleading 'removed' wording", err)
+	}
+	assertNoArtifacts(t, outDir, out)
+}
+
+func TestSealInPlacePreservesInputOnFailureAndReplacesOnSuccess(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	workDir := mkdirAll(t, dir, "work")
+	in := archive(t, workDir, engineC)
+	origBytes, err := os.ReadFile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Failed in-place seal must not delete the input archive or leave staging files.
+	if err := seal(in, "other_", in); err == nil {
+		t.Fatal("in-place seal with non-matching prefix succeeded, want error")
+	}
+	gotBytes, err := os.ReadFile(in)
+	if err != nil {
+		t.Fatalf("input archive missing after failed in-place seal: %v", err)
+	}
+	if !bytes.Equal(gotBytes, origBytes) {
+		t.Fatal("input archive was modified by failed in-place seal")
+	}
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".gussetseal-") || strings.HasSuffix(e.Name(), ".exports") || e.Name() == "libengine.o" {
+			t.Fatalf("unexpected staging artifact %q left after failed in-place seal", e.Name())
+		}
+	}
+
+	// Successful in-place seal replaces the archive atomically.
+	if err := seal(in, "ea_", in); err != nil {
+		t.Fatalf("in-place seal: %v", err)
+	}
+	memberPath := filepath.Join(t.TempDir(), "libengine.o")
+	if err := os.WriteFile(memberPath, sealedMember(t, in), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyObject(memberPath, "ea_"); err != nil {
+		t.Fatalf("in-place sealed object does not verify: %v", err)
+	}
+}
+
+func TestSealMissingParentDirFailsCleanly(t *testing.T) {
+	sealable(t)
+	dir := t.TempDir()
+	in := archive(t, dir, engineC)
+	out := filepath.Join(dir, "does-not-exist", "libengine.a")
+	if err := seal(in, "ea_", out); err == nil {
+		t.Fatal("seal into missing parent directory succeeded, want error")
+	}
+	if _, err := os.Stat(filepath.Dir(out)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing parent directory should not be created: stat err = %v", err)
 	}
 }
