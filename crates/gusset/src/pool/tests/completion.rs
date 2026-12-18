@@ -98,7 +98,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     // A ticket no other test in this binary issues, to find its log line.
     let ticket = 0x0E07_C0DE_u64;
     let _drain = lock_recover(&crate::ffi::LOG_RING_DRAIN_LOCK);
-    handle.complete(ticket, JobResult::Ok(Vec::new()), false);
+    handle.complete(ticket, JobResult::Ok(Vec::new()), false, None);
 
     assert!(
         handle.is_poisoned(),
@@ -727,6 +727,147 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
         "an abandoned spill was counted as a record in the pipe; the reader \
              would poll for it instead of parking"
     );
+    // SAFETY: the read end is still owned by this test; close() took the write end.
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// With GUSSET_FLAG_TELEMETRY clear, a real worker completing through the ring
+/// must perform zero writes to Slot offsets 72..96.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn worker_with_telemetry_flag_clear_leaves_slot_telemetry_untouched() {
+    use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
+    use crate::pool::ring::SlotTelemetry;
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let ring = handle.attach_ring().must("attach_ring");
+
+    let sentinel = SlotTelemetry {
+        queue_delay_ns: 0xDEAD_BEEF_CAFE_BABE,
+        exec_ns: 0x1122_3344_5566_7788,
+        worker_id: 0xABCD_1234,
+        outcome_flags: 0x5678_EF01,
+    };
+    ring.set_slot_telemetry_sentinel_for_test(0, sentinel);
+
+    let header = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
+        ..Default::default()
+    };
+    let ticket = handle.submit(header, &[0, 42], 0).must("submit");
+
+    let mut head = 0u64;
+    let start = std::time::Instant::now();
+    let (words, got) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "timed out waiting for ring completion"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(words[0] & !INLINE_RECORD_FLAG, ticket);
+    assert_eq!(
+        got, sentinel,
+        "worker must not write Slot offsets 72..96 when GUSSET_FLAG_TELEMETRY is clear"
+    );
+
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test; close() took the write end.
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// With GUSSET_FLAG_TELEMETRY set, a real worker writes queue_delay_ns,
+/// exec_ns, worker_id, and outcome_flags into Slot offsets 72..96.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn worker_with_telemetry_flag_set_populates_slot_telemetry() {
+    use crate::header::{GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TELEMETRY};
+    use crate::pool::ring::{
+        SlotTelemetry, TELEMETRY_OUTCOME_ERR, TELEMETRY_OUTCOME_INLINE, TELEMETRY_OUTCOME_OK,
+        TELEMETRY_OUTCOME_PANIC,
+    };
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let ring = handle.attach_ring().must("attach_ring");
+
+    let sentinel = SlotTelemetry {
+        queue_delay_ns: u64::MAX,
+        exec_ns: u64::MAX,
+        worker_id: u32::MAX,
+        outcome_flags: u32::MAX,
+    };
+    ring.set_slot_telemetry_sentinel_for_test(0, sentinel);
+
+    let header = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE
+            | GUSSET_FLAG_INLINE_COMPLETION
+            | GUSSET_FLAG_TELEMETRY,
+        ..Default::default()
+    };
+    // Diagnostic mode 0 = echo (small inline success).
+    let ticket_ok = handle.submit(header, &[0, 7], 0).must("submit ok");
+
+    let mut head = 0u64;
+    let start = std::time::Instant::now();
+    let (words, tel_ok) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::yield_now();
+    };
+    assert_eq!(words[0] & !INLINE_RECORD_FLAG, ticket_ok);
+    assert_ne!(tel_ok.queue_delay_ns, u64::MAX);
+    assert_ne!(tel_ok.exec_ns, u64::MAX);
+    assert_eq!(tel_ok.worker_id, 0);
+    assert_eq!(
+        tel_ok.outcome_flags,
+        TELEMETRY_OUTCOME_OK | TELEMETRY_OUTCOME_INLINE
+    );
+
+    // Unregistered nonzero opcode returns Err (non-inline, stored for take).
+    let err_header = CallHeader {
+        flags: GUSSET_FLAG_TELEMETRY,
+        reserved: 99_999,
+        ..Default::default()
+    };
+    let ticket_err = handle.submit(err_header, &[0], 0).must("submit err");
+    let start = std::time::Instant::now();
+    let (words_err, tel_err) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::yield_now();
+    };
+    assert_eq!(words_err[0], ticket_err);
+    assert_eq!(tel_err.worker_id, 0);
+    assert_eq!(tel_err.outcome_flags, TELEMETRY_OUTCOME_ERR);
+
+    // Diagnostic mode 1 = plain panic (non-inline, poisons handle).
+    let ticket_panic = handle.submit(header, &[1], 0).must("submit panic");
+    let start = std::time::Instant::now();
+    let (words_panic, tel_panic) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::yield_now();
+    };
+    assert_eq!(words_panic[0], ticket_panic);
+    assert_eq!(tel_panic.worker_id, 0);
+    assert_eq!(tel_panic.outcome_flags, TELEMETRY_OUTCOME_PANIC);
+
+    handle.close().must("close");
     // SAFETY: the read end is still owned by this test; close() took the write end.
     unsafe {
         libc::close(r);

@@ -266,6 +266,10 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagTelemetry asks Rust workers to write per-call telemetry into the
+// completion ring slot (offsets 72..96). See GUSSET_FLAG_TELEMETRY in gusset.h.
+const FlagTelemetry uint32 = C.GUSSET_FLAG_TELEMETRY
+
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
@@ -498,12 +502,27 @@ type Ring struct {
 
 // Completion ring layout (gusset.h).
 const (
-	RingOffCapacity   = uintptr(C.GUSSET_RING_OFF_CAPACITY)
-	RingOffSlotBytes  = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
-	RingOffWaiting    = uintptr(C.GUSSET_RING_OFF_WAITING)
-	RingOffOverflow   = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
-	RingSlotBytes     = uintptr(C.GUSSET_RING_SLOT_BYTES)
-	RingSlotOffRecord = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingOffCapacity         = uintptr(C.GUSSET_RING_OFF_CAPACITY)
+	RingOffSlotBytes        = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
+	RingOffWaiting          = uintptr(C.GUSSET_RING_OFF_WAITING)
+	RingOffOverflow         = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
+	RingSlotBytes           = uintptr(C.GUSSET_RING_SLOT_BYTES)
+	RingSlotOffRecord       = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingSlotOffQueueDelayNS = uintptr(C.GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS)
+	RingSlotOffExecNS       = uintptr(C.GUSSET_RING_SLOT_OFF_EXEC_NS)
+	RingSlotOffWorkerID     = uintptr(C.GUSSET_RING_SLOT_OFF_WORKER_ID)
+	RingSlotOffOutcomeFlags = uintptr(C.GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS)
+)
+
+// Ring slot telemetry outcome flags (gusset.h).
+const (
+	TelemetryOutcomeOK        uint32 = C.GUSSET_TELEMETRY_OUTCOME_OK
+	TelemetryOutcomeBuffer    uint32 = C.GUSSET_TELEMETRY_OUTCOME_BUFFER
+	TelemetryOutcomeErr       uint32 = C.GUSSET_TELEMETRY_OUTCOME_ERR
+	TelemetryOutcomePanic     uint32 = C.GUSSET_TELEMETRY_OUTCOME_PANIC
+	TelemetryOutcomeCancelled uint32 = C.GUSSET_TELEMETRY_OUTCOME_CANCELLED
+	TelemetryOutcomeDeadline  uint32 = C.GUSSET_TELEMETRY_OUTCOME_DEADLINE
+	TelemetryOutcomeInline    uint32 = C.GUSSET_TELEMETRY_OUTCOME_INLINE
 )
 
 // HandleRing attaches a completion ring to the handle.

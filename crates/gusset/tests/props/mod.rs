@@ -362,7 +362,7 @@ pub fn check_ring(min_slots: u8, ops: &[u8]) {
                 encode_record(next_ticket, Some(&data))
             };
             next_ticket += 1;
-            let ok = ring.try_publish(&rec);
+            let ok = ring.try_publish(&rec, None);
             assert_eq!(
                 ok,
                 model.len() < cap,

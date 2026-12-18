@@ -60,6 +60,11 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: the caller wants per-call Rust worker telemetry written into the
+ * completion ring slot (offsets 72..96: queue_delay_ns, exec_ns, worker_id,
+ * outcome_flags). When clear, workers skip the end-of-execution clock read and
+ * perform zero atomic stores to the slot's telemetry region. */
+#define GUSSET_FLAG_TELEMETRY 4u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
@@ -153,6 +158,20 @@ typedef struct GussetRing GussetRing;
 #define GUSSET_RING_OFF_OVERFLOW 128u
 #define GUSSET_RING_SLOT_BYTES 128u
 #define GUSSET_RING_SLOT_OFF_RECORD 8u
+#define GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS 72u
+#define GUSSET_RING_SLOT_OFF_EXEC_NS 80u
+#define GUSSET_RING_SLOT_OFF_WORKER_ID 88u
+#define GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS 92u
+
+/* Outcome flag bits written into Slot.outcome_flags when GUSSET_FLAG_TELEMETRY
+ * is set on CallHeader.flags. */
+#define GUSSET_TELEMETRY_OUTCOME_OK 1u
+#define GUSSET_TELEMETRY_OUTCOME_BUFFER 2u
+#define GUSSET_TELEMETRY_OUTCOME_ERR 4u
+#define GUSSET_TELEMETRY_OUTCOME_PANIC 8u
+#define GUSSET_TELEMETRY_OUTCOME_CANCELLED 16u
+#define GUSSET_TELEMETRY_OUTCOME_DEADLINE 32u
+#define GUSSET_TELEMETRY_OUTCOME_INLINE 64u
 
 void gusset_abi_layout(AbiLayout* out);
 /* Named-field offsets and sizes of the four structs above, in declaration

@@ -27,6 +27,20 @@ type callResult struct {
 	err  error
 }
 
+// callTiming records Go-side submission timestamps for a ticket when
+// handleState.observer is non-nil.
+type callTiming struct {
+	start   time.Time
+	semWait time.Duration
+}
+
+// pendingObservation holds a completion's CallStats when deliver runs before
+// submitInput has registered the ticket's callTiming under mu.
+type pendingObservation struct {
+	stats       CallStats
+	completedAt time.Time
+}
+
 // handleState owns the active Gusset runtime session resources (I4).
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
@@ -96,6 +110,13 @@ type handleState struct {
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// observer is the optional per-call telemetry callback (WithCallObserver).
+	// Nil on unobserved handles, keeping GUSSET_FLAG_TELEMETRY clear.
+	observer func(CallStats)
+	// callTimings and pendingObserve are allocated and accessed only when
+	// observer != nil (guarded by mu).
+	callTimings    map[uint64]callTiming
+	pendingObserve map[uint64]pendingObservation
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -207,9 +228,14 @@ func Open(opts ...Option) (*Handle, error) {
 		}
 	}
 
+	callFlags := cfg.callFlags | ffi.FlagInlineCompletion
+	if cfg.observer != nil {
+		callFlags |= ffi.FlagTelemetry
+	}
+
 	state := &handleState{
 		ptr:           hPtr,
-		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
+		callFlags:     callFlags,
 		defaultOpcode: cfg.defaultOpcode,
 		bufBudget:     cfg.bufferBudget,
 		sem:           make(chan struct{}, cfg.poolSize),
@@ -230,6 +256,11 @@ func Open(opts ...Option) (*Handle, error) {
 			return DefaultMaxUncollected
 		}(),
 		uncollectedCh: make(chan struct{}, 1),
+		observer:      cfg.observer,
+	}
+	if cfg.observer != nil {
+		state.callTimings = make(map[uint64]callTiming)
+		state.pendingObserve = make(map[uint64]pendingObservation)
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -328,6 +359,12 @@ func (s *handleState) close() error {
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
+	if s.callTimings != nil {
+		clear(s.callTimings)
+	}
+	if s.pendingObserve != nil {
+		clear(s.pendingObserve)
+	}
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem

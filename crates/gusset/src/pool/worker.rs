@@ -2,8 +2,14 @@
 
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
+use super::ring::{
+    SlotTelemetry, TELEMETRY_OUTCOME_BUFFER, TELEMETRY_OUTCOME_CANCELLED,
+    TELEMETRY_OUTCOME_DEADLINE, TELEMETRY_OUTCOME_ERR, TELEMETRY_OUTCOME_OK,
+    TELEMETRY_OUTCOME_PANIC,
+};
 use super::{lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
 use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
+use crate::header::CancelReason;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -29,83 +35,134 @@ pub(super) struct Startup {
     ready: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// Encodes a [`JobResult`] into `TELEMETRY_OUTCOME_*` bit flags.
+fn outcome_flags_for(result: &JobResult) -> u32 {
+    match result {
+        JobResult::Ok(_) => TELEMETRY_OUTCOME_OK,
+        JobResult::Buffer(_) => TELEMETRY_OUTCOME_BUFFER,
+        JobResult::Err(_) => TELEMETRY_OUTCOME_ERR,
+        JobResult::Panic { .. } => TELEMETRY_OUTCOME_PANIC,
+        JobResult::Cancelled(CancelReason::Explicit) => TELEMETRY_OUTCOME_CANCELLED,
+        JobResult::Cancelled(CancelReason::DeadlineExceeded) => {
+            TELEMETRY_OUTCOME_CANCELLED | TELEMETRY_OUTCOME_DEADLINE
+        }
+    }
+}
+
 /// Runs one dequeued work unit to a result: early cancellation, the engine call
 /// behind its panic firewall, and the refusal of aliased output buffers.
 ///
 /// The worker calls this under a second `catch_unwind`, so the unit — and the
 /// input payload it owns — is consumed and dropped in here, inside that firewall.
-fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
+///
+/// When `wants_telemetry` is true, captures `queue_delay_ns`, `exec_ns`,
+/// `worker_id`, and `outcome_flags` before dropping `unit.ctx`. When false,
+/// skips the end-of-execution `Instant::now()` read and returns `None`.
+fn execute_unit(
+    weak: &Weak<Handle>,
+    mut unit: WorkUnit,
+    worker_id: u64,
+    wants_telemetry: bool,
+) -> (JobResult, Option<SlotTelemetry>) {
     unit.ctx.mark_dequeued();
 
-    // Check cancellation before starting
-    if let Err(reason) = unit.ctx.check() {
-        return JobResult::Cancelled(reason);
-    }
+    let result = if let Err(reason) = unit.ctx.check() {
+        JobResult::Cancelled(reason)
+    } else {
+        let slice: &[u8] = match &unit.payload {
+            TaskPayload::Small { len, bytes } => &bytes[..*len as usize],
+            TaskPayload::Inline(vec) => vec.as_slice(),
+            TaskPayload::Shared(buf) => buf.as_slice(),
+        };
 
-    let slice: &[u8] = match &unit.payload {
-        TaskPayload::Small { len, bytes } => &bytes[..*len as usize],
-        TaskPayload::Inline(vec) => vec.as_slice(),
-        TaskPayload::Shared(buf) => buf.as_slice(),
+        // Discard any location a previous, already-handled panic left for this
+        // thread. Entries are keyed by thread id only, and a panic propagated with
+        // `resume_unwind` (rayon, cross-thread joins) never runs the hook, so the
+        // stale entry was reported as this job's panic site.
+        let _ = take_panic_location();
+        let dispatch_res = catch_unwind(AssertUnwindSafe(|| default_dispatch(&unit.ctx, slice)));
+
+        match dispatch_res {
+            Ok(Ok(JobOutput::Bytes(out))) => JobResult::Ok(out),
+            // An engine that returns its *input* buffer as its output aliases memory
+            // the caller still owns. Go frees a take buffer once it has copied the
+            // result out, so the caller's live `*Buffer` would be released underneath
+            // it and its `Bytes()` slice left pointing at freed pages — a
+            // use-after-free an adopter engine can open by writing the obvious echo.
+            // Refusing it turns that into a returned error.
+            //
+            // Id 0 is refused for the same reason it can never be valid: ids start at
+            // 1, so a zero here is an engine returning a default rather than a buffer
+            // it allocated.
+            Ok(Ok(JobOutput::Buffer(buf_id))) if buf_id == 0 || buf_id == unit.input_buffer_id => {
+                JobResult::Err(format!(
+                    "engine returned buffer id {} as its output: {}; \
+                     allocate a new buffer for the result",
+                    buf_id,
+                    if buf_id == 0 {
+                        "id 0 is never a live buffer"
+                    } else {
+                        "that is the input buffer, which the caller still owns"
+                    }
+                ))
+            }
+            Ok(Ok(JobOutput::Allocated(out))) => match weak.upgrade() {
+                Some(h) => h.adopt_output(out),
+                None => JobResult::Err("handle is closed".to_string()),
+            },
+            Ok(Ok(JobOutput::Buffer(buf_id))) => match weak.upgrade() {
+                Some(h) => {
+                    let live: &Handle = &h;
+                    match live.claim_output(buf_id) {
+                        Ok(()) => JobResult::Buffer(buf_id),
+                        Err(e) => JobResult::Err(e),
+                    }
+                }
+                None => JobResult::Err("handle is closed".to_string()),
+            },
+            // An engine that stops because `ctx.check()` failed reports it in its
+            // own words ("deadline exceeded"), and Go classifies a cancel only by the
+            // runtime's exact message. Re-checking here makes the runtime, not the
+            // engine's wording, decide: the documented I3 pattern now surfaces as
+            // context.DeadlineExceeded / context.Canceled. An unrelated engine error
+            // that lands after the deadline is reported as the deadline — the
+            // caller's deadline had passed either way, and Go's ctx says the same.
+            Ok(Err(err)) => match unit.ctx.check() {
+                Err(reason) => JobResult::Cancelled(reason),
+                Ok(()) => JobResult::Err(err),
+            },
+            Err(payload) => caught_panic(weak, payload, |msg| msg),
+        }
     };
 
-    // Discard any location a previous, already-handled panic left for this
-    // thread. Entries are keyed by thread id only, and a panic propagated with
-    // `resume_unwind` (rayon, cross-thread joins) never runs the hook, so the
-    // stale entry was reported as this job's panic site.
-    let _ = take_panic_location();
-    let dispatch_res = catch_unwind(AssertUnwindSafe(|| default_dispatch(&unit.ctx, slice)));
+    let telemetry = if wants_telemetry {
+        let finish = std::time::Instant::now();
+        let queue_delay_ns = unit
+            .ctx
+            .queue_delay()
+            .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        let exec_ns = unit
+            .ctx
+            .dequeued_at()
+            .map(|d| {
+                finish
+                    .saturating_duration_since(d)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64
+            })
+            .unwrap_or(0);
+        Some(SlotTelemetry {
+            queue_delay_ns,
+            exec_ns,
+            worker_id: worker_id as u32,
+            outcome_flags: outcome_flags_for(&result),
+        })
+    } else {
+        None
+    };
 
-    match dispatch_res {
-        Ok(Ok(JobOutput::Bytes(out))) => JobResult::Ok(out),
-        // An engine that returns its *input* buffer as its output aliases memory
-        // the caller still owns. Go frees a take buffer once it has copied the
-        // result out, so the caller's live `*Buffer` would be released underneath
-        // it and its `Bytes()` slice left pointing at freed pages — a
-        // use-after-free an adopter engine can open by writing the obvious echo.
-        // Refusing it turns that into a returned error.
-        //
-        // Id 0 is refused for the same reason it can never be valid: ids start at
-        // 1, so a zero here is an engine returning a default rather than a buffer
-        // it allocated.
-        Ok(Ok(JobOutput::Buffer(buf_id))) if buf_id == 0 || buf_id == unit.input_buffer_id => {
-            JobResult::Err(format!(
-                "engine returned buffer id {} as its output: {}; \
-                 allocate a new buffer for the result",
-                buf_id,
-                if buf_id == 0 {
-                    "id 0 is never a live buffer"
-                } else {
-                    "that is the input buffer, which the caller still owns"
-                }
-            ))
-        }
-        Ok(Ok(JobOutput::Allocated(out))) => match weak.upgrade() {
-            Some(h) => h.adopt_output(out),
-            None => JobResult::Err("handle is closed".to_string()),
-        },
-        Ok(Ok(JobOutput::Buffer(buf_id))) => match weak.upgrade() {
-            Some(h) => {
-                let live: &Handle = &h;
-                match live.claim_output(buf_id) {
-                    Ok(()) => JobResult::Buffer(buf_id),
-                    Err(e) => JobResult::Err(e),
-                }
-            }
-            None => JobResult::Err("handle is closed".to_string()),
-        },
-        // An engine that stops because `ctx.check()` failed reports it in its
-        // own words ("deadline exceeded"), and Go classifies a cancel only by the
-        // runtime's exact message. Re-checking here makes the runtime, not the
-        // engine's wording, decide: the documented I3 pattern now surfaces as
-        // context.DeadlineExceeded / context.Canceled. An unrelated engine error
-        // that lands after the deadline is reported as the deadline — the
-        // caller's deadline had passed either way, and Go's ctx says the same.
-        Ok(Err(err)) => match unit.ctx.check() {
-            Err(reason) => JobResult::Cancelled(reason),
-            Ok(()) => JobResult::Err(err),
-        },
-        Err(payload) => caught_panic(weak, payload, |msg| msg),
-    }
+    (result, telemetry)
 }
 
 /// The result for a panic caught on a worker, either firewall: the handle is
@@ -155,6 +212,7 @@ fn deliver(
     ticket: u64,
     result: JobResult,
     wants_inline: bool,
+    mut telemetry: Option<SlotTelemetry>,
     #[cfg(test)] trace: [u8; 16],
 ) {
     let Some(h) = weak.upgrade() else {
@@ -169,12 +227,17 @@ fn deliver(
     }));
     let result = match stored {
         Ok(r) => r,
-        Err(payload) => caught_panic(weak, payload, |msg| {
-            format!("worker fault storing the result: {}", msg)
-        }),
+        Err(payload) => {
+            if let Some(ref mut t) = telemetry {
+                t.outcome_flags = TELEMETRY_OUTCOME_PANIC;
+            }
+            caught_panic(weak, payload, |msg| {
+                format!("worker fault storing the result: {}", msg)
+            })
+        }
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        h.complete(ticket, result, wants_inline)
+        h.complete(ticket, result, wants_inline, telemetry)
     })) {
         if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
             crate::ffi::log_event(&format!(
@@ -410,9 +473,15 @@ impl Handle {
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
                         #[cfg(test)]
                         let trace = unit.ctx.header().trace_id;
-                        let wants_inline = unit.ctx.header().flags
-                            & crate::header::GUSSET_FLAG_INLINE_COMPLETION
-                            != 0;
+                        let flags = unit.ctx.header().flags;
+                        let wants_inline =
+                            flags & crate::header::GUSSET_FLAG_INLINE_COMPLETION != 0;
+                        let wants_telemetry = flags & crate::header::GUSSET_FLAG_TELEMETRY != 0;
+                        let submit_instant = if wants_telemetry {
+                            Some(unit.ctx.submit_instant())
+                        } else {
+                            None
+                        };
 
                         // The engine call has its own firewall inside execute_unit;
                         // this one covers everything around it, including dropping
@@ -424,13 +493,22 @@ impl Handle {
                         // a panic while publishing is not retried (it could
                         // duplicate the ticket), so that ticket may stay
                         // uncompleted until Close or its deadline.
-                        let result = match catch_unwind(AssertUnwindSafe(|| {
-                            execute_unit(&weak_clone, unit)
+                        let (result, telemetry) = match catch_unwind(AssertUnwindSafe(|| {
+                            execute_unit(&weak_clone, unit, worker_id, wants_telemetry)
                         })) {
-                            Ok(r) => r,
-                            Err(payload) => caught_panic(&weak_clone, payload, |msg| {
-                                format!("worker fault outside the engine call: {}", msg)
-                            }),
+                            Ok(pair) => pair,
+                            Err(payload) => {
+                                let res = caught_panic(&weak_clone, payload, |msg| {
+                                    format!("worker fault outside the engine call: {}", msg)
+                                });
+                                let tel = submit_instant.map(|si| SlotTelemetry {
+                                    queue_delay_ns: 0,
+                                    exec_ns: si.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                                    worker_id: worker_id as u32,
+                                    outcome_flags: TELEMETRY_OUTCOME_PANIC,
+                                });
+                                (res, tel)
+                            }
                         };
 
                         // Store result and wake netpoller if handle still alive.
@@ -446,6 +524,7 @@ impl Handle {
                                 ticket,
                                 result,
                                 wants_inline,
+                                telemetry,
                                 #[cfg(test)]
                                 trace,
                             )

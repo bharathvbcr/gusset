@@ -42,6 +42,16 @@ const ticketReaderSpin = 50 * time.Microsecond
 // It is the ceiling, not a fixed window: see ticketReader.gapEWMA.
 const ticketReaderSpinBusy = 200 * time.Microsecond
 
+// slotTelemetry holds the per-call Rust worker telemetry read from a ring slot
+// (offsets 72..96). available is false for pipe overflow or pipe-only records.
+type slotTelemetry struct {
+	queueDelayNS uint64
+	execNS       uint64
+	workerID     uint32
+	outcomeFlags uint32
+	available    bool
+}
+
 // ticketReader reads completion records, several per system call.
 //
 // It used to be one io.ReadFull of 8 bytes per ticket, which under parallel
@@ -91,6 +101,12 @@ type ticketReader struct {
 	// yieldEachPoll reports whether a poll must yield its P (see pollPause).
 	// nil means always, for a reader that is not attached to a handle.
 	yieldEachPoll func() bool
+	// readTelemetry is true when the handle has a CallObserver configured
+	// (GUSSET_FLAG_TELEMETRY). When false, popRing skips all loads from
+	// Slot offsets 72..96.
+	readTelemetry bool
+	// lastTelemetry holds the telemetry for the most recently returned record.
+	lastTelemetry slotTelemetry
 }
 
 // readOnce behaviours on EAGAIN.
@@ -139,6 +155,9 @@ func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err err
 				continue
 			}
 			tr.overflowSeen++
+			if tr.readTelemetry {
+				tr.lastTelemetry = slotTelemetry{available: false}
+			}
 			tr.completed()
 			return t, d, in, nil
 		}
@@ -191,6 +210,15 @@ func (tr *ticketReader) popRing() (uint64, []byte, bool, error) {
 		// Tickets start at 1 and a ring slot never carries a wake token, so a
 		// zero id is a corrupt slot, not a completion.
 		return 0, nil, false, fmt.Errorf("gusset: corrupt ring record (ticket 0)")
+	}
+	if tr.readTelemetry {
+		tr.lastTelemetry = slotTelemetry{
+			queueDelayNS: atomic.LoadUint64((*uint64)(unsafe.Add(slot, ffi.RingSlotOffQueueDelayNS))),
+			execNS:       atomic.LoadUint64((*uint64)(unsafe.Add(slot, ffi.RingSlotOffExecNS))),
+			workerID:     atomic.LoadUint32((*uint32)(unsafe.Add(slot, ffi.RingSlotOffWorkerID))),
+			outcomeFlags: atomic.LoadUint32((*uint32)(unsafe.Add(slot, ffi.RingSlotOffOutcomeFlags))),
+			available:    true,
+		}
 	}
 	atomic.StoreUint64((*uint64)(slot), tr.head+tr.ring.Capacity)
 	tr.head++
@@ -299,6 +327,9 @@ func (tr *ticketReader) nextPipe() (ticket uint64, data []byte, inline bool, err
 				return 0, nil, false, fmt.Errorf("gusset: corrupt completion record (ticket 0)")
 			}
 			tr.start += size
+			if tr.readTelemetry {
+				tr.lastTelemetry = slotTelemetry{available: false}
+			}
 			tr.completed()
 			return t, d, in, nil
 		}

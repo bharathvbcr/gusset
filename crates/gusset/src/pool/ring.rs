@@ -39,13 +39,48 @@ pub const RING_SLOT_BYTES: usize = 128;
 /// Record words per slot (the record format of the pipe protocol).
 const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
 
+/// Outcome bit flags written into `Slot::outcome_flags` when
+/// `GUSSET_FLAG_TELEMETRY` is set on `CallHeader::flags`.
+pub const TELEMETRY_OUTCOME_OK: u32 = 1 << 0;
+/// Result was returned via a Rust buffer (`JobResult::Buffer`).
+pub const TELEMETRY_OUTCOME_BUFFER: u32 = 1 << 1;
+/// Engine or runtime returned an error (`JobResult::Err`).
+pub const TELEMETRY_OUTCOME_ERR: u32 = 1 << 2;
+/// Panic was caught by the worker firewall (`JobResult::Panic`).
+pub const TELEMETRY_OUTCOME_PANIC: u32 = 1 << 3;
+/// Job was cancelled (`JobResult::Cancelled`).
+pub const TELEMETRY_OUTCOME_CANCELLED: u32 = 1 << 4;
+/// Job cancellation was caused by deadline expiry (`CancelReason::DeadlineExceeded`).
+pub const TELEMETRY_OUTCOME_DEADLINE: u32 = 1 << 5;
+/// Small result was carried inline in the completion record.
+pub const TELEMETRY_OUTCOME_INLINE: u32 = 1 << 6;
+
+/// Per-call Rust worker telemetry written into a ring slot when
+/// `GUSSET_FLAG_TELEMETRY` is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotTelemetry {
+    /// Nanoseconds spent waiting in the worker queue before dequeue.
+    pub queue_delay_ns: u64,
+    /// Nanoseconds spent executing the work unit on the worker thread.
+    pub exec_ns: u64,
+    /// Monotonic worker ID that executed the unit.
+    pub worker_id: u32,
+    /// Bitmask of `TELEMETRY_OUTCOME_*` flags.
+    pub outcome_flags: u32,
+}
+
 /// One slot. `words` holds a completion record exactly as the pipe protocol
 /// would carry it: `[ticket | INLINE_RECORD_FLAG][len][data padded to 8]`, or a
-/// bare ticket in word 0.
+/// bare ticket in word 0. Offsets 72..96 hold optional per-call telemetry
+/// written only when `GUSSET_FLAG_TELEMETRY` is set.
 #[repr(C, align(128))]
 pub struct Slot {
     seq: AtomicU64,
     words: [AtomicU64; RECORD_WORDS],
+    queue_delay_ns: AtomicU64,
+    exec_ns: AtomicU64,
+    worker_id: AtomicU32,
+    outcome_flags: AtomicU32,
 }
 
 /// The ring's shared header. Each field another thread writes sits on its
@@ -86,6 +121,10 @@ impl Ring {
             .map(|i| Slot {
                 seq: AtomicU64::new(i as u64),
                 words: std::array::from_fn(|_| AtomicU64::new(0)),
+                queue_delay_ns: AtomicU64::new(0),
+                exec_ns: AtomicU64::new(0),
+                worker_id: AtomicU32::new(0),
+                outcome_flags: AtomicU32::new(0),
             })
             .collect();
         Ring {
@@ -117,7 +156,12 @@ impl Ring {
 
     /// Publishes `record` (at most `INLINE_RECORD_MAX` bytes, a multiple of
     /// 8), or returns false when the ring is full.
-    pub fn try_publish(&self, record: &[u8]) -> bool {
+    ///
+    /// When `telemetry` is `Some(t)`, writes `queue_delay_ns`, `exec_ns`,
+    /// `worker_id`, and `outcome_flags` into `Slot` offsets `72..96` before the
+    /// release store of `seq`. When `None`, performs zero stores to offsets
+    /// `72..96`.
+    pub fn try_publish(&self, record: &[u8], telemetry: Option<SlotTelemetry>) -> bool {
         debug_assert!(record.len() <= INLINE_RECORD_MAX && record.len().is_multiple_of(8));
         let mut pos = self.shared.tail.load(Ordering::Relaxed);
         loop {
@@ -134,6 +178,13 @@ impl Ring {
                         let (words, _) = record.as_chunks::<8>();
                         for (w, chunk) in slot.words.iter().zip(words) {
                             w.store(u64::from_ne_bytes(*chunk), Ordering::Relaxed);
+                        }
+                        if let Some(t) = telemetry {
+                            slot.queue_delay_ns
+                                .store(t.queue_delay_ns, Ordering::Relaxed);
+                            slot.exec_ns.store(t.exec_ns, Ordering::Relaxed);
+                            slot.worker_id.store(t.worker_id, Ordering::Relaxed);
+                            slot.outcome_flags.store(t.outcome_flags, Ordering::Relaxed);
                         }
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
                         return true;
@@ -167,18 +218,47 @@ impl Ring {
     }
 
     /// Test helper: takes the next completion as the reader would, returning
-    /// its record words.
+    /// its record words and raw telemetry fields.
     #[cfg(test)]
-    pub fn pop_for_test(&self, head: &mut u64) -> Option<[u64; RECORD_WORDS]> {
+    pub fn pop_with_telemetry_for_test(
+        &self,
+        head: &mut u64,
+    ) -> Option<([u64; RECORD_WORDS], SlotTelemetry)> {
         let slot = &self.slots[(*head & self.mask) as usize];
         if slot.seq.load(Ordering::Acquire) != head.wrapping_add(1) {
             return None;
         }
         let words = std::array::from_fn(|i| slot.words[i].load(Ordering::Relaxed));
+        let telemetry = SlotTelemetry {
+            queue_delay_ns: slot.queue_delay_ns.load(Ordering::Relaxed),
+            exec_ns: slot.exec_ns.load(Ordering::Relaxed),
+            worker_id: slot.worker_id.load(Ordering::Relaxed),
+            outcome_flags: slot.outcome_flags.load(Ordering::Relaxed),
+        };
         slot.seq
             .store(head.wrapping_add(self.mask + 1), Ordering::Release);
         *head = head.wrapping_add(1);
-        Some(words)
+        Some((words, telemetry))
+    }
+
+    /// Test helper: takes the next completion as the reader would, returning
+    /// its record words.
+    #[cfg(test)]
+    pub fn pop_for_test(&self, head: &mut u64) -> Option<[u64; RECORD_WORDS]> {
+        self.pop_with_telemetry_for_test(head).map(|(w, _)| w)
+    }
+
+    /// Test helper: pre-fills the telemetry fields of slot `idx` with a sentinel
+    /// to verify that unobserved publishes perform zero writes to offsets 72..96.
+    #[cfg(test)]
+    pub fn set_slot_telemetry_sentinel_for_test(&self, idx: usize, sentinel: SlotTelemetry) {
+        let slot = &self.slots[idx & self.mask as usize];
+        slot.queue_delay_ns
+            .store(sentinel.queue_delay_ns, Ordering::Relaxed);
+        slot.exec_ns.store(sentinel.exec_ns, Ordering::Relaxed);
+        slot.worker_id.store(sentinel.worker_id, Ordering::Relaxed);
+        slot.outcome_flags
+            .store(sentinel.outcome_flags, Ordering::Relaxed);
     }
 }
 
@@ -192,9 +272,21 @@ pub const RING_OFF_WAITING: usize = std::mem::offset_of!(RingShared, waiting);
 pub const RING_OFF_OVERFLOW: usize = std::mem::offset_of!(RingShared, overflow);
 /// Offset of the record inside a slot (the sequence word comes first).
 pub const RING_SLOT_OFF_RECORD: usize = std::mem::offset_of!(Slot, words);
+/// Offset of `queue_delay_ns` (u64) inside a slot.
+pub const RING_SLOT_OFF_QUEUE_DELAY_NS: usize = std::mem::offset_of!(Slot, queue_delay_ns);
+/// Offset of `exec_ns` (u64) inside a slot.
+pub const RING_SLOT_OFF_EXEC_NS: usize = std::mem::offset_of!(Slot, exec_ns);
+/// Offset of `worker_id` (u32) inside a slot.
+pub const RING_SLOT_OFF_WORKER_ID: usize = std::mem::offset_of!(Slot, worker_id);
+/// Offset of `outcome_flags` (u32) inside a slot.
+pub const RING_SLOT_OFF_OUTCOME_FLAGS: usize = std::mem::offset_of!(Slot, outcome_flags);
 
 const _: () = assert!(std::mem::size_of::<Slot>() == RING_SLOT_BYTES);
 const _: () = assert!(RING_SLOT_OFF_RECORD == 8);
+const _: () = assert!(RING_SLOT_OFF_QUEUE_DELAY_NS == 72);
+const _: () = assert!(RING_SLOT_OFF_EXEC_NS == 80);
+const _: () = assert!(RING_SLOT_OFF_WORKER_ID == 88);
+const _: () = assert!(RING_SLOT_OFF_OUTCOME_FLAGS == 92);
 
 #[cfg(test)]
 mod tests {
@@ -210,15 +302,15 @@ mod tests {
         let r = Ring::new(3);
         assert_eq!(r.shared().capacity, 4);
         for t in 1..=4 {
-            assert!(r.try_publish(&rec(t)));
+            assert!(r.try_publish(&rec(t), None));
         }
         assert!(
-            !r.try_publish(&rec(5)),
+            !r.try_publish(&rec(5), None),
             "a full ring must refuse, not overwrite"
         );
         let mut head = 0;
         assert_eq!(r.pop_for_test(&mut head).map(|w| w[0]), Some(1));
-        assert!(r.try_publish(&rec(5)), "a freed slot is reusable");
+        assert!(r.try_publish(&rec(5), None), "a freed slot is reusable");
         let got: Vec<u64> =
             std::iter::from_fn(|| r.pop_for_test(&mut head).map(|w| w[0])).collect();
         assert_eq!(got, vec![2, 3, 4, 5]);
@@ -251,7 +343,7 @@ mod tests {
                 let r = Arc::clone(&r);
                 let token = Arc::clone(&token);
                 std::thread::spawn(move || {
-                    assert!(r.try_publish(&rec(7)));
+                    assert!(r.try_publish(&rec(7), None));
                     if r.take_waiter() {
                         token.store(true, Ordering::SeqCst);
                     }
@@ -284,7 +376,7 @@ mod tests {
                         let mut record = [0u8; 24];
                         record[..8].copy_from_slice(&t.to_ne_bytes());
                         record[8..16].copy_from_slice(&(!t).to_ne_bytes());
-                        while !r.try_publish(&record) {
+                        while !r.try_publish(&record, None) {
                             std::hint::spin_loop();
                         }
                     }
@@ -308,5 +400,49 @@ mod tests {
         }
         seen.sort_unstable();
         assert!(seen.iter().copied().eq(1..=4 * per));
+    }
+
+    #[test]
+    fn telemetry_none_leaves_slot_offsets_72_to_96_untouched() {
+        let r = Ring::new(2);
+        let sentinel = SlotTelemetry {
+            queue_delay_ns: 0xDEAD_BEEF_CAFE_BABE,
+            exec_ns: 0x1122_3344_5566_7788,
+            worker_id: 0xABCD_1234,
+            outcome_flags: 0x5678_EF01,
+        };
+        r.set_slot_telemetry_sentinel_for_test(0, sentinel);
+        assert!(r.try_publish(&rec(42), None));
+
+        let mut head = 0;
+        let (words, got) = match r.pop_with_telemetry_for_test(&mut head) {
+            Some(v) => v,
+            None => panic!("expected published slot"),
+        };
+        assert_eq!(words[0], 42);
+        assert_eq!(
+            got, sentinel,
+            "try_publish with telemetry=None must not write Slot offsets 72..96"
+        );
+    }
+
+    #[test]
+    fn telemetry_some_writes_all_four_fields_before_release() {
+        let r = Ring::new(2);
+        let want = SlotTelemetry {
+            queue_delay_ns: 12_345,
+            exec_ns: 67_890,
+            worker_id: 3,
+            outcome_flags: TELEMETRY_OUTCOME_OK | TELEMETRY_OUTCOME_INLINE,
+        };
+        assert!(r.try_publish(&rec(99), Some(want)));
+
+        let mut head = 0;
+        let (words, got) = match r.pop_with_telemetry_for_test(&mut head) {
+            Some(v) => v,
+            None => panic!("expected published slot"),
+        };
+        assert_eq!(words[0], 99);
+        assert_eq!(got, want);
     }
 }
