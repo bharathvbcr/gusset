@@ -40,6 +40,64 @@ type Buffer struct {
 	// budgeted is the bytes this buffer holds against WithBufferBudget,
 	// returned exactly once by Free or the cleanup backstop.
 	budgeted int64
+	// pins counts active BufferLease borrows on this buffer (guarded by mu).
+	pins int64
+	// deferredFree records that Free() was called while pins > 0, handing
+	// Rust deallocation and budget release to the final lease Release().
+	deferredFree bool
+}
+
+type bufferLeaseState struct {
+	mu      sync.Mutex
+	buf     *Buffer
+	data    []byte
+	cleanup runtime.Cleanup
+}
+
+// BufferLease holds an active pin on a [Buffer], preventing [Buffer.Free] and
+// [Handle.Close] from releasing the underlying Rust memory until [BufferLease.Release]
+// is called.
+//
+// Callers must always call Release when finished (typically via defer): a leaked
+// lease delays [Handle.Close] teardown until released or garbage collected.
+type BufferLease struct {
+	state *bufferLeaseState
+}
+
+// Bytes returns the pinned slice view of the buffer memory, or nil if the lease
+// is zero-valued or has already been released.
+func (l BufferLease) Bytes() []byte {
+	if l.state == nil {
+		return nil
+	}
+	l.state.mu.Lock()
+	data := l.state.data
+	l.state.mu.Unlock()
+	return data
+}
+
+// Release ends the lease and decrements the buffer and handle pin counts.
+// Release is idempotent and safe to call concurrently. If [Buffer.Free] was
+// called while this lease was active and it was the final lease, Release frees
+// the Rust buffer and returns its budget.
+func (l BufferLease) Release() {
+	if l.state == nil {
+		return
+	}
+	l.state.mu.Lock()
+	buf := l.state.buf
+	if buf == nil {
+		l.state.mu.Unlock()
+		return
+	}
+	l.state.buf = nil
+	l.state.data = nil
+	cleanup := l.state.cleanup
+	l.state.mu.Unlock()
+
+	cleanup.Stop()
+	buf.unpin()
+	runtime.KeepAlive(buf)
 }
 
 // ErrBufferBudget is returned by NewBuffer when the handle's live
@@ -255,6 +313,10 @@ func (s *handleState) bufFree(id uint64) error {
 // must not use a previously obtained slice after Free or Handle.Close, and should
 // keep the *Buffer reachable (runtime.KeepAlive) for as long as they use its bytes.
 //
+// When a Buffer may be accessed concurrently with [Buffer.Free] or [Handle.Close],
+// prefer [Buffer.Pin] (with defer lease.Release()), [Buffer.CopyFrom], or
+// [Buffer.CopyTo], which defer Rust deallocation until active access completes.
+//
 // Do not write to a Buffer while a job submitted with it as input is still
 // running: from Submit until that ticket's Wait/WaitBuffer returns (for an
 // abandoned ticket, until Close). The engine reads the same memory as a Rust
@@ -289,6 +351,103 @@ func (b *Buffer) Bytes() []byte {
 	return b.data
 }
 
+// Pin acquires a [BufferLease] that pins the buffer's backing memory against
+// concurrent [Buffer.Free] and [Handle.Close].
+//
+// While a lease is active, [Buffer.Free] marks the buffer freed and defers
+// Rust deallocation until the final lease releases, and [Handle.Close] waits
+// for all active leases on the handle to release before destroying Rust memory.
+// Callers must always call lease.Release() when done; a leaked lease delays
+// [Handle.Close] teardown until released or garbage collected.
+func (b *Buffer) Pin() (BufferLease, error) {
+	if b == nil {
+		return BufferLease{}, ErrNilBuffer
+	}
+	if b.state == nil {
+		return BufferLease{}, errors.New("gusset: buffer is not initialized")
+	}
+	if !b.state.enterCgo() {
+		return BufferLease{}, ErrClosed
+	}
+	defer b.state.cgoMu.RUnlock()
+
+	b.mu.Lock()
+	if b.freed.Load() || b.state.closed.Load() {
+		b.mu.Unlock()
+		return BufferLease{}, errBufferClosed
+	}
+	b.pins++
+	b.state.addPin()
+	data := b.data
+	b.mu.Unlock()
+
+	st := &bufferLeaseState{
+		buf:  b,
+		data: data,
+	}
+	st.cleanup = runtime.AddCleanup(st, func(buf *Buffer) {
+		slog.Warn("gusset: BufferLease was garbage collected without explicit Release()")
+		buf.unpin()
+	}, b)
+	return BufferLease{state: st}, nil
+}
+
+func (b *Buffer) unpin() {
+	b.mu.Lock()
+	b.pins--
+	shouldFree := b.pins == 0 && b.deferredFree
+	var id uint64
+	var state *handleState
+	var charge int64
+	if shouldFree {
+		b.deferredFree = false
+		id = b.id
+		state = b.state
+		charge = b.budgeted
+	}
+	pinState := b.state
+	b.mu.Unlock()
+
+	// Run deferred Rust free and budget release before decrementing the handle
+	// pin count so Handle.Close cannot observe activePins == 0 before this
+	// buffer's deferred cleanup finishes (and if Close is already waiting,
+	// enterCgo returns false immediately without blocking).
+	if shouldFree && state != nil {
+		_ = state.bufFree(id)
+		state.releaseBudget(charge)
+	}
+	if pinState != nil {
+		pinState.releasePin()
+	}
+	runtime.KeepAlive(b)
+	runtime.KeepAlive(b.owner)
+}
+
+// CopyFrom copies bytes from src into the buffer while holding a pin lease,
+// returning the number of bytes copied.
+//
+// Do not call CopyFrom while a job submitted with this Buffer as input is still
+// running.
+func (b *Buffer) CopyFrom(src []byte) (int, error) {
+	lease, err := b.Pin()
+	if err != nil {
+		return 0, err
+	}
+	defer lease.Release()
+	return copy(lease.Bytes(), src), nil
+}
+
+// CopyTo copies bytes from the buffer into dst while holding a pin lease,
+// returning the number of bytes copied.
+func (b *Buffer) CopyTo(dst []byte) (int, error) {
+	lease, err := b.Pin()
+	if err != nil {
+		return 0, err
+	}
+	defer lease.Release()
+	return copy(dst, lease.Bytes()), nil
+}
+
 // ID returns the Rust buffer id, or 0 for a buffer that owns no Rust memory: an
 // empty result, or a small result carried in Go memory (see WaitBuffer). A
 // 0-id Buffer passed to Submit or CallBuffer sends its bytes inline.
@@ -300,6 +459,9 @@ func (b *Buffer) ID() uint64 {
 }
 
 // Free explicitly releases the Rust-owned buffer memory (R4).
+// If one or more [BufferLease] pins are active, Free marks the buffer freed,
+// returns nil immediately, and defers Rust deallocation and budget release to
+// the final [BufferLease.Release].
 // If the parent handle is already closed, safely returns nil without use-after-free.
 func (b *Buffer) Free() error {
 	if b == nil {
@@ -323,6 +485,11 @@ func (b *Buffer) Free() error {
 	// a lock (see submitInput). Only a Rust view is withdrawn here.
 	if b.id != 0 {
 		b.data = nil
+	}
+	if b.pins > 0 {
+		b.deferredFree = true
+		b.mu.Unlock()
+		return nil
 	}
 	b.mu.Unlock()
 
