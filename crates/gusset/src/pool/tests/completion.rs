@@ -1,11 +1,14 @@
 use super::{make_pipe, Must, FORCE_TICKET_ONLY};
 use crate::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use crate::pool::completion::{size_completion_pipe, write_completion, WriteEnd};
+#[cfg(not(loom))]
+use crate::pool::IdMap;
 use crate::pool::{
-    lock_recover, sys, Handle, IdMap, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX,
-    INLINE_RESULT_MAX,
+    lock_recover, sys, Handle, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX,
 };
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+#[cfg(not(loom))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -334,6 +337,7 @@ fn inline_completion_records_carry_small_results_only_when_asked() {
 /// silent; a full ring spills into the pipe and counts the overflow; a
 /// reader that announced it is parking gets exactly one wake token.
 #[test]
+#[cfg(not(loom))]
 #[cfg_attr(miri, ignore)]
 fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
@@ -448,6 +452,7 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
 /// workers: the reader parks with a timeout, and a timeout with work
 /// outstanding fails the test with the state it found.
 #[test]
+#[cfg(not(loom))]
 #[cfg_attr(miri, ignore)]
 fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;

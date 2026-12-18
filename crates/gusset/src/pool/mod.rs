@@ -15,6 +15,7 @@ mod engine;
 mod lifecycle;
 pub mod queue;
 pub mod ring;
+mod sync;
 pub mod sys;
 mod worker;
 

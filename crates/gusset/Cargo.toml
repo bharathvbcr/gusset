@@ -31,6 +31,9 @@ libc = "0.2"
 # pipes and probe descriptor state.
 libc = "0.2"
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [[test]]
 name = "exports_match"
 path = "../../tests/rust/exports_match.rs"

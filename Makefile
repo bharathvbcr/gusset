@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test test-loom test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -106,6 +106,11 @@ test: linked-target-dir
 	cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go generate ./internal/ffi
 	go test -v ./...
+
+# Exhaustive C11/C++11 weak-memory concurrency proofs over crates/gusset/src/pool/ring.rs.
+# Runs with `--cfg loom` so `loom` never enters normal builds or libgusset.a.
+test-loom:
+	RUSTFLAGS="--cfg loom" cargo test --locked -p gusset --lib ring
 
 # The typed Go client of examples/uniffi_bindgen_go against its compiled Rust
 # engine, through a real handle. The example crate is the umbrella of
@@ -354,7 +359,7 @@ alloc-gate:
 check-specs:
 	devcouncil spec validate --all --strict
 
-ci-local: build test test-uniffi-link lint docs-check check-specs
+ci-local: build test test-loom test-uniffi-link lint docs-check check-specs
 	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench/... > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	go test -run '^$$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$$' -benchtime=100ms -benchmem . >> $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	@cat $(ALLOC_FILE)
