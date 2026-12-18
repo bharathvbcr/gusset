@@ -541,8 +541,10 @@ func TestGateWiring(t *testing.T) {
 	if !strings.Contains(matrix, "benchgate regress") {
 		t.Error("the bench job does not run the regression gate")
 	}
-	if !regexp.MustCompile(`(?m)^CROSS_TARGETS \?=.*\bx86_64-apple-darwin\b`).MatchString(mk) {
-		t.Error("CROSS_TARGETS does not include x86_64-apple-darwin")
+	for _, target := range []string{"x86_64-apple-darwin", "aarch64-unknown-linux-musl"} {
+		if !regexp.MustCompile(`(?m)^CROSS_TARGETS \?=.*\b` + regexp.QuoteMeta(target) + `\b`).MatchString(mk) {
+			t.Errorf("CROSS_TARGETS does not include %s", target)
+		}
 	}
 	if !strings.Contains(matrix, "tools/ci/lint.sh "+"staticcheck") || !strings.Contains(mk, "tools/ci/lint.sh\n") {
 		t.Error("make lint and the CI lint job do not both run tools/ci/lint.sh")

@@ -17,20 +17,23 @@ completion path works there.
 
 | Target | Status | Verified by |
 | :--- | :--- | :--- |
-| `aarch64-apple-darwin` | supported | `unit`, `soak`, `allocator-api`, `r14`, `adopter` (runtime); `cross` (compile) |
+| `aarch64-apple-darwin` | supported | `unit` (including Darwin `make alloc-gate`), `race` (`-race` and `GOGC=1`), `soak`, `cgocheck2`, `memlimit`, `allocator-api`, `r14`, `adopter` (runtime); `cross` (compile) |
 | `x86_64-apple-darwin` | supported | `r14` under Rosetta on the arm64 runner (runtime); `cross` (compile) |
 | `x86_64-unknown-linux-gnu` | supported | `unit`, `race`, `soak`, `cgocheck2`, `memlimit`, `lint`, `bench`, `fuzz`, `r14`, `adopter`, the two floor jobs; nightly `sanitizer` (ASan), `miri`, `hammer`, `hammer-heap` (runtime) |
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
-| `x86_64-unknown-linux-musl` | supported for what CI checks: a release build, the deep-recursion and thread-cap soak tests, the worker stack-size read-back, and the R14 sealed-staticlib harness. The rest of the Go and Rust suites does not run on musl | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `worker_stack_is_explicitly_sized_not_inherited`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (runtime); `cross` (compile) |
+| `x86_64-unknown-linux-musl` | supported | `musl` (debug + release Rust workspace suites, full Go suite with `GUSSET_REQUIRE_LEAK_PROFILE=1` on Go 1.27.5+ Alpine), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (runtime); `cross` (compile) |
+| `aarch64-unknown-linux-musl` | supported | `musl` (debug + release Rust workspace suites, full Go suite with `GUSSET_REQUIRE_LEAK_PROFILE=1` on Go 1.27.5+ Alpine on `ubuntu-24.04-arm`) (runtime); `cross` (compile) |
 | `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error |
 | other unix (FreeBSD, OpenBSD, illumos, …) | **not supported** | Rust build fails with the same named error |
 
-A job runs only where this table says. In particular macOS does not run
-`race`, `cgocheck2`, `memlimit`, `lint` or `bench` (the committed darwin
-benchmark file is from a local run), so the full race-detector pass and the
-`GOGC=1` pass have no macOS leg. The race detector runs on macOS only in the
-`allocator-api` interop stress and the `r14` harness. Job names are those of `.github/workflows/`; the
-runner list of each job is the authority if this table lags it.
+A job runs only where this table says. In particular macOS runs `unit` (including
+the Darwin `make alloc-gate` allocation bounds check), `race` (full `-race` and
+`GOGC=1` passes), `soak`, `cgocheck2`, `memlimit`, `allocator-api`, `r14`, and
+`adopter`; it does not run `lint` or the interleaved latency regression comparison
+in `bench` (the committed darwin benchmark file is from a local run, and shared
+macOS runner variance makes 10-round latency gating noisy). Job names are those of
+`.github/workflows/`; the runner list of each job is the authority if this table
+lags it.
 
 `make cross` compile-checks the whole set in one command.
 
@@ -60,7 +63,7 @@ flowchart LR
 
     subgraph DualVerification ["Dual Verification Gate"]
         Probe["pool::sys::current_thread_stack_size\n(Asserts allocated size on every platform)"]
-        CIJob["musl Alpine CI Container Job\n(Runs the recursion, soak and read-back tests where OS default is 128 KiB)"]
+        CIJob["musl Alpine CI Container Jobs (x86_64 & ARM64)\n(Runs full Rust debug/release & Go suites where OS default is 128 KiB)"]
         SafeRun --> Probe
         SafeRun --> CIJob
     end
@@ -76,7 +79,7 @@ Two things close that gap:
    worker, so `worker_stack_is_explicitly_sized_not_inherited` distinguishes "Gusset
    sized this stack" from "the platform happened to agree" on *every* platform.
    Diagnostic engine mode 8 exposes the same value end to end through the real pool.
-2. **The `musl` CI job** runs two pitfall tests and the stack read-back where the default really is 128 KiB. It does not run the whole suite there.
+2. **The `musl` CI job** runs the full Rust workspace suite (debug and release) and the full Go test suite (including the pitfall recursion/soak tests and stack read-back) on both `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` where the default really is 128 KiB.
 
 A worker that ends up with less stack than requested logs it rather than degrading
 silently, the same way a failed `sigaltstack` does.

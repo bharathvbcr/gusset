@@ -316,6 +316,26 @@ func rustupStepText(st []string) string {
 // (alone or among other short flags) and `set +o errexit`.
 var setPlusE = regexp.MustCompile(`(?m)(?:^|[;&|(]\s*|\s)set\s+(?:-\S+\s+)*(?:\+[a-zA-Z]*e|\+o\s+errexit\b)`)
 
+// rustupChecksumVars are the pinned rustup-init checksum variables in
+// tools/ci/versions.env.
+var rustupChecksumVars = []string{
+	"RUSTUP_INIT_SHA256_X86_64_MUSL",
+	"RUSTUP_INIT_SHA256_AARCH64_MUSL",
+}
+
+func containsVar(text, name string) bool {
+	return strings.Contains(text, "$"+name) || strings.Contains(text, "${"+name)
+}
+
+func containsAnyChecksumVar(text string) bool {
+	for _, v := range rustupChecksumVars {
+		if containsVar(text, v) {
+			return true
+		}
+	}
+	return false
+}
+
 // rustupBodyViolations applies the rule to one shell body, a step's run body or
 // a whole script. who is the prefix of each message.
 func rustupBodyViolations(who, text string) []string {
@@ -327,22 +347,26 @@ func rustupBodyViolations(who, text string) []string {
 	if !strings.Contains(text, "tools/ci/versions.env") {
 		out = append(out, who+"without sourcing tools/ci/versions.env")
 	}
-	for _, v := range []string{"RUSTUP_VERSION", "RUSTUP_INIT_SHA256_X86_64_MUSL"} {
-		if !strings.Contains(text, "$"+v) && !strings.Contains(text, "${"+v) {
-			out = append(out, who+"without using $"+v)
-		}
+	if !containsVar(text, "RUSTUP_VERSION") {
+		out = append(out, who+"without using $RUSTUP_VERSION")
+	}
+	if !containsAnyChecksumVar(text) {
+		out = append(out, who+"without using a pinned $RUSTUP_INIT_SHA256_*_MUSL checksum")
+	}
+	if strings.Contains(text, "aarch64-unknown-linux-musl") && !containsVar(text, "RUSTUP_INIT_SHA256_AARCH64_MUSL") {
+		out = append(out, who+"for aarch64-unknown-linux-musl without using $RUSTUP_INIT_SHA256_AARCH64_MUSL")
 	}
 	if setPlusE.MatchString(text) {
 		out = append(out, who+"in a body that runs `set +e`, so a failed check does not stop it")
 	}
 	// Each run of rustup-init needs an earlier `sha256sum -c` line that names
-	// that same path and the pinned checksum: verifying some other file, or any
+	// that same path and a pinned checksum: verifying some other file, or any
 	// hash, proves nothing about what gets executed.
 	for _, run := range runs {
 		path := strings.Trim(run.words[0], `"'`)
 		end, ok := checksumBefore(text[:run.start], path)
 		if !ok {
-			out = append(out, who+"("+strconv.Quote(path)+") without an earlier `sha256sum -c` line that checks that path against $RUSTUP_INIT_SHA256_X86_64_MUSL and whose failure stops the step")
+			out = append(out, who+"("+strconv.Quote(path)+") without an earlier `sha256sum -c` line that checks that path against a pinned $RUSTUP_INIT_SHA256_*_MUSL and whose failure stops the step")
 			continue
 		}
 		if w := rewritesPath(text[end:run.start], path); w != "" {
@@ -387,7 +411,7 @@ func checksumBefore(before, path string) (end int, ok bool) {
 	for _, l := range strings.SplitAfter(before, "\n") {
 		m := sha256Check.FindStringIndex(l)
 		if m != nil &&
-			(strings.Contains(l, "$RUSTUP_INIT_SHA256_X86_64_MUSL") || strings.Contains(l, "${RUSTUP_INIT_SHA256_X86_64_MUSL")) &&
+			containsAnyChecksumVar(l) &&
 			want.MatchString(l) &&
 			checkStopsStep(l[:m[0]], l[m[1]:]) {
 			end, ok = off+m[1], true
