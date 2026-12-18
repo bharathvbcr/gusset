@@ -68,11 +68,11 @@ fn engine_returning_its_input_buffer_is_refused_not_freed_under_the_caller() {
     assert_eq!(read_ticket(r), ticket);
 
     match handle.take(ticket) {
-        Ok(JobResult::Err(msg)) => {
+        Ok(JobResult::Err(err)) => {
             assert!(
-                msg.contains("input buffer"),
-                "the refusal must name the aliasing, got: {}",
-                msg
+                err.message.contains("input buffer") && err.domain_code == 0,
+                "the refusal must name the aliasing, got: {:?}",
+                err
             );
         }
         Ok(JobResult::Buffer(id)) => panic!(
@@ -137,10 +137,10 @@ fn engine_returning_buffer_id_zero_is_refused() {
     assert_eq!(read_ticket(r), ticket);
 
     match handle.take(ticket) {
-        Ok(JobResult::Err(msg)) => assert!(
-            msg.contains("never a live buffer"),
-            "the refusal must name why 0 is invalid, got: {}",
-            msg
+        Ok(JobResult::Err(err)) => assert!(
+            err.message.contains("never a live buffer") && err.domain_code == 0,
+            "the refusal must name why 0 is invalid, got: {:?}",
+            err
         ),
         Ok(other) => panic!(
             "buffer id 0 must be refused, got {:?}",
@@ -208,11 +208,11 @@ fn one_buffer_is_returned_as_an_output_at_most_once() {
                 assert_eq!(id, shared);
                 owners += 1;
             }
-            Ok(JobResult::Err(msg)) => {
+            Ok(JobResult::Err(err)) => {
                 assert!(
-                    msg.contains("already"),
-                    "refusal must say why, got: {}",
-                    msg
+                    err.message.contains("already") && err.domain_code == 0,
+                    "refusal must say why, got: {:?}",
+                    err
                 );
                 refusals += 1;
             }
@@ -304,10 +304,10 @@ fn a_buffer_in_use_as_another_units_input_is_refused_as_an_output() {
     };
     assert_eq!(read_ticket(r), t_steal);
     match handle.take(t_steal) {
-        Ok(JobResult::Err(msg)) => assert!(
-            msg.contains("input"),
-            "refusal must name the in-flight input, got: {}",
-            msg
+        Ok(JobResult::Err(err)) => assert!(
+            err.message.contains("input") && err.domain_code == 0,
+            "refusal must name the in-flight input, got: {:?}",
+            err
         ),
         Ok(JobResult::Buffer(id)) => panic!(
             "buffer {} was accepted as an output while another unit reads it as input",
@@ -375,10 +375,10 @@ fn engine_returning_a_caller_held_buffer_is_refused() {
     assert_eq!(read_ticket(r), ticket);
 
     match handle.take(ticket) {
-        Ok(JobResult::Err(msg)) => assert!(
-            msg.contains("caller still holds"),
-            "refusal must name the caller's view, got: {}",
-            msg
+        Ok(JobResult::Err(err)) => assert!(
+            err.message.contains("caller still holds") && err.domain_code == 0,
+            "refusal must name the caller's view, got: {:?}",
+            err
         ),
         Ok(JobResult::Buffer(id)) => panic!(
             "published buffer {} was accepted as an output; the waiter's free would \

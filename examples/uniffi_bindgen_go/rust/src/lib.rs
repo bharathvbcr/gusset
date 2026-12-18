@@ -5,7 +5,7 @@
 //! `libgusset.a` holds Gusset and this engine, and Go registers the engine
 //! through the one C export below, [`init_uniffi_engine`].
 
-use gusset_core::{register_engine, JobContext, JobOutput};
+use gusset_core::{register_typed_engine, JobContext, JobError, JobOutput};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -26,12 +26,9 @@ const FN_TRANSFORM_TEXT: u8 = 2;
 const FN_EXECUTE_SLOW_JOB: u8 = 3;
 const FN_TRIGGER_PANIC: u8 = 4;
 
-const STATUS_SUCCESS: u8 = 0;
-const STATUS_ERROR: u8 = 1;
-
-const MATH_ERR_UNKNOWN_OP: i32 = 1;
-const MATH_ERR_DIVISION_BY_ZERO: i32 = 2;
-const MATH_ERR_NEGATIVE_ROOT: i32 = 3;
+const MATH_ERR_UNKNOWN_OP: u32 = 1;
+const MATH_ERR_DIVISION_BY_ZERO: u32 = 2;
+const MATH_ERR_NEGATIVE_ROOT: u32 = 3;
 
 static OPERATIONS_COUNTER: AtomicI64 = AtomicI64::new(0);
 
@@ -46,22 +43,22 @@ static OPERATIONS_COUNTER: AtomicI64 = AtomicI64::new(0);
 /// use on opcode 0, in the same process.
 #[no_mangle]
 pub extern "C" fn init_uniffi_engine(opcode: u32) -> i32 {
-    match register_engine(opcode, uniffi_dispatch_handler) {
+    match register_typed_engine(opcode, uniffi_dispatch_handler) {
         Ok(()) => 0,
         Err(_) => -1,
     }
 }
 
 /// Dispatch handler registered with Gusset's worker pool.
-pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
+pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, JobError> {
     dispatch(ctx, input, &OPERATIONS_COUNTER)
 }
 
 /// The handler body with the operations counter passed in, so tests drive it
 /// with their own counter instead of the process-wide one.
-fn dispatch(ctx: &JobContext, input: &[u8], counter: &AtomicI64) -> Result<JobOutput, String> {
+fn dispatch(ctx: &JobContext, input: &[u8], counter: &AtomicI64) -> Result<JobOutput, JobError> {
     if input.is_empty() {
-        return Err("uniffi: empty payload".to_string());
+        return Err(JobError::from("uniffi: empty payload"));
     }
 
     let fn_id = input[0];
@@ -77,71 +74,67 @@ fn dispatch(ctx: &JobContext, input: &[u8], counter: &AtomicI64) -> Result<JobOu
             // Under Gusset, catch_unwind catches this, poisons the handle, and Go receives ErrPanic.
             panic!("uniffi engine: deliberate panic to verify Gusset panic firewall");
         }
-        unknown => Err(format!("uniffi: unknown function opcode {}", unknown)),
+        unknown => Err(JobError::from(format!(
+            "uniffi: unknown function opcode {}",
+            unknown
+        ))),
     }
 }
 
-fn handle_calculate(mut input: &[u8], counter: &AtomicI64) -> Result<JobOutput, String> {
+fn handle_calculate(mut input: &[u8], counter: &AtomicI64) -> Result<JobOutput, JobError> {
     let op = read_string(&mut input)?;
     let a = read_f64(&mut input)?;
     let b = read_f64(&mut input)?;
 
-    let mut out = Vec::with_capacity(32);
+    let mut out = Vec::with_capacity(16);
 
     match op.as_str() {
         "Add" => {
             counter.fetch_add(1, Ordering::Relaxed);
-            write_u8(&mut out, STATUS_SUCCESS);
             write_f64(&mut out, a + b);
             write_i64(&mut out, counter.load(Ordering::Relaxed));
         }
         "Subtract" => {
             counter.fetch_add(1, Ordering::Relaxed);
-            write_u8(&mut out, STATUS_SUCCESS);
             write_f64(&mut out, a - b);
             write_i64(&mut out, counter.load(Ordering::Relaxed));
         }
         "Multiply" => {
             counter.fetch_add(1, Ordering::Relaxed);
-            write_u8(&mut out, STATUS_SUCCESS);
             write_f64(&mut out, a * b);
             write_i64(&mut out, counter.load(Ordering::Relaxed));
         }
         "Divide" => {
             if b == 0.0 {
-                write_u8(&mut out, STATUS_ERROR);
-                write_i32(&mut out, MATH_ERR_DIVISION_BY_ZERO);
-                write_string(&mut out, "division by zero");
-            } else {
-                counter.fetch_add(1, Ordering::Relaxed);
-                write_u8(&mut out, STATUS_SUCCESS);
-                write_f64(&mut out, a / b);
-                write_i64(&mut out, counter.load(Ordering::Relaxed));
+                return Err(JobError::new(MATH_ERR_DIVISION_BY_ZERO, "division by zero"));
             }
+            counter.fetch_add(1, Ordering::Relaxed);
+            write_f64(&mut out, a / b);
+            write_i64(&mut out, counter.load(Ordering::Relaxed));
         }
         "Sqrt" => {
             if a < 0.0 {
-                write_u8(&mut out, STATUS_ERROR);
-                write_i32(&mut out, MATH_ERR_NEGATIVE_ROOT);
-                write_string(&mut out, "cannot compute square root of negative number");
-            } else {
-                counter.fetch_add(1, Ordering::Relaxed);
-                write_u8(&mut out, STATUS_SUCCESS);
-                write_f64(&mut out, a.sqrt());
-                write_i64(&mut out, counter.load(Ordering::Relaxed));
+                return Err(JobError::new(
+                    MATH_ERR_NEGATIVE_ROOT,
+                    "cannot compute square root of negative number",
+                ));
             }
+            counter.fetch_add(1, Ordering::Relaxed);
+            write_f64(&mut out, a.sqrt());
+            write_i64(&mut out, counter.load(Ordering::Relaxed));
         }
         unknown => {
-            write_u8(&mut out, STATUS_ERROR);
-            write_i32(&mut out, MATH_ERR_UNKNOWN_OP);
-            write_string(&mut out, &format!("unsupported operation: {}", unknown));
+            return Err(JobError::new(
+                MATH_ERR_UNKNOWN_OP,
+                format!("unsupported operation: {}", unknown),
+            ));
         }
     }
 
     Ok(out.into())
 }
 
-fn handle_transform_text(mut input: &[u8]) -> Result<JobOutput, String> {
+fn handle_transform_text(mut input: &[u8]) -> Result<JobOutput, JobError> {
     let text = read_string(&mut input)?;
     let to_uppercase = read_bool(&mut input)?;
     let reverse = read_bool(&mut input)?;
@@ -154,15 +147,14 @@ fn handle_transform_text(mut input: &[u8]) -> Result<JobOutput, String> {
         transformed = transformed.chars().rev().collect();
     }
 
-    let mut out = Vec::with_capacity(transformed.len() + 16);
-    write_u8(&mut out, STATUS_SUCCESS);
+    let mut out = Vec::with_capacity(transformed.len() + 8);
     write_string(&mut out, &transformed);
     write_i32(&mut out, transformed.len() as i32);
 
     Ok(out.into())
 }
 
-fn handle_slow_job(ctx: &JobContext, mut input: &[u8]) -> Result<JobOutput, String> {
+fn handle_slow_job(ctx: &JobContext, mut input: &[u8]) -> Result<JobOutput, JobError> {
     let delay_ms = read_i32(&mut input)?;
     let start = Instant::now();
 
@@ -177,8 +169,7 @@ fn handle_slow_job(ctx: &JobContext, mut input: &[u8]) -> Result<JobOutput, Stri
         std::thread::sleep(slice);
     }
 
-    let mut out = Vec::with_capacity(32);
-    write_u8(&mut out, STATUS_SUCCESS);
+    let mut out = Vec::with_capacity(24);
     write_i64(&mut out, start.elapsed().as_millis() as i64);
     write_string(&mut out, "completed");
 
@@ -229,10 +220,6 @@ fn read_string(input: &mut &[u8]) -> Result<String, String> {
         .to_string();
     *input = &input[len..];
     Ok(s)
-}
-
-fn write_u8(out: &mut Vec<u8>, v: u8) {
-    out.push(v);
 }
 
 fn write_i32(out: &mut Vec<u8>, v: i32) {
@@ -308,8 +295,26 @@ mod tests {
             if cols[2] == "-" {
                 continue;
             }
-            let got = run(&unhex(cols[1]), &counter);
-            assert_eq!(got, unhex(cols[2]), "vector {}", cols[0]);
+            if let Some(rest) = cols[2].strip_prefix("err:") {
+                let Some((code_str, msg_hex)) = rest.split_once(':') else {
+                    panic!("malformed error golden {}", cols[0]);
+                };
+                let want_code: u32 = code_str
+                    .parse()
+                    .unwrap_or_else(|e| panic!("bad error code in {}: {e}", cols[0]));
+                let want_msg = String::from_utf8(unhex(msg_hex))
+                    .unwrap_or_else(|e| panic!("bad error msg utf8 in {}: {e}", cols[0]));
+                match dispatch(&ctx(), &unhex(cols[1]), &counter) {
+                    Err(err) => {
+                        assert_eq!(err.domain_code, want_code, "vector {}", cols[0]);
+                        assert_eq!(err.message, want_msg, "vector {}", cols[0]);
+                    }
+                    Ok(out) => panic!("vector {}: expected JobError, got Ok({out:?})", cols[0]),
+                }
+            } else {
+                let got = run(&unhex(cols[1]), &counter);
+                assert_eq!(got, unhex(cols[2]), "vector {}", cols[0]);
+            }
             compared += 1;
         }
         assert!(compared >= 10, "only {compared} vectors compared");
@@ -320,11 +325,11 @@ mod tests {
         let counter = AtomicI64::new(0);
         assert_eq!(
             dispatch(&ctx(), &[], &counter).unwrap_err(),
-            "uniffi: empty payload"
+            JobError::from("uniffi: empty payload")
         );
         assert_eq!(
             dispatch(&ctx(), &[9], &counter).unwrap_err(),
-            "uniffi: unknown function opcode 9"
+            JobError::from("uniffi: unknown function opcode 9")
         );
     }
 
@@ -333,7 +338,8 @@ mod tests {
         let counter = AtomicI64::new(0);
         let req = [FN_TRANSFORM_TEXT, 0, 0, 0, 2, 0xff, 0xfe, 0, 0];
         let err = dispatch(&ctx(), &req, &counter).unwrap_err();
-        assert!(err.starts_with("invalid UTF-8 in string"), "{err}");
+        assert_eq!(err.domain_code, 0);
+        assert!(err.message.starts_with("invalid UTF-8 in string"), "{err}");
     }
 
     #[test]
@@ -346,7 +352,8 @@ mod tests {
             vec![FN_EXECUTE_SLOW_JOB, 0, 0],
         ] {
             let err = dispatch(&ctx(), &req, &counter).unwrap_err();
-            assert!(err.starts_with("underflow"), "{req:?}: {err}");
+            assert_eq!(err.domain_code, 0);
+            assert!(err.message.starts_with("underflow"), "{req:?}: {err}");
         }
     }
 
@@ -355,14 +362,14 @@ mod tests {
         let counter = AtomicI64::new(0);
         let req = [FN_TRANSFORM_TEXT, 0xff, 0xff, 0xff, 0xff, 0, 0];
         let err = dispatch(&ctx(), &req, &counter).unwrap_err();
-        assert!(err.starts_with("underflow"), "{err}");
+        assert_eq!(err.domain_code, 0);
+        assert!(err.message.starts_with("underflow"), "{err}");
     }
 
     #[test]
     fn slow_job_completes_and_honours_cancel() {
         let counter = AtomicI64::new(0);
         let out = run(&[FN_EXECUTE_SLOW_JOB, 0, 0, 0, 0], &counter);
-        assert_eq!(out[0], STATUS_SUCCESS);
         assert!(out.ends_with(&[0, 0, 0, 9, b'c', b'o', b'm', b'p', b'l', b'e', b't', b'e', b'd']));
 
         let flag = Arc::new(AtomicBool::new(true));
@@ -373,7 +380,7 @@ mod tests {
             &counter,
         )
         .unwrap_err();
-        assert_eq!(err, "cancelled: Explicit");
+        assert_eq!(err, JobError::from("cancelled: Explicit"));
     }
 
     /// The C export reports `register_engine`'s answer: 0 for a registration,

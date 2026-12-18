@@ -1,6 +1,6 @@
 //! The built-in diagnostic engine behind the panic zoo and pitfall suite.
 
-use super::{sys, JobOutput, MAX_BUFFER_BYTES};
+use super::{sys, JobError, JobOutput, MAX_BUFFER_BYTES};
 use crate::header::JobContext;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -18,6 +18,26 @@ static IN_ENGINE_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// bytes come back as a plain vector, so the Go suite asserts identical results
 /// on both.
 pub const DIAG_MODE_ALLOCATED: u8 = 16;
+
+/// Diagnostic mode 19: returns a [`JobError`] carrying a caller-selected
+/// `domain_code` (`input[1..5]` as u32 LE, defaulting to 0) and UTF-8 message
+/// (`input[5..]`, lossy).
+///
+/// Lets Go unit tests and benchmarks exercise `FfiStatus.domain_code` through
+/// the diagnostic engine without adding any C ABI export.
+pub const DIAG_MODE_TYPED_ERROR: u8 = 19;
+
+pub(super) fn diagnostic_typed_error(input: &[u8]) -> Result<JobOutput, JobError> {
+    let domain_code = match input.get(1..5) {
+        Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        None => 0,
+    };
+    let msg = match input.get(5..) {
+        Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        None => String::new(),
+    };
+    Err(JobError::new(domain_code, msg))
+}
 
 pub(super) fn diagnostic_allocated(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
     let len = match input.get(1..5) {

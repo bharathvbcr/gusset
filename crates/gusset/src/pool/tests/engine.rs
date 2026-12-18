@@ -33,9 +33,9 @@ fn register_engine_rejects_opcode_zero() {
     let ticket = handle.submit(header, b"nope", 0).must("submit");
     assert_eq!(read_ticket(r), ticket);
     match handle.take(ticket).must("take") {
-        JobResult::Err(msg) => assert!(
-            msg.contains("no engine handler registered"),
-            "opcode 0 must not run the refused handler, got: {msg}"
+        JobResult::Err(err) => assert!(
+            err.message.contains("no engine handler registered") && err.domain_code == 0,
+            "opcode 0 must not run the refused handler, got: {err:?}"
         ),
         other => panic!("opcode 0 ran a handler: {other:?}"),
     }
@@ -144,9 +144,9 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     let ticket = live.submit(header, b"again", 0).must("submit after clear");
     assert_eq!(read_ticket(r2), ticket);
     match live.take(ticket).must("take after clear") {
-        JobResult::Err(msg) => assert!(
-            msg.contains("no engine handler registered"),
-            "the adopter must reinstall explicitly, got: {msg}"
+        JobResult::Err(err) => assert!(
+            err.message.contains("no engine handler registered") && err.domain_code == 0,
+            "the adopter must reinstall explicitly, got: {err:?}"
         ),
         other => panic!("cleared engine still ran: {other:?}"),
     }
@@ -231,6 +231,120 @@ fn close_returns_while_a_worker_ignores_cancel() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// `JobError` constructors, conversions, and typed engine registration preserve
+/// arbitrary `u32` domain codes while legacy `String` and runtime errors report 0.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn typed_engine_preserves_domain_code_and_rejects_bad_registrations() {
+    use crate::pool::{register_typed_engine, set_typed_engine_handler, CancelReason, JobError};
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    clear_engine_handlers();
+
+    // Constructors & From impls.
+    let e_new = JobError::new(0xDEAD_BEEF, "custom");
+    assert_eq!(e_new.domain_code, 0xDEAD_BEEF);
+    assert_eq!(e_new.message, "custom");
+    assert_eq!(e_new.to_string(), "custom");
+
+    let e_code = JobError::code(7);
+    assert_eq!(e_code.domain_code, 7);
+    assert!(e_code.message.is_empty());
+
+    let e_str = JobError::from("plain str");
+    assert_eq!(e_str.domain_code, 0);
+    assert_eq!(e_str.message, "plain str");
+
+    let e_string = JobError::from(String::from("owned string"));
+    assert_eq!(e_string.domain_code, 0);
+    assert_eq!(e_string.message, "owned string");
+
+    let e_cancel = JobError::from(CancelReason::DeadlineExceeded);
+    assert_eq!(e_cancel.domain_code, 0);
+    assert!(!e_cancel.message.is_empty());
+
+    // Opcode 0 refusal.
+    match register_typed_engine(0, |_ctx, _input: &[u8]| -> Result<Vec<u8>, JobError> {
+        Ok(Vec::new())
+    }) {
+        Ok(()) => panic!("register_typed_engine must reject opcode 0"),
+        Err(msg) => assert!(msg.contains("opcode 0"), "got: {msg}"),
+    }
+
+    const TYPED_OPCODE: u32 = 9310;
+    register_typed_engine(
+        TYPED_OPCODE,
+        |_ctx, input: &[u8]| -> Result<Vec<u8>, JobError> {
+            if input.len() >= 4 {
+                let code = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+                let msg = String::from_utf8_lossy(&input[4..]).into_owned();
+                return Err(JobError::new(code, msg));
+            }
+            Ok(input.to_vec())
+        },
+    )
+    .must("register typed");
+
+    // Duplicate registration refusal (typed or untyped).
+    match register_typed_engine(
+        TYPED_OPCODE,
+        |_ctx, _input: &[u8]| -> Result<Vec<u8>, JobError> { Ok(Vec::new()) },
+    ) {
+        Ok(()) => panic!("duplicate typed registration must fail"),
+        Err(msg) => assert!(msg.contains("already registered"), "got: {msg}"),
+    }
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+
+    for &(code, msg) in &[
+        (0u32, "zero code"),
+        (1u32, "one"),
+        (42u32, "domain failure"),
+        (0xDEAD_BEEFu32, "hex marker"),
+        (u32::MAX, "max u32"),
+    ] {
+        let mut req = Vec::with_capacity(4 + msg.len());
+        req.extend_from_slice(&code.to_le_bytes());
+        req.extend_from_slice(msg.as_bytes());
+        let header = CallHeader {
+            reserved: TYPED_OPCODE,
+            ..Default::default()
+        };
+        let ticket = handle.submit(header, &req, 0).must("submit");
+        assert_eq!(read_ticket(r), ticket);
+        match handle.take(ticket).must("take") {
+            JobResult::Err(err) => {
+                assert_eq!(err.domain_code, code);
+                assert_eq!(err.message, msg);
+            }
+            other => panic!("expected JobResult::Err, got: {other:?}"),
+        }
+    }
+
+    // `set_typed_engine_handler` catches opcode 0 / unregistered opcodes.
+    set_typed_engine_handler(|_ctx, _input: &[u8]| -> Result<Vec<u8>, JobError> {
+        Err(JobError::new(777, "global typed handler"))
+    });
+    let ticket = handle
+        .submit(CallHeader::default(), b"hi", 0)
+        .must("submit global");
+    assert_eq!(read_ticket(r), ticket);
+    match handle.take(ticket).must("take global") {
+        JobResult::Err(err) => {
+            assert_eq!(err.domain_code, 777);
+            assert_eq!(err.message, "global typed handler");
+        }
+        other => panic!("expected global typed err, got: {other:?}"),
+    }
+
+    clear_engine_handlers();
+    handle.close().must("close");
     unsafe {
         libc::close(r);
     }

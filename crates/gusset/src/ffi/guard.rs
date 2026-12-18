@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
-use crate::pool::PoolError;
+use crate::pool::{JobError, PoolError};
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
 
@@ -207,6 +207,8 @@ fn describe_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
 pub struct FfiError {
     /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG).
     pub code: i32,
+    /// Caller-defined domain error code (0 when unset).
+    pub domain_code: u32,
     /// Detailed error message.
     pub msg: String,
     /// Source file path where error occurred.
@@ -224,7 +226,21 @@ impl From<String> for FfiError {
     fn from(msg: String) -> Self {
         Self {
             code: FFI_ERR,
+            domain_code: 0,
             msg,
+            file: None,
+            line: 0,
+        }
+    }
+}
+
+/// An engine `JobError` becomes `FFI_ERR` preserving its `domain_code`.
+impl From<JobError> for FfiError {
+    fn from(err: JobError) -> Self {
+        Self {
+            code: FFI_ERR,
+            domain_code: err.domain_code,
+            msg: err.message,
             file: None,
             line: 0,
         }
@@ -238,6 +254,7 @@ impl From<PoolError> for FfiError {
         match err {
             PoolError::BadArg(msg) => Self {
                 code: FFI_BAD_ARG,
+                domain_code: 0,
                 msg,
                 file: None,
                 line: 0,
@@ -305,7 +322,14 @@ where
                 unsafe {
                     ptr::write(
                         status,
-                        FfiStatus::new_err(ffi_err.code, bytes, file_ptr, file_len, ffi_err.line),
+                        FfiStatus::new_domain_err(
+                            ffi_err.code,
+                            ffi_err.domain_code,
+                            bytes,
+                            file_ptr,
+                            file_len,
+                            ffi_err.line,
+                        ),
                     );
                 }
             }
@@ -336,6 +360,7 @@ where
                             file: file_ptr,
                             file_len,
                             line,
+                            domain_code: 0,
                         }
                     }
                 };
@@ -370,6 +395,7 @@ mod tests {
             ffi_guard_code(ptr::null_mut(), || {
                 Err(FfiError {
                     code: FFI_BAD_ARG,
+                    domain_code: 0,
                     msg: "x".to_string(),
                     file: None,
                     line: 0,
@@ -525,5 +551,58 @@ mod tests {
         };
         assert_eq!(st.code, FFI_PANIC);
         unsafe { gusset_status_free(&mut st) };
+    }
+
+    #[test]
+    fn domain_code_propagates_for_job_error_and_is_zero_otherwise() {
+        let mut st = FfiStatus::ok();
+        assert_eq!(st.domain_code, 0);
+
+        for code in [0u32, 1, 42, 0xDEAD_BEEF, u32::MAX] {
+            let r: Result<(), i32> = unsafe {
+                ffi_guard_code(&mut st, || {
+                    Err(FfiError::from(JobError::new(code, "typed")))
+                })
+            };
+            assert_eq!(r, Err(FFI_ERR));
+            assert_eq!(st.code, FFI_ERR);
+            assert_eq!(st.domain_code, code);
+            assert_eq!(msg_of(&st), "typed");
+            unsafe { gusset_status_free(&mut st) };
+        }
+
+        // Plain String error -> domain_code == 0.
+        let r: Result<(), i32> =
+            unsafe { ffi_guard_code(&mut st, || Err(FfiError::from(String::from("plain")))) };
+        assert_eq!(r, Err(FFI_ERR));
+        assert_eq!(st.domain_code, 0);
+        unsafe { gusset_status_free(&mut st) };
+
+        // PoolError::BadArg -> domain_code == 0.
+        let r: Result<(), i32> = unsafe {
+            ffi_guard_code(&mut st, || {
+                Err(FfiError::from(PoolError::BadArg("bad".into())))
+            })
+        };
+        assert_eq!(r, Err(FFI_BAD_ARG));
+        assert_eq!(st.domain_code, 0);
+        unsafe { gusset_status_free(&mut st) };
+
+        // Panic -> domain_code == 0.
+        let r: Result<(), i32> = unsafe {
+            ffi_guard_code(&mut st, || -> Result<(), FfiError> {
+                panic!("boom");
+            })
+        };
+        assert_eq!(r, Err(FFI_PANIC));
+        assert_eq!(st.domain_code, 0);
+        unsafe { gusset_status_free(&mut st) };
+
+        // Ok clears a previously non-zero domain_code.
+        st.domain_code = 99;
+        let r: Result<u8, i32> = unsafe { ffi_guard_code(&mut st, || Ok(1u8)) };
+        assert_eq!(r, Ok(1));
+        assert_eq!(st.code, FFI_OK);
+        assert_eq!(st.domain_code, 0);
     }
 }

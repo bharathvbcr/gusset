@@ -31,6 +31,8 @@ pub struct FfiStatus {
     pub file_len: usize,
     /// Source line number where error or panic occurred.
     pub line: u32,
+    /// Caller-defined domain error code from `JobError`, or 0 when unset.
+    pub domain_code: u32,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -47,11 +49,24 @@ impl FfiStatus {
             file: ptr::null(),
             file_len: 0,
             line: 0,
+            domain_code: 0,
         }
     }
 
-    /// Constructs an error status with an allocated message buffer.
+    /// Constructs an error status with an allocated message buffer and `domain_code == 0`.
     pub fn new_err(code: i32, msg: &[u8], file: *const u8, file_len: usize, line: u32) -> Self {
+        Self::new_domain_err(code, 0, msg, file, file_len, line)
+    }
+
+    /// Constructs an error status with an allocated message buffer and an explicit `domain_code`.
+    pub fn new_domain_err(
+        code: i32,
+        domain_code: u32,
+        msg: &[u8],
+        file: *const u8,
+        file_len: usize,
+        line: u32,
+    ) -> Self {
         if msg.is_empty() {
             Self {
                 code,
@@ -60,6 +75,7 @@ impl FfiStatus {
                 file,
                 file_len,
                 line,
+                domain_code,
             }
         } else {
             let boxed = msg.to_vec().into_boxed_slice();
@@ -72,6 +88,7 @@ impl FfiStatus {
                 file,
                 file_len,
                 line,
+                domain_code,
             }
         }
     }

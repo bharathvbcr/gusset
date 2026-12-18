@@ -7,10 +7,12 @@ import (
 	"errors"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/gusset"
 	uniffi "github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go"
 )
 
@@ -19,9 +21,12 @@ import (
 // compare the engine's response bytes to it, so a wire change on either side
 // fails a test on that side.
 type goldenVector struct {
-	name     string
-	request  []byte
-	response []byte // nil when the file's response column is "-"
+	name       string
+	request    []byte
+	response   []byte // nil when the file's response column is "-" or "err:..."
+	hasErr     bool
+	domainCode uint32
+	errMsg     string
 }
 
 func loadGolden(t *testing.T) []goldenVector {
@@ -45,7 +50,23 @@ func loadGolden(t *testing.T) []goldenVector {
 			t.Fatalf("golden %s request: %v", cols[0], err)
 		}
 		v := goldenVector{name: cols[0], request: req}
-		if cols[2] != "-" {
+		if rest, ok := strings.CutPrefix(cols[2], "err:"); ok {
+			codeStr, msgHex, ok := strings.Cut(rest, ":")
+			if !ok {
+				t.Fatalf("golden %s malformed error column %q", cols[0], cols[2])
+			}
+			code, err := strconv.ParseUint(codeStr, 10, 32)
+			if err != nil {
+				t.Fatalf("golden %s error code: %v", cols[0], err)
+			}
+			msgBytes, err := hex.DecodeString(msgHex)
+			if err != nil {
+				t.Fatalf("golden %s error msg: %v", cols[0], err)
+			}
+			v.hasErr = true
+			v.domainCode = uint32(code)
+			v.errMsg = string(msgBytes)
+		} else if cols[2] != "-" {
 			if v.response, err = hex.DecodeString(cols[2]); err != nil {
 				t.Fatalf("golden %s response: %v", cols[0], err)
 			}
@@ -55,18 +76,20 @@ func loadGolden(t *testing.T) []goldenVector {
 	return out
 }
 
-// recordingTransport remembers the last request and the bytes the wrapped
+// recordingTransport remembers the last request and the bytes/error the wrapped
 // transport answered with, so a test can compare both with the golden file.
 type recordingTransport struct {
 	uniffi.Transport
 	request  []byte
 	response []byte
+	err      error
 }
 
 func (r *recordingTransport) Call(ctx context.Context, payload []byte) ([]byte, error) {
 	r.request = append([]byte(nil), payload...)
 	out, err := r.Transport.Call(ctx, payload)
 	r.response = append([]byte(nil), out...)
+	r.err = err
 	return out, err
 }
 
@@ -179,7 +202,13 @@ func replayGolden(t *testing.T, name string, engine uniffi.Transport) {
 		if !bytes.Equal(rec.request, v.request) {
 			t.Fatalf("%s: client request %x, golden %x", v.name, rec.request, v.request)
 		}
-		if v.response != nil {
+		if v.hasErr {
+			var ge *gusset.Error
+			if !errors.As(rec.err, &ge) || ge.DomainCode != v.domainCode || ge.Msg != v.errMsg {
+				t.Fatalf("%s: %s error %v, golden domain_code=%d msg=%q", v.name, name, rec.err, v.domainCode, v.errMsg)
+			}
+			compared++
+		} else if v.response != nil {
 			if !bytes.Equal(rec.response, v.response) {
 				t.Fatalf("%s: %s response %x, golden %x", v.name, name, rec.response, v.response)
 			}

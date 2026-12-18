@@ -126,11 +126,11 @@ impl Handle {
             return JobResult::Ok(Vec::new());
         }
         if out.len() > MAX_BUFFER_BYTES {
-            return JobResult::Err(format!(
+            return JobResult::Err(super::JobError::from(format!(
                 "output {} bytes exceeds maximum {} bytes",
                 out.len(),
                 MAX_BUFFER_BYTES
-            ));
+            )));
         }
         let adopted = self.register(|| {
             RawBuffer::adopt(out)
@@ -139,7 +139,7 @@ impl Handle {
         });
         match adopted {
             Ok((id, _)) => JobResult::Buffer(id),
-            Err(e) => JobResult::Err(e),
+            Err(e) => JobResult::Err(super::JobError::from(e)),
         }
     }
 
@@ -219,15 +219,17 @@ impl Handle {
 /// `&Handle` rather than a method.
 pub(super) fn materialize_result(handle: &Handle, result: JobResult) -> JobResult {
     match result {
-        JobResult::Ok(data) if data.len() > MAX_BUFFER_BYTES => JobResult::Err(format!(
-            "output {} bytes exceeds maximum {} bytes",
-            data.len(),
-            MAX_BUFFER_BYTES
-        )),
+        JobResult::Ok(data) if data.len() > MAX_BUFFER_BYTES => {
+            JobResult::Err(super::JobError::from(format!(
+                "output {} bytes exceeds maximum {} bytes",
+                data.len(),
+                MAX_BUFFER_BYTES
+            )))
+        }
         JobResult::Ok(data) if data.len() > MAX_INLINE_INPUT => {
             match handle.buf_from_bytes(&data) {
                 Ok((id, _)) => JobResult::Buffer(id),
-                Err(e) => JobResult::Err(e),
+                Err(e) => JobResult::Err(super::JobError::from(e)),
             }
         }
         other => other,
