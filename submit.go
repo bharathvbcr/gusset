@@ -32,6 +32,31 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	return s.wait(ctx, ticket)
 }
 
+// CallInto executes a unit of work synchronously and copies the result into dst
+// when cap(dst) >= len(result), growing only when dst is too small.
+//
+// Like [Handle.WaitInto], reusing a pooled dst slice avoids per-call Go heap
+// allocations on large Rust-backed results.
+func (h *Handle) CallInto(ctx context.Context, in []byte, dst []byte) ([]byte, error) {
+	if h == nil || h.state == nil {
+		return nil, ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	res, err := h.state.callInto(ctx, in, dst)
+	runtime.KeepAlive(h)
+	return res, err
+}
+
+func (s *handleState) callInto(ctx context.Context, in []byte, dst []byte) ([]byte, error) {
+	ticket, err := s.submitInput(ctx, in, nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.waitInto(ctx, ticket, dst)
+}
+
 // CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
 // the whole zero-copy round trip in one call. The output is Rust-owned when it
 // is over 4 KiB or is the engine's own buffer, and 64-byte aligned Go memory
@@ -251,6 +276,27 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 			s.notifyUncollectedLocked()
 		}
 		s.mu.Unlock()
+	}
+
+	if s.bufBudget > 0 && s.bufBytes.Load() >= s.bufBudget {
+		for s.bufBytes.Load() >= s.bufBudget && !s.closed.Load() && !s.drainExited.Load() {
+			select {
+			case <-s.budgetCh:
+			case <-ctx.Done():
+				<-s.sem
+				return 0, fmt.Errorf("%w: %w", ErrBufferBudget, ctx.Err())
+			case <-s.drainDone:
+				<-s.sem
+				return 0, s.closedErr()
+			}
+		}
+		if s.closed.Load() || s.drainExited.Load() {
+			<-s.sem
+			return 0, s.closedErr()
+		}
+		if s.bufBytes.Load() < s.bufBudget {
+			s.notifyBudget()
+		}
 	}
 
 	stampTimeout(ctx, &header)

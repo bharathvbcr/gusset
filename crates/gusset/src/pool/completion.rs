@@ -75,7 +75,7 @@ pub(super) fn write_completion(
 /// (see `GUSSET_FLAG_INLINE_COMPLETION`). With the ticket and length words a
 /// record is at most [`INLINE_RECORD_MAX`] bytes, far below `PIPE_BUF`, so a
 /// record is written atomically and records never interleave.
-pub const INLINE_RESULT_MAX: usize = 48;
+pub const INLINE_RESULT_MAX: usize = 240;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
 /// below 2^63 (`ID_CEILING`), so the bit never collides with a ticket.

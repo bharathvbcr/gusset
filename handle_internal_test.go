@@ -530,7 +530,7 @@ func TestErrClosed_CompletionReadDuringClose(t *testing.T) {
 	s := h.state
 	ctx := context.Background()
 
-	in := append([]byte{9, 5, 9}, bytes.Repeat([]byte{1}, 200)...) // 50 ms, then echo 203 bytes
+	in := append([]byte{9, 5, 9}, bytes.Repeat([]byte{1}, 300)...) // 50 ms, then echo 303 bytes (> INLINE_RESULT_MAX)
 	tk, err := h.Submit(ctx, in)
 	if err != nil {
 		t.Fatal(err)

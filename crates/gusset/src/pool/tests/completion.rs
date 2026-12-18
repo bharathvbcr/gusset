@@ -192,8 +192,9 @@ fn completion_pipe_sizing_falls_back_to_tickets_then_refuses() {
     assert!(size_completion_pipe(4, true, limit(4 * 8 - 1)).is_err());
     // Cannot grow: records only while pool_size of them fit in 16 KiB.
     let any = |_: usize| Ok(());
-    assert_eq!(size_completion_pipe(256, false, any), Ok(true));
-    assert_eq!(size_completion_pipe(257, false, any), Ok(false));
+    let max_fit = (16 * 1024) / INLINE_RECORD_MAX;
+    assert_eq!(size_completion_pipe(max_fit, false, any), Ok(true));
+    assert_eq!(size_completion_pipe(max_fit + 1, false, any), Ok(false));
 }
 
 /// With the pipe sized for tickets only, a caller that asks for inline

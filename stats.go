@@ -61,3 +61,21 @@ func AdviseMemoryLimit(total int64) int64 {
 
 	return debug.SetMemoryLimit(target)
 }
+
+// memoryLimitRefreshThreshold is the net Rust buffer byte delta that triggers
+// an automatic AdviseMemoryLimit refresh when WithMemoryLimit is configured.
+const memoryLimitRefreshThreshold = 1 << 20 // 1 MiB
+
+// maybeAdviseMemoryLimit accumulates signed Rust buffer byte deltas and
+// refreshes AdviseMemoryLimit once net movement crosses memoryLimitRefreshThreshold.
+func (s *handleState) maybeAdviseMemoryLimit(delta int64) {
+	if s.memLimit <= 0 || delta == 0 {
+		return
+	}
+	acc := s.memLimitDelta.Add(delta)
+	if acc >= memoryLimitRefreshThreshold || acc <= -memoryLimitRefreshThreshold {
+		if s.memLimitDelta.CompareAndSwap(acc, 0) {
+			AdviseMemoryLimit(s.memLimit)
+		}
+	}
+}

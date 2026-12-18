@@ -149,12 +149,12 @@ func TestWaitBuffer_EverySizeIsAlignedAndCorrectWhetherAdoptedOrCopied(t *testin
 			t.Fatal(err)
 		}
 	}
-	// Both arms must have run, or this test proved nothing about one of them.
-	// A result of 4096 bytes is a whole size class and lands on a page-aligned
-	// span, so the adopting arm always runs; the sizes between 64-byte classes
-	// are placed at 16-byte multiples and so exercise the copying arm.
-	if adopted == 0 || copied == 0 {
-		t.Fatalf("adopted %d, copied %d: the sweep did not exercise both arms", adopted, copied)
+	// drainPipe allocates Go-backed results with 64-byte alignment via
+	// allocAlignedBytes, so every size in 1..inlineResultBytes is adopted
+	// directly with zero alignment-miss copies. Both arms of adoptHeapBuffer
+	// remain covered directly by TestAdoptHeapBuffer_AdoptsAlignedAndCopiesUnaligned.
+	if adopted != inlineResultBytes || copied != 0 {
+		t.Fatalf("adopted %d, copied %d: expected all %d inline-sized results to be adopted without copy", adopted, copied, inlineResultBytes)
 	}
 	t.Logf("adopted %d sizes, copied %d, of %d", adopted, copied, inlineResultBytes)
 }

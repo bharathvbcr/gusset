@@ -17,12 +17,14 @@ func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
+func (h *Handle) CallInto(ctx context.Context, in []byte, dst []byte) ([]byte, error)
 func (h *Handle) Close() error
 func (h *Handle) Discard(ticket uint64) error
 func (h *Handle) NewBuffer(n int) (*Buffer, error)
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
 func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
+func (h *Handle) WaitInto(ctx context.Context, ticket uint64, dst []byte) ([]byte, error)
 func AdviseMemoryLimit(total int64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
@@ -33,6 +35,7 @@ func Threads() int64
 func WithBufferBudget(bytes int64) Option
 func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
+func WithMemoryLimit(total int64) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
 type AllocStats struct {

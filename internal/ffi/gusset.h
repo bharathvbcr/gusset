@@ -61,8 +61,8 @@ extern "C" {
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
-#define GUSSET_INLINE_RESULT_MAX 48u
-#define GUSSET_INLINE_RECORD_MAX 64u
+#define GUSSET_INLINE_RESULT_MAX 240u
+#define GUSSET_INLINE_RECORD_MAX 256u
 
 /* Limits and encodings a C host must honour. tests/rust/constants_match.rs checks
  * each against the Rust constant and the Go constant that mirror it. */
@@ -151,7 +151,7 @@ typedef struct GussetRing GussetRing;
 #define GUSSET_RING_OFF_SLOT_BYTES 8u
 #define GUSSET_RING_OFF_WAITING 64u
 #define GUSSET_RING_OFF_OVERFLOW 128u
-#define GUSSET_RING_SLOT_BYTES 128u
+#define GUSSET_RING_SLOT_BYTES 384u
 #define GUSSET_RING_SLOT_OFF_RECORD 8u
 
 void gusset_abi_layout(AbiLayout* out);
@@ -174,6 +174,12 @@ int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint
  * An out_buf_id of 0 with a NULL out_ptr means an empty result.
  * The out_ptr stays valid until that free. */
 int32_t gusset_take(GussetHandle* handle, uint64_t ticket, uint64_t* out_buf_id, uint8_t** out_ptr, size_t* out_len, FfiStatus* status);
+/* Like gusset_take, but when the result is a non-buffer JobResult::Ok payload
+ * of at most dst_cap bytes it copies the bytes directly into dst_ptr and sets
+ * *out_buf_id = 0, *out_ptr = NULL, *out_len = len, avoiding a registry buffer
+ * allocation and a subsequent gusset_buf_free call. Otherwise behaves identically
+ * to gusset_take. */
+int32_t gusset_take_into(GussetHandle* handle, uint64_t ticket, uint8_t* dst_ptr, size_t dst_cap, uint64_t* out_buf_id, uint8_t** out_ptr, size_t* out_len, FfiStatus* status);
 /* FFI_OK whether or not the ticket still had a live job: whether it was
  * found is not reported. */
 int32_t gusset_cancel(GussetHandle* handle, uint64_t ticket, FfiStatus* status);

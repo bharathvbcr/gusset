@@ -12,11 +12,13 @@ import (
 // resultSizes straddle every egress boundary a successful result crosses:
 //
 //	0       an empty result (no buffer at all)
-//	48      the largest result carried whole in the completion record
-//	        (INLINE_RESULT_MAX): no gusset_take, no registry buffer
-//	49      the smallest result that is stored and fetched with gusset_take
+//	48      former inline ceiling (kept for cross-release comparison)
+//	49      former first gusset_take size (now carried inline)
+//	240     the largest result carried whole in the completion record
+//	        (INLINE_RESULT_MAX): no gusset_take_into, no registry buffer
+//	241     the smallest result that is stored and fetched with gusset_take_into
 //	256     typical small payloads, 1024 a typical RPC body
-//	4096    the largest result Go copies out of take()'s buffer in drainPipe
+//	4096    the largest result Go copies directly via gusset_take_into in drainPipe
 //	        (inlineResultBytes), and the largest the worker leaves unpromoted
 //	4097    the smallest result the worker promotes onto a Buffer, so take()
 //	        returns a pointer and the waiter owns the free
@@ -24,7 +26,7 @@ import (
 // Each size is a sub-benchmark named "<n>B" so benchstat can compare one size
 // across two recordings (`benchstat -filter '/1024B'`) and a boundary pair
 // side by side (`-col /size`).
-var resultSizes = []int{0, 48, 49, 256, 1024, 4096, 4097}
+var resultSizes = []int{0, 48, 49, 240, 241, 256, 1024, 4096, 4097}
 
 // maxInlineInput is MAX_INLINE_INPUT: the largest input copied during
 // gusset_submit. A request over it must travel in a Rust-owned Buffer.

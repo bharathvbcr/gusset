@@ -552,6 +552,92 @@ pub unsafe extern "C" fn gusset_submit(
     unsafe { poison_checked_outcome(h, status, res) }
 }
 
+/// Shared implementation for `gusset_take` and `gusset_take_into`.
+///
+/// When `dst_ptr` is non-null and a `JobResult::Ok(data)` fits within `dst_cap`,
+/// copies `data` directly into `dst_ptr` and writes `out_buf_id = 0`,
+/// `out_ptr = null`, `out_len = data.len()`, avoiding a `RawBuffer` allocation
+/// and subsequent `gusset_buf_free` FFI crossing.
+///
+/// # Safety
+///
+/// `out_buf_id`, `out_ptr`, and `out_len` must be valid writable pointers.
+/// When `dst_cap > 0`, `dst_ptr` must be valid for writes of `dst_cap` bytes.
+unsafe fn take_result_into(
+    h: &Handle,
+    ticket: u64,
+    dst_ptr: *mut u8,
+    dst_cap: usize,
+    out_buf_id: *mut u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> Result<(), FfiError> {
+    let job_result = h.take(ticket).map_err(FfiError::from)?;
+    match job_result {
+        JobResult::Ok(data) => {
+            if data.is_empty() {
+                unsafe {
+                    ptr::write(out_buf_id, 0);
+                    ptr::write(out_ptr, ptr::null_mut());
+                    ptr::write(out_len, 0);
+                }
+            } else if !dst_ptr.is_null() && data.len() <= dst_cap {
+                let len = data.len();
+                unsafe {
+                    ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, len);
+                    ptr::write(out_buf_id, 0);
+                    ptr::write(out_ptr, ptr::null_mut());
+                    ptr::write(out_len, len);
+                }
+            } else {
+                let len = data.len();
+                // Not buf_alloc: that refuses a poisoned handle, and this
+                // result already exists — a sibling's panic must not
+                // turn it into an error (I2 refuses new work only).
+                let (buf_id, buf_ptr) = h.buf_from_bytes(&data).map_err(FfiError::from)?;
+                unsafe {
+                    ptr::write(out_buf_id, buf_id);
+                    ptr::write(out_ptr, buf_ptr);
+                    ptr::write(out_len, len);
+                }
+            }
+            Ok(())
+        }
+        JobResult::Buffer(buf_id) => {
+            let (buf_ptr, len) = h.buf_get(buf_id).map_err(FfiError::from)?;
+            // High bit: "this id is the result's own buffer; Go frees it once
+            // the waiter has consumed it" (R16). Ids stay below 1 << 63, so
+            // the flag loses nothing and Go strips it with &^.
+            unsafe {
+                ptr::write(out_buf_id, buf_id | crate::pool::TAKE_OWNED_FLAG);
+                ptr::write(out_ptr, buf_ptr);
+                ptr::write(out_len, len);
+            }
+            Ok(())
+        }
+        // No location: an engine error has none the runtime knows, and
+        // this export's own line is not where it came from.
+        JobResult::Err(msg) => Err(FfiError::from(msg)),
+        JobResult::Panic { msg, file, line } => Err(FfiError {
+            code: FFI_PANIC,
+            msg: format!("PANIC: {}", msg),
+            file,
+            line,
+        }),
+        // A cancel flag set by gusset_shutdown reads as Explicit to the
+        // engine. Reported that way, Go mapped it to context.Canceled
+        // although the caller's context was live; "Shutdown" lets it
+        // surface as ErrShutdown instead.
+        JobResult::Cancelled(reason) => Err(FfiError::from(
+            if reason == crate::header::CancelReason::Explicit && crate::pool::is_shutting_down() {
+                "cancelled: Shutdown".to_string()
+            } else {
+                String::from(reason)
+            },
+        )),
+    }
+}
+
 /// 7. Takes a completed job result (moves out exactly once).
 ///
 /// # Safety
@@ -576,58 +662,48 @@ pub unsafe extern "C" fn gusset_take(
         ffi_guard_code(status, || -> Result<(), FfiError> {
             #[cfg(test)]
             fault::trip();
-            let job_result = h.take(ticket).map_err(FfiError::from)?;
-            match job_result {
-                JobResult::Ok(data) => {
-                    if data.is_empty() {
-                        ptr::write(out_buf_id, 0);
-                        ptr::write(out_ptr, ptr::null_mut());
-                        ptr::write(out_len, 0);
-                    } else {
-                        let len = data.len();
-                        // Not buf_alloc: that refuses a poisoned handle, and this
-                        // result already exists — a sibling's panic must not
-                        // turn it into an error (I2 refuses new work only).
-                        let (buf_id, buf_ptr) = h.buf_from_bytes(&data).map_err(FfiError::from)?;
-                        ptr::write(out_buf_id, buf_id);
-                        ptr::write(out_ptr, buf_ptr);
-                        ptr::write(out_len, len);
-                    }
-                    Ok(())
-                }
-                JobResult::Buffer(buf_id) => {
-                    let (buf_ptr, len) = h.buf_get(buf_id).map_err(FfiError::from)?;
-                    // High bit: "this id is the result's own buffer; Go frees it once
-                    // the waiter has consumed it" (R16). Ids stay below 1 << 63, so
-                    // the flag loses nothing and Go strips it with &^.
-                    ptr::write(out_buf_id, buf_id | crate::pool::TAKE_OWNED_FLAG);
-                    ptr::write(out_ptr, buf_ptr);
-                    ptr::write(out_len, len);
-                    Ok(())
-                }
-                // No location: an engine error has none the runtime knows, and
-                // this export's own line is not where it came from.
-                JobResult::Err(msg) => Err(FfiError::from(msg)),
-                JobResult::Panic { msg, file, line } => Err(FfiError {
-                    code: FFI_PANIC,
-                    msg: format!("PANIC: {}", msg),
-                    file,
-                    line,
-                }),
-                // A cancel flag set by gusset_shutdown reads as Explicit to the
-                // engine. Reported that way, Go mapped it to context.Canceled
-                // although the caller's context was live; "Shutdown" lets it
-                // surface as ErrShutdown instead.
-                JobResult::Cancelled(reason) => Err(FfiError::from(
-                    if reason == crate::header::CancelReason::Explicit
-                        && crate::pool::is_shutting_down()
-                    {
-                        "cancelled: Shutdown".to_string()
-                    } else {
-                        String::from(reason)
-                    },
-                )),
-            }
+            take_result_into(h, ticket, ptr::null_mut(), 0, out_buf_id, out_ptr, out_len)
+        })
+    };
+
+    handle_outcome(h, res)
+}
+
+/// 18. Takes a completed job result, copying small `JobResult::Ok` payloads
+///     directly into caller-provided `dst_ptr[..dst_cap]` without allocating a
+///     registry buffer or requiring a subsequent `gusset_buf_free` call.
+///
+/// # Safety
+///
+/// `handle`, `out_buf_id`, `out_ptr`, and `out_len` must be valid writable pointers.
+/// When `dst_cap > 0`, `dst_ptr` must be non-null and valid for writes of `dst_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn gusset_take_into(
+    handle: *mut Handle,
+    ticket: u64,
+    dst_ptr: *mut u8,
+    dst_cap: usize,
+    out_buf_id: *mut u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null()
+        || out_buf_id.is_null()
+        || out_ptr.is_null()
+        || out_len.is_null()
+        || (dst_cap > 0 && dst_ptr.is_null())
+    {
+        return unsafe { refuse_arg(status, "null argument passed to take_into") };
+    }
+
+    let h = unsafe { &*handle };
+
+    let res = unsafe {
+        ffi_guard_code(status, || -> Result<(), FfiError> {
+            #[cfg(test)]
+            fault::trip();
+            take_result_into(h, ticket, dst_ptr, dst_cap, out_buf_id, out_ptr, out_len)
         })
     };
 
@@ -1281,6 +1357,24 @@ mod export_panic_poisons_tests {
         unsafe { gusset_take(raw, 1, &mut id, &mut p, &mut n, st) }
     }
 
+    fn take_into(raw: *mut Handle, st: &mut FfiStatus) -> i32 {
+        let mut dst = [0u8; 64];
+        let (mut id, mut p, mut n) = (0u64, ptr::null_mut(), 0usize);
+        // SAFETY: as in `submit`.
+        unsafe {
+            gusset_take_into(
+                raw,
+                1,
+                dst.as_mut_ptr(),
+                dst.len(),
+                &mut id,
+                &mut p,
+                &mut n,
+                st,
+            )
+        }
+    }
+
     fn cancel(raw: *mut Handle, st: &mut FfiStatus) -> i32 {
         // SAFETY: as in `submit`.
         unsafe { gusset_cancel(raw, 1, st) }
@@ -1316,9 +1410,10 @@ mod export_panic_poisons_tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_panic_caught_in_any_handle_export_poisons_the_handle() {
-        let calls: [(&str, Call); 7] = [
+        let calls: [(&str, Call); 8] = [
             ("gusset_submit", submit),
             ("gusset_take", take),
+            ("gusset_take_into", take_into),
             ("gusset_cancel", cancel),
             ("gusset_cancel_all", cancel_all),
             ("gusset_buf_alloc", buf_alloc),
@@ -1741,5 +1836,157 @@ mod lifecycle_panic_tests {
             text.lines().any(|l| l.contains("gusset: init panicked: ")),
             "the init panic text never reached the log ring: {text:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod take_into_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn make_pipe() -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        // SAFETY: valid 2-element array for POSIX pipe.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    fn read_ticket(rfd: i32) -> u64 {
+        let mut buf = [0u8; 8];
+        let mut off = 0usize;
+        while off < buf.len() {
+            // SAFETY: rfd is a valid pipe read fd and buf[off..] is writable.
+            let n = unsafe {
+                libc::read(
+                    rfd,
+                    buf[off..].as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len() - off,
+                )
+            };
+            assert!(n > 0, "short read from completion pipe: {n}");
+            off += n as usize;
+        }
+        u64::from_le_bytes(buf)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn take_into_copies_small_ok_directly_and_falls_back_when_dst_small() {
+        let (rfd, wfd) = make_pipe();
+        let handle = match Handle::open(1, wfd) {
+            Ok(h) => h,
+            Err(e) => panic!("Handle::open failed: {e}"),
+        };
+        let raw = Arc::as_ptr(&handle) as *mut Handle;
+        let mut st = FfiStatus::ok();
+
+        // 1. Null dst with non-zero cap returns FFI_BAD_ARG.
+        let mut out_buf_id: u64 = 0;
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        // SAFETY: raw and out pointers are valid; testing null dst_ptr with dst_cap > 0.
+        let bad = unsafe {
+            gusset_take_into(
+                raw,
+                999,
+                ptr::null_mut(),
+                16,
+                &mut out_buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            )
+        };
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(bad, FFI_BAD_ARG);
+
+        // 2. Result > INLINE_RESULT_MAX (300B) that fits dst_cap (512B) is copied
+        // directly into dst with no registry buffer allocated.
+        const ECHO_OP: u32 = 0x7E01;
+        let _ = crate::register_engine(ECHO_OP, |_ctx, input| Ok(input.to_vec()));
+        let payload = vec![0xABu8; 300];
+        let header = CallHeader {
+            reserved: ECHO_OP,
+            ..CallHeader::default()
+        };
+        let mut tk1 = 0u64;
+        // SAFETY: raw and pointers are valid.
+        let rc = unsafe {
+            gusset_submit(
+                raw,
+                &header,
+                payload.as_ptr(),
+                payload.len(),
+                0,
+                &mut tk1,
+                &mut st,
+            )
+        };
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(read_ticket(rfd), tk1);
+
+        let mut dst = vec![0u8; 512];
+        // SAFETY: all pointers are valid and dst has 512 writable bytes.
+        let rc = unsafe {
+            gusset_take_into(
+                raw,
+                tk1,
+                dst.as_mut_ptr(),
+                dst.len(),
+                &mut out_buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            )
+        };
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(out_len, 300);
+        assert_eq!(out_buf_id, 0);
+        assert!(out_ptr.is_null());
+        assert_eq!(&dst[..300], &payload[..]);
+
+        // 3. Result larger than dst_cap (600B > 64B) falls back to an owned registry buffer.
+        let mut big = vec![0xCDu8; 600];
+        big[0] = 0; // diagnostic mode 0: echo
+        let mut tk2 = 0u64;
+        // SAFETY: raw and pointers are valid.
+        let rc =
+            unsafe { gusset_submit(raw, &header, big.as_ptr(), big.len(), 0, &mut tk2, &mut st) };
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(read_ticket(rfd), tk2);
+
+        let mut small_dst = vec![0u8; 64];
+        // SAFETY: all pointers are valid.
+        let rc = unsafe {
+            gusset_take_into(
+                raw,
+                tk2,
+                small_dst.as_mut_ptr(),
+                small_dst.len(),
+                &mut out_buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            )
+        };
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(out_len, 600);
+        assert_ne!(out_buf_id, 0);
+        assert!(!out_ptr.is_null());
+        // SAFETY: out_ptr is valid for out_len bytes while buffer out_buf_id is live.
+        let got = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(got, &big[..]);
+        // SAFETY: raw is live and out_buf_id is a valid owned buffer id.
+        let free_rc = unsafe { gusset_buf_free(raw, out_buf_id, &mut st) };
+        unsafe { gusset_status_free(&mut st) };
+        assert_eq!(free_rc, FFI_OK);
+
+        assert!(handle.close().is_ok());
+        // SAFETY: rfd is owned by this test.
+        unsafe { libc::close(rfd) };
     }
 }

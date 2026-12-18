@@ -32,9 +32,9 @@ use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use super::INLINE_RECORD_MAX;
 
 /// Bytes per slot: the sequence word and up to [`INLINE_RECORD_MAX`] bytes
-/// of record, padded to two cache lines so neighbouring slots written by
-/// different workers never share a line.
-pub const RING_SLOT_BYTES: usize = 128;
+/// of record, padded to a 128-byte cache-line multiple so neighbouring slots
+/// written by different workers never share a line.
+pub const RING_SLOT_BYTES: usize = 384;
 
 /// Record words per slot (the record format of the pipe protocol).
 const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;

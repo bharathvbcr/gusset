@@ -42,10 +42,17 @@ type handleState struct {
 	closed    atomic.Bool
 	pipe      *os.File
 	drainDone chan struct{}
-	// bufBudget caps live NewBuffer bytes (0 = unlimited); bufBytes is the
-	// current charge. See WithBufferBudget.
+	// bufBudget caps live Rust buffer bytes (0 = unlimited); bufBytes is the
+	// current charge, and budgetCh is signaled when a release drops bufBytes
+	// below bufBudget. See WithBufferBudget.
 	bufBudget int64
 	bufBytes  atomic.Int64
+	budgetCh  chan struct{}
+	// memLimit is the total process memory budget for automatic
+	// AdviseMemoryLimit refreshes (0 = disabled); memLimitDelta accumulates
+	// signed Rust buffer byte changes since the last refresh.
+	memLimit      int64
+	memLimitDelta atomic.Int64
 	// closeDone is closed once close has fully released the handle, so a
 	// second concurrent Close waits for the first rather than returning while
 	// workers are still being joined. closeErr is written before closeDone
@@ -155,6 +162,9 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}
+	if cfg.memoryLimitErr != nil {
+		return nil, cfg.memoryLimitErr
+	}
 
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -212,6 +222,8 @@ func Open(opts ...Option) (*Handle, error) {
 		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
 		defaultOpcode: cfg.defaultOpcode,
 		bufBudget:     cfg.bufferBudget,
+		budgetCh:      make(chan struct{}, 1),
+		memLimit:      cfg.memoryLimit,
 		sem:           make(chan struct{}, cfg.poolSize),
 		ring:          ring,
 		pipe:          r,
@@ -233,6 +245,9 @@ func Open(opts ...Option) (*Handle, error) {
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+	if state.memLimit > 0 {
+		AdviseMemoryLimit(state.memLimit)
+	}
 
 	h := &Handle{state: state}
 
@@ -301,10 +316,12 @@ func (s *handleState) close() error {
 	s.mu.Lock()
 	toFree := s.takeUnclaimedLocked()
 	s.mu.Unlock()
-	for _, id := range toFree {
-		if id != 0 && s.ptr != nil {
-			_ = ffi.BufFree(s.ptr, id)
+	for _, u := range toFree {
+		if u.id != 0 && s.ptr != nil {
+			_ = ffi.BufFree(s.ptr, u.id)
 		}
+		s.releaseBudget(s.budgetCharge(u.size))
+		s.maybeAdviseMemoryLimit(-int64(u.size))
 	}
 	err = ffi.HandleClose(s.ptr)
 	s.ptr = nil
@@ -326,13 +343,17 @@ func (s *handleState) close() error {
 	// semTickets covers abandoned tickets too: their permits were deliberately
 	// left with the work, and the work is over now that the pool has joined.
 	s.mu.Lock()
-	_ = s.takeUnclaimedLocked()
+	remaining := s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem
 	}
 	s.mu.Unlock()
+	for _, u := range remaining {
+		s.releaseBudget(s.budgetCharge(u.size))
+		s.maybeAdviseMemoryLimit(-int64(u.size))
+	}
 
 	return err
 }
