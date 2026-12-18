@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+	"weak"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -40,11 +41,19 @@ type Buffer struct {
 	// budgeted is the bytes this buffer holds against WithBufferBudget,
 	// returned exactly once by Free or the cleanup backstop.
 	budgeted int64
+	// inFlight counts submitted jobs currently reading this buffer as input.
+	// Incremented in submitInput before ffi.Submit and decremented in deliver,
+	// close, or submit-failure unwind paths. Buffer.Write refuses while > 0.
+	inFlight atomic.Int32
 }
 
 // ErrBufferBudget is returned by NewBuffer when the handle's live
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
+
+// ErrBufferInFlight is returned by Buffer.Write when a job submitted with this
+// buffer as input is still in flight.
+var ErrBufferInFlight = errors.New("gusset: buffer has an in-flight job")
 
 type bufferCleanupInfo struct {
 	state *handleState
@@ -146,14 +155,14 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, err
 	}
 
-	return newBufferCharged(s, id, slice, charge), nil
+	return newBufferCharged(s, id, slice, charge, true), nil
 }
 
 func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
-	return newBufferCharged(s, id, slice, 0)
+	return newBufferCharged(s, id, slice, 0, false)
 }
 
-func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
+func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64, registerWeak bool) *Buffer {
 	buf := &Buffer{
 		id:       id,
 		state:    s,
@@ -162,6 +171,13 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Bu
 	}
 
 	if id > 0 {
+		if registerWeak {
+			s.mu.Lock()
+			if !s.closed.Load() {
+				s.liveBufs[id] = weak.Make(buf)
+			}
+			s.mu.Unlock()
+		}
 		// AddCleanup backstop if caller forgets to explicitly Free.
 		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
 			releaseForgottenBuffer(info)
@@ -215,6 +231,11 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 // releaseForgottenBuffer frees a buffer whose Go owner became unreachable
 // without an explicit Free.
 func releaseForgottenBuffer(info bufferCleanupInfo) {
+	if info.id != 0 {
+		info.state.mu.Lock()
+		delete(info.state.liveBufs, info.id)
+		info.state.mu.Unlock()
+	}
 	_ = info.state.bufFreeCleanup(info.id)
 	info.state.releaseBudget(info.budgeted)
 }
@@ -261,6 +282,10 @@ func (s *handleState) bufFree(id uint64) error {
 // &[u8], and a concurrent write is a data race on both sides of the boundary —
 // an engine that validates its input and then re-reads it can act on bytes it
 // never validated. Reading is always fine.
+//
+// Deprecated: Use [Buffer.Read] and [Buffer.Write], which hold cgoMu.RLock and
+// the buffer lock across the callback and keep the *Buffer alive so Handle.Close
+// cannot free Rust memory mid-access.
 func (b *Buffer) Bytes() []byte {
 	if b == nil || b.state == nil {
 		return nil
@@ -287,6 +312,85 @@ func (b *Buffer) Bytes() []byte {
 		return nil
 	}
 	return b.data
+}
+
+// Read invokes fn with a read-only view of the buffer's bytes while holding
+// cgoMu.RLock (for Rust-backed buffers) and the buffer lock, keeping b alive
+// for the duration of fn so Handle.Close cannot free the backing memory
+// mid-read. Concurrent Read calls are allowed while a job submitted with this
+// buffer is in flight because Rust workers only read input buffers as &[u8].
+//
+// Callbacks must not retain the slice after returning and must not call
+// b.Free(), Handle.Close(), or nested b.Read/b.Write on the same buffer, as
+// b.mu and cgoMu.RLock are held for the callback duration and doing so will
+// deadlock.
+func (b *Buffer) Read(fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "buffer callback is nil"}
+	}
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		return errors.New("gusset: buffer is freed")
+	}
+	defer runtime.KeepAlive(b)
+	return fn(b.data)
+}
+
+// Write invokes fn with a mutable view of the buffer's bytes while holding
+// cgoMu.RLock (for Rust-backed buffers) and the buffer lock, keeping b alive
+// for the duration of fn so Handle.Close cannot free the backing memory
+// mid-write. Returns [ErrBufferInFlight] if any job submitted with this buffer
+// as input is still in flight.
+//
+// Callbacks must not retain the slice after returning and must not call
+// b.Free(), Handle.Close(), or nested b.Read/b.Write on the same buffer, as
+// b.mu and cgoMu.RLock are held for the callback duration and doing so will
+// deadlock.
+func (b *Buffer) Write(fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "buffer callback is nil"}
+	}
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		return errors.New("gusset: buffer is freed")
+	}
+	if b.inFlight.Load() > 0 || (b.id != 0 && b.state.isUnregisteredBufInFlight(b.id)) {
+		return ErrBufferInFlight
+	}
+	defer runtime.KeepAlive(b)
+	return fn(b.data)
 }
 
 // ID returns the Rust buffer id, or 0 for a buffer that owns no Rust memory: an
@@ -330,6 +434,11 @@ func (b *Buffer) Free() error {
 	// and then b.mu, and the opposite order deadlocks.
 	var err error
 	if state != nil {
+		if id != 0 {
+			state.mu.Lock()
+			delete(state.liveBufs, id)
+			state.mu.Unlock()
+		}
 		err = state.bufFree(id)
 		state.releaseBudget(charge)
 	}

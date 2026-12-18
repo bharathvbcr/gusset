@@ -186,6 +186,25 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // waitInternal), or a submitter parked on the permit returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
 	s.mu.Lock()
+	if len(s.inFlightBufs) > 0 {
+		if b, ok := s.inFlightBufs[ticket]; ok {
+			delete(s.inFlightBufs, ticket)
+			b.inFlight.Add(-1)
+		}
+	}
+	if len(s.inFlightIDs) > 0 {
+		if id, ok := s.inFlightIDs[ticket]; ok {
+			delete(s.inFlightIDs, ticket)
+			if s.inFlightIDCounts[id] <= 1 {
+				delete(s.inFlightIDCounts, id)
+			} else {
+				s.inFlightIDCounts[id]--
+			}
+			if len(s.inFlightIDs) == 0 {
+				s.hasInFlightIDs.Store(false)
+			}
+		}
+	}
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
 		heldPermit := false

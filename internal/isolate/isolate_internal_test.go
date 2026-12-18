@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package isolate
 
 import (
@@ -591,8 +592,8 @@ func TestParity_DiscardSpendsTheTicket(t *testing.T) {
 
 func TestParity_InputLimitAndTypes(t *testing.T) {
 	forEachMode(t, func(t *testing.T, c Caller) {
-		if _, err := c.Call(bg(t), make([]byte, maxInlineInput+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
-			t.Fatalf("Call with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
+		if _, err := c.Submit(bg(t), make([]byte, maxInlineInput+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
+			t.Fatalf("Submit with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
 		}
 		if _, err := c.Submit(bg(t), "text"); err == nil {
 			t.Fatal("Submit of a string succeeded")
