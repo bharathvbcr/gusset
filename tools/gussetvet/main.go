@@ -40,8 +40,15 @@ that contains dir, whatever its build constraints.
 An empty or unreadable export list is an error: no export was checked.
 `
 
+const (
+	exitClean    = 0 // clean run or -h/-help
+	exitFailed   = 1 // operational error (a check could not run)
+	exitUsage    = 2 // usage error
+	exitFindings = 3 // R1, R4, or R5 violations found
+)
+
 // realMain parses args and returns the process exit status: 0 clean (or -h),
-// 1 a violation or a check that could not run, 2 a usage error.
+// 1 an operational error (a check could not run), 2 a usage error, 3 violations found.
 func realMain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gussetvet", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -50,25 +57,25 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
-			return 0
+			return exitClean
 		}
 		fmt.Fprintf(stderr, "gussetvet: %v\n\n%s", err, usage)
-		return 2
+		return exitUsage
 	}
 	if fs.NArg() > 1 {
 		fmt.Fprintf(stderr, "gussetvet: want at most one directory, got %d\n\n%s", fs.NArg(), usage)
-		return 2
+		return exitUsage
 	}
 	exportsSet := false
 	fs.Visit(func(f *flag.Flag) { exportsSet = exportsSet || f.Name == "exports" })
 	if exportsSet && *exports == "" {
 		fmt.Fprintf(stderr, "gussetvet: -exports needs a file\n\n%s", usage)
-		return 2
+		return exitUsage
 	}
 	tags, err := parseTags(*tagList)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: -tags: %v\n\n%s", err, usage)
-		return 2
+		return exitUsage
 	}
 	targetDir := "internal/ffi"
 	if fs.NArg() == 1 {
@@ -122,40 +129,40 @@ func runWith(targetDir, exportsFile string, tags []string, stdout, stderr io.Wri
 	exports, err := readExports(exportsFile)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: %v\n", err)
-		return 1
+		return exitFailed
 	}
 	ctx := buildContext(tags)
 
 	violations, err := checkDirectives(ctx, targetDir, exports)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: %v; R5 was not checked\n", err)
-		return 1
+		return exitFailed
 	}
 
 	root, err := moduleRoot(targetDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: %v; R4 and the R5 callback scan were not run\n", err)
-		return 1
+		return exitFailed
 	}
 
 	crossFree, err := checkAllocatorSymmetry(root)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: R4 scan failed: %v\n", err)
-		return 1
+		return exitFailed
 	}
 	violations = append(violations, crossFree...)
 
 	callbacks, err := checkNoCallbacks(root)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: R5 callback scan failed: %v\n", err)
-		return 1
+		return exitFailed
 	}
 	violations = append(violations, callbacks...)
 
 	wrappers, err := checkWrappers(ctx, targetDir, exports)
 	if err != nil {
 		fmt.Fprintf(stderr, "gussetvet: R1 wrapper scan failed: %v\n", err)
-		return 1
+		return exitFailed
 	}
 	violations = append(violations, wrappers...)
 
@@ -164,14 +171,14 @@ func runWith(targetDir, exportsFile string, tags []string, stdout, stderr io.Wri
 		for _, v := range violations {
 			fmt.Fprintf(stderr, "  - %s\n", v)
 		}
-		return 1
+		return exitFindings
 	}
 
 	fmt.Fprintln(stdout, "gussetvet: R5 checks passed (all exports carry noescape and nocallback)")
 	fmt.Fprintf(stdout, "gussetvet: R4 checks passed (no C.free or preamble free() on Rust-owned memory under %s)\n", root)
 	fmt.Fprintf(stdout, "gussetvet: R5 checks passed (no //export callbacks from C into Go under %s)\n", root)
 	fmt.Fprintln(stdout, "gussetvet: R1 checks passed (every export has a Go wrapper)")
-	return 0
+	return exitClean
 }
 
 // checkDirectives enforces R5 on the cgo preambles of the package in dir.

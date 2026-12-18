@@ -372,3 +372,88 @@ func TestArchiveMembersRefusesTruncatedAndLyingArchives(t *testing.T) {
 		t.Error("a non-numeric BSD name length was accepted")
 	}
 }
+
+func TestRealMainExitCodes(t *testing.T) {
+	// Exit 0: -h / -help / --help.
+	for _, flagName := range []string{"-h", "-help", "--help"} {
+		var stdout, stderr bytes.Buffer
+		if code := realMain([]string{flagName}, &stdout, &stderr); code != 0 {
+			t.Errorf("%s: exit %d, want 0; stderr=%q", flagName, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "usage: gussetseal") {
+			t.Errorf("%s: stdout missing usage: %q", flagName, stdout.String())
+		}
+	}
+
+	// Exit 2: usage errors, conflicting flags with -strip-lto, missing or invalid -prefix.
+	for name, args := range map[string][]string{
+		"unknown flag":                 {"-nope"},
+		"strip-lto with verify":        {"-strip-lto", "-verify", "-o", "out.a", "in.a"},
+		"strip-lto with prefix":        {"-strip-lto", "-prefix", "ea_", "-o", "out.a", "in.a"},
+		"strip-lto with empty prefix":  {"-strip-lto", "-prefix", "", "-o", "out.a", "in.a"},
+		"strip-lto with tree and out":  {"-strip-lto", "-tree", "dir", "-o", "out.a"},
+		"tree without strip-lto":       {"-tree", "dir", "-prefix", "ea_", "-o", "out.a", "in.a"},
+		"seal missing prefix":          {"-o", "out.a", "in.a"},
+		"seal invalid prefix":          {"-prefix", "gusset_", "-o", "out.a", "in.a"},
+		"verify missing prefix":        {"-verify", "obj.o"},
+		"verify invalid prefix":        {"-prefix", "1bad", "-verify", "obj.o"},
+		"both verify and -o":           {"-prefix", "ea_", "-verify", "-o", "out.a", "in.a"},
+		"extra positional arg in seal": {"-prefix", "ea_", "-o", "out.a", "a.a", "b.a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := realMain(args, &stdout, &stderr); code != 2 {
+				t.Fatalf("args %v: exit %d, want 2; stderr=%q", args, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "usage: gussetseal") {
+				t.Errorf("args %v: stderr missing usage: %q", args, stderr.String())
+			}
+		})
+	}
+
+	// Exit 1: operational failure (missing input file in verify and seal modes).
+	for name, args := range map[string][]string{
+		"verify missing file": {"-prefix", "ea_", "-verify", filepath.Join(t.TempDir(), "missing.o")},
+		"seal missing file":   {"-prefix", "ea_", "-o", filepath.Join(t.TempDir(), "out.a"), filepath.Join(t.TempDir(), "missing.a")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := realMain(args, &stdout, &stderr); code != 1 {
+				t.Fatalf("args %v: exit %d, want 1; stderr=%q", args, code, stderr.String())
+			}
+		})
+	}
+
+	// Exit 3: -verify finding (unsealed object with leaked global).
+	t.Run("verify unsealed exits 3", func(t *testing.T) {
+		need(t, "cc")
+		dir := t.TempDir()
+		archive(t, dir, engineC)
+		var stdout, stderr bytes.Buffer
+		obj := filepath.Join(dir, "engine_member.o")
+		if code := realMain([]string{"-prefix", "ea_", "-verify", obj}, &stdout, &stderr); code != 3 {
+			t.Fatalf("unsealed verify: exit %d, want 3; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "helper") {
+			t.Errorf("unsealed verify stderr missing leaked symbol: %q", stderr.String())
+		}
+	})
+
+	// Exit 0: -verify clean sealed object.
+	t.Run("verify sealed exits 0", func(t *testing.T) {
+		sealable(t)
+		dir := t.TempDir()
+		in := archive(t, dir, engineC)
+		out := filepath.Join(dir, "sealed.a")
+		var stdout, stderr bytes.Buffer
+		if code := realMain([]string{"-prefix", "ea_", "-o", out, in}, &stdout, &stderr); code != 0 {
+			t.Fatalf("seal: exit %d, want 0; stderr=%q", code, stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		obj := strings.TrimSuffix(out, ".a") + ".o"
+		if code := realMain([]string{"-prefix", "ea_", "-verify", obj}, &stdout, &stderr); code != 0 {
+			t.Fatalf("verify sealed: exit %d, want 0; stderr=%q", code, stderr.String())
+		}
+	})
+}

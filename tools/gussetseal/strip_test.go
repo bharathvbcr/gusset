@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
@@ -71,5 +74,37 @@ func TestStripLTOMain_UsageErrors(t *testing.T) {
 		if code := stripLTOMain(c.out, c.tree, c.args); code != 2 {
 			t.Errorf("%s: exit %d, want 2", name, code)
 		}
+	}
+}
+
+func TestStripLTOMain_EnforcesToolTimeout(t *testing.T) {
+	need(t, "cc", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, ltoSource("sym_a"))
+	out := filepath.Join(dir, "out.a")
+
+	// Fake objcopy that hangs longer than the test timeout.
+	fakeObjcopy := filepath.Join(dir, "slow-objcopy")
+	if err := os.WriteFile(fakeObjcopy, []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OBJCOPY", fakeObjcopy)
+
+	prev := toolTimeout
+	toolTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { toolTimeout = prev })
+
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	code := stripLTOMainWith(out, "", []string{in}, &stdout, &stderr, func() {})
+	elapsed := time.Since(start)
+	if code != 1 {
+		t.Fatalf("timed-out stripLTOMain: exit %d, want 1; stderr=%q", code, stderr.String())
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("stripLTOMain did not enforce toolTimeout (took %s)", elapsed)
+	}
+	if !strings.Contains(stderr.String(), "deadline exceeded") && !strings.Contains(stderr.String(), "killed") {
+		t.Errorf("stderr did not mention timeout/kill: %q", stderr.String())
 	}
 }

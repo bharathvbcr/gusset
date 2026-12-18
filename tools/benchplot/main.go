@@ -12,8 +12,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -24,6 +26,17 @@ import (
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 	"github.com/bharathvbcr/gusset/tools/internal/docblock"
 )
+
+const (
+	exitClean    = 0 // clean run or -help
+	exitFailed   = 1 // operational error (missing/invalid results, I/O)
+	exitUsage    = 2 // usage error (unknown flag, unexpected positional arguments)
+	exitFindings = 3 // -check found stale charts or doc tables
+)
+
+// fatalErr is panicked by fatal and recovered by realMain so operational errors
+// return exitFailed without calling os.Exit directly during tests.
+type fatalErr struct{ err error }
 
 const (
 	resultsDir = "bench/results/crossover"
@@ -648,8 +661,44 @@ func memChart(raw, gus map[string][]benchfile.Sample, concs []int, title, sub st
 // ---------------------------------------------------------------------------
 
 func main() {
-	check := flag.Bool("check", false, "fail if the committed charts are stale")
-	flag.Parse()
+	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func realMain(args []string, stdout, stderr io.Writer) (code int) {
+	defer func() {
+		if r := recover(); r != nil {
+			if fe, ok := r.(fatalErr); ok {
+				fmt.Fprintf(stderr, "benchplot: %v\n", fe.err)
+				code = exitFailed
+				return
+			}
+			panic(r)
+		}
+	}()
+
+	fs := flag.NewFlagSet("benchplot", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	check := fs.Bool("check", false, "fail if the committed charts are stale")
+	writeUsage := func(w io.Writer) {
+		fmt.Fprintln(w, "usage: benchplot [-check]")
+		fs.SetOutput(w)
+		fs.PrintDefaults()
+		fs.SetOutput(io.Discard)
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeUsage(stdout)
+			return exitClean
+		}
+		fmt.Fprintf(stderr, "benchplot: %v\n", err)
+		writeUsage(stderr)
+		return exitUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "benchplot: unexpected positional arguments %q\n", fs.Args())
+		writeUsage(stderr)
+		return exitUsage
+	}
 
 	transport := mustOne(resultsDir, "transport-*.txt")
 	scalingRaw := mustOne(resultsDir, "scaling-rawcgo-*.txt")
@@ -704,20 +753,20 @@ func main() {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check)
+	stale := writeDocTables(tm, rm, gm, works, concs, parallel, *check, stdout, stderr)
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
 		same := err == nil && string(old) == body
 		if *check {
 			if !same {
-				fmt.Fprintf(os.Stderr, "benchplot: %s is stale; run `go run ./tools/benchplot`\n", path)
+				fmt.Fprintf(stderr, "benchplot: %s is stale; run `go run ./tools/benchplot`\n", path)
 				stale = true
 			}
 			continue
 		}
 		if same {
-			fmt.Printf("benchplot: %s already current\n", path)
+			fmt.Fprintf(stdout, "benchplot: %s already current\n", path)
 			continue
 		}
 		if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -726,14 +775,15 @@ func main() {
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			fatal(err)
 		}
-		fmt.Printf("benchplot: wrote %s\n", path)
+		fmt.Fprintf(stdout, "benchplot: wrote %s\n", path)
 	}
 	if stale {
-		os.Exit(1)
+		return exitFindings
 	}
 	if *check {
-		fmt.Printf("benchplot: docs/img matches %s and %s\n", resultsDir, vmResultsDir)
+		fmt.Fprintf(stdout, "benchplot: docs/img matches %s and %s\n", resultsDir, vmResultsDir)
 	}
+	return exitClean
 }
 
 // discoverWorks pulls the serial sweep's work sizes out of the benchmark names,
@@ -842,7 +892,7 @@ func resolveOne(dir, glob string) (string, error) {
 
 // writeDocTables regenerates the measured tables in docs/choosing.md, or in
 // -check mode reports whether they are stale. It returns true when stale.
-func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool) bool {
+func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint, concs []int, parallel string, check bool, stdout, stderr io.Writer) bool {
 	body := renderDocTables(tm, rm, gm, works, concs, parallel)
 
 	doc, err := os.ReadFile(docPath)
@@ -854,17 +904,17 @@ func writeDocTables(tm, rm, gm map[string][]benchfile.Sample, works []workPoint,
 		fatal(err)
 	}
 	if updated == string(doc) {
-		fmt.Printf("benchplot: %s tables already current\n", docPath)
+		fmt.Fprintf(stdout, "benchplot: %s tables already current\n", docPath)
 		return false
 	}
 	if check {
-		fmt.Fprintf(os.Stderr, "benchplot: %s tables are stale; run `go run ./tools/benchplot`\n", docPath)
+		fmt.Fprintf(stderr, "benchplot: %s tables are stale; run `go run ./tools/benchplot`\n", docPath)
 		return true
 	}
 	if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("benchplot: rewrote %s tables\n", docPath)
+	fmt.Fprintf(stdout, "benchplot: rewrote %s tables\n", docPath)
 	return false
 }
 
@@ -966,6 +1016,5 @@ func fmtDur(ns float64) string {
 }
 
 func fatal(err error) {
-	fmt.Fprintf(os.Stderr, "benchplot: %v\n", err)
-	os.Exit(1)
+	panic(fatalErr{err: err})
 }

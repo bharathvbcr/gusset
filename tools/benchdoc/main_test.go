@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // header is the per-section preamble benchstat prints above each unit's rows.
@@ -167,5 +169,138 @@ func TestResultsFile(t *testing.T) {
 	}
 	if _, err := resultsFile(dir, []string{filepath.Join(dir, "missing.txt")}); err == nil {
 		t.Error("a results file that does not exist was accepted")
+	}
+}
+
+func TestRealMainExitCodes(t *testing.T) {
+	// Exit 0: -h / -help / --help.
+	for _, flagName := range []string{"-h", "-help", "--help"} {
+		var stdout, stderr bytes.Buffer
+		if code := realMain([]string{flagName}, &stdout, &stderr); code != 0 {
+			t.Errorf("%s: exit %d, want 0; stderr=%q", flagName, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "usage: benchdoc") {
+			t.Errorf("%s: stdout missing usage: %q", flagName, stdout.String())
+		}
+	}
+
+	// Exit 2: unknown flag and extra positional arguments.
+	for _, args := range [][]string{
+		{"-nope"},
+		{"a.txt", "b.txt"},
+		{"-check", "a.txt", "b.txt"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := realMain(args, &stdout, &stderr); code != 2 {
+			t.Errorf("%v: exit %d, want 2; stderr=%q", args, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "usage: benchdoc") {
+			t.Errorf("%v: stderr missing usage: %q", args, stderr.String())
+		}
+	}
+
+	// Exit 1: operational error (missing file).
+	t.Run("operational error", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		missing := filepath.Join(t.TempDir(), "missing.txt")
+		if code := realMain([]string{missing}, &stdout, &stderr); code != 1 {
+			t.Fatalf("missing file: exit %d, want 1; stderr=%q", code, stderr.String())
+		}
+	})
+
+	// Exit 0 on clean -check, exit 3 on stale -check.
+	t.Run("check clean and drift", func(t *testing.T) {
+		work := t.TempDir()
+		binDir := filepath.Join(work, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeBenchstat := filepath.Join(binDir, "benchstat")
+		script := "#!/bin/sh\ncat <<'EOF'\n" + meta + header("sec/op") +
+			"GussetCallNoop-18      12.98µ ± 3%\n" +
+			header("B/op") +
+			"GussetCallNoop-18      1.000 ± 0%\n" +
+			header("allocs/op") +
+			"GussetCallNoop-18      1.000 ± 0%\n" +
+			"EOF\n"
+		if err := os.WriteFile(fakeBenchstat, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		resPath := filepath.Join(work, "results.txt")
+		resBody := `# gusset-bench: v1
+# gusset-bench-recorded: 2026-10-10T17:10:17Z
+# gusset-bench-host: test-host
+# gusset-bench-uname: Linux 6.0 x86_64
+# gusset-bench-package: .
+# gusset-bench-arms: .
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 10
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 80.0
+# gusset-bench-cpu-idle-after: 80.0
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: darwin
+goarch: arm64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Apple M5 Pro
+` + strings.Repeat("BenchmarkGussetCallNoop-18\t  1000\t      12980 ns/op\t       1 B/op\t       1 allocs/op\n", 10)
+		if err := os.WriteFile(resPath, []byte(resBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		readme := "Header\n<!-- BENCHDOC:BEGIN -->\nstale\n<!-- BENCHDOC:END -->\nFooter\n"
+		if err := os.WriteFile(filepath.Join(work, "README.md"), []byte(readme), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(work)
+
+		// Stale README exits 3 under -check.
+		var stdout, stderr bytes.Buffer
+		if code := realMain([]string{"-check", resPath}, &stdout, &stderr); code != 3 {
+			t.Fatalf("stale -check: exit %d, want 3; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "out of date") {
+			t.Errorf("stale -check stderr missing message: %q", stderr.String())
+		}
+
+		// Regenerate exits 0, then clean -check exits 0.
+		stdout.Reset()
+		stderr.Reset()
+		if code := realMain([]string{resPath}, &stdout, &stderr); code != 0 {
+			t.Fatalf("regenerate: exit %d, want 0; stderr=%q", code, stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := realMain([]string{"-check", resPath}, &stdout, &stderr); code != 0 {
+			t.Fatalf("clean -check: exit %d, want 0; stderr=%q", code, stderr.String())
+		}
+	})
+}
+
+func TestRunBenchstatEnforcesTimeout(t *testing.T) {
+	binDir := t.TempDir()
+	fakeBenchstat := filepath.Join(binDir, "benchstat")
+	if err := os.WriteFile(fakeBenchstat, []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	prev := benchstatTimeout
+	benchstatTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { benchstatTimeout = prev })
+
+	start := time.Now()
+	_, err := runBenchstat("unused.txt")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error from runBenchstat, got nil")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("runBenchstat did not enforce benchstatTimeout (took %s)", elapsed)
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("error = %v, want timeout error", err)
 	}
 }
