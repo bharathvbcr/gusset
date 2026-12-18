@@ -100,12 +100,65 @@ fn constants_agree_across_rust_c_and_go() {
             "GUSSET_RING_SLOT_OFF_RECORD",
             ring::RING_SLOT_OFF_RECORD as u64,
         ),
+        (
+            "GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS",
+            ring::RING_SLOT_OFF_QUEUE_DELAY_NS as u64,
+        ),
+        (
+            "GUSSET_RING_SLOT_OFF_EXEC_NS",
+            ring::RING_SLOT_OFF_EXEC_NS as u64,
+        ),
+        (
+            "GUSSET_RING_SLOT_OFF_WORKER_ID",
+            ring::RING_SLOT_OFF_WORKER_ID as u64,
+        ),
+        (
+            "GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS",
+            ring::RING_SLOT_OFF_OUTCOME_FLAGS as u64,
+        ),
+        ("GUSSET_OUTCOME_OK", ring::OUTCOME_OK as u64),
+        ("GUSSET_OUTCOME_ERR", ring::OUTCOME_ERR as u64),
+        ("GUSSET_OUTCOME_CANCELLED", ring::OUTCOME_CANCELLED as u64),
+        ("GUSSET_OUTCOME_PANIC", ring::OUTCOME_PANIC as u64),
+        ("GUSSET_OUTCOME_INLINE", ring::OUTCOME_INLINE as u64),
+        (
+            "GUSSET_OUTCOME_TELEMETRY_UNAVAILABLE",
+            ring::OUTCOME_TELEMETRY_UNAVAILABLE as u64,
+        ),
     ];
     for &(name, want) in rust_c {
         assert_eq!(
             c_define(&h, name),
             want,
             "gusset.h {name} disagrees with Rust"
+        );
+    }
+
+    let ffi_go = read_repo_file("internal/ffi/ffi.go");
+    for (go_name, c_macro) in [
+        (
+            "RingSlotOffQueueDelayNS",
+            "C.GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS",
+        ),
+        ("RingSlotOffExecNS", "C.GUSSET_RING_SLOT_OFF_EXEC_NS"),
+        ("RingSlotOffWorkerID", "C.GUSSET_RING_SLOT_OFF_WORKER_ID"),
+        (
+            "RingSlotOffOutcomeFlags",
+            "C.GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS",
+        ),
+        ("OutcomeOK", "C.GUSSET_OUTCOME_OK"),
+        ("OutcomeErr", "C.GUSSET_OUTCOME_ERR"),
+        ("OutcomeCancelled", "C.GUSSET_OUTCOME_CANCELLED"),
+        ("OutcomePanic", "C.GUSSET_OUTCOME_PANIC"),
+        ("OutcomeInline", "C.GUSSET_OUTCOME_INLINE"),
+        (
+            "OutcomeTelemetryUnavailable",
+            "C.GUSSET_OUTCOME_TELEMETRY_UNAVAILABLE",
+        ),
+    ] {
+        assert!(
+            ffi_go.contains(go_name) && ffi_go.contains(c_macro),
+            "internal/ffi/ffi.go must bind {go_name} to {c_macro}"
         );
     }
 

@@ -1,6 +1,7 @@
 package gusset
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 func drainPipe(s *handleState) {
 	defer close(s.drainDone)
 	tr := newTicketReader(s.pipe)
+	tr.readTelemetry = s.observer != nil
 	if s.ring.Owner != nil {
 		tr.attachRing(s.ring)
 		// Runs before drainDone closes: close waits on drainDone, so by the
@@ -30,8 +32,8 @@ func drainPipe(s *handleState) {
 	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
-	handOff := func(ticket uint64, res callResult, takeID uint64) {
-		if s.deliver(ticket, res, takeID) && !tr.yieldsEachPoll() {
+	handOff := func(ticket uint64, res callResult, takeID uint64, tel ringTelemetry) {
+		if s.deliverWithTelemetry(ticket, res, takeID, tel) && !tr.yieldsEachPoll() {
 			runtime.Gosched()
 		}
 	}
@@ -70,6 +72,10 @@ func drainPipe(s *handleState) {
 			// a late completion from being treated as abandoned after the drain
 			// reader has already given up on the pipe.
 			s.abandoned = make(map[uint64]struct{})
+			if s.observer != nil {
+				s.callTimings = make(map[uint64]callTiming)
+				s.earlyTelemetry = make(map[uint64]earlyCompletion)
+			}
 			s.mu.Unlock()
 
 			if exit != nil {
@@ -91,7 +97,7 @@ func drainPipe(s *handleState) {
 				out = make([]byte, len(inlineData))
 				copy(out, inlineData)
 			}
-			handOff(ticket, callResult{data: out}, 0)
+			handOff(ticket, callResult{data: out}, 0, tr.lastTelemetry)
 			continue
 		}
 
@@ -103,7 +109,7 @@ func drainPipe(s *handleState) {
 		// Close took that long. During a close every result is discarded
 		// anyway, so keep reading and hand each waiter "closed".
 		if !s.enterCgo() {
-			handOff(ticket, callResult{err: errDrainClosed}, 0)
+			handOff(ticket, callResult{err: errDrainClosed}, 0, tr.lastTelemetry)
 			continue
 		}
 
@@ -138,7 +144,7 @@ func drainPipe(s *handleState) {
 		}
 		s.cgoMu.RUnlock()
 
-		handOff(ticket, res, takeID)
+		handOff(ticket, res, takeID, tr.lastTelemetry)
 	}
 }
 
@@ -185,7 +191,33 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // waiter parked on its channel while at most one call was in flight (see
 // waitInternal), or a submitter parked on the permit returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
+	return s.deliverWithTelemetry(ticket, res, takeID, ringTelemetry{})
+}
+
+func (s *handleState) deliverWithTelemetry(ticket uint64, res callResult, takeID uint64, tel ringTelemetry) (readied bool) {
+	var completedAt time.Time
+	if s.observer != nil {
+		completedAt = time.Now()
+	}
+
+	var obsStats CallStats
+	var callObs bool
+
 	s.mu.Lock()
+	s.recordCompletionLocked(res.err)
+	if s.observer != nil {
+		if timing, ok := s.callTimings[ticket]; ok {
+			delete(s.callTimings, ticket)
+			obsStats = buildCallStats(ticket, timing, tel, completedAt, res.err)
+			callObs = true
+		} else {
+			s.earlyTelemetry[ticket] = earlyCompletion{
+				telemetry:   tel,
+				completedAt: completedAt,
+				err:         res.err,
+			}
+		}
+	}
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
 		heldPermit := false
@@ -205,6 +237,9 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 			// Never blocks: the permit for this ticket is held by definition.
 			<-s.sem
 		}
+		if callObs {
+			s.invokeObserver(obsStats)
+		}
 		return heldPermit
 	}
 
@@ -219,6 +254,9 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		s.pending[ticket] = nil
 		ch <- res
 		s.mu.Unlock()
+		if callObs {
+			s.invokeObserver(obsStats)
+		}
 		// Read after the send: a waiter that registers as parked later finds
 		// the result already buffered and never parks (waitInternal).
 		return s.parkedWaiters.Load() > 0
@@ -240,5 +278,72 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 	if heldPermit {
 		<-s.sem
 	}
+	if callObs {
+		s.invokeObserver(obsStats)
+	}
 	return heldPermit
+}
+
+func (s *handleState) recordCompletionLocked(err error) {
+	s.completedTotal++
+	if err == nil {
+		s.completedOK++
+		return
+	}
+	switch {
+	case errors.Is(err, ErrPanic):
+		s.completedPanic++
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		s.completedCancelled++
+	default:
+		s.completedErr++
+	}
+}
+
+func classifyOutcomeFlag(err error) uint32 {
+	if err == nil {
+		return OutcomeOK
+	}
+	switch {
+	case errors.Is(err, ErrPanic):
+		return OutcomePanic
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		return OutcomeCancelled
+	default:
+		return OutcomeErr
+	}
+}
+
+func buildCallStats(ticket uint64, timing callTiming, tel ringTelemetry, completedAt time.Time, err error) CallStats {
+	flags := tel.outcomeFlags
+	if flags&OutcomeTelemetryUnavailable != 0 {
+		flags |= classifyOutcomeFlag(err)
+	}
+	cs := CallStats{
+		Ticket:       ticket,
+		Opcode:       timing.opcode,
+		OutcomeFlags: flags,
+		SemWait:      timing.semWait,
+		Total:        completedAt.Sub(timing.startAt),
+		Err:          err,
+	}
+	if flags&OutcomeTelemetryUnavailable == 0 {
+		cs.WorkerID = tel.workerID
+		cs.QueueDelay = time.Duration(tel.queueDelayNS)
+		cs.Exec = time.Duration(tel.execNS)
+		handoff := completedAt.Sub(timing.submitAt) - cs.QueueDelay - cs.Exec
+		if handoff > 0 {
+			cs.Handoff = handoff
+		}
+	}
+	return cs
+}
+
+func (s *handleState) invokeObserver(cs CallStats) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Warn("gusset: call observer panicked", "ticket", cs.Ticket, "panic", r)
+		}
+	}()
+	s.observer(cs)
 }

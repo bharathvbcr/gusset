@@ -140,7 +140,19 @@ impl Handle {
     /// for a caller that asked for inline records, travels in the record and
     /// is never stored; anything else is stored for `take` and announced by
     /// a bare ticket.
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        mut telemetry: ring::SlotTelemetry,
+    ) {
+        let mut outcome_flags = match &result {
+            JobResult::Ok(_) | JobResult::Buffer(_) => ring::OUTCOME_OK,
+            JobResult::Err(_) => ring::OUTCOME_ERR,
+            JobResult::Cancelled(_) => ring::OUTCOME_CANCELLED,
+            JobResult::Panic { .. } => ring::OUTCOME_PANIC,
+        };
         let ring = self.ring.get();
         let mut record = [0u8; INLINE_RECORD_MAX];
         let (len, stored) = match result {
@@ -151,6 +163,7 @@ impl Handle {
                     && (self.inline_ok || ring.is_some())
                     && data.len() <= INLINE_RESULT_MAX =>
             {
+                outcome_flags |= ring::OUTCOME_INLINE;
                 (inline_record(&mut record, ticket, data), Some(result))
             }
             other => {
@@ -159,11 +172,12 @@ impl Handle {
                 (8, None)
             }
         };
+        telemetry.outcome_flags = outcome_flags;
         let Some(r) = ring else {
             self.publish_completion(ticket, &record[..len]);
             return;
         };
-        if r.try_publish(&record[..len]) {
+        if r.try_publish_with_telemetry(&record[..len], telemetry) {
             if r.take_waiter() {
                 // Ticket 0 is never issued: the reader drops it as a wake.
                 self.publish_completion(ticket, &0u64.to_ne_bytes());

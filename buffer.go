@@ -74,9 +74,11 @@ func (s *handleState) newBuffer(n int) (*Buffer, error) {
 	return s.allocBuffer(n)
 }
 
-// reserveBudget claims n bytes of the handle's buffer budget, if one is set.
+// reserveBudget claims n bytes of live buffer accounting and enforces
+// WithBufferBudget when one is set.
 func (s *handleState) reserveBudget(n int64) bool {
 	if s.bufBudget <= 0 {
+		s.bufBytes.Add(n)
 		return true
 	}
 	for {
@@ -96,10 +98,10 @@ func (s *handleState) releaseBudget(n int64) {
 	}
 }
 
-// allocBuffer allocates a caller-owned Rust buffer, counted against
-// WithBufferBudget. A result buffer (WaitBuffer) never comes through here: it
-// is a take buffer wrapped in place or Go memory, and refusing one over budget
-// would lose work that already completed.
+// allocBuffer allocates a caller-owned Rust buffer, counted in bufBytes and
+// enforced against WithBufferBudget when set. A result buffer (WaitBuffer)
+// never comes through here: it is a take buffer wrapped in place or Go memory,
+// and refusing one over budget would lose work that already completed.
 //
 // Nothing writes into the buffer while this holds cgoMu. Close frees every Rust
 // buffer of the handle under cgoMu held exclusively, so a write made after
@@ -119,12 +121,9 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, errHandlePoisoned
 	}
 
-	var charge int64
-	if s.bufBudget > 0 {
-		if !s.reserveBudget(int64(n)) {
-			return nil, ErrBufferBudget
-		}
-		charge = int64(n)
+	charge := int64(n)
+	if !s.reserveBudget(charge) {
+		return nil, ErrBufferBudget
 	}
 	if !s.enterCgo() {
 		s.releaseBudget(charge)

@@ -96,6 +96,34 @@ type handleState struct {
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// observer is the optional per-call completion observer (WithCallObserver).
+	// Nil on unobserved handles so hot paths skip timing capture and maps.
+	observer CallObserver
+	// callTimings holds per-ticket Go submit timestamps while observer != nil
+	// (guarded by mu). Nil when observer == nil.
+	callTimings map[uint64]callTiming
+	// earlyTelemetry holds completions that arrived in deliver before
+	// submitInput inserted callTimings[ticket] (guarded by mu). Nil when observer == nil.
+	earlyTelemetry map[uint64]earlyCompletion
+	// Monotonic completion counters, updated under mu in deliver.
+	completedTotal     uint64
+	completedOK        uint64
+	completedErr       uint64
+	completedCancelled uint64
+	completedPanic     uint64
+}
+
+type callTiming struct {
+	startAt  time.Time
+	submitAt time.Time
+	semWait  time.Duration
+	opcode   uint32
+}
+
+type earlyCompletion struct {
+	telemetry   ringTelemetry
+	completedAt time.Time
+	err         error
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -230,6 +258,11 @@ func Open(opts ...Option) (*Handle, error) {
 			return DefaultMaxUncollected
 		}(),
 		uncollectedCh: make(chan struct{}, 1),
+		observer:      cfg.observer,
+	}
+	if cfg.observer != nil {
+		state.callTimings = make(map[uint64]callTiming)
+		state.earlyTelemetry = make(map[uint64]earlyCompletion)
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -328,6 +361,10 @@ func (s *handleState) close() error {
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
+	if s.observer != nil {
+		s.callTimings = make(map[uint64]callTiming)
+		s.earlyTelemetry = make(map[uint64]earlyCompletion)
+	}
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem

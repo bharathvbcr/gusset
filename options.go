@@ -29,6 +29,7 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	observer          CallObserver
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.
@@ -134,5 +135,24 @@ func WithMaxUncollected(n int) Option {
 		c.maxUncollectedErr = nil
 		c.maxUncollected = n
 		c.maxUncollectedSet = true
+	}
+}
+
+// CallObserver is invoked once per completed call on a Handle configured with
+// [WithCallObserver].
+//
+// The callback runs synchronously on the completion path without holding
+// internal handle locks; keep it fast and non-blocking (for example, updating
+// metrics, histograms, or span attributes). A panic in the observer is
+// recovered and logged so it cannot stop the completion reader.
+type CallObserver func(CallStats)
+
+// WithCallObserver registers a per-call completion observer on the handle.
+//
+// When fn is nil (the default), Gusset skips per-call timing capture and ring
+// slot telemetry unpacking so unobserved calls pay zero extra allocations.
+func WithCallObserver(fn CallObserver) Option {
+	return func(c *handleConfig) {
+		c.observer = fn
 	}
 }

@@ -153,6 +153,18 @@ typedef struct GussetRing GussetRing;
 #define GUSSET_RING_OFF_OVERFLOW 128u
 #define GUSSET_RING_SLOT_BYTES 128u
 #define GUSSET_RING_SLOT_OFF_RECORD 8u
+#define GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS 72u
+#define GUSSET_RING_SLOT_OFF_EXEC_NS 80u
+#define GUSSET_RING_SLOT_OFF_WORKER_ID 88u
+#define GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS 92u
+
+/* Outcome flags written into Slot.outcome_flags (GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS). */
+#define GUSSET_OUTCOME_OK 1u
+#define GUSSET_OUTCOME_ERR 2u
+#define GUSSET_OUTCOME_CANCELLED 4u
+#define GUSSET_OUTCOME_PANIC 8u
+#define GUSSET_OUTCOME_INLINE 16u
+#define GUSSET_OUTCOME_TELEMETRY_UNAVAILABLE 32u
 
 void gusset_abi_layout(AbiLayout* out);
 /* Named-field offsets and sizes of the four structs above, in declaration
