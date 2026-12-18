@@ -49,6 +49,7 @@ type Policy struct {
 	Window       time.Duration
 	StartTimeout time.Duration
 	StallTimeout time.Duration
+	BufferBudget int64
 }
 
 const (
@@ -66,6 +67,7 @@ var (
 	errNegRestarts = errors.New("isolate: MaxRestarts must not be negative")
 	errZeroWindow  = errors.New("isolate: Window must be positive")
 	errNegTimeout  = errors.New("isolate: StartTimeout and StallTimeout must not be negative")
+	errNegBudget   = errors.New("isolate: BufferBudget must not be negative")
 	errNilFactory  = errors.New("isolate: nil factory")
 	errNoCommand   = errors.New("isolate: factory returned no command")
 	errTicketSpace = errors.New("isolate: ticket id space exhausted; refusing to wrap onto a live id")
@@ -98,6 +100,7 @@ type Supervisor struct {
 	cancel  context.CancelFunc
 	factory Factory
 	policy  Policy
+	budget  *budgetTracker
 	// now is the restart window's clock: time.Now, except in a test that must
 	// slide the window without sleeping. Set before first use, never after.
 	now func() time.Time
@@ -168,11 +171,18 @@ func Supervise(ctx context.Context, factory Factory, policy Policy) (*Supervisor
 	if policy.StartTimeout < 0 || policy.StallTimeout < 0 {
 		return nil, errNegTimeout
 	}
+	if policy.BufferBudget < 0 {
+		return nil, errNegBudget
+	}
 	if policy.StartTimeout == 0 {
 		policy.StartTimeout = defaultStartTimeout
 	}
 	if policy.StallTimeout == 0 {
 		policy.StallTimeout = defaultStallTimeout
+	}
+	var bt *budgetTracker
+	if policy.BufferBudget > 0 {
+		bt = &budgetTracker{limit: policy.BufferBudget}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &Supervisor{
@@ -180,6 +190,7 @@ func Supervise(ctx context.Context, factory Factory, policy Policy) (*Supervisor
 		cancel:  cancel,
 		factory: factory,
 		policy:  policy,
+		budget:  bt,
 		now:     time.Now,
 		next:    1,
 		tickets: make(map[uint64]supTicket),
@@ -224,6 +235,46 @@ func supervisedRefusal(err error) error {
 	return &remoteError{msg: msg + "; the supervisor replaces a retired worker on the next call", base: err}
 }
 
+// NewBuffer allocates a 64-byte aligned POSIX shared-memory *gusset.Buffer on
+// the active worker generation, enforced against Policy.BufferBudget.
+func (s *Supervisor) NewBuffer(n int) (*gusset.Buffer, error) {
+	if s == nil {
+		return nil, gusset.ErrNilHandle
+	}
+	g, err := s.ensure(s.ctx)
+	if err != nil {
+		return nil, supervisedRefusal(err)
+	}
+	buf, err := g.proc.NewBuffer(n)
+	if err != nil {
+		return nil, supervisedRefusal(err)
+	}
+	return buf, nil
+}
+
+// CallBuffer submits a shared-memory *gusset.Buffer and waits for its result
+// as a *gusset.Buffer.
+func (s *Supervisor) CallBuffer(ctx context.Context, in *gusset.Buffer) (*gusset.Buffer, error) {
+	if s == nil {
+		return nil, gusset.ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, gusset.ErrNilContext
+	}
+	if in == nil {
+		return nil, gusset.ErrNilBuffer
+	}
+	g, err := s.ensure(ctx)
+	if err != nil {
+		return nil, supervisedRefusal(err)
+	}
+	id, err := s.submitVia(ctx, in, g, true)
+	if err != nil {
+		return nil, err
+	}
+	return s.WaitBuffer(ctx, id)
+}
+
 // Call submits in and waits. The generation it submits to is the one ensure
 // returned; a retirement during the call is not a second Start, and the
 // payload is not written again.
@@ -260,21 +311,30 @@ func (s *Supervisor) Submit(ctx context.Context, in any) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return s.submitVia(ctx, in, g)
+	return s.submitVia(ctx, in, g, false)
 }
 
 // submitVia sends in to g and registers the ticket. A generation that refuses
 // the job unsent because it is dying is replaced by one more ensure and one
 // more attempt; there is no second retry.
-func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation) (uint64, error) {
-	payload, _ := in.([]byte)
-	child, unsent, err := g.proc.submitCounted(ctx, payload)
-	if err != nil && unsent && errors.Is(err, gusset.ErrPoisoned) && ctx.Err() == nil {
-		var gerr error
-		if g, gerr = s.ensure(ctx); gerr != nil {
-			return 0, supervisedRefusal(gerr)
+func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation, wantShm bool) (uint64, error) {
+	var (
+		child  uint64
+		unsent bool
+		err    error
+	)
+	if buf, ok := in.(*gusset.Buffer); ok {
+		child, unsent, err = g.proc.submitBufferCounted(ctx, buf, wantShm)
+	} else {
+		payload, _ := in.([]byte)
+		child, unsent, err = g.proc.submitCounted(ctx, payload)
+		if err != nil && unsent && errors.Is(err, gusset.ErrPoisoned) && ctx.Err() == nil {
+			var gerr error
+			if g, gerr = s.ensure(ctx); gerr != nil {
+				return 0, supervisedRefusal(gerr)
+			}
+			child, _, err = g.proc.submitCounted(ctx, payload)
 		}
-		child, _, err = g.proc.submitCounted(ctx, payload)
 	}
 	if err != nil {
 		return 0, supervisedRefusal(err)
@@ -310,10 +370,37 @@ func validateInput(in any) error {
 		if v == nil {
 			return gusset.ErrNilBuffer
 		}
-		return ErrBufferUnsupported
+		return nil
 	default:
 		return errors.New("gusset: input must be []byte or *Buffer")
 	}
+}
+
+// WaitBuffer waits for the supervisor ticket and returns the result as a
+// *gusset.Buffer (zero-copy over POSIX shared memory when > 4 KiB).
+func (s *Supervisor) WaitBuffer(ctx context.Context, ticket uint64) (*gusset.Buffer, error) {
+	if s == nil {
+		return nil, gusset.ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, gusset.ErrNilContext
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, gusset.ErrClosed
+	}
+	ref, ok := s.tickets[ticket]
+	s.mu.Unlock()
+	if !ok {
+		return nil, gusset.ErrUnknownTicket
+	}
+	out, err := ref.gen.proc.WaitBuffer(ctx, ref.child)
+	if errors.Is(err, gusset.ErrTicketBusy) {
+		return out, err
+	}
+	s.forget(ticket)
+	return out, supervisedRefusal(err)
 }
 
 // Wait waits for the supervisor ticket. A result stored on a retired
@@ -560,7 +647,7 @@ func (s *Supervisor) finishAttempt(att *startAttempt) {
 	// Close still aborts a handshake, and a timeout is a failed hello that
 	// spends a restart where a cancelled lifetime does not.
 	sctx, cancel := context.WithTimeout(s.ctx, s.policy.StartTimeout)
-	p, err := start(sctx, cmd, notice, s.policy.StallTimeout)
+	p, err := start(sctx, cmd, notice, s.policy.StallTimeout, s.budget)
 	cancel()
 	if err != nil {
 		// A lifetime cancellation is Close (or the caller's ctx ending the

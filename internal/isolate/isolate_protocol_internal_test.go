@@ -24,16 +24,16 @@ func scripted(mode string, out *os.File) int {
 	next := func() (request, bool) {
 		for {
 			var req request
-			if err := readFrame(br, maxRequestFrame, &req); err != nil {
+			if err := readRequest(br, &req); err != nil {
 				return req, false
 			}
-			if req.Op == opSubmit {
+			if req.Op == opBinSubmit {
 				return req, true
 			}
 		}
 	}
 	answer := func(id uint64, body []byte) bool {
-		return writeFrame(out, &response{ID: id, Out: body}, maxResponseFrame) == nil
+		return writeResponse(out, &response{Op: opBinResult, ID: id, Out: body}) == nil
 	}
 	first, ok := next()
 	if !ok {

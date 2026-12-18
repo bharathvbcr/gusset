@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/shm"
 )
 
 // MaxBufferBytes is the largest single Rust-owned buffer this process will
@@ -18,8 +19,9 @@ import (
 const MaxBufferBytes = 1 << 30
 
 // Buffer wraps a 64-byte aligned buffer (R16): Rust-owned memory (ID is
-// non-zero), or, for a WaitBuffer or CallBuffer result of 4 KiB or less that
-// the engine returned as bytes, Go memory (ID is 0).
+// non-zero), POSIX shared memory (out-of-process isolate carrier), or, for a
+// WaitBuffer or CallBuffer result of 4 KiB or less that the engine returned as
+// bytes, Go memory (ID is 0).
 type Buffer struct {
 	// mu covers freed and data together. Free writes both; Bytes reads both.
 	// An atomic on freed alone still races the slice header: Bytes can load
@@ -40,6 +42,89 @@ type Buffer struct {
 	// budgeted is the bytes this buffer holds against WithBufferBudget,
 	// returned exactly once by Free or the cleanup backstop.
 	budgeted int64
+	// shm backs out-of-process shared-memory buffers (memfd_create on Linux,
+	// unlinked shm_open on macOS). Guarded by mu for Bytes/Free safety.
+	shm          *shm.Segment
+	shmOwner     any
+	shmClosed    func() bool
+	shmOnFree    func(uint64)
+	shmOnFreeArg uint64
+}
+
+func init() {
+	shm.RegisterBufferBridge(
+		newShmBuffer,
+		newIsolateHeapBuffer,
+		extractShmBuffer,
+		forceCloseShmBuffer,
+	)
+	shm.RegisterHandleBridge(handleInFlight)
+}
+
+func handleInFlight(h any) (int, bool) {
+	hh, ok := h.(*Handle)
+	if !ok || hh == nil || hh.state == nil {
+		return 0, false
+	}
+	return len(hh.state.sem), true
+}
+
+type shmCleanupInfo struct {
+	fn  func(uint64)
+	arg uint64
+}
+
+func runShmCleanup(info shmCleanupInfo) {
+	info.fn(info.arg)
+}
+
+func newShmBuffer(seg *shm.Segment, viewLen int, owner any, isClosed func() bool, onFree func(uint64), onFreeArg uint64) any {
+	var view []byte
+	if seg != nil && viewLen > 0 {
+		view = seg.Data()[:viewLen:viewLen]
+	}
+	buf := &Buffer{
+		data:         view,
+		shm:          seg,
+		shmOwner:     owner,
+		shmClosed:    isClosed,
+		shmOnFree:    onFree,
+		shmOnFreeArg: onFreeArg,
+	}
+	if onFree != nil {
+		buf.cleanup = runtime.AddCleanup(buf, runShmCleanup, shmCleanupInfo{fn: onFree, arg: onFreeArg})
+	}
+	return buf
+}
+
+func newIsolateHeapBuffer(data []byte, isClosed func() bool) any {
+	if len(data) == 0 {
+		return &Buffer{shmClosed: isClosed}
+	}
+	b := adoptHeapBuffer(nil, data)
+	b.shmClosed = isClosed
+	return b
+}
+
+func extractShmBuffer(v any) (*shm.Segment, int, any, bool, bool) {
+	b, ok := v.(*Buffer)
+	if !ok || b == nil {
+		return nil, 0, nil, false, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.shm == nil {
+		return nil, len(b.data), b.shmOwner, b.freed.Load(), false
+	}
+	return b.shm, len(b.data), b.shmOwner, b.freed.Load(), true
+}
+
+func forceCloseShmBuffer(v any) {
+	b, ok := v.(*Buffer)
+	if !ok || b == nil {
+		return
+	}
+	_ = b.Free()
 }
 
 // ErrBufferBudget is returned by NewBuffer when the handle's live
@@ -262,7 +347,26 @@ func (s *handleState) bufFree(id uint64) error {
 // an engine that validates its input and then re-reads it can act on bytes it
 // never validated. Reading is always fine.
 func (b *Buffer) Bytes() []byte {
-	if b == nil || b.state == nil {
+	if b == nil {
+		return nil
+	}
+	if b.shm != nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.freed.Load() || (b.shmClosed != nil && b.shmClosed()) {
+			return nil
+		}
+		return b.data
+	}
+	if b.state == nil {
+		if b.shmClosed != nil {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.freed.Load() || b.shmClosed() {
+				return nil
+			}
+			return b.data
+		}
 		return nil
 	}
 	// Close frees every buffer of this handle while it holds cgoMu. Observing
@@ -308,6 +412,18 @@ func (b *Buffer) Free() error {
 	b.mu.Lock()
 	if b.freed.Swap(true) {
 		b.mu.Unlock()
+		return nil
+	}
+	if b.shm != nil {
+		b.cleanup.Stop()
+		onFree := b.shmOnFree
+		arg := b.shmOnFreeArg
+		b.shmOnFree = nil
+		b.data = nil
+		b.mu.Unlock()
+		if onFree != nil {
+			onFree(arg)
+		}
 		return nil
 	}
 	if b.id > 0 {

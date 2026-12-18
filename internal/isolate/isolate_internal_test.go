@@ -57,8 +57,11 @@ const workerPool = 2
 // as Rust's abort() raises it. No diagnostic mode reaches either, and none
 // may: the fuzz targets drive every mode.
 const (
-	faultKill  = 0xFE
-	faultAbort = 0xFD
+	faultKill      = 0xFE
+	faultAbort     = 0xFD
+	faultAllocHold = 0xFC
+	faultAllocFree = 0xFB
+	faultGateEcho  = 0xFA
 )
 
 // modeEnv picks a misbehaving worker for the robustness tests; empty is the
@@ -209,34 +212,43 @@ func misbehave(mode string, out *os.File) int {
 		time.Sleep(time.Minute)
 		return 0
 	}
-	if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion, PoolSize: workerPool}, maxResponseFrame); err != nil {
+	if mode == "v1-hello" {
+		_ = writeResponse(out, &response{Op: opBinHello, Version: 1, PoolSize: workerPool})
+		return 0
+	}
+	if err := writeResponse(out, &response{Op: opBinHello, Version: protocolVersion, PoolSize: workerPool}); err != nil {
 		return 1
 	}
 	switch mode {
 	case "corrupt":
-		_, _ = out.Write([]byte{0, 0, 0, 5, 'x', 'x', 'x', 'x', 'x'})
+		var bad [respHeaderSize]byte
+		bad[0] = 0xFF // invalid response op
+		_, _ = out.Write(bad[:])
 	case "oversize":
 		// A length one past what the host will ever accept; no body follows.
-		var hdr [4]byte
-		binary.BigEndian.PutUint32(hdr[:], maxResponseFrame+1)
+		var hdr [respHeaderSize]byte
+		hdr[0] = opBinResult
+		binary.LittleEndian.PutUint32(hdr[28:32], maxResponseFrame+1)
 		_, _ = out.Write(hdr[:])
 	case "truncated":
 		// A frame that promises 1000 bytes, delivers 10, and ends the stream.
-		var hdr [4]byte
-		binary.BigEndian.PutUint32(hdr[:], 1000)
+		var hdr [respHeaderSize]byte
+		hdr[0] = opBinResult
+		binary.LittleEndian.PutUint32(hdr[28:32], 1000)
 		_, _ = out.Write(append(hdr[:], "0123456789"...))
 		return 0
 	case "stall":
 		// The same promise, kept alive: the worker is up and silent mid-frame.
-		var hdr [4]byte
-		binary.BigEndian.PutUint32(hdr[:], 1000)
+		var hdr [respHeaderSize]byte
+		hdr[0] = opBinResult
+		binary.LittleEndian.PutUint32(hdr[28:32], 1000)
 		_, _ = out.Write(append(hdr[:], "0123456789"...))
 	case "die-on-first-job":
 		// Healthy until it is given work: hello, then exit on the first
 		// request without answering it. The death is caused by the job, so a
 		// test decides when the generation dies.
 		var req request
-		_ = readFrame(bufio.NewReader(os.Stdin), maxRequestFrame, &req)
+		_ = readRequest(bufio.NewReader(os.Stdin), &req)
 		return 0
 	case "dup", "reorder", "unknown":
 		return scripted(mode, out)
@@ -256,11 +268,11 @@ func misbehave(mode string, out *os.File) int {
 func answerThenHold(out *os.File) int {
 	br := bufio.NewReader(os.Stdin)
 	var req request
-	if err := readFrame(br, maxRequestFrame, &req); err != nil {
+	if err := readRequest(br, &req); err != nil {
 		fmt.Fprintln(os.Stderr, "answer-hold:", err)
 		return 1
 	}
-	if err := writeFrame(out, &response{ID: req.ID, Out: append([]byte(nil), req.In...)}, maxResponseFrame); err != nil {
+	if err := writeResponse(out, &response{Op: opBinResult, ID: req.ID, Out: append([]byte(nil), req.In...)}); err != nil {
 		fmt.Fprintln(os.Stderr, "answer-hold:", err)
 		return 1
 	}
@@ -310,16 +322,29 @@ func execProtocolChild() int {
 // the handle.
 type faulty struct{ *gusset.Handle }
 
+func (f faulty) UnwrapHandle() *gusset.Handle { return f.Handle }
+
+var (
+	heldWorkerBufsMu sync.Mutex
+	heldWorkerBufs   []*gusset.Buffer
+)
+
 func (f faulty) Submit(ctx context.Context, in any) (uint64, error) {
 	if os.Getenv(modeEnv) == "stray" {
 		fmt.Fprint(os.Stdout, "INFO engine ready\n")
 	}
-	if b, ok := in.([]byte); ok {
-		noteSubmit(b)
-		if path := os.Getenv(gateFileEnv); path != "" && len(b) > 0 && b[0] == opSlow {
-			// Each job runs on its own goroutine in Serve, so holding this one
-			// stops nothing else. It does not poll ctx: a cancelled job still
-			// waits, like a worker that is slow rather than gone.
+	var payload []byte
+	switch v := in.(type) {
+	case []byte:
+		payload = v
+	case *gusset.Buffer:
+		if v != nil {
+			payload = v.Bytes()
+		}
+	}
+	if payload != nil {
+		noteSubmit(payload)
+		if path := os.Getenv(gateFileEnv); path != "" && len(payload) > 0 && (payload[0] == opSlow || payload[0] == faultGateEcho) {
 			for {
 				if _, err := os.Stat(path); err == nil {
 					break
@@ -328,16 +353,37 @@ func (f faulty) Submit(ctx context.Context, in any) (uint64, error) {
 			}
 		}
 	}
-	if b, ok := in.([]byte); ok && len(b) > 0 {
-		switch b[0] {
+	if len(payload) > 0 {
+		switch payload[0] {
 		case faultKill:
 			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-			// The signal is asynchronous: falling through would let the job
-			// answer before it lands. Nothing may produce a result.
 			select {}
 		case faultAbort:
 			_ = syscall.Kill(os.Getpid(), syscall.SIGABRT)
 			select {}
+		case faultAllocHold:
+			if len(payload) >= 5 {
+				n := int(binary.LittleEndian.Uint32(payload[1:5]))
+				b, err := f.Handle.NewBuffer(n)
+				if err != nil {
+					return 0, err
+				}
+				heldWorkerBufsMu.Lock()
+				heldWorkerBufs = append(heldWorkerBufs, b)
+				heldWorkerBufsMu.Unlock()
+			}
+			return f.Handle.Submit(ctx, []byte{0, 0x01})
+		case faultAllocFree:
+			heldWorkerBufsMu.Lock()
+			bufs := heldWorkerBufs
+			heldWorkerBufs = nil
+			heldWorkerBufsMu.Unlock()
+			for _, b := range bufs {
+				_ = b.Free()
+			}
+			return f.Handle.Submit(ctx, []byte{0, 0x02})
+		case faultGateEcho:
+			return f.Handle.Submit(ctx, []byte{0, 0x03})
 		}
 	}
 	return f.Handle.Submit(ctx, in)
@@ -760,16 +806,17 @@ func TestStart_RefusesAWorkerThatNeverAnnounces(t *testing.T) {
 }
 
 func TestReadFrame_RefusesOversizeBeforeAllocating(t *testing.T) {
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], maxRequestFrame+1)
+	var hdr [reqHeaderSize]byte
+	hdr[0] = opBinSubmit
+	binary.LittleEndian.PutUint32(hdr[32:36], maxRequestFrame+1)
 	var req request
-	err := readFrame(bufio.NewReader(bytes.NewReader(hdr[:])), maxRequestFrame, &req)
+	err := readRequest(bufio.NewReader(bytes.NewReader(hdr[:])), &req)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("readFrame = %v; want the size refusal", err)
+		t.Fatalf("readRequest = %v; want the size refusal", err)
 	}
 	// A frame cut short is unexpected, not a clean end.
-	binary.BigEndian.PutUint32(hdr[:], 10)
-	err = readFrame(bufio.NewReader(bytes.NewReader(append(hdr[:], '{'))), maxRequestFrame, &req)
+	binary.LittleEndian.PutUint32(hdr[32:36], 10)
+	err = readRequest(bufio.NewReader(bytes.NewReader(append(hdr[:], '{'))), &req)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("truncated frame = %v; want ErrUnexpectedEOF", err)
 	}
@@ -786,13 +833,13 @@ func TestServe_FailsLoudOnProtocolErrors(t *testing.T) {
 		reqs []request
 		want string
 	}{
-		{"unknown op", []request{{Op: "exec"}}, "unknown op"},
-		{"duplicate id", []request{{Op: opSubmit, ID: 1, In: []byte{9, 50}}, {Op: opSubmit, ID: 1}}, "duplicate"},
+		{"unknown op", []request{{Op: 99}}, "unknown op"},
+		{"duplicate id", []request{{Op: opBinSubmit, ID: 1, In: []byte{9, 50}}, {Op: opBinSubmit, ID: 1}}, "duplicate"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var in bytes.Buffer
 			for _, r := range tc.reqs {
-				if err := writeFrame(&in, &r, maxRequestFrame); err != nil {
+				if err := writeRequest(&in, &r); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -830,11 +877,9 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 	}
 }
 
-// The one place the modes are meant to differ (DECISIONS 2026-10-08): a
-// *gusset.Buffer is Rust memory in the calling process, so the worker cannot
-// be handed one until a shared-memory transport exists. Proc refuses it
-// without consuming it; the handle that made it still takes it. A change
-// that makes Buffers cross must change this test, not slip past it.
+// Buffers now cross via POSIX shared memory: each handle owns its own
+// buffers, so an in-process *gusset.Buffer is still refused by Proc (cross-handle
+// refusal without consuming it), while Proc.NewBuffer / CallBuffer succeeds.
 func TestParity_BufferInputDiverges(t *testing.T) {
 	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
 	if err != nil {
@@ -848,8 +893,8 @@ func TestParity_BufferInputDiverges(t *testing.T) {
 	buf.Bytes()[0] = 0 // echo mode
 
 	p := startWorker(t)
-	if _, err := p.Submit(bg(t), buf); !errors.Is(err, ErrBufferUnsupported) {
-		t.Fatalf("Proc.Submit(*Buffer) = %v; want ErrBufferUnsupported", err)
+	if _, err := p.Submit(bg(t), buf); err == nil || !strings.Contains(err.Error(), "different handle") {
+		t.Fatalf("Proc.Submit(foreign *Buffer) = %v; want different-handle refusal", err)
 	}
 	if _, err := p.Submit(bg(t), (*gusset.Buffer)(nil)); !errors.Is(err, gusset.ErrNilBuffer) {
 		t.Fatalf("Proc.Submit(nil *Buffer) = %v; want ErrNilBuffer", err)
@@ -859,6 +904,31 @@ func TestParity_BufferInputDiverges(t *testing.T) {
 		if _, err := p.Call(bg(t), []byte{0}); err != nil {
 			t.Fatalf("Proc.Call after the refusal = %v", err)
 		}
+	}
+
+	// Proc's own shared-memory buffer succeeds on Proc.CallBuffer and is
+	// refused by the in-process handle.
+	pbuf, err := p.NewBuffer(8192)
+	if err != nil {
+		t.Fatalf("Proc.NewBuffer = %v", err)
+	}
+	pbuf.Bytes()[0] = 0
+	pbuf.Bytes()[8191] = 0x5A
+	if _, err := h.Submit(bg(t), pbuf); err == nil || !strings.Contains(err.Error(), "different handle") {
+		t.Fatalf("Handle.Submit(shm *Buffer) = %v; want different-handle refusal", err)
+	}
+	pout, err := p.CallBuffer(bg(t), pbuf)
+	if err != nil {
+		t.Fatalf("Proc.CallBuffer = %v", err)
+	}
+	if len(pout.Bytes()) != 8192 || pout.Bytes()[8191] != 0x5A {
+		t.Fatalf("Proc.CallBuffer returned %d bytes; want 8192 with tail 0x5A", len(pout.Bytes()))
+	}
+	if err := pout.Free(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pbuf.Free(); err != nil {
+		t.Fatal(err)
 	}
 
 	out, err := h.CallBuffer(bg(t), buf)
@@ -920,20 +990,20 @@ func TestProc_StrayStdoutCannotCorruptTheProtocol(t *testing.T) {
 }
 
 func TestReadFrame_AllocatesOnlyWhatItRead(t *testing.T) {
-	const limit = 1 << 30
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], 1<<29)
-	r := bufio.NewReader(bytes.NewReader(append(hdr[:], "{\"op\":"...)))
+	var hdr [respHeaderSize]byte
+	hdr[0] = opBinResult
+	binary.LittleEndian.PutUint32(hdr[28:32], 1<<29)
+	r := bufio.NewReader(bytes.NewReader(append(hdr[:], "1234567"...)))
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	var resp response
-	err := readFrame(r, limit, &resp)
+	err := readResponse(r, &resp)
 	runtime.ReadMemStats(&after)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("readFrame = %v; want ErrUnexpectedEOF", err)
+		t.Fatalf("readResponse = %v; want ErrUnexpectedEOF", err)
 	}
 	if got := after.TotalAlloc - before.TotalAlloc; got > 8<<20 {
-		t.Fatalf("readFrame allocated %d bytes for a 7-byte body", got)
+		t.Fatalf("readResponse allocated %d bytes for a 7-byte body", got)
 	}
 }
 
@@ -956,7 +1026,7 @@ func TestClose_BoundedWhileAWriterIsBlockedOnAFullStdin(t *testing.T) {
 	go func() {
 		in := make([]byte, maxInlineInput)
 		for id := uint64(1); ; id++ {
-			if err := p.send(context.Background(), &request{Op: opSubmit, ID: id, In: in}); err != nil {
+			if err := p.send(context.Background(), &request{Op: opBinSubmit, ID: id, In: in}); err != nil {
 				writer <- err
 				return
 			}
@@ -999,7 +1069,7 @@ func blockOnFullStdin(t *testing.T, p *Proc) <-chan struct{} {
 		defer close(done)
 		in := make([]byte, maxInlineInput)
 		for id := uint64(1); ; id++ {
-			if err := p.send(context.Background(), &request{Op: opSubmit, ID: id, In: in}); err != nil {
+			if err := p.send(context.Background(), &request{Op: opBinSubmit, ID: id, In: in}); err != nil {
 				return
 			}
 		}
@@ -1490,7 +1560,7 @@ func TestRead_StickyDeadlineKeepsAQueuedFrame(t *testing.T) {
 		_ = pw.Close()
 	})
 	payload := []byte{0xAB, 0xCD}
-	if err := writeFrame(pw, &response{ID: 4, Out: payload}, maxResponseFrame); err != nil {
+	if err := writeResponse(pw, &response{Op: opBinResult, ID: 4, Out: payload}); err != nil {
 		t.Fatal(err)
 	}
 	if err := pr.SetReadDeadline(time.Unix(1, 0)); err != nil {
@@ -1498,7 +1568,7 @@ func TestRead_StickyDeadlineKeepsAQueuedFrame(t *testing.T) {
 	}
 	br := bufio.NewReader(pr)
 	var resp response
-	err = readFrame(br, maxResponseFrame, &resp)
+	err = readResponse(br, &resp)
 	if err == nil {
 		if resp.ID != 4 || !bytes.Equal(resp.Out, payload) {
 			t.Fatalf("frame = %+v", resp)
@@ -1513,7 +1583,7 @@ func TestRead_StickyDeadlineKeepsAQueuedFrame(t *testing.T) {
 	if err := pr.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if err := readFrame(br, maxResponseFrame, &resp); err != nil {
+	if err := readResponse(br, &resp); err != nil {
 		t.Fatalf("read after the sticky deadline = %v; the queued frame was dropped", err)
 	}
 	if resp.ID != 4 || !bytes.Equal(resp.Out, payload) {
@@ -1534,7 +1604,7 @@ func TestRead_PastDeadlineWithNothingConsumedStillProbes(t *testing.T) {
 		_ = pw.Close()
 	})
 	payload := []byte{0xAB, 0xCD}
-	if err := writeFrame(pw, &response{ID: 7, Out: payload}, maxResponseFrame); err != nil {
+	if err := writeResponse(pw, &response{Op: opBinResult, ID: 7, Out: payload}); err != nil {
 		t.Fatal(err)
 	}
 	if err := pr.SetReadDeadline(time.Unix(1, 0)); err != nil {
@@ -1580,7 +1650,7 @@ func writeFramesSteadily(pw *os.File, payloads [][]byte, gap time.Duration) []ti
 	for i, payload := range payloads {
 		time.Sleep(gap)
 		starts = append(starts, time.Now())
-		if err := writeFrame(pw, &response{ID: uint64(i + 1), Out: payload}, maxResponseFrame); err != nil {
+		if err := writeResponse(pw, &response{Op: opBinResult, ID: uint64(i + 1), Out: payload}); err != nil {
 			break
 		}
 	}
@@ -1815,7 +1885,7 @@ func queueFramesPastDeadline(t *testing.T, payloads [][]byte, prefix int) (*os.F
 	})
 	var framed bytes.Buffer
 	for i, payload := range payloads {
-		if err := writeFrame(&framed, &response{ID: uint64(i + 1), Out: payload}, maxResponseFrame); err != nil {
+		if err := writeResponse(&framed, &response{Op: opBinResult, ID: uint64(i + 1), Out: payload}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1925,16 +1995,16 @@ func TestRead_HeaderSplitAtByte3DeliversBothFrames(t *testing.T) {
 // body and the second frame are still in the pipe, and the write end stays
 // open. The probe has to put the partial body back, not just the header.
 func TestRead_BodySplitAfterFirstByteDeliversBothFrames(t *testing.T) {
-	payloads := [][]byte{{0x11}, {0x22, 0x33}}
+	payloads := [][]byte{{0x11, 0x12}, {0x22, 0x33}}
 	var one bytes.Buffer
-	if err := writeFrame(&one, &response{ID: 1, Out: payloads[0]}, maxResponseFrame); err != nil {
+	if err := writeResponse(&one, &response{Op: opBinResult, ID: 1, Out: payloads[0]}); err != nil {
 		t.Fatal(err)
 	}
-	bodyLen := int(binary.BigEndian.Uint32(one.Bytes()[:4]))
+	bodyLen := int(binary.LittleEndian.Uint32(one.Bytes()[28:32]))
 	if bodyLen < 2 {
 		t.Fatalf("first body is %d bytes; the split has to fall inside it", bodyLen)
 	}
-	pr, br := queueFramesPastDeadline(t, payloads, 4+1)
+	pr, br := queueFramesPastDeadline(t, payloads, respHeaderSize+1)
 	got, dead := readQueuedFrames(t, pr, br, payloads)
 	assertQueuedPayloads(t, payloads, dead, got)
 }
@@ -1946,7 +2016,7 @@ func TestRead_ThreeQueuedFramesPastDeadlineNothingPeeked(t *testing.T) {
 	payloads := [][]byte{{0x01}, {0x02}, {0x03}}
 	var raw bytes.Buffer
 	for i, payload := range payloads {
-		if err := writeFrame(&raw, &response{ID: uint64(i + 1), Out: payload}, maxResponseFrame); err != nil {
+		if err := writeResponse(&raw, &response{Op: opBinResult, ID: uint64(i + 1), Out: payload}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1959,14 +2029,15 @@ func TestRead_ThreeQueuedFramesPastDeadlineNothingPeeked(t *testing.T) {
 // it, and the valid frame queued behind that header must not be delivered.
 func TestRead_OverLimitLengthDoesNotDeliverFollowingFrame(t *testing.T) {
 	payload := []byte{0xAB}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], 0xFFFFFFFF)
+	var hdr [respHeaderSize]byte
+	hdr[0] = opBinResult
+	binary.LittleEndian.PutUint32(hdr[28:32], 0xFFFFFFFF)
 	if uint64(0xFFFFFFFF) <= uint64(maxResponseFrame) {
 		t.Fatal("declared length is inside the limit")
 	}
 	var raw bytes.Buffer
 	raw.Write(hdr[:])
-	if err := writeFrame(&raw, &response{ID: 1, Out: payload}, maxResponseFrame); err != nil {
+	if err := writeResponse(&raw, &response{Op: opBinResult, ID: 1, Out: payload}); err != nil {
 		t.Fatal(err)
 	}
 	for _, prefix := range []int{0, 1} {
@@ -1978,38 +2049,33 @@ func TestRead_OverLimitLengthDoesNotDeliverFollowingFrame(t *testing.T) {
 	}
 }
 
-// A complete frame of invalid JSON latches the reader dead. The valid frame
-// behind it is not a resync point.
+// A complete frame with an invalid response op latches the reader dead. The
+// valid frame behind it is not a resync point.
 func TestRead_InvalidJSONLatchesDeadBeforeTheNextFrame(t *testing.T) {
 	payload := []byte{0x5A}
-	bad := []byte("[]")
 	var raw bytes.Buffer
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(bad)))
+	var hdr [respHeaderSize]byte
+	hdr[0] = 0xFE // invalid op
 	raw.Write(hdr[:])
-	raw.Write(bad)
-	if err := writeFrame(&raw, &response{ID: 1, Out: payload}, maxResponseFrame); err != nil {
+	if err := writeResponse(&raw, &response{Op: opBinResult, ID: 1, Out: payload}); err != nil {
 		t.Fatal(err)
 	}
 	pr, br := queueRawPastDeadline(t, raw.Bytes(), 0)
 	got, dead := readQueuedFrames(t, pr, br, [][]byte{payload})
-	assertFollowingFrameRefused(t, payload, dead, got[0], "json")
+	assertFollowingFrameRefused(t, payload, dead, got[0], "unknown response op")
 }
 
-// `{}` is a valid response (id 0, empty out). It must be delivered, including
-// when the whole frame is already buffered, not dropped as a short prefix.
-// The second frame distinguishes "dropped the prefix" from "parsed it".
+// An empty result frame (id 0, empty out) is valid and must be delivered,
+// including when the whole frame is already buffered, not dropped as a short
+// prefix. The second frame distinguishes "dropped the prefix" from "parsed it".
 func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 	second := []byte{0x7E}
 	var raw bytes.Buffer
-	if err := writeFrame(&raw, &response{}, maxResponseFrame); err != nil {
+	if err := writeResponse(&raw, &response{Op: opBinResult}); err != nil {
 		t.Fatal(err)
 	}
-	first := 4 + int(binary.BigEndian.Uint32(raw.Bytes()[:4]))
-	if string(raw.Bytes()[4:first]) != "{}" {
-		t.Fatalf("empty response frame is %q", raw.Bytes()[4:first])
-	}
-	if err := writeFrame(&raw, &response{ID: 1, Out: second}, maxResponseFrame); err != nil {
+	first := respHeaderSize
+	if err := writeResponse(&raw, &response{Op: opBinResult, ID: 1, Out: second}); err != nil {
 		t.Fatal(err)
 	}
 	for name, prefix := range map[string]int{"unpeeked": 0, "firstFramePeeked": first} {
@@ -2027,19 +2093,19 @@ func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 	}
 }
 
-// A declared length of zero is not a JSON value and not a dropped prefix.
+// An all-zero header (op 0) is invalid and not a dropped prefix.
 // The reader latches that error and does not deliver the frame behind it.
 func TestRead_ZeroLengthBodyIsFatal(t *testing.T) {
 	payload := []byte{0x7E}
 	var raw bytes.Buffer
-	var hdr [4]byte
+	var hdr [respHeaderSize]byte
 	raw.Write(hdr[:])
-	if err := writeFrame(&raw, &response{ID: 1, Out: payload}, maxResponseFrame); err != nil {
+	if err := writeResponse(&raw, &response{Op: opBinResult, ID: 1, Out: payload}); err != nil {
 		t.Fatal(err)
 	}
 	pr, br := queueRawPastDeadline(t, raw.Bytes(), 0)
 	got, dead := readQueuedFrames(t, pr, br, [][]byte{payload})
-	assertFollowingFrameRefused(t, payload, dead, got[0], "unexpected end of JSON")
+	assertFollowingFrameRefused(t, payload, dead, got[0], "unknown response op")
 }
 
 // queueRawPastDeadline writes raw, optionally leaving the first prefix bytes
