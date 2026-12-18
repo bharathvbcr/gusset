@@ -868,3 +868,115 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 		t.Fatalf("descriptors grew from %d to %d over %d failed Opens", before, after, rounds)
 	}
 }
+
+// Pre-cancelled Wait on a live ticket marks it abandoned and returns ctx.Err()
+// without allocating a wait channel.
+func TestWaitPreCancelledSkipsWaitChanAndAbandons(t *testing.T) {
+	const ticket = 42
+	s := fakeWaitState(ticket)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _, err := s.waitInternal(ctx, ticket)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled waitInternal returned %v, want context.Canceled", err)
+	}
+
+	s.mu.Lock()
+	_, isAbandoned := s.abandoned[ticket]
+	pendingLen := len(s.pending)
+	waitChansLen := len(s.waitChans)
+	abandonedCount := s.abandonedCount.Load()
+	s.mu.Unlock()
+
+	if !isAbandoned || abandonedCount != 1 {
+		t.Fatalf("abandoned=%v abandonedCount=%d, want true and 1", isAbandoned, abandonedCount)
+	}
+	if pendingLen != 0 {
+		t.Fatalf("pending has %d entries, want 0", pendingLen)
+	}
+	if waitChansLen != 0 {
+		t.Fatalf("waitChans has %d entries, want 0 (no channel should be allocated)", waitChansLen)
+	}
+
+	// Second Wait on the now-abandoned ticket is refused as unknown.
+	if _, _, err := s.waitInternal(context.Background(), ticket); !errors.Is(err, ErrUnknownTicket) {
+		t.Fatalf("re-Wait on abandoned ticket returned %v, want ErrUnknownTicket", err)
+	}
+}
+
+// In the ctx.Done() race window, when ticketCh already holds a panic result,
+// waitInternal reports ErrPanic rather than ctx.Err() and does not abandon the
+// ticket.
+func TestWaitCtxDoneRacePreservesPanic(t *testing.T) {
+	const ticket = 99
+	s := fakeWaitState(ticket)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.waitInternal(ctx, ticket)
+		done <- err
+	}()
+
+	var ch chan callResult
+	discardTestWait(t, s, "waiter to register", func() bool {
+		ch = s.pending[ticket]
+		return ch != nil
+	})
+
+	// Hold mu across cancel so the waiter enters the ctx.Done() branch and
+	// blocks on mu until we deliver ErrPanic into ticketCh.
+	s.mu.Lock()
+	cancel()
+	time.Sleep(2 * time.Millisecond)
+	s.pending[ticket] = nil
+	ch <- callResult{err: &Error{Code: ffi.FFI_PANIC, Msg: "PANIC: raced"}}
+	s.mu.Unlock()
+
+	err := <-done
+	if !errors.Is(err, ErrPanic) {
+		t.Fatalf("raced ctx.Done with panic returned %v, want ErrPanic", err)
+	}
+	if got := s.abandonedCount.Load(); got != 0 {
+		t.Fatalf("abandonedCount=%d after raced completion, want 0", got)
+	}
+	if len(s.sem) != 0 {
+		t.Fatalf("sem len=%d after raced completion, want 0", len(s.sem))
+	}
+}
+
+// An abandoned non-inline ticket whose job panics is discarded via
+// ffi.TakeDiscard in drainPipe, which must still latch s.poisoned so later
+// calls fail with ErrPoisoned (I2).
+func TestAbandonedNonInlinePanicLatchesPoisoned(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	s := h.state
+
+	// Mode 9 delay prefix: sleep 50 ms then run mode 1 (plain panic).
+	ticket, err := h.Submit(context.Background(), []byte{9, 5, 1})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	// Abandon via Discard (which does not cancel the job) so the worker
+	// deterministically reaches mode 1 and panics, and drainPipe takes the
+	// ffi.TakeDiscard path when the panic lands.
+	if err := h.Discard(ticket); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+
+	// Wait until drainPipe processes the abandoned panic, clears abandoned
+	// bookkeeping, releases the permit, and latches poisoned.
+	discardTestWait(t, s, "abandoned panic to poison handle and release permit", func() bool {
+		return s.poisoned.Load() && len(s.abandoned) == 0 && s.abandonedCount.Load() == 0 && len(s.sem) == 0
+	})
+
+	if _, err := h.Call(context.Background(), []byte{0, 1}); !errors.Is(err, ErrPoisoned) {
+		t.Fatalf("Call after abandoned panic returned %v, want ErrPoisoned", err)
+	}
+}

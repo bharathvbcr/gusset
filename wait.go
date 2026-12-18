@@ -260,7 +260,7 @@ func (s *handleState) discard(ticket uint64) error {
 	if !done && err == nil {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
-		s.abandoned[ticket] = struct{}{}
+		s.markAbandonedLocked(ticket)
 	}
 	s.mu.Unlock()
 	s.discardTake(takeID)
@@ -279,6 +279,18 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 			return callResult{}, 0, res.err
 		}
 		return res, takeID, nil
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// Context is already done while the ticket is live: abandon without
+		// allocating a wait channel, then ask Rust to stop best-effort.
+		s.markAbandonedLocked(ticket)
+		s.mu.Unlock()
+		if s.enterCgo() {
+			_ = ffi.Cancel(s.ptr, ticket)
+			s.cgoMu.RUnlock()
+		}
+		return callResult{}, 0, ctxErr
 	}
 
 	ticketCh := s.waitChanLocked()
@@ -319,19 +331,11 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		return res, takeID, nil
 	}
 
-	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
-	// read by an engine that calls JobContext::check, and an engine that
-	// never does — a tokenizer, a regex scan, a proof verifier — runs to
-	// completion regardless.
-	// Never blocks: a close in progress cancels every job itself, and
-	// parking behind its worker join would hold this caller past the
-	// deadline it is returning for.
-	if s.enterCgo() {
-		_ = ffi.Cancel(s.ptr, ticket)
-		s.cgoMu.RUnlock()
-	}
-
 	// Detach rather than wait for the completion.
+	//
+	// Lock mu and check ticketCh before crossing cgo for ffi.Cancel: if the
+	// completion already arrived in the race window, there is nothing to cancel
+	// or abandon and we skip the cgo call entirely.
 	//
 	// This receive used to be unconditional, which made the caller's
 	// deadline a statement about the engine rather than about Gusset: an
@@ -348,7 +352,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	select {
 	case res := <-ticketCh:
 		// Raced: the completion landed between ctx firing and this lock, so
-		// there is nothing to abandon and the permit is free now.
+		// there is nothing to cancel or abandon and the permit is free now.
 		s.recycleWaitChanLocked(ticketCh)
 		takeID := s.collectLocked(ticket)
 		s.mu.Unlock()
@@ -366,8 +370,20 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		delete(s.pending, ticket)
 		s.recycleWaitChanLocked(ticketCh)
 	}
-	s.abandoned[ticket] = struct{}{}
+	s.markAbandonedLocked(ticket)
 	s.mu.Unlock()
+
+	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
+	// read by an engine that calls JobContext::check, and an engine that
+	// never does — a tokenizer, a regex scan, a proof verifier — runs to
+	// completion regardless.
+	// Never blocks: a close in progress cancels every job itself, and
+	// parking behind its worker join would hold this caller past the
+	// deadline it is returning for.
+	if s.enterCgo() {
+		_ = ffi.Cancel(s.ptr, ticket)
+		s.cgoMu.RUnlock()
+	}
 	return callResult{}, 0, ctx.Err()
 }
 

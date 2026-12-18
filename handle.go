@@ -79,8 +79,10 @@ type handleState struct {
 	// abandoned holds tickets whose owner was released by its context before
 	// the engine finished. The permit stays in semTickets — the worker is still
 	// busy — and deliver reclaims both the result and the permit when the
-	// completion finally lands.
-	abandoned map[uint64]struct{}
+	// completion finally lands. abandonedCount mirrors len(abandoned) so
+	// drainPipe skips locking mu on the normal path when nothing is abandoned.
+	abandoned      map[uint64]struct{}
+	abandonedCount atomic.Int32
 	// parkedWaiters counts waiters blocked on their result channel. A delivery
 	// to one readies it onto the reader's P, so drainPipe yields after it; with
 	// none parked the reader keeps polling (see ticketReader.pollPause).
@@ -327,7 +329,7 @@ func (s *handleState) close() error {
 	// left with the work, and the work is over now that the pool has joined.
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
-	s.abandoned = make(map[uint64]struct{})
+	s.clearAbandonedLocked()
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem
@@ -367,4 +369,46 @@ func (s *handleState) enterCgo() bool {
 		return false
 	}
 	return true
+}
+
+func (s *handleState) markAbandonedLocked(ticket uint64) {
+	if _, already := s.abandoned[ticket]; !already {
+		s.abandoned[ticket] = struct{}{}
+		s.abandonedCount.Add(1)
+	}
+}
+
+func (s *handleState) clearAbandonedLocked() {
+	if len(s.abandoned) > 0 {
+		s.abandoned = make(map[uint64]struct{})
+		s.abandonedCount.Store(0)
+	}
+}
+
+func (s *handleState) isAbandoned(ticket uint64) bool {
+	s.mu.Lock()
+	_, gone := s.abandoned[ticket]
+	s.mu.Unlock()
+	return gone
+}
+
+func (s *handleState) consumeAbandoned(ticket uint64) (abandoned bool, readied bool) {
+	s.mu.Lock()
+	if _, gone := s.abandoned[ticket]; !gone {
+		s.mu.Unlock()
+		return false, false
+	}
+	delete(s.abandoned, ticket)
+	s.abandonedCount.Add(-1)
+	heldPermit := false
+	if _, held := s.semTickets[ticket]; held {
+		delete(s.semTickets, ticket)
+		heldPermit = true
+	}
+	s.mu.Unlock()
+	if heldPermit {
+		// Never blocks: the permit for this ticket is held by definition.
+		<-s.sem
+	}
+	return true, heldPermit
 }
