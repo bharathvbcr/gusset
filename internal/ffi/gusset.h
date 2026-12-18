@@ -60,7 +60,16 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: the caller reads inline error completion records. With it set, a
+ * returned JobError whose UTF-8 message is at most GUSSET_INLINE_RESULT_MAX
+ * bytes arrives in the completion record and is never stored for gusset_take:
+ *   word 0: ticket | GUSSET_INLINE_RECORD_FLAG | GUSSET_INLINE_ERROR_FLAG
+ *   word 1: ((uint64_t)domain_code << 32) | msg_len
+ *   then msg_len UTF-8 bytes, zero-padded to a multiple of 8
+ * Larger errors (> 48 bytes), panics, and cancellations stay bare tickets. */
+#define GUSSET_FLAG_INLINE_ERROR 4u
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
+#define GUSSET_INLINE_ERROR_FLAG (1ull << 62)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
 
@@ -105,6 +114,7 @@ typedef struct {
     const uint8_t* file;
     size_t file_len;
     uint32_t line;
+    uint32_t domain_code;
 } FfiStatus;
 
 /* Sizes and aligns are ordered: CallHeader, FfiStatus, AbiLayout, AllocStats. */

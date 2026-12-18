@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/bharathvbcr/gusset"
 )
 
 // ErrDelayOutOfRange is returned by ExecuteSlowJob for a delay whose millisecond
@@ -34,12 +36,6 @@ const (
 	FnTriggerPanic   uint8 = 4
 )
 
-// Status codes returned by the UniFFI engine
-const (
-	StatusSuccess uint8 = 0
-	StatusError   uint8 = 1
-)
-
 // Client implements MathServiceClient by marshalling requests to RustBuffer format
 // and delivering them across the Gusset transport.
 type Client struct {
@@ -63,27 +59,14 @@ func (c *Client) Calculate(ctx context.Context, req CalculateRequest) (*Calculat
 
 	out, err := c.transport.Call(ctx, w.Bytes())
 	if err != nil {
+		var ge *gusset.Error
+		if errors.As(err, &ge) && ge.DomainCode != 0 {
+			return nil, &MathError{Code: MathErrorCode(ge.DomainCode), Message: ge.Msg}
+		}
 		return nil, err
 	}
 
 	r := NewReader(out)
-	status, err := r.ReadUint8()
-	if err != nil {
-		return nil, err
-	}
-
-	if status == StatusError {
-		code, err := r.ReadInt32()
-		if err != nil {
-			return nil, err
-		}
-		msg, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		return nil, &MathError{Code: MathErrorCode(code), Message: msg}
-	}
-
 	result, err := r.ReadFloat64()
 	if err != nil {
 		return nil, err
@@ -115,19 +98,6 @@ func (c *Client) TransformText(ctx context.Context, req TextTransformRequest) (*
 	}
 
 	r := NewReader(out)
-	status, err := r.ReadUint8()
-	if err != nil {
-		return nil, err
-	}
-
-	if status == StatusError {
-		msg, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("uniffi transform error: %s", msg)
-	}
-
 	transformed, err := r.ReadString()
 	if err != nil {
 		return nil, err
@@ -159,19 +129,6 @@ func (c *Client) ExecuteSlowJob(ctx context.Context, delay time.Duration) (*Slow
 	}
 
 	r := NewReader(out)
-	status, err := r.ReadUint8()
-	if err != nil {
-		return nil, err
-	}
-
-	if status == StatusError {
-		msg, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("uniffi slow job error: %s", msg)
-	}
-
 	elapsed, err := r.ReadInt64()
 	if err != nil {
 		return nil, err

@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
-use crate::pool::PoolError;
+use crate::pool::{JobError, PoolError};
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
 
@@ -207,6 +207,8 @@ fn describe_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
 pub struct FfiError {
     /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG).
     pub code: i32,
+    /// Caller-defined domain error code (`0` for untyped errors).
+    pub domain_code: u32,
     /// Detailed error message.
     pub msg: String,
     /// Source file path where error occurred.
@@ -224,7 +226,21 @@ impl From<String> for FfiError {
     fn from(msg: String) -> Self {
         Self {
             code: FFI_ERR,
+            domain_code: 0,
             msg,
+            file: None,
+            line: 0,
+        }
+    }
+}
+
+/// A domain error from an engine carries its `domain_code` across `FfiStatus`.
+impl From<JobError> for FfiError {
+    fn from(err: JobError) -> Self {
+        Self {
+            code: FFI_ERR,
+            domain_code: err.domain_code,
+            msg: err.message,
             file: None,
             line: 0,
         }
@@ -238,6 +254,7 @@ impl From<PoolError> for FfiError {
         match err {
             PoolError::BadArg(msg) => Self {
                 code: FFI_BAD_ARG,
+                domain_code: 0,
                 msg,
                 file: None,
                 line: 0,
@@ -305,7 +322,14 @@ where
                 unsafe {
                     ptr::write(
                         status,
-                        FfiStatus::new_err(ffi_err.code, bytes, file_ptr, file_len, ffi_err.line),
+                        FfiStatus::new_domain_err(
+                            ffi_err.code,
+                            ffi_err.domain_code,
+                            bytes,
+                            file_ptr,
+                            file_len,
+                            ffi_err.line,
+                        ),
                     );
                 }
             }
@@ -336,6 +360,7 @@ where
                             file: file_ptr,
                             file_len,
                             line,
+                            domain_code: 0,
                         }
                     }
                 };
@@ -370,6 +395,7 @@ mod tests {
             ffi_guard_code(ptr::null_mut(), || {
                 Err(FfiError {
                     code: FFI_BAD_ARG,
+                    domain_code: 0,
                     msg: "x".to_string(),
                     file: None,
                     line: 0,

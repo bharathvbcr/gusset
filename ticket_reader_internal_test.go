@@ -46,32 +46,32 @@ func bareTicket(w uint64) []byte {
 // is stripped.)
 func TestTicketReaderRejectsImpossibleZeroTicket(t *testing.T) {
 	t.Run("pipe bare record", func(t *testing.T) {
-		if _, _, _, err := pipeReaderWith(t, bareTicket(0)).next(); err == nil {
+		if _, err := pipeReaderWith(t, bareTicket(0)).next(); err == nil {
 			t.Fatal("bare ticket 0 was accepted without a ring")
 		}
 	})
 	t.Run("pipe inline record", func(t *testing.T) {
-		if _, _, _, err := pipeReaderWith(t, inlineRecord(0, []byte("x"))).next(); err == nil {
+		if _, err := pipeReaderWith(t, inlineRecord(0, []byte("x"))).next(); err == nil {
 			t.Fatal("inline ticket 0 was accepted on the pipe")
 		}
 	})
 	t.Run("ring pipe inline record", func(t *testing.T) {
 		tr, _ := ringReaderWith(t, inlineRecord(0, []byte("x")), 0, 0)
 		tr.tokensOwed = 1
-		if _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatal("inline ticket 0 was accepted on the ring reader's overflow pipe")
 		}
 	})
 	t.Run("ring slot bare", func(t *testing.T) {
 		tr, slots := ringReaderWith(t, nil, 0, 0)
 		slots[0] = 1
-		if _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatal("ring slot with ticket 0 was accepted")
 		}
 	})
 	t.Run("ring slot inline", func(t *testing.T) {
 		tr, _ := ringReaderWith(t, nil, ffi.InlineRecordFlag, 0)
-		if _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatal("inline ring slot with ticket 0 was accepted")
 		}
 	})
@@ -80,17 +80,17 @@ func TestTicketReaderRejectsImpossibleZeroTicket(t *testing.T) {
 // A real inline record and a real bare ticket still pass.
 func TestTicketReaderAcceptsNonzeroTickets(t *testing.T) {
 	tr := pipeReaderWith(t, append(inlineRecord(7, []byte("ok")), bareTicket(9)...))
-	tk, data, inline, err := tr.next()
-	if err != nil || tk != 7 || !inline || string(data) != "ok" {
-		t.Fatalf("inline: got (%d, %q, %v, %v)", tk, data, inline, err)
+	rec, err := tr.next()
+	if err != nil || rec.ticket != 7 || !rec.inline || string(rec.data) != "ok" {
+		t.Fatalf("inline: got (%+v, %v)", rec, err)
 	}
-	if tk, _, inline, err = tr.next(); err != nil || tk != 9 || inline {
-		t.Fatalf("bare: got (%d, %v, %v)", tk, inline, err)
+	if rec, err = tr.next(); err != nil || rec.ticket != 9 || rec.inline {
+		t.Fatalf("bare: got (%+v, %v)", rec, err)
 	}
 
 	rtr, _ := ringReaderWith(t, nil, 5|ffi.InlineRecordFlag, 2)
-	if tk, _, inline, err = rtr.next(); err != nil || tk != 5 || !inline {
-		t.Fatalf("ring slot: got (%d, %v, %v)", tk, inline, err)
+	if rec, err = rtr.next(); err != nil || rec.ticket != 5 || !rec.inline {
+		t.Fatalf("ring slot: got (%+v, %v)", rec, err)
 	}
 }
 
@@ -100,9 +100,9 @@ func TestRingReaderConsumesZeroWakeToken(t *testing.T) {
 	stream := append(bareTicket(0), inlineRecord(4, []byte("y"))...)
 	tr, _ := ringReaderWith(t, stream, 0, 0)
 	tr.tokensOwed = 1
-	tk, data, inline, err := tr.next()
-	if err != nil || tk != 4 || !inline || string(data) != "y" {
-		t.Fatalf("got (%d, %q, %v, %v), want (4, \"y\", true, nil)", tk, data, inline, err)
+	rec, err := tr.next()
+	if err != nil || rec.ticket != 4 || !rec.inline || string(rec.data) != "y" {
+		t.Fatalf("got (%+v, %v), want ticket=4 data=\"y\" inline=true", rec, err)
 	}
 	if tr.tokensOwed != 0 {
 		t.Fatalf("tokensOwed = %d, want the token paid off", tr.tokensOwed)

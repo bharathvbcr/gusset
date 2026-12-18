@@ -90,15 +90,19 @@ const (
 
 // Error represents an error returned across the FFI boundary.
 type Error struct {
-	Code int
-	Msg  string
-	File string
-	Line int
+	Code       int
+	DomainCode uint32
+	Msg        string
+	File       string
+	Line       int
 }
 
 func (e *Error) Error() string {
 	if e.File != "" && e.Line > 0 {
 		return fmt.Sprintf("gusset error [%d]: %s (at %s:%d)", e.Code, e.Msg, e.File, e.Line)
+	}
+	if e.DomainCode != 0 {
+		return fmt.Sprintf("gusset error [%d] (domain %d): %s", e.Code, e.DomainCode, e.Msg)
 	}
 	return fmt.Sprintf("gusset error [%d]: %s", e.Code, e.Msg)
 }
@@ -208,14 +212,16 @@ func statusToError(st *C.FfiStatus) error {
 		file = string(b)
 	}
 	line := int(st.line)
+	domainCode := uint32(st.domain_code)
 
 	C.gusset_status_free(st)
 
 	return &Error{
-		Code: code,
-		Msg:  msg,
-		File: file,
-		Line: line,
+		Code:       code,
+		DomainCode: domainCode,
+		Msg:        msg,
+		File:       file,
+		Line:       line,
 	}
 }
 
@@ -235,7 +241,7 @@ const AbiTypeCount = 4
 // AbiFieldCount is the number of named fields across those structs, in the
 // same struct order and in each struct's declaration order. It has to match
 // the count Rust returns from gusset_abi_fields; a mismatch is a refused start.
-const AbiFieldCount = 17
+const AbiFieldCount = 18
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -250,6 +256,7 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"FfiStatus.file",
 	"FfiStatus.file_len",
 	"FfiStatus.line",
+	"FfiStatus.domain_code",
 	"AbiLayout.version",
 	"AbiLayout.sizes",
 	"AbiLayout.aligns",
@@ -266,9 +273,14 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagInlineError asks for small JobError results inside the completion
+// record. See GUSSET_FLAG_INLINE_ERROR in gusset.h.
+const FlagInlineError uint32 = C.GUSSET_FLAG_INLINE_ERROR
+
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
+	InlineErrorFlag  uint64 = C.GUSSET_INLINE_ERROR_FLAG
 	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
 	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
 )
@@ -346,6 +358,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(status.file)),
 		uint32(unsafe.Offsetof(status.file_len)),
 		uint32(unsafe.Offsetof(status.line)),
+		uint32(unsafe.Offsetof(status.domain_code)),
 		uint32(unsafe.Offsetof(layout.version)),
 		uint32(unsafe.Offsetof(layout.sizes)),
 		uint32(unsafe.Offsetof(layout.aligns)),
@@ -365,6 +378,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(status.file)),
 		uint32(unsafe.Sizeof(status.file_len)),
 		uint32(unsafe.Sizeof(status.line)),
+		uint32(unsafe.Sizeof(status.domain_code)),
 		uint32(unsafe.Sizeof(layout.version)),
 		uint32(unsafe.Sizeof(layout.sizes)),
 		uint32(unsafe.Sizeof(layout.aligns)),
