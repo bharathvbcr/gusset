@@ -451,8 +451,9 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	<-closed
 }
 
-// Bytes on a buffer whose handle is mid-Close must return nil at once, not park
-// behind Close's exclusive lock for the whole worker join.
+// Bytes on a buffer whose handle is mid-Close must return immediately without
+// parking behind Close's exclusive lock for the whole worker join, and the
+// buffer view stays valid until Free is called.
 func TestInterop_BytesDuringCloseDoesNotBlock(t *testing.T) {
 	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
 	if err != nil {
@@ -462,6 +463,7 @@ func TestInterop_BytesDuringCloseDoesNotBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	buf.Bytes()[0] = 0xAB
 	if _, err := h.Submit(context.Background(), []byte{9, 200}); err != nil { // 2 s
 		t.Fatal(err)
 	}
@@ -477,10 +479,16 @@ func TestInterop_BytesDuringCloseDoesNotBlock(t *testing.T) {
 	if took := time.Since(start); took > 500*time.Millisecond {
 		t.Fatalf("Bytes blocked %v behind Close", took)
 	}
-	if b != nil {
-		t.Fatal("Bytes returned a view of a buffer whose handle is closing")
+	if len(b) != 64 || b[0] != 0xAB {
+		t.Fatalf("Bytes during Close returned invalid view: len=%d", len(b))
 	}
 	<-closed
+	if err := buf.Free(); err != nil {
+		t.Fatalf("Free after Close: %v", err)
+	}
+	if buf.Bytes() != nil {
+		t.Fatal("Bytes returned non-nil after Free")
+	}
 }
 
 // waitClosing returns once h's Close has begun: Submit then fails fast with

@@ -611,16 +611,9 @@ func TestStress_ConcurrentCallAndCloseRace(t *testing.T) {
 							closedCount.Add(1)
 							return
 						}
-						// Bytes() returns nil once the handle is closed, and this
-						// test exists to race Close against everything — so nil is
-						// an expected outcome here, not an anomaly.
-						//
-						// This line used to index the slice unconditionally. Before
-						// Bytes() was hardened it got a live slice pointing at Rust
-						// memory that Close had already released, and wrote three
-						// bytes into it: a use-after-free the Go race detector
-						// cannot see, because the memory is not Go's. The nil is the
-						// fix working.
+						// Bytes() stays valid across Handle.Close until Free is
+						// called, so writing to slice here is safe even if Close
+						// ran concurrently; Submit then returns ErrClosed.
 						slice := buf.Bytes()
 						if len(slice) < 3 {
 							_ = buf.Free()

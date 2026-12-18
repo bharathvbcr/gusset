@@ -65,6 +65,10 @@ package ffi
 #cgo nocallback gusset_buf_alloc
 #cgo noescape gusset_buf_free
 #cgo nocallback gusset_buf_free
+#cgo noescape gusset_buf_retain
+#cgo nocallback gusset_buf_retain
+#cgo noescape gusset_buf_release
+#cgo nocallback gusset_buf_release
 #cgo noescape gusset_handle_ring
 #cgo nocallback gusset_handle_ring
 #cgo noescape gusset_ring_release
@@ -647,4 +651,23 @@ func BufAlloc(h unsafe.Pointer, len int) (uint64, []byte, error) {
 func BufFree(h unsafe.Pointer, id uint64) error {
 	var st C.FfiStatus
 	return checkStatus(C.gusset_buf_free((*C.GussetHandle)(h), C.uint64_t(id), &st), &st)
+}
+
+// BufRetain retains an owning reference to a Rust-owned buffer by id.
+// The returned token keeps the underlying Rust allocation valid past
+// HandleClose until released with BufRelease.
+func BufRetain(h unsafe.Pointer, id uint64) (unsafe.Pointer, error) {
+	var buf *C.GussetBuffer
+	var st C.FfiStatus
+	code := C.gusset_buf_retain((*C.GussetHandle)(h), C.uint64_t(id), &buf, &st)
+	if code != C.FFI_OK {
+		return nil, statusToError(&st)
+	}
+	return unsafe.Pointer(buf), nil
+}
+
+// BufRelease drops the reference BufRetain returned. Nil is a no-op.
+// Handle-independent: safe to call after HandleClose.
+func BufRelease(token unsafe.Pointer) {
+	C.gusset_buf_release((*C.GussetBuffer)(token))
 }

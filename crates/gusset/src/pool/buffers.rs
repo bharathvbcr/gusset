@@ -200,6 +200,19 @@ impl Handle {
         }
     }
 
+    /// Retains an owning reference to a live buffer by id (R16).
+    ///
+    /// The returned `Arc<RawBuffer>` keeps the underlying allocation alive past
+    /// [`Handle::close`] and `Drop` of this handle until the caller drops it.
+    pub fn buf_retain(&self, id: u64) -> Result<Arc<RawBuffer>, String> {
+        let map = lock_recover(&self.buffers);
+        if let Some(slot) = map.get(&id) {
+            Ok(Arc::clone(&slot.buf))
+        } else {
+            Err(format!("buffer id {} not found", id))
+        }
+    }
+
     /// Frees a Rust-owned buffer by id (R4, R16).
     ///
     /// Missing ids are success: `Free` and the `AddCleanup` backstop can race, and

@@ -21,21 +21,18 @@ const MaxBufferBytes = 1 << 30
 // non-zero), or, for a WaitBuffer or CallBuffer result of 4 KiB or less that
 // the engine returned as bytes, Go memory (ID is 0).
 type Buffer struct {
-	// mu covers freed and data together. Free writes both; Bytes reads both.
-	// An atomic on freed alone still races the slice header: Bytes can load
-	// freed==false and then read data while Free nils it.
+	// mu covers freed, data, and token together. Free writes them; Bytes reads
+	// freed and data. An atomic on freed alone still races the slice header:
+	// Bytes can load freed==false and then read data while Free nils it.
 	mu      sync.Mutex
 	id      uint64
+	token   unsafe.Pointer
 	state   *handleState
 	data    []byte
 	freed   atomic.Bool
 	cleanup runtime.Cleanup
-	// owner keeps the Handle reachable for as long as this Buffer is. The
-	// Handle's AddCleanup closes it when it becomes unreachable, and closing
-	// frees every Rust buffer of that handle — so a caller who kept only the
-	// Buffer (exactly what the Bytes doc tells them to do) had its memory
-	// released underneath a live slice. No cycle: the Handle's cleanup argument
-	// is its state, not the Handle.
+	// owner keeps the Handle reachable for as long as this Buffer is. No cycle:
+	// the Handle's cleanup argument is its state, not the Handle.
 	owner *Handle
 	// budgeted is the bytes this buffer holds against WithBufferBudget,
 	// returned exactly once by Free or the cleanup backstop.
@@ -49,6 +46,7 @@ var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free b
 type bufferCleanupInfo struct {
 	state *handleState
 	id    uint64
+	token unsafe.Pointer
 	// budgeted is the bytes this buffer holds against WithBufferBudget.
 	budgeted int64
 }
@@ -101,10 +99,9 @@ func (s *handleState) releaseBudget(n int64) {
 // is a take buffer wrapped in place or Go memory, and refusing one over budget
 // would lose work that already completed.
 //
-// Nothing writes into the buffer while this holds cgoMu. Close frees every Rust
-// buffer of the handle under cgoMu held exclusively, so a write made after
-// this returns could land after Close and hit freed allocator memory (I1).
-// The caller fills it through Bytes, which refuses once the handle is closed.
+// Each Rust-owned Buffer retains its own Arc<RawBuffer> token while holding
+// cgoMu, so the backing Rust memory stays valid past Handle.Close until
+// Buffer.Free or the GC cleanup backstop releases it.
 func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 	if n <= 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: "buffer size must be greater than zero"}
@@ -136,26 +133,34 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, errHandlePoisoned
 	}
 	id, slice, err := ffi.BufAlloc(s.ptr, n)
+	var token unsafe.Pointer
+	if err == nil {
+		token, err = ffi.BufRetain(s.ptr, id)
+		if err != nil {
+			_ = ffi.BufFree(s.ptr, id)
+		}
+	}
 	s.cgoMu.RUnlock()
 
 	if err != nil {
 		s.releaseBudget(charge)
-		if errors.Is(err, ErrPoisoned) {
+		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
 			s.poisoned.Store(true)
 		}
 		return nil, err
 	}
 
-	return newBufferCharged(s, id, slice, charge), nil
+	return newBufferCharged(s, id, token, slice, charge), nil
 }
 
-func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
-	return newBufferCharged(s, id, slice, 0)
+func newBufferFromRaw(s *handleState, id uint64, token unsafe.Pointer, slice []byte) *Buffer {
+	return newBufferCharged(s, id, token, slice, 0)
 }
 
-func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
+func newBufferCharged(s *handleState, id uint64, token unsafe.Pointer, slice []byte, charge int64) *Buffer {
 	buf := &Buffer{
 		id:       id,
+		token:    token,
 		state:    s,
 		data:     slice,
 		budgeted: charge,
@@ -165,7 +170,7 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Bu
 		// AddCleanup backstop if caller forgets to explicitly Free.
 		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
 			releaseForgottenBuffer(info)
-		}, bufferCleanupInfo{state: s, id: id, budgeted: charge})
+		}, bufferCleanupInfo{state: s, id: id, token: token, budgeted: charge})
 	}
 
 	return buf
@@ -214,8 +219,17 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 
 // releaseForgottenBuffer frees a buffer whose Go owner became unreachable
 // without an explicit Free.
+//
+// Releases the handle's registry entry if the handle is still open (without
+// blocking on Close), always drops the buffer's independent Rust ownership
+// token so Rust memory is reclaimed even after Handle.Close, and returns any
+// WithBufferBudget charge.
 func releaseForgottenBuffer(info bufferCleanupInfo) {
+	slog.Warn("gusset: Buffer was garbage collected without explicit Free()")
 	_ = info.state.bufFreeCleanup(info.id)
+	if info.token != nil {
+		ffi.BufRelease(info.token)
+	}
 	info.state.releaseBudget(info.budgeted)
 }
 
@@ -224,14 +238,14 @@ func (s *handleState) bufFreeCleanup(id uint64) error {
 		return nil
 	}
 	// Never blocks. Cleanups in one queued block run one after another, and a
-	// close in progress holds cgoMu exclusively across an unbounded worker
-	// join; parking here stalled every cleanup queued behind this one. Close
-	// frees every buffer of the handle anyway, so there is nothing to do.
+	// close in progress holds cgoMu exclusively across a worker join; parking
+	// here stalled every cleanup queued behind this one. If the handle is
+	// closing or closed, HandleClose drops the handle's registry reference and
+	// releaseForgottenBuffer drops the buffer's own token via ffi.BufRelease.
 	if !s.enterCgo() {
 		return nil
 	}
 	defer s.cgoMu.RUnlock()
-	slog.Warn("gusset: Buffer was garbage collected without explicit Free()")
 	return ffi.BufFree(s.ptr, id)
 }
 
@@ -240,20 +254,22 @@ func (s *handleState) bufFree(id uint64) error {
 		return nil
 	}
 	if !s.enterCgo() {
-		return nil // close frees every buffer of the handle
+		return nil // HandleClose drops the handle's registry reference; BufRelease drops the buffer's token
 	}
 	defer s.cgoMu.RUnlock()
 	return ffi.BufFree(s.ptr, id)
 }
 
-// Bytes returns the slice view of the Rust-owned buffer memory.
+// Bytes returns the slice view of the buffer memory.
 //
-// Returns nil once the buffer has been freed or its handle closed, so the API can
-// never hand out a window onto released Rust memory. A slice obtained from an
-// earlier call is not retracted by this check: the Go garbage collector does not
-// trace Rust memory, and holding the slice does not keep the Buffer alive. Callers
-// must not use a previously obtained slice after Free or Handle.Close, and should
-// keep the *Buffer reachable (runtime.KeepAlive) for as long as they use its bytes.
+// Returns nil once the buffer has been freed, so the API can never hand out a
+// window onto released Rust memory. Backing memory is owned independently of
+// the parent Handle and stays valid across Handle.Close until Free is called
+// (or the Buffer is garbage collected). A slice obtained from an earlier call
+// is not retracted by Free: the Go garbage collector does not trace Rust
+// memory, and holding the slice does not keep the Buffer alive. Callers must
+// not use a previously obtained slice after Free, and should keep the *Buffer
+// reachable (runtime.KeepAlive) for as long as they use its bytes.
 //
 // Do not write to a Buffer while a job submitted with it as input is still
 // running: from Submit until that ticket's Wait/WaitBuffer returns (for an
@@ -265,25 +281,9 @@ func (b *Buffer) Bytes() []byte {
 	if b == nil || b.state == nil {
 		return nil
 	}
-	// Close frees every buffer of this handle while it holds cgoMu. Observing
-	// the slice under the same lock means Bytes either returns before that
-	// free begins, or it sees the handle closed and returns nil.
-	if b.id == 0 {
-		// Go memory (an empty or heap-carried result): nothing Close frees.
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.freed.Load() || b.state.closed.Load() {
-			return nil
-		}
-		return b.data
-	}
-	if !b.state.enterCgo() {
-		return nil
-	}
-	defer b.state.cgoMu.RUnlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.freed.Load() || b.state.closed.Load() {
+	if b.freed.Load() {
 		return nil
 	}
 	return b.data
@@ -300,7 +300,9 @@ func (b *Buffer) ID() uint64 {
 }
 
 // Free explicitly releases the Rust-owned buffer memory (R4).
-// If the parent handle is already closed, safely returns nil without use-after-free.
+// Safe to call after Handle.Close: releases the buffer's independent Rust
+// allocation, updates allocator accounting, and returns any WithBufferBudget
+// charge. Double Free is a no-op.
 func (b *Buffer) Free() error {
 	if b == nil {
 		return nil
@@ -314,6 +316,8 @@ func (b *Buffer) Free() error {
 		b.cleanup.Stop()
 	}
 	id := b.id
+	token := b.token
+	b.token = nil
 	state := b.state
 	charge := b.budgeted
 	// Drop our own view before releasing the lock, so a Bytes that acquires it
@@ -326,11 +330,14 @@ func (b *Buffer) Free() error {
 	}
 	b.mu.Unlock()
 
-	// bufFree takes cgoMu. Do not hold b.mu across that: Bytes acquires cgoMu
-	// and then b.mu, and the opposite order deadlocks.
 	var err error
 	if state != nil {
 		err = state.bufFree(id)
+	}
+	if token != nil {
+		ffi.BufRelease(token)
+	}
+	if state != nil {
 		state.releaseBudget(charge)
 	}
 	return err

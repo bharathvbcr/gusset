@@ -3,6 +3,8 @@ gusset_abi_layout
 gusset_alloc_stats
 gusset_buf_alloc
 gusset_buf_free
+gusset_buf_release
+gusset_buf_retain
 gusset_cancel
 gusset_cancel_all
 gusset_drain_logs

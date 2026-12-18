@@ -570,11 +570,14 @@ Things worth knowing before you hit them:
 - **A ticket has exactly one waiter.** `Wait` on an unknown ticket returns
   `ErrUnknownTicket`; a second concurrent `Wait` on the same ticket returns
   `ErrTicketBusy`. Both used to park the caller forever, ignoring its context.
-- **`Buffer.Bytes()` returns Rust memory.** The Go garbage collector does not trace
-  it, and holding the slice does not keep the `Buffer` alive. Keep the `*Buffer`
-  reachable for as long as you use its bytes, and do not use a slice after `Free`
-  or `Handle.Close`. A `*Buffer` keeps its `*Handle` reachable, so a
-  handle cannot be collected, and closed, while one of its buffers is still in use.
+- **`Buffer.Bytes()` returns Rust memory whose lifetime is decoupled from `Handle.Close`.**
+  The Go garbage collector does not trace Rust memory, and holding the slice does
+  not keep the `*Buffer` alive. Backing memory stays valid across `Handle.Close`
+  until you call `Buffer.Free()` (or the `*Buffer` is garbage collected). Keep the
+  `*Buffer` reachable for as long as you use its bytes, do not use a slice after
+  `Free`, and always call `Free` to release Rust memory and any `WithBufferBudget`
+  charge promptly. A `*Buffer` also keeps its `*Handle` reachable so a forgotten
+  handle is not collected while one of its buffers is still in use.
 - **Buffers are 64-byte aligned on every path.** That includes a `WaitBuffer`
   result of 4 KiB or less that the engine returned as bytes, which is carried in
   aligned Go memory (`ID() == 0`): it owns nothing in Rust, so

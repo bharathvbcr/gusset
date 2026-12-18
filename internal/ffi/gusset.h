@@ -33,7 +33,8 @@ extern "C" {
  *
  * The exports that return nothing cannot report a refusal. Given a NULL
  * pointer they do nothing: gusset_abi_layout, gusset_alloc_stats,
- * gusset_status_free and gusset_ring_release write or free nothing, and
+ * gusset_status_free, gusset_ring_release and gusset_buf_release write or free
+ * nothing, and
  * gusset_drain_logs writes nothing when out_written is NULL (with a NULL buf or
  * a len of 0 it writes 0 to out_written). gusset_abi_fields, which returns the
  * field count, skips a NULL out pointer. */
@@ -121,6 +122,7 @@ typedef struct {
 } AllocStats;
 
 typedef struct GussetHandle GussetHandle;
+typedef struct GussetBuffer GussetBuffer;
 
 /* Shared-memory completion ring (gusset_handle_ring). Optional: a host that
  * never attaches one reads every completion from the pipe as described under
@@ -197,6 +199,12 @@ void gusset_drain_logs(uint8_t* buf, size_t len, size_t* out_written);
  * itself. */
 int32_t gusset_buf_alloc(GussetHandle* handle, size_t len, uint64_t* out_id, uint8_t** out_ptr, FfiStatus* status);
 int32_t gusset_buf_free(GussetHandle* handle, uint64_t id, FfiStatus* status);
+/* Retains an owning reference to a live buffer by id. *out_buf keeps the buffer
+ * memory valid past gusset_handle_close until gusset_buf_release(*out_buf). */
+int32_t gusset_buf_retain(GussetHandle* handle, uint64_t id, const GussetBuffer** out_buf, FfiStatus* status);
+/* Drops the reference gusset_buf_retain returned. NULL is a no-op.
+ * Handle-independent: safe to call after gusset_handle_close. */
+void gusset_buf_release(const GussetBuffer* buf);
 
 #ifdef __cplusplus
 }
