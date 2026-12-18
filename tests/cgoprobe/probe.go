@@ -30,6 +30,9 @@ import (
 	"unsafe"
 )
 
+// Available reports whether the cgo probe is compiled in.
+const Available = true
+
 // StoreGoPointerIntoCMemory commits the violation that *only* cgocheck2 detects.
 //
 // The obvious probe — passing C a Go pointer whose pointee holds another Go

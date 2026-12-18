@@ -18,7 +18,7 @@ categories = ["api-bindings", "os::unix-apis", "concurrency"]
 links = "gusset"
 
 [lib]
-crate-type = ["staticlib", "rlib"]
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 static_assertions = "1.1"

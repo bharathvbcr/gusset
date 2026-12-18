@@ -442,6 +442,99 @@ code blocks from this page, builds a toy adopter against a read-only copy of the
 module that has no `target/` (the module-cache layout), and runs it. CI runs it
 on Linux and macOS (`.github/workflows/adopter.yml`).
 
+### Option C — Dynamic shared library (`cdylib`) with `CGO_ENABLED=0`
+
+When your deployment target supports dynamic linking and you want to avoid cgo,
+C compilers, LTO section stripping (`GO-2026-6853`), and Go's static-archive
+build-cache blindness (`go build -a`), opt into the `gusset_cdylib` build tag.
+`internal/ffi` loads `libgusset.so` (Linux) or `libgusset.dylib` (macOS) at
+package initialization via `github.com/ebitengine/purego`, resolves all 17 C ABI
+symbols via `dlsym`, and validates struct layouts through `gusset_abi_layout`
+and `gusset_abi_fields`.
+
+In your umbrella crate's `[lib]` section, add `"cdylib"` (alone or alongside
+`"staticlib"` if you support both modes):
+
+```toml
+name = "gusset"
+crate-type = ["cdylib"]
+```
+
+Once Gusset is published on crates.io with synchronized `vX.Y.Z` tag parity,
+adopters can depend on `gusset_core = { package = "gusset", version = "0.0.3" }`
+without maintaining sibling checkouts or `../gusset` symlinks.
+
+Because `CGO_ENABLED=0` has no cgo preamble, your Go engine shim resolves its
+own `#[no_mangle] pub unsafe extern "C"` init symbol from the same shared
+library via `dlopen`/`dlsym`:
+
+```go
+//go:build gusset_cdylib && (linux || darwin)
+
+package engine
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+
+	"github.com/ebitengine/purego"
+)
+
+func registerDynamicEngine() error {
+	path := os.Getenv("GUSSET_LIB_PATH")
+	if path == "" {
+		if runtime.GOOS == "darwin" {
+			path = "libgusset.dylib"
+		} else {
+			path = "libgusset.so"
+		}
+	}
+	handle, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		return fmt.Errorf("load %s: %w", path, err)
+	}
+	sym, err := purego.Dlsym(handle, "myservice_engine_init")
+	if err != nil {
+		return fmt.Errorf("resolve myservice_engine_init: %w", err)
+	}
+	r1, _, _ := purego.SyscallN(sym)
+	if int32(r1) != 0 {
+		return fmt.Errorf("myservice_engine_init failed: %d", int32(r1))
+	}
+	return nil
+}
+```
+
+Build the umbrella crate with a single Cargo command and run Go with
+`CGO_ENABLED=0` and `-tags gusset_cdylib`:
+
+```bash
+cargo build --release --manifest-path ./engine/Cargo.toml
+GUSSET_LIB_PATH="$PWD/engine/target/release/libgusset.so" \
+  CGO_ENABLED=0 go test -tags gusset_cdylib ./...
+```
+
+If `GUSSET_LIB_PATH` is unset, Gusset searches the platform's standard dynamic
+loader paths (`LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`, RPATH, and system
+library directories) for `libgusset.so` or `libgusset.dylib`. If the shared
+library or any of the 17 C ABI symbols is missing, initialization fails closed
+with an explicit error. Rebuilding the shared library takes effect on the next
+run without `go build -a`.
+
+**Tradeoffs and limits of `gusset_cdylib`:**
+
+- **No fully static musl binaries.** On Linux, `purego` uses
+  `//go:cgo_import_dynamic`, which emits `PT_INTERP` and `DT_NEEDED` into the Go
+  binary. Static musl deployments must keep the default `staticlib` cgo build.
+- **No `noexec` temporary extraction.** Embedding a `.so` or `.dylib` and
+  extracting it to `/tmp` fails on hardened containers with `noexec` mounts. Ship
+  the shared library beside the binary on an executable filesystem.
+- **Runtime rather than compile-time ABI checks.** Without cgo, `#cgo noescape`,
+  `#cgo nocallback`, and C compiler header checks against `gusset.h` do not run
+  at build time. Startup `gusset_abi_layout` / `gusset_abi_fields` verification
+  and CI tests catch layout drift instead.
+
 ### Checking your shim with `gussetvet`
 
 `make install` puts `gussetvet` in `BINDIR`. Point it at the directory holding your

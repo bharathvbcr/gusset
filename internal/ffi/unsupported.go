@@ -1,4 +1,4 @@
-//go:build !cgo || windows
+//go:build windows || (!cgo && !gusset_cdylib) || (gusset_cdylib && !linux && !darwin)
 
 package ffi
 
