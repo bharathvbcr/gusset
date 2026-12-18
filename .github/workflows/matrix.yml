@@ -73,7 +73,9 @@ jobs:
       # "macos") code and anything that depends on c_char's signedness was
       # never linted. Each platform lints the code it compiles.
       - name: Clippy on this platform
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          RUSTFLAGS="-D rust-2024-compatibility" cargo check --locked --workspace --all-targets
 
       - name: Build Rust static library
         run: cargo build --locked --release
@@ -102,6 +104,7 @@ jobs:
         if: success() || failure()
         run: |
           cargo clippy --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets -- -D warnings
+          RUSTFLAGS="-D rust-2024-compatibility" cargo check --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets
           cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 
       # The golden bytes above tie each half to a file, not to each other. This

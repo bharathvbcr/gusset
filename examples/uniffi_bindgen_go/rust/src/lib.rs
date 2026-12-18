@@ -44,7 +44,7 @@ static OPERATIONS_COUNTER: AtomicI64 = AtomicI64::new(0);
 /// rather than `set_engine_handler`'s global slot, so registering this engine
 /// never displaces another one, nor the diagnostic engine Gusset's own tests
 /// use on opcode 0, in the same process.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn init_uniffi_engine(opcode: u32) -> i32 {
     match register_engine(opcode, uniffi_dispatch_handler) {
         Ok(()) => 0,

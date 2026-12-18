@@ -299,7 +299,10 @@ vp_baked_commit() {
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
 # reach for unwrap.
-step_cargo_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
+step_cargo_clippy() {
+	cargo clippy --locked --workspace --all-targets -- -D warnings &&
+		RUSTFLAGS="-D rust-2024-compatibility" cargo check --locked --workspace --all-targets
+}
 
 step_cargo_fmt() { cargo fmt --all -- --check; }
 
