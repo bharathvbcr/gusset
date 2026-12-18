@@ -52,8 +52,10 @@ use sys::RawBuffer;
 pub(crate) enum PoolError {
     /// A caller-supplied argument was refused: `FFI_BAD_ARG`.
     BadArg(String),
-    /// Anything else, including a state refusal (poisoned, closed, shutting
-    /// down) and an unknown buffer id: `FFI_ERR`.
+    /// The runtime is shutting down: `FFI_ERR` with `FFI_KIND_SHUTDOWN`.
+    ShuttingDown(String),
+    /// Anything else, including a state refusal (poisoned, closed) and an
+    /// unknown buffer id: `FFI_ERR` with `FFI_KIND_ENGINE`.
     Failed(String),
 }
 
@@ -67,7 +69,7 @@ impl PoolError {
     /// The message alone, which is all the `String`-returning forms report.
     fn into_message(self) -> String {
         match self {
-            Self::BadArg(msg) | Self::Failed(msg) => msg,
+            Self::BadArg(msg) | Self::ShuttingDown(msg) | Self::Failed(msg) => msg,
         }
     }
 }
@@ -494,7 +496,9 @@ impl Handle {
             return Err("handle is closed".to_string().into());
         }
         if is_shutting_down() {
-            return Err("gusset runtime is shutting down".to_string().into());
+            return Err(PoolError::ShuttingDown(
+                "gusset runtime is shutting down".to_string(),
+            ));
         }
 
         // Reject unknown flag bits instead of ignoring them, so a caller built

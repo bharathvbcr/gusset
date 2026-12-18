@@ -1,7 +1,9 @@
 //! Panic firewall and FFI boundary guard (R1, R2, R3).
 #![allow(unsafe_code)]
 
-use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
+use super::status::{
+    FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_KIND_ENGINE, FFI_KIND_SHUTDOWN, FFI_OK, FFI_PANIC,
+};
 use crate::pool::PoolError;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
@@ -207,6 +209,8 @@ fn describe_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
 pub struct FfiError {
     /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG).
     pub code: i32,
+    /// Runtime error kind discriminator (FFI_KIND_*).
+    pub kind: u32,
     /// Detailed error message.
     pub msg: String,
     /// Source file path where error occurred.
@@ -224,6 +228,7 @@ impl From<String> for FfiError {
     fn from(msg: String) -> Self {
         Self {
             code: FFI_ERR,
+            kind: FFI_KIND_ENGINE,
             msg,
             file: None,
             line: 0,
@@ -232,12 +237,21 @@ impl From<String> for FfiError {
 }
 
 /// A pool refusal keeps its class: the caller's argument is `FFI_BAD_ARG`, the
-/// rest `FFI_ERR` (`DECISIONS.md` 2026-10-24).
+/// rest `FFI_ERR` (`DECISIONS.md` 2026-10-24). Shutdown refusals carry
+/// `FFI_KIND_SHUTDOWN` so Go matches `ErrShutdown` without parsing `msg`.
 impl From<PoolError> for FfiError {
     fn from(err: PoolError) -> Self {
         match err {
             PoolError::BadArg(msg) => Self {
                 code: FFI_BAD_ARG,
+                kind: FFI_KIND_ENGINE,
+                msg,
+                file: None,
+                line: 0,
+            },
+            PoolError::ShuttingDown(msg) => Self {
+                code: FFI_ERR,
+                kind: FFI_KIND_SHUTDOWN,
                 msg,
                 file: None,
                 line: 0,
@@ -305,7 +319,14 @@ where
                 unsafe {
                     ptr::write(
                         status,
-                        FfiStatus::new_err(ffi_err.code, bytes, file_ptr, file_len, ffi_err.line),
+                        FfiStatus::new_err_with_kind(
+                            ffi_err.code,
+                            ffi_err.kind,
+                            bytes,
+                            file_ptr,
+                            file_len,
+                            ffi_err.line,
+                        ),
                     );
                 }
             }
@@ -331,6 +352,7 @@ where
                         drop_panic_payload(p);
                         FfiStatus {
                             code: FFI_PANIC,
+                            kind: FFI_KIND_ENGINE,
                             msg: ptr::null_mut(),
                             msg_len: 0,
                             file: file_ptr,
@@ -370,6 +392,7 @@ mod tests {
             ffi_guard_code(ptr::null_mut(), || {
                 Err(FfiError {
                     code: FFI_BAD_ARG,
+                    kind: FFI_KIND_ENGINE,
                     msg: "x".to_string(),
                     file: None,
                     line: 0,
