@@ -79,8 +79,8 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		}
 		out := make([]byte, len(res.data))
 		copy(out, res.data)
+		_ = ffi.BufFree(s.ptr, takeID)
 		s.cgoMu.RUnlock()
-		_ = s.bufFree(takeID)
 		return out, nil
 	}
 	return res.data, nil

@@ -95,3 +95,51 @@ func (s *handleState) releaseSemLocked(ticket uint64) {
 		<-s.sem // never blocks: this ticket's permit is held by definition
 	}
 }
+
+func (s *handleState) pinBufferID(id uint64) {
+	s.mu.Lock()
+	s.inFlightBufCounts[id]++
+	s.inFlightBufActive.Add(1)
+	s.mu.Unlock()
+}
+
+func (s *handleState) unpinBufferID(id uint64) {
+	s.mu.Lock()
+	s.unpinBufferIDLocked(id)
+	s.mu.Unlock()
+}
+
+func (s *handleState) unpinBufferIDLocked(id uint64) {
+	if c := s.inFlightBufCounts[id]; c > 1 {
+		s.inFlightBufCounts[id] = c - 1
+	} else if c == 1 {
+		delete(s.inFlightBufCounts, id)
+	} else {
+		return
+	}
+	s.inFlightBufActive.Add(-1)
+}
+
+func (s *handleState) isBufferInFlight(id uint64) bool {
+	if s.inFlightBufActive.Load() == 0 {
+		return false
+	}
+	s.mu.Lock()
+	inFlight := s.inFlightBufCounts[id] > 0
+	s.mu.Unlock()
+	return inFlight
+}
+
+func (s *handleState) unpinInFlightLocked(ticket uint64) {
+	if id, ok := s.inFlightBufIDs[ticket]; ok {
+		delete(s.inFlightBufIDs, ticket)
+		s.unpinBufferIDLocked(id)
+	}
+}
+
+func (s *handleState) unpinAllInFlightLocked() {
+	for ticket, id := range s.inFlightBufIDs {
+		delete(s.inFlightBufIDs, ticket)
+		s.unpinBufferIDLocked(id)
+	}
+}
