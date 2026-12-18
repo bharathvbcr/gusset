@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
@@ -106,6 +106,10 @@ test: linked-target-dir
 	cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go generate ./internal/ffi
 	go test -v ./...
+
+acceptance: linked-target-dir
+	go generate ./internal/ffi
+	tests/run_acceptance_tests.sh --tier all
 
 # The typed Go client of examples/uniffi_bindgen_go against its compiled Rust
 # engine, through a real handle. The example crate is the umbrella of

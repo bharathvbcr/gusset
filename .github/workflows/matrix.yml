@@ -488,6 +488,9 @@ jobs:
       - name: Go Race Detector
         run: go test -race -v -timeout 20m . ./tests/e2e/... ./tests/pitfalls/... ./tests/panic_zoo/... ./internal/...
 
+      - name: E2E Acceptance Tiers (fail-closed)
+        run: tests/run_acceptance_tests.sh --tier all --json
+
       # GOGC=1 marks far more aggressively, which is what shakes out a Buffer or
       # Handle being collected while Rust still holds the memory.
       - name: Aggressive GC Test

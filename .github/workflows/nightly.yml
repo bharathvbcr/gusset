@@ -265,10 +265,14 @@ jobs:
           go generate ./internal/ffi
 
       - name: Hammer under the race detector with GOGC=1
-        run: GUSSET_STRESS=5m GOGC=1 go test -race -run Hammer -count=1 -timeout 30m -v .
+        run: |
+          echo "runtime_fingerprint=$(tools/ci/runtime_fingerprint.sh) GUSSET_HAMMER_SEED=${GUSSET_HAMMER_SEED:-<fresh>}"
+          GUSSET_STRESS=5m GOGC=1 go test -race -run Hammer -count=1 -timeout 30m -v .
 
       - name: Hammer without the race detector (more operations)
-        run: GUSSET_STRESS=5m GOGC=1 go test -run Hammer -count=1 -timeout 30m -v .
+        run: |
+          echo "runtime_fingerprint=$(tools/ci/runtime_fingerprint.sh) GUSSET_HAMMER_SEED=${GUSSET_HAMMER_SEED:-<fresh>}"
+          GUSSET_STRESS=5m GOGC=1 go test -run Hammer -count=1 -timeout 30m -v .
 
   # The 2026-09-30 SIGSEGV (seed 1790763872967289580) was glibc faulting inside
   # gusset_take's 973-byte posix_memalign: the 992-byte tcache bin on that
@@ -312,6 +316,7 @@ jobs:
       # first so the tunables apply to the hammer, not the compiler.
       - name: Hammer with glibc heap checks and a full crash dump
         run: |
+          echo "runtime_fingerprint=$(tools/ci/runtime_fingerprint.sh) GUSSET_HAMMER_SEED=${GUSSET_HAMMER_SEED:-<fresh>}"
           cargo +stable build --locked --release -p gusset
           go generate ./internal/ffi
           go test -c -o hammer.test .
@@ -331,6 +336,7 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
         run: |
+          echo "runtime_fingerprint=$(tools/ci/runtime_fingerprint.sh) GUSSET_HAMMER_SEED=${GUSSET_HAMMER_SEED:-<fresh>}"
           RUSTFLAGS=-Zsanitizer=address cargo +${{ env.RUST_NIGHTLY }} build --locked --release -p gusset \
             --target x86_64-unknown-linux-gnu
           mkdir -p target/release
