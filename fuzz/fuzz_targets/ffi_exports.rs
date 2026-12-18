@@ -137,7 +137,7 @@ impl Rig {
         }
         let mut handle: *mut Handle = ptr::null_mut();
         let code = with_status(false, |st| unsafe {
-            gusset_handle_open(2, w, &mut handle, st)
+            gusset_handle_open(2, w as usize, &mut handle, st)
         });
         if code != FFI_OK {
             close_fd(r);
@@ -429,7 +429,13 @@ impl Rig {
                     } else {
                         &mut h as *mut _
                     };
-                    let code = with_status(null_status, |st| gusset_handle_open(pool, fd, out, st));
+                    let wake = if fd < 0 {
+                        gusset::pool::sys::INVALID_WAKE_HANDLE
+                    } else {
+                        fd as usize
+                    };
+                    let code =
+                        with_status(null_status, |st| gusset_handle_open(pool, wake, out, st));
                     if code == FFI_OK {
                         // Only the write end is ever accepted, and the handle
                         // owns it from here: closing the handle closes w.

@@ -27,14 +27,20 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use gusset::ffi::guard::extract_panic_payload;
 use gusset::ffi::{gusset_drain_logs, log_event};
 use gusset::header::{CallHeader, JobContext};
 use gusset::pool::ring::{Ring, RING_SLOT_BYTES, RING_SLOT_OFF_RECORD};
-use gusset::pool::{Handle, JobResult, INLINE_RECORD_FLAG, INLINE_RESULT_MAX};
+#[cfg(unix)]
+use gusset::pool::{Handle, JobResult};
+use gusset::pool::{INLINE_RECORD_FLAG, INLINE_RESULT_MAX};
 
 /// Small deterministic PRNG (xorshift64*) for the seeded loops.
 pub struct Rng(pub u64);
@@ -421,6 +427,7 @@ pub fn check_job_context(h: CallHeader) {
     assert!(ctx.check().is_err(), "cancel flag ignored");
 }
 
+#[cfg(unix)]
 struct Rig {
     handle: Arc<Handle>,
     read_fd: i32,
@@ -428,6 +435,7 @@ struct Rig {
     head: u64,
 }
 
+#[cfg(unix)]
 fn rig(with_ring: bool) -> &'static Mutex<Rig> {
     static PIPE_RIG: OnceLock<Mutex<Rig>> = OnceLock::new();
     static RING_RIG: OnceLock<Mutex<Rig>> = OnceLock::new();
@@ -447,6 +455,7 @@ fn rig(with_ring: bool) -> &'static Mutex<Rig> {
 }
 
 /// Reads exactly `n` bytes from the completion pipe, failing after 10 s.
+#[cfg(unix)]
 fn read_exact(fd: i32, n: usize) -> Vec<u8> {
     let mut out = vec![0u8; n];
     let mut got = 0;
@@ -473,6 +482,7 @@ fn read_exact(fd: i32, n: usize) -> Vec<u8> {
 /// The next completion as `(ticket, inline data)`, from the ring when one is
 /// attached (Go never announces a park here, so no wake tokens), else from
 /// the pipe.
+#[cfg(unix)]
 fn next_completion(rig: &mut Rig) -> (u64, Option<Vec<u8>>) {
     let words: Vec<u64> = if let Some(ring) = rig.ring.clone() {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -514,6 +524,7 @@ fn next_completion(rig: &mut Rig) -> (u64, Option<Vec<u8>>) {
 /// Any header bytes, submitted on a real handle with an echo payload: unknown
 /// flag bits are refused; everything else completes exactly once, inline iff
 /// the caller asked for records and the result fits, with the exact bytes.
+#[cfg(unix)]
 pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
     let mut h = header_from(header_bytes);
     // Keep the flags space interesting: mostly known bits, sometimes others.

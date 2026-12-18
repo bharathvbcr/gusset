@@ -748,29 +748,15 @@ jobs:
             aarch64-unknown-linux-gnu,
             x86_64-unknown-linux-musl,
             x86_64-apple-darwin,
-            aarch64-apple-darwin
+            aarch64-apple-darwin,
+            x86_64-pc-windows-gnu,
+            x86_64-pc-windows-msvc
 
-      # The matrix used to name a cross job covering windows/amd64-gnu that did
-      # not exist. Gusset is unix-only by construction — POSIX pipe, sigaltstack,
-      # pthread stack accounting — so the honest gate is to compile the platforms
-      # that are actually supported and to assert the build *fails* on the ones
-      # that are not. See docs/platforms.md.
+      # Compile every supported target (Linux glibc/musl, macOS, Windows GNU/MSVC)
+      # and assert the build *fails* with a named error on unsupported targets
+      # (FreeBSD, illumos, non-cgo). See docs/platforms.md.
       - name: Compile every supported target
         run: make cross
-
-      - name: Windows must fail with a named error, not a symbol cascade
-        run: |
-          rustup target add x86_64-pc-windows-msvc
-          if cargo check --locked -p gusset --target x86_64-pc-windows-msvc 2>err.txt; then
-            echo "::error::a Windows build succeeded; docs/platforms.md says it cannot"
-            exit 1
-          fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
-            echo "::error::Windows build failed, but not with the declared platform error"
-            cat err.txt
-            exit 1
-          fi
-          echo "Windows correctly refused with the declared error"
 
       # FreeBSD, OpenBSD and illumos are unix, so cfg(not(unix)) did not fire
       # and pool::sys failed with E0425 on pthread_getattr_np. A green step
@@ -782,7 +768,7 @@ jobs:
             echo "::error::a FreeBSD build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+          if ! grep -q "gusset supports Linux, macOS and Windows only" err.txt; then
             echo "::error::FreeBSD build failed, but not with the declared platform error"
             cat err.txt
             exit 1
@@ -801,7 +787,7 @@ jobs:
             echo "::error::an illumos build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+          if ! grep -q "gusset supports Linux, macOS and Windows only" err.txt; then
             echo "::error::illumos build failed, but not with the declared platform error"
             cat err.txt
             exit 1
@@ -819,27 +805,18 @@ jobs:
           go-version: '1.27.x'
           cache: false
 
-      - name: Non-cgo and Windows Go builds must fail with a named error
+      - name: Non-cgo Go builds must fail with a named error
         run: |
           if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then
             echo "::error::a CGO_ENABLED=0 build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+          if ! grep -q "gusset requires cgo" err.txt || ! grep -q "docs/platforms.md" err.txt; then
             echo "::error::CGO_ENABLED=0 build failed, but not with the declared cgo error"
             cat err.txt
             exit 1
           fi
-          if GOOS=windows go build ./... >err.txt 2>&1; then
-            echo "::error::a Windows Go build succeeded; docs/platforms.md says it cannot"
-            exit 1
-          fi
-          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
-            echo "::error::Windows Go build failed, but not with the declared cgo error"
-            cat err.txt
-            exit 1
-          fi
-          echo "Go correctly refused non-cgo and Windows builds"
+          echo "Go correctly refused non-cgo builds"
 
   bench:
     name: Benchmarks (R15)

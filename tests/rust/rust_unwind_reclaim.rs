@@ -18,6 +18,7 @@
 //! is installed, so the live counter moves only with Gusset's own buffers. A
 //! plain `Vec<u8>` is not counted here and is not asserted on.
 
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 use std::ptr;
@@ -76,7 +77,7 @@ fn guarded_panic(marker: &str, body: impl FnOnce() -> Result<(), FfiError>) {
 fn open_handle() -> (*mut Handle, i32) {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
-    let code = unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) };
+    let code = unsafe { gusset_handle_open(1, w as usize, &mut handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK, "gusset_handle_open");
     assert!(!handle.is_null());
     (handle, r)

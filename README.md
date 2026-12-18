@@ -10,7 +10,7 @@
   <a href="https://pkg.go.dev/github.com/bharathvbcr/gusset"><img src="https://pkg.go.dev/badge/github.com/bharathvbcr/gusset.svg" alt="Go Reference"></a>
   <a href="https://github.com/bharathvbcr/gusset/releases"><img src="https://img.shields.io/github/v/release/bharathvbcr/gusset?include_prereleases&sort=semver" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(glibc%20%26%20musl)-lightgrey" alt="Platforms">
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(glibc%20%26%20musl)%20%7C%20Windows-lightgrey" alt="Platforms">
   <img src="https://img.shields.io/badge/stack-Go%201.27+%20%7C%20Rust%201.100+%20%7C%20C%20ABI-orange" alt="Tech Stack">
 </p>
 
@@ -41,12 +41,12 @@ flowchart TD
     subgraph GoPkg ["Gusset Go Package (github.com/bharathvbcr/gusset)"]
         Handle["gusset.Handle (Bounded Pool & Bulkhead State)"]
         Sem["Go Semaphore (Permits <= PoolSize <= 1024)"]
-        Netpoller["Dispatch Goroutine (polls the ring; parks on os.Pipe)"]
+        Netpoller["Dispatch Goroutine (polls the ring; parks on os.Pipe / loopback TCP)"]
         StatsBridge["AllocStats Bridge (gusset.Stats & AdviseMemoryLimit)"]
     end
 
     subgraph Boundary ["Hardened C ABI Boundary (internal/ffi/gusset.h)"]
-        ABI["ABI Layout Verification v2 (4 #[repr(C)] structs checked at init)"]
+        ABI["ABI Layout Verification v3 (4 #[repr(C)] structs checked at init)"]
         Directives["#cgo noescape / #cgo nocallback (0 Go heap escape allocations)"]
         Exports["Strictly 17 C ABI Exports (nm verified in CI)"]
     end
@@ -54,9 +54,9 @@ flowchart TD
     subgraph RustCrate ["Gusset Rust Runtime (crates/gusset)"]
         Guard["ffi_guard_code (Panic Catching & FfiStatus Formatting)"]
         Workers["Worker Pool with Explicit 8 MiB Stacks (gusset-w0 .. gusset-wN)"]
-        SigAlt["sigaltstack (at least 64 KiB per worker)"]
+        SigAlt["sigaltstack (Unix) / SetThreadStackGuarantee + VEH (Windows)"]
         Ring["Completion Ring (Rust-owned, 128-byte slots)"]
-        PipeWrite["POSIX Pipe (wake token and overflow)"]
+        PipeWrite["Wake Channel (POSIX Pipe on Unix / Loopback TCP on Windows)"]
         Alloc["Counting Global Allocator Wrapper (Live & Peak Memory)"]
         LogRing["Bounded Log Ring Buffer (Oldest-line eviction & truncation)"]
     end
@@ -107,7 +107,7 @@ flowchart TD
 | **[Adoption Guide](docs/adoption.md)** | Production adoption recipe, umbrella crate pattern, build tags, module-cache layout, and DevCouncil case study. |
 | **[Plotted Benchmarks](docs/benchmarks.md)** | Certified benchmark gallery, darwin and Linux VM comparison, methodology, and provenance gates. |
 | **[Production Integrations](docs/integrations.md)** | Real-world usage in DevCouncil (`dc-glob`), Manvi, and GitPulse, plus warm vs. cold process costs. |
-| **[Supported Platforms](docs/platforms.md)** | Supported target matrix (macOS, Linux glibc/musl; every other target, Windows and other unix systems included, fails with a named error), the 128 KiB stack trap, and Windows port prerequisites. |
+| **[Supported Platforms](docs/platforms.md)** | Supported target matrix (macOS, Linux glibc/musl, and Windows via ABI v3 loopback TCP wake; other targets fail with a named error), the 128 KiB stack trap, and Windows enterprise loopback firewall notes. |
 | **[Static Archive Sealing (R14)](docs/rfc-r14.md)** | Multi-engine staticlib isolation with `tools/gussetseal` to prevent duplicate `std` collisions. |
 | **[Dynamic Linking & Codesigning](docs/dylib.md)** | `cdylib` builds, macOS hardened runtime, and Gatekeeper signing requirements. |
 | **[Out-of-Process IPC (Phase 4)](docs/ipc.md)** | Hardware GPU driver reset crash isolation (`gusset-ipc`) and `internal/isolate` prototype. |
@@ -249,7 +249,7 @@ Building and testing Gusset needs the tools below. `make` installs none of them;
 | **`make` and `git`** | any | `make build`, `make test`, cloning | `command -v make git` |
 | **`pkg-config`** | any | only `-tags gusset_pkgconfig` (an installed prefix) | `pkg-config --version` |
 
-macOS and Linux (glibc and musl) are supported; Windows and other targets fail with a named error ([`docs/platforms.md`](docs/platforms.md)). macOS has no system `objcopy`, so add the `llvm-tools` component (or have `llvm-objcopy` from a Homebrew LLVM on `PATH`). On Alpine, `apk add build-base musl-dev binutils bash git make` and install Rust with rustup: the packaged Rust has lagged the floor.
+macOS, Linux (glibc and musl), and Windows (`x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`) are supported; other targets (FreeBSD, OpenBSD, illumos, …) and `CGO_ENABLED=0` builds fail with a named error ([`docs/platforms.md`](docs/platforms.md)). On Windows, each handle opens an internal `127.0.0.1` loopback TCP socket pair for non-blocking IOCP wakeups; restricted enterprise Windows hosts with strict local firewall or EDR policies must allow `127.0.0.1` self-connections. macOS has no system `objcopy`, so add the `llvm-tools` component (or have `llvm-objcopy` from a Homebrew LLVM on `PATH`). On Alpine, `apk add build-base musl-dev binutils bash git make` and install Rust with rustup: the packaged Rust has lagged the floor.
 
 **Why an objcopy.** A Rust staticlib always carries LLVM bitcode, from the prebuilt standard library. Go 1.26.11, 1.27.4 and later refuse a library with those sections in a local `-L` directory ([GO-2026-6853](https://pkg.go.dev/vuln/GO-2026-6853), no opt-out). The checkout therefore links from `target/gusset`, and `go generate ./internal/ffi` fills it with the cargo-built archive minus those sections. Run it after every `cargo build`; `make build` does. Details and the failure signatures are in [`AGENTS.md`](AGENTS.md).
 
@@ -287,8 +287,8 @@ Gusset exports strictly 17 C ABI functions from `libgusset.a` (enforced by `test
 - `gusset_abi_fields(offsets, sizes, cap)`: Named-field offsets and sizes of all `#[repr(C)]` types.
 - `gusset_init()`: Global runtime initialization and panic hook installation.
 - `gusset_shutdown(drain_ms)`: Graceful shutdown and worker drain.
-- `gusset_handle_open(pool_size, pipe_write_fd, out_handle, status)`: Opens bounded worker pool.
-- `gusset_handle_close(handle, status)`: Closes handle, cancels tasks, and closes write fd.
+- `gusset_handle_open(pool_size, wake_handle, out_handle, status)`: Opens bounded worker pool (`wake_handle` is a POSIX pipe write fd on Unix or a Winsock `SOCKET` on Windows).
+- `gusset_handle_close(handle, status)`: Closes handle, cancels tasks, and closes the wake handle.
 - `gusset_handle_ring(handle, out_ring, out_shared, out_slots, out_capacity, status)`: Attaches the completion ring. Optional for a C host; `Open` calls it. The ring outlives `gusset_handle_close`.
 - `gusset_ring_release(ring)`: Drops the reader's reference to that ring.
 - `gusset_submit(handle, header, input_ptr, input_len, buffer_id, out_ticket, status)`: Submits work unit.
@@ -325,11 +325,11 @@ work never exceeds the pool size. Cancellation itself is cooperative — an engi
 that never calls `JobContext::check` keeps running until it is done, and the only
 thing that changes is that nobody is blocked on it.
 
-### 4 Boundary `#[repr(C)]` Types (ABI Version 2)
-At startup, `gusset_abi_layout` exports the memory layout of the four types in the ABI manifest (`CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`). Go's `init()` checks them against both compiled-in constants and cgo's compiled struct layouts. `gusset_abi_fields` exports the offset and size of every named field of those structs; Go checks that against cgo `unsafe.Offsetof` and `unsafe.Sizeof`. Size and alignment stay the same when two equal-width fields trade places, so the field table is the check that catches it. The table is its own export: `AbiLayout` stays 36 bytes, which is what an ABI version 2 caller allocates.
+### 4 Boundary `#[repr(C)]` Types (ABI Version 3)
+At startup, `gusset_abi_layout` exports the memory layout of the four types in the ABI manifest (`CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`). Go's `init()` checks them against both compiled-in constants and cgo's compiled struct layouts. `gusset_abi_fields` exports the offset and size of every named field of those structs; Go checks that against cgo `unsafe.Offsetof` and `unsafe.Sizeof`. Size and alignment stay the same when two equal-width fields trade places, so the field table is the check that catches it. The table is its own export: `AbiLayout` stays 36 bytes. ABI version 3 widens `gusset_handle_open`'s wake handle parameter from `int32_t` to `uintptr_t` to support pointer-sized Windows `SOCKET` handles while keeping the export count at strictly 17.
 - `CallHeader` (40 bytes, align 8): Relative `timeout_ns` (uint64), OpenTelemetry `trace_id` (16 bytes), `span_id` (8 bytes), `flags` (uint32), `reserved` (uint32).
 - `FfiStatus` (48 bytes, align 8): Status code (i32), message pointer (`*mut u8`) and length (`usize`), file pointer (`*const u8`) and length (`usize`), line (u32).
-- `AbiLayout` (36 bytes, align 4): ABI version (`2`), array of 4 sizes (`[u32; 4]`), array of 4 alignments (`[u32; 4]`).
+- `AbiLayout` (36 bytes, align 4): ABI version (`3`), array of 4 sizes (`[u32; 4]`), array of 4 alignments (`[u32; 4]`).
 - `AllocStats` (24 bytes, align 8): Non-allocating allocator accounting with `live_bytes` (u64), `peak_bytes` (u64), and `alloc_count` (u64).
 
 ---

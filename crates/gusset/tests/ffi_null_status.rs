@@ -12,6 +12,7 @@
 //! Separate binary: the diagnostic engine is used, which requires that no
 //! process-global engine handler is registered.
 
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
@@ -44,7 +45,7 @@ fn open(pool: u32) -> Open {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
     let mut st = FfiStatus::ok();
-    let code = unsafe { gusset_handle_open(pool, w, &mut handle, &mut st) };
+    let code = unsafe { gusset_handle_open(pool, w as usize, &mut handle, &mut st) };
     if code != FFI_OK {
         panic!("open failed with {code}");
     }
@@ -84,8 +85,8 @@ fn submit(o: &Open, input: &[u8]) -> u64 {
 fn handle_open_failure_reports_the_same_code_without_a_status() {
     let (with, without) = both(|st| {
         let mut h: *mut Handle = ptr::null_mut();
-        // A negative fd is refused by Handle::open, after the null checks.
-        unsafe { gusset_handle_open(1, -1, &mut h, st) }
+        // INVALID_WAKE_HANDLE is refused by Handle::open, after the null checks.
+        unsafe { gusset_handle_open(1, gusset::pool::sys::INVALID_WAKE_HANDLE, &mut h, st) }
     });
     // FFI_BAD_ARG since DECISIONS.md 2026-10-24 (owner decision 2026-10-13): a
     // refused argument was FFI_ERR. The property under test is unchanged, that

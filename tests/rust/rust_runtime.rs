@@ -9,6 +9,8 @@
 //! precisely because a global that one test mutates is a global every parallel test
 //! in the same binary observes.
 
+#![cfg(unix)]
+
 use gusset::ffi::guard::panic_location_count;
 use gusset::ffi::log_event;
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};

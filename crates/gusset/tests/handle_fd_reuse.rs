@@ -11,6 +11,7 @@
 //! the reuse is arranged with `dup2` onto the exact number the handle held
 //! instead of hoping the next `open` receives it.
 
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 #[path = "../../../tests/rust/common/mod.rs"]

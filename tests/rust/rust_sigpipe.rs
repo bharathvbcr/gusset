@@ -10,6 +10,8 @@
 //! the default action a Go host has for foreign threads, and that is process-
 //! wide.
 
+#![cfg(unix)]
+
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use gusset::pool::Handle;
 use std::time::{Duration, Instant};

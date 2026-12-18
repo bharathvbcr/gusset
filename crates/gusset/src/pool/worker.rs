@@ -155,13 +155,13 @@ fn deliver(
     ticket: u64,
     result: JobResult,
     wants_inline: bool,
-    #[cfg(test)] trace: [u8; 16],
+    #[cfg(all(test, unix))] trace: [u8; 16],
 ) {
     let Some(h) = weak.upgrade() else {
         return;
     };
     let stored = catch_unwind(AssertUnwindSafe(|| {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if trace == super::tests::POST_ENGINE_PANIC_TRACE {
             panic!("injected post-engine panic (test)");
         }
@@ -185,7 +185,7 @@ fn deliver(
         }
     }
     // Test-only: a fault in `deliver` itself, past both inner guards.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if trace == super::tests::DELIVER_PANIC_TRACE {
         panic!("injected deliver panic (test)");
     }
@@ -241,7 +241,7 @@ impl Handle {
                 )),
             };
             let Err(msg) = outcome else { continue };
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             super::tests::injected_delay(&super::tests::DELAY_BEFORE_REMOVE);
             let removed = {
                 let mut workers = lock_recover(&self.workers);
@@ -275,7 +275,7 @@ impl Handle {
             // fix has no natural reproducer — a real spawn failure needs the OS to
             // be out of threads — so without injection the regression test could
             // only assert the success path and would pass against the pre-fix code.
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             if super::tests::spawn_should_fail() {
                 return Err("gusset: injected spawn failure (test)".to_string());
             }
@@ -283,12 +283,12 @@ impl Handle {
             // Test-only: whether this worker must behave as if its sigaltstack
             // could not be installed. Decided here, on the spawning thread, so
             // the injection is scoped to the test that armed it.
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             let fail_altstack = super::tests::sigaltstack_should_fail();
 
             // Test-only: how long this worker lingers after counting its exit.
             // Read here for the same reason as `fail_altstack`.
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             let exit_delay_ms = super::tests::injected_delay_ms(&super::tests::DELAY_AFTER_EXIT);
 
             let weak_clone = weak_handle.clone();
@@ -309,17 +309,17 @@ impl Handle {
                 .spawn(move || {
                     // Counted on any exit, unwinding included, so a dead worker
                     // is always noticed by the next submit.
-                    struct ExitMark(Arc<AtomicUsize>, #[cfg(test)] u64);
+                    struct ExitMark(Arc<AtomicUsize>, #[cfg(all(test, unix))] u64);
                     impl Drop for ExitMark {
                         fn drop(&mut self) {
                             self.0.fetch_add(1, Ordering::Release);
-                            #[cfg(test)]
+                            #[cfg(all(test, unix))]
                             std::thread::sleep(std::time::Duration::from_millis(self.1));
                         }
                     }
                     let _exit_mark = ExitMark(
                         exited,
-                        #[cfg(test)]
+                        #[cfg(all(test, unix))]
                         exit_delay_ms,
                     );
                     // A write to a pipe whose read end is gone raises SIGPIPE on
@@ -346,13 +346,13 @@ impl Handle {
                     // reports why to the spawner, so `open` fails and a respawn
                     // surfaces as a submit error instead of a pool that runs
                     // unprotected and logs once.
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     let altstack = if fail_altstack {
                         None
                     } else {
                         sys::install_sigaltstack()
                     };
-                    #[cfg(not(test))]
+                    #[cfg(not(all(test, unix)))]
                     let altstack = sys::install_sigaltstack();
                     let _sig_guard = match altstack {
                         Some(g) => g,
@@ -364,7 +364,7 @@ impl Handle {
                                 worker_id
                             );
                             crate::ffi::log_event(&format!("gusset: {}", msg));
-                            #[cfg(test)]
+                            #[cfg(all(test, unix))]
                             std::thread::sleep(std::time::Duration::from_millis(
                                 super::tests::FAILING_WORKER_MS.load(Ordering::Acquire),
                             ));
@@ -406,9 +406,9 @@ impl Handle {
                             None => break,
                         };
                         let ticket = unit.ticket;
-                        #[cfg(test)]
+                        #[cfg(all(test, unix))]
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
-                        #[cfg(test)]
+                        #[cfg(all(test, unix))]
                         let trace = unit.ctx.header().trace_id;
                         let wants_inline = unit.ctx.header().flags
                             & crate::header::GUSSET_FLAG_INLINE_COMPLETION
@@ -446,7 +446,7 @@ impl Handle {
                                 ticket,
                                 result,
                                 wants_inline,
-                                #[cfg(test)]
+                                #[cfg(all(test, unix))]
                                 trace,
                             )
                         }));
@@ -468,7 +468,7 @@ impl Handle {
                         // Test-only worker death (see tests::KILL_TRACE):
                         // the worker that ran a marked unit exits once it
                         // has delivered the completion.
-                        #[cfg(test)]
+                        #[cfg(all(test, unix))]
                         if kill_me {
                             break;
                         }
@@ -552,7 +552,7 @@ impl Handle {
         // Not across the wait: close takes this lock outside its join budget.
         drop(workers);
         self.await_ready(starting)?;
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         super::tests::injected_delay(&super::tests::DELAY_BEFORE_CLEAR);
         // Whole again only if no exit is left to reap; otherwise it stays
         // raised until the dying workers have been joined.

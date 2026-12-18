@@ -149,7 +149,12 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
 
     let mut closes: Vec<i32> = Vec::new();
     for _ in 0..3 {
-        handle.release_pipe_with(|fd| {
+        handle.release_pipe_with(|h| {
+            let fd = if h == sys::INVALID_WAKE_HANDLE {
+                -1
+            } else {
+                h as i32
+            };
             sys::close_fd_with(fd, |f| {
                 closes.push(f);
                 // SAFETY: `f` is the descriptor this handle owns.
@@ -193,14 +198,14 @@ fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
     let handle = Handle::open(1, w).must("open");
 
     let mut handed_back = Vec::new();
-    handle.release_pipe_with(|fd| handed_back.push(fd));
+    handle.release_pipe_with(|h| handed_back.push(h));
     assert_eq!(
         handed_back,
-        vec![w],
+        vec![w as usize],
         "the first release must hand back the descriptor the handle owned"
     );
 
-    handle.release_pipe_with(sys::close_fd);
+    handle.release_pipe_with(sys::close_wake_handle);
     assert!(
         still_the_same_pipe(w, r),
         "a second release closed the descriptor the first one gave up: the handle \

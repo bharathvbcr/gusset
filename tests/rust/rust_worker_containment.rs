@@ -9,6 +9,8 @@
 //!
 //! Separate test binary because it registers a process-global engine handler.
 
+#![cfg(unix)]
+
 use gusset::pool::{set_engine_handler, Handle, JobResult};
 use std::time::Duration;
 

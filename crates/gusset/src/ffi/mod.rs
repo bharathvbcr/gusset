@@ -8,6 +8,7 @@ pub mod status;
 
 use crate::header::CallHeader;
 use crate::pool::ring::Ring;
+use crate::pool::sys::WakeHandle;
 use crate::pool::{Handle, JobResult};
 use alloc::{get_alloc_stats, AllocStats};
 use guard::{
@@ -44,10 +45,11 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// Bumped to 3 when `gusset_handle_open` changed its completion wake parameter
+/// from `int32_t pipe_write_fd` to `uintptr_t wake_handle` so Windows can pass
+/// a 64-bit Winsock `SOCKET` alongside Unix pipe descriptors without adding a
+/// new C ABI export.
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -413,9 +415,10 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 
 /// 4. Opens a new handle with a worker pool (I4).
 ///
-/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, a negative
-/// `pipe_write_fd` and a descriptor that is not the write end of an open pipe
-/// (`DECISIONS.md` 2026-10-24). A refusal leaves the descriptor untouched.
+/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, an invalid
+/// `wake_handle` (`INVALID_WAKE_HANDLE`) and a handle that is not the expected
+/// completion write transport (an open pipe write end on Unix, a Winsock stream
+/// socket on Windows; `DECISIONS.md` 2026-10-24). A refusal leaves the handle untouched.
 ///
 /// # Safety
 ///
@@ -423,7 +426,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_handle_open(
     pool_size: u32,
-    pipe_write_fd: i32,
+    wake_handle: WakeHandle,
     out_handle: *mut *mut Handle,
     status: *mut FfiStatus,
 ) -> i32 {
@@ -433,7 +436,7 @@ pub unsafe extern "C" fn gusset_handle_open(
 
     let res = unsafe {
         ffi_guard_code(status, || {
-            let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
+            let handle = Handle::open_classified(pool_size, wake_handle)?;
             let raw = Arc::into_raw(handle) as *mut Handle;
             ptr::write(out_handle, raw);
             Ok(())
@@ -1251,7 +1254,7 @@ mod fault {
 /// `gusset_buf_alloc` entered Rust again. A C host (and Go's `NewBuffer`,
 /// `Cancel` and `BufFree`, which do not latch on `ErrPanic`) had nothing
 /// else telling it to stop.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod export_panic_poisons_tests {
     use super::*;
 
@@ -1452,7 +1455,7 @@ mod export_panic_poisons_tests {
 /// directly.
 ///
 /// Every refusal outside that list keeps `FFI_ERR`, and the last test says so.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod argument_refusal_tests {
     use super::*;
     use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
@@ -1475,10 +1478,12 @@ mod argument_refusal_tests {
     /// Calls `gusset_handle_open`, returning its code, the status code it wrote
     /// and the message. A handle it opened is closed again.
     fn open_with(pool_size: u32, fd: i32) -> (i32, i32, String) {
+        use crate::pool::sys::IntoWakeHandle;
         let mut handle: *mut Handle = ptr::null_mut();
         let mut st = FfiStatus::ok();
         // SAFETY: `handle` and `st` are valid locals.
-        let rc = unsafe { gusset_handle_open(pool_size, fd, &mut handle, &mut st) };
+        let rc =
+            unsafe { gusset_handle_open(pool_size, fd.into_wake_handle(), &mut handle, &mut st) };
         let code = st.code;
         let msg = take_msg(&mut st);
         if rc == FFI_OK {

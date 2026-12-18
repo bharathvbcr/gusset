@@ -23,6 +23,8 @@ import (
 	"context"
 	"debug/elf"
 	"debug/macho"
+	"debug/pe"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -103,10 +105,42 @@ func ObjectSections(data []byte) ([]string, error) {
 			}
 		}
 		return out, nil
+	case isPECOFF(data):
+		f, err := pe.NewFile(bytes.NewReader(data))
+		if err != nil {
+			return nil, fmt.Errorf("unreadable PE/COFF object: %w", err)
+		}
+		defer f.Close()
+		var out []string
+		for _, s := range f.Sections {
+			if disallowedName(s.Name) {
+				out = append(out, s.Name)
+			}
+		}
+		return out, nil
 	case bytes.HasPrefix(data, []byte("BC\xc0\xde")), bytes.HasPrefix(data, []byte{0xde, 0xc0, 0x17, 0x0b}):
 		return nil, errors.New("raw LLVM bitcode member; it has no sections to remove (built with -C linker-plugin-lto?)")
 	}
-	return nil, errors.New("member is neither ELF nor Mach-O, so it cannot be inspected")
+	return nil, errors.New("member is neither ELF, Mach-O, nor PE/COFF, so it cannot be inspected")
+}
+
+// isPECOFF reports a PE image ("MZ") or a standard COFF relocatable object
+// (IMAGE_FILE_HEADER starting with a recognized Windows machine type).
+func isPECOFF(data []byte) bool {
+	if len(data) >= 2 && data[0] == 'M' && data[1] == 'Z' {
+		return true
+	}
+	if len(data) < 20 {
+		return false
+	}
+	switch binary.LittleEndian.Uint16(data[:2]) {
+	case pe.IMAGE_FILE_MACHINE_AMD64,
+		pe.IMAGE_FILE_MACHINE_ARM64,
+		pe.IMAGE_FILE_MACHINE_I386,
+		pe.IMAGE_FILE_MACHINE_ARMNT:
+		return true
+	}
+	return false
 }
 
 // isMachO reports a thin Mach-O object. A universal (fat) object is left out on
@@ -161,8 +195,25 @@ func definedGlobals(data []byte) ([]string, error) {
 				}
 			}
 		}
+	case isPECOFF(data):
+		f, err := pe.NewFile(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		const imageSymClassExternal = 2
+		for _, s := range f.Symbols {
+			if s.StorageClass != imageSymClassExternal {
+				continue
+			}
+			// SectionNumber > 0 is a defined symbol; SectionNumber == 0 with
+			// Value != 0 is a COFF common symbol.
+			if s.SectionNumber > 0 || (s.SectionNumber == 0 && s.Value != 0) {
+				names = append(names, s.Name)
+			}
+		}
 	default:
-		return nil, errors.New("member is neither ELF nor Mach-O")
+		return nil, errors.New("member is neither ELF, Mach-O, nor PE/COFF")
 	}
 	sort.Strings(names)
 	return names, nil
@@ -227,21 +278,28 @@ func parseArchive(path string, data []byte) ([]Member, error) {
 	return members, nil
 }
 
-// gnuName returns a GNU/SysV member's real name: "/123" is an offset into the
-// "//" table, whose entries end in "/\n", and a short name carries a trailing
-// "/". Objcopy rebuilds that table, so the raw field of the same member differs
-// between an archive and its stripped copy; the real name does not.
+// gnuName returns a GNU/SysV or COFF archive member's real name: "/123" is an
+// offset into the "//" table, whose entries end in "/\n" (GNU) or "\x00"
+// (Windows COFF), and a short name carries a trailing "/". Objcopy rebuilds
+// that table, so the raw field of the same member differs between an archive
+// and its stripped copy; the real name does not.
 func gnuName(field string, table []byte) (string, error) {
 	if ref, ok := strings.CutPrefix(field, "/"); ok && ref != "" {
 		off, err := strconv.Atoi(ref)
 		if err != nil || off < 0 || off >= len(table) {
 			return "", fmt.Errorf("long name reference %q is outside the %d-byte name table", field, len(table))
 		}
-		end := bytes.Index(table[off:], []byte("/\n"))
+		tail := table[off:]
+		gnuEnd := bytes.Index(tail, []byte("/\n"))
+		nulEnd := bytes.IndexByte(tail, 0)
+		end := gnuEnd
+		if nulEnd >= 0 && (end < 0 || nulEnd < end) {
+			end = nulEnd
+		}
 		if end < 0 {
 			return "", fmt.Errorf("long name at %d in the name table is unterminated", off)
 		}
-		return string(table[off : off+end]), nil
+		return string(tail[:end]), nil
 	}
 	return strings.TrimSuffix(field, "/"), nil
 }
@@ -496,7 +554,11 @@ func rustObjcopy(ctx context.Context) string {
 	if host == "" {
 		return ""
 	}
-	p := filepath.Join(strings.TrimSpace(string(sysroot)), "lib", "rustlib", host, "bin", "rust-objcopy")
+	name := "rust-objcopy"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	p := filepath.Join(strings.TrimSpace(string(sysroot)), "lib", "rustlib", host, "bin", name)
 	if _, err := os.Stat(p); err != nil {
 		return ""
 	}
