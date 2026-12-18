@@ -78,8 +78,14 @@ pub(super) fn write_completion(
 pub const INLINE_RESULT_MAX: usize = 48;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
-/// below 2^63 (`ID_CEILING`), so the bit never collides with a ticket.
+/// below 2^62 (`ID_CEILING`), so the bit never collides with a ticket.
 pub const INLINE_RECORD_FLAG: u64 = 1 << 63;
+
+/// Set alongside [`INLINE_RECORD_FLAG`] on a record's first word when the
+/// inline completion carries a [`JobError`](super::JobError) rather than an
+/// `Ok` payload. Word 1 packs `((domain_code as u64) << 32) | msg_len`.
+/// Tickets stay below 2^62 (`ID_CEILING`), so the bit never collides.
+pub const INLINE_ERROR_FLAG: u64 = 1 << 62;
 
 /// Largest completion record: ticket word, length word, payload padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
@@ -94,6 +100,28 @@ fn inline_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, data: &[u8]) ->
     let padded = data.len().div_ceil(8) * 8;
     buf[16..16 + data.len()].copy_from_slice(data);
     buf[16 + data.len()..16 + padded].fill(0);
+    16 + padded
+}
+
+/// Builds an inline error completion record into `buf`, returning its length.
+///
+/// Layout, native-endian u64 words:
+/// - word 0: `ticket | INLINE_RECORD_FLAG | INLINE_ERROR_FLAG`
+/// - word 1: `((domain_code as u64) << 32) | (msg.len() as u64)`
+/// - bytes `16..16+msg.len()`: UTF-8 error message, zero-padded to 8 bytes.
+fn inline_error_record(
+    buf: &mut [u8; INLINE_RECORD_MAX],
+    ticket: u64,
+    domain_code: u32,
+    msg: &[u8],
+) -> usize {
+    let word0 = ticket | INLINE_RECORD_FLAG | INLINE_ERROR_FLAG;
+    let word1 = ((domain_code as u64) << 32) | (msg.len() as u64);
+    buf[..8].copy_from_slice(&word0.to_ne_bytes());
+    buf[8..16].copy_from_slice(&word1.to_ne_bytes());
+    let padded = msg.len().div_ceil(8) * 8;
+    buf[16..16 + msg.len()].copy_from_slice(msg);
+    buf[16 + msg.len()..16 + padded].fill(0);
     16 + padded
 }
 
@@ -136,11 +164,18 @@ impl Handle {
     }
 
     /// Hands a finished job's outcome to the reader: in the ring if one is
-    /// attached and has room, else through the pipe. A success small enough,
-    /// for a caller that asked for inline records, travels in the record and
-    /// is never stored; anything else is stored for `take` and announced by
-    /// a bare ticket.
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    /// attached and has room, else through the pipe. A success small enough
+    /// (when `wants_inline` is set) or an error small enough (when
+    /// `wants_inline_err` is set) travels in the record and is never stored;
+    /// anything else (larger payloads/errors, panics, cancellations) is stored
+    /// for `take` and announced by a bare ticket.
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        wants_inline_err: bool,
+    ) {
         let ring = self.ring.get();
         let mut record = [0u8; INLINE_RECORD_MAX];
         let (len, stored) = match result {
@@ -152,6 +187,21 @@ impl Handle {
                     && data.len() <= INLINE_RESULT_MAX =>
             {
                 (inline_record(&mut record, ticket, data), Some(result))
+            }
+            JobResult::Err(ref err)
+                if wants_inline_err
+                    && (self.inline_ok || ring.is_some())
+                    && err.message.len() <= INLINE_RESULT_MAX =>
+            {
+                (
+                    inline_error_record(
+                        &mut record,
+                        ticket,
+                        err.domain_code,
+                        err.message.as_bytes(),
+                    ),
+                    Some(result),
+                )
             }
             other => {
                 lock_recover(&self.results).insert(ticket, other);

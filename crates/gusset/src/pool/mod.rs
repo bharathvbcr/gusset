@@ -18,11 +18,11 @@ pub mod ring;
 pub mod sys;
 mod worker;
 
-pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
-pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
+pub use completion::{INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
+pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED, DIAG_MODE_TYPED_ERROR};
 pub use engine::{
     clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    set_engine_handler, EngineFn,
+    register_typed_engine, set_engine_handler, set_typed_engine_handler, EngineFn,
 };
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
@@ -175,6 +175,74 @@ impl From<u64> for JobOutput {
     }
 }
 
+/// Domain error returned by an engine handler.
+///
+/// Carries a caller-defined `domain_code` (`u32`, `0` for untyped `String`
+/// errors) and a UTF-8 `message`. When `GUSSET_FLAG_INLINE_ERROR` is set and
+/// `message.len() <= INLINE_RESULT_MAX` (48 bytes), the error travels inline in
+/// the completion record instead of through `gusset_take` and
+/// `gusset_status_free`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobError {
+    /// Caller-defined domain error code (`0` for untyped errors).
+    pub domain_code: u32,
+    /// UTF-8 error message (may be empty for code-only errors).
+    pub message: String,
+}
+
+impl JobError {
+    /// Constructs a `JobError` with a domain code and message.
+    pub fn new(domain_code: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain_code,
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a code-only `JobError` with an empty message.
+    pub fn code(domain_code: u32) -> Self {
+        Self {
+            domain_code,
+            message: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "domain error {}", self.domain_code)
+        } else if self.domain_code == 0 {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "[{}] {}", self.domain_code, self.message)
+        }
+    }
+}
+
+impl std::error::Error for JobError {}
+
+impl From<String> for JobError {
+    fn from(message: String) -> Self {
+        Self {
+            domain_code: 0,
+            message,
+        }
+    }
+}
+
+impl From<&str> for JobError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
+
+impl From<CancelReason> for JobError {
+    fn from(reason: CancelReason) -> Self {
+        Self::from(String::from(reason))
+    }
+}
+
 /// Result of job execution.
 #[derive(Debug)]
 pub enum JobResult {
@@ -183,7 +251,7 @@ pub enum JobResult {
     /// Succeeded with a Rust-owned buffer id (zero-copy egress, R16).
     Buffer(u64),
     /// Returned error.
-    Err(String),
+    Err(JobError),
     /// Panic caught by firewall with source location.
     Panic {
         /// Panic message string.
@@ -283,15 +351,18 @@ pub const MAX_BUFFER_BYTES: usize = sys::MAX_BUFFER_BYTES;
 /// a full pipe under the documented bounded-concurrency contract (I4, R11).
 pub const MAX_POOL_SIZE: usize = 1024;
 
-/// Tickets and buffer ids occupy the low 63 bits and start at 1.
+/// Tickets and buffer ids occupy the low 62 bits and start at 1.
 ///
-/// Zero means "no buffer" on the submit header. A counter that wraps, or that
+/// Zero means "no buffer" on the submit header. Both bit 63
+/// (`TAKE_OWNED_FLAG` / `INLINE_RECORD_FLAG`) and bit 62 (`INLINE_ERROR_FLAG`)
+/// are reserved as wire flags, so ids stay strictly below `1 << 62` (~146,000
+/// years at a million submissions a second). A counter that wraps, or that
 /// advances while refusing, later reissues an id that is still live.
-const ID_CEILING: u64 = TAKE_OWNED_FLAG;
+const ID_CEILING: u64 = INLINE_ERROR_FLAG;
 
 /// Set on `gusset_take`'s buffer id when that id is the result's own buffer,
 /// which the caller frees once consumed (`GUSSET_TAKE_OWNED_FLAG`). Every id is
-/// below `ID_CEILING`, which is this bit, so the flag never collides.
+/// below `ID_CEILING` (`1 << 62`), so the flag never collides.
 pub const TAKE_OWNED_FLAG: u64 = 1 << 63;
 
 /// Ticket counter shared by every handle in the process.

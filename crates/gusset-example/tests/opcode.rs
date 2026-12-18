@@ -97,10 +97,10 @@ fn test_opcode_specific_engine_and_zero_copy_buffer() {
         ..Default::default()
     };
     match run(&handle, r, header_unknown, &[]) {
-        JobResult::Err(msg) => assert!(
-            msg.contains("no engine handler registered"),
+        JobResult::Err(err) => assert!(
+            err.message.contains("no engine handler registered"),
             "expected fail-closed error, got: {}",
-            msg
+            err
         ),
         other => panic!("expected Err for unregistered opcode, got {:?}", other),
     }

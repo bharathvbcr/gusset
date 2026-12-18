@@ -33,9 +33,9 @@ fn register_engine_rejects_opcode_zero() {
     let ticket = handle.submit(header, b"nope", 0).must("submit");
     assert_eq!(read_ticket(r), ticket);
     match handle.take(ticket).must("take") {
-        JobResult::Err(msg) => assert!(
-            msg.contains("no engine handler registered"),
-            "opcode 0 must not run the refused handler, got: {msg}"
+        JobResult::Err(err) => assert!(
+            err.message.contains("no engine handler registered"),
+            "opcode 0 must not run the refused handler, got: {err}"
         ),
         other => panic!("opcode 0 ran a handler: {other:?}"),
     }
@@ -144,9 +144,9 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     let ticket = live.submit(header, b"again", 0).must("submit after clear");
     assert_eq!(read_ticket(r2), ticket);
     match live.take(ticket).must("take after clear") {
-        JobResult::Err(msg) => assert!(
-            msg.contains("no engine handler registered"),
-            "the adopter must reinstall explicitly, got: {msg}"
+        JobResult::Err(err) => assert!(
+            err.message.contains("no engine handler registered"),
+            "the adopter must reinstall explicitly, got: {err}"
         ),
         other => panic!("cleared engine still ran: {other:?}"),
     }
@@ -231,6 +231,110 @@ fn close_returns_while_a_worker_ignores_cancel() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
+    unsafe {
+        libc::close(r);
+    }
+}
+
+#[test]
+fn job_error_constructors_and_conversions() {
+    use crate::pool::{CancelReason, JobError};
+
+    let e1 = JobError::new(42, "budget exceeded");
+    assert_eq!(e1.domain_code, 42);
+    assert_eq!(e1.message, "budget exceeded");
+    assert_eq!(e1.to_string(), "[42] budget exceeded");
+
+    let e2 = JobError::code(7);
+    assert_eq!(e2.domain_code, 7);
+    assert!(e2.message.is_empty());
+    assert_eq!(e2.to_string(), "domain error 7");
+
+    let e3: JobError = String::from("plain").into();
+    assert_eq!(e3.domain_code, 0);
+    assert_eq!(e3.message, "plain");
+    assert_eq!(e3.to_string(), "plain");
+
+    let e4: JobError = "borrowed".into();
+    assert_eq!(e4.domain_code, 0);
+    assert_eq!(e4.message, "borrowed");
+
+    let e5: JobError = CancelReason::Explicit.into();
+    assert_eq!(e5.domain_code, 0);
+    assert_eq!(e5.message, "cancelled: Explicit");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn register_typed_engine_preserves_domain_code_and_rejects_duplicates() {
+    use crate::pool::{register_typed_engine, JobError};
+
+    enum MyDomainErr {
+        DivZero,
+        CodeOnly,
+    }
+    impl From<MyDomainErr> for JobError {
+        fn from(err: MyDomainErr) -> Self {
+            match err {
+                MyDomainErr::DivZero => JobError::new(2, "division by zero"),
+                MyDomainErr::CodeOnly => JobError::code(99),
+            }
+        }
+    }
+
+    let _registry = lock_recover(&REGISTRY_TEST_LOCK);
+    const OPCODE: u32 = 9310;
+    clear_engine_handlers();
+
+    assert!(
+        register_typed_engine(0, |_ctx, _in: &[u8]| -> Result<Vec<u8>, MyDomainErr> {
+            Ok(Vec::new())
+        })
+        .is_err()
+    );
+
+    register_typed_engine(
+        OPCODE,
+        |_ctx, input: &[u8]| -> Result<Vec<u8>, MyDomainErr> {
+            match input.first().copied() {
+                Some(1) => Err(MyDomainErr::DivZero),
+                Some(2) => Err(MyDomainErr::CodeOnly),
+                _ => Ok(input.to_vec()),
+            }
+        },
+    )
+    .must("register typed");
+
+    assert!(
+        register_typed_engine(OPCODE, |_ctx, _in: &[u8]| -> Result<Vec<u8>, JobError> {
+            Ok(Vec::new())
+        })
+        .is_err()
+    );
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let header = CallHeader {
+        reserved: OPCODE,
+        ..Default::default()
+    };
+
+    let t1 = handle.submit(header, &[1], 0).must("submit 1");
+    assert_eq!(read_ticket(r), t1);
+    match handle.take(t1).must("take 1") {
+        JobResult::Err(err) => assert_eq!(err, JobError::new(2, "division by zero")),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let t2 = handle.submit(header, &[2], 0).must("submit 2");
+    assert_eq!(read_ticket(r), t2);
+    match handle.take(t2).must("take 2") {
+        JobResult::Err(err) => assert_eq!(err, JobError::code(99)),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    handle.close().must("close");
+    clear_engine_handlers();
     unsafe {
         libc::close(r);
     }

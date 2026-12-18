@@ -38,7 +38,7 @@ func drainPipe(s *handleState) {
 	var procsAt time.Time
 
 	for {
-		ticket, inlineData, inline, err := tr.next()
+		rec, err := tr.next()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
 			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -82,18 +82,37 @@ func drainPipe(s *handleState) {
 			return
 		}
 
-		// A small success arrived whole in its record: no gusset_take, no
-		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
-		// the reader's buffer, so they are copied out before the next read.
-		if inline {
-			var out []byte
-			if len(inlineData) > 0 {
-				out = make([]byte, len(inlineData))
-				copy(out, inlineData)
+		// A small success or error arrived whole in its record: no gusset_take,
+		// no registry buffer, no gusset_buf_free/gusset_status_free, and no
+		// cgoMu. The bytes alias the reader's buffer, so they are copied out
+		// before the next read.
+		if rec.inline {
+			if rec.isErr {
+				if s.closed.Load() {
+					handOff(rec.ticket, callResult{err: errDrainClosed}, 0)
+					continue
+				}
+				var msg string
+				if len(rec.data) > 0 {
+					msg = string(rec.data)
+				}
+				handOff(rec.ticket, callResult{err: &ffi.Error{
+					Code:       ffi.FFI_ERR,
+					DomainCode: rec.domainCode,
+					Msg:        msg,
+				}}, 0)
+				continue
 			}
-			handOff(ticket, callResult{data: out}, 0)
+			var out []byte
+			if len(rec.data) > 0 {
+				out = make([]byte, len(rec.data))
+				copy(out, rec.data)
+			}
+			handOff(rec.ticket, callResult{data: out}, 0)
 			continue
 		}
+
+		ticket := rec.ticket
 
 		// Synchronize with handle close to eliminate UAF on s.ptr, without
 		// ever blocking. This goroutine used to wait on cgoMu.RLock behind

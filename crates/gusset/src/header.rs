@@ -50,11 +50,25 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
+/// The caller reads inline error completion records from the pipe/ring.
+///
+/// With this bit set, a returned [`JobError`](crate::pool::JobError) whose
+/// message is at most [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX)
+/// bytes (48 bytes) is written inline in the completion record with both
+/// `INLINE_RECORD_FLAG` and `INLINE_ERROR_FLAG` set, carrying `domain_code`
+/// and message length in word 1 and the UTF-8 message bytes zero-padded to 8
+/// bytes. The caller skips `gusset_take`, `gusset_status_free`, and the
+/// results-map insert and remove. Larger errors (> 48 bytes), panics, and
+/// cancellations remain bare tickets. A host that leaves this bit clear
+/// receives bare tickets for every error.
+pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 2;
+
 /// Mask of every `flags` bit this ABI version understands.
 ///
 /// A submission carrying an unknown bit is rejected rather than silently ignored,
 /// so a newer caller cannot believe a flag took effect against an older library.
-pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION;
+pub const GUSSET_FLAGS_KNOWN: u32 =
+    GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_INLINE_ERROR;
 
 /// Cancellation or timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,9 +285,12 @@ mod tests {
     fn known_flags_are_exactly_the_documented_bits() {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
+        assert_eq!(GUSSET_FLAG_INLINE_ERROR, 4);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
-            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION
+            GUSSET_FLAG_DIAGNOSTIC_ENGINE
+                | GUSSET_FLAG_INLINE_COMPLETION
+                | GUSSET_FLAG_INLINE_ERROR
         );
         // Anything outside the known mask must be detectable as unknown.
         assert_ne!((1u32 << 31) & !GUSSET_FLAGS_KNOWN, 0);

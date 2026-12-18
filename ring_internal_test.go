@@ -94,12 +94,12 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 	tr := newTicketReader(r)
 	tr.attachRing(ring)
 	for i, tk := range want {
-		got, data, inline, err := tr.next()
+		rec, err := tr.next()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got != tk || !inline || !bytes.Equal(data, []byte{0, byte(i)}) {
-			t.Fatalf("completion %d: got (%d, %v, %v), want (%d, [0 %d], true)", i, got, data, inline, tk, i)
+		if rec.ticket != tk || !rec.inline || !bytes.Equal(rec.data, []byte{0, byte(i)}) {
+			t.Fatalf("completion %d: got (%+v), want (%d, [0 %d], true)", i, rec, tk, i)
 		}
 	}
 	if tr.overflowPending() {
@@ -122,8 +122,8 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 		done := make(chan res, 1)
 		tr.lastTicket = time.Time{} // idle: no spin, park at once
 		go func() {
-			tk, _, _, err := tr.next()
-			done <- res{tk, err}
+			rec, err := tr.next()
+			done <- res{rec.ticket, err}
 		}()
 		waiting := (*uint32)(unsafe.Add(ring.Shared, ffi.RingOffWaiting))
 		eventually(t, "reader to announce it is parking", func() bool { return atomic.LoadUint32(waiting) == 1 })
@@ -146,8 +146,8 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _, err := tr.next(); err != nil || got != tk {
-		t.Fatalf("got (%d, %v), want %d", got, err, tk)
+	if rec, err := tr.next(); err != nil || rec.ticket != tk {
+		t.Fatalf("got (%+v, %v), want %d", rec, err, tk)
 	}
 	eventually(t, "tokens to be paid off", func() bool {
 		if tr.tokensOwed == 0 && tr.end == tr.start {
@@ -155,13 +155,13 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 		}
 		_ = tr.fillMode(readNow)
 		for {
-			tk, _, in, size, err := tr.parseBuffered()
+			rec, size, err := tr.parseBuffered()
 			if err != nil || size == 0 {
 				break
 			}
 			tr.start += size
-			if tk != 0 || in {
-				t.Fatalf("unexpected completion %d", tk)
+			if rec.ticket != 0 || rec.inline {
+				t.Fatalf("unexpected completion %d", rec.ticket)
 			}
 			tr.tokensOwed--
 		}

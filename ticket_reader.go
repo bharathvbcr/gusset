@@ -115,11 +115,25 @@ func newTicketReader(f *os.File) *ticketReader {
 	return tr
 }
 
+// completionRec is one decoded record returned by ticketReader.next.
+//
+// When inline is true, data aliases the reader's internal buffer and is valid
+// only until the next call to next. When isErr is also true, domainCode and
+// data carry a JobError rather than an Ok payload.
+type completionRec struct {
+	ticket     uint64
+	data       []byte
+	domainCode uint32
+	inline     bool
+	isErr      bool
+}
+
 // next returns the next completion: its ticket and, for an inline record
-// (GUSSET_FLAG_INLINE_COMPLETION), the result bytes, which alias the reader's
-// buffers and are valid only until the following call. inline is false for a
-// bare ticket, whose outcome is collected with gusset_take.
-func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err error) {
+// (GUSSET_FLAG_INLINE_COMPLETION / GUSSET_FLAG_INLINE_ERROR), the payload or
+// error bytes, which alias the reader's buffers and are valid only until the
+// following call. inline is false for a bare ticket, whose outcome is collected
+// with gusset_take.
+func (tr *ticketReader) next() (completionRec, error) {
 	if tr.ring.Owner == nil {
 		return tr.nextPipe()
 	}
@@ -128,11 +142,11 @@ func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err err
 			return tr.popRing()
 		}
 		// Whole records already read from the pipe: overflow, or wake tokens.
-		if t, d, in, size, err := tr.parseBuffered(); err != nil {
-			return 0, nil, false, err
+		if rec, size, err := tr.parseBuffered(); err != nil {
+			return completionRec{}, err
 		} else if size > 0 {
 			tr.start += size
-			if t == 0 && !in {
+			if rec.ticket == 0 && !rec.inline {
 				if tr.tokensOwed > 0 {
 					tr.tokensOwed--
 				}
@@ -140,21 +154,21 @@ func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err err
 			}
 			tr.overflowSeen++
 			tr.completed()
-			return t, d, in, nil
+			return rec, nil
 		}
 		// Bytes are in the pipe, or about to be: take what is there without
 		// blocking. Tokens must not pile up unread, or the pipe would fill.
 		if tr.overflowPending() || tr.tokensOwed > 0 {
 			before := tr.end
 			if err := tr.fillMode(readNow); err != nil {
-				return 0, nil, false, err
+				return completionRec{}, err
 			}
 			if tr.end != before {
 				continue
 			}
 		}
 		if err := tr.waitRing(); err != nil {
-			return 0, nil, false, err
+			return completionRec{}, err
 		}
 	}
 }
@@ -171,31 +185,42 @@ func (tr *ticketReader) ringReady() bool {
 
 // popRing takes the published slot at the reader's position and hands it
 // back to the producers.
-func (tr *ticketReader) popRing() (uint64, []byte, bool, error) {
+func (tr *ticketReader) popRing() (completionRec, error) {
 	slot := tr.ringSlot()
 	rec := unsafe.Add(slot, ffi.RingSlotOffRecord)
 	w := atomic.LoadUint64((*uint64)(rec))
-	var data []byte
-	inline := w&ffi.InlineRecordFlag != 0
-	if inline {
-		n := atomic.LoadUint64((*uint64)(unsafe.Add(rec, 8)))
+	var out completionRec
+	out.inline = w&ffi.InlineRecordFlag != 0
+	if out.inline {
+		out.isErr = w&ffi.InlineErrorFlag != 0
+		word1 := atomic.LoadUint64((*uint64)(unsafe.Add(rec, 8)))
+		var n uint64
+		if out.isErr {
+			out.domainCode = uint32(word1 >> 32)
+			n = word1 & 0xFFFFFFFF
+		} else {
+			n = word1
+		}
 		if n > uint64(ffi.InlineResultMax) {
-			return 0, nil, false, fmt.Errorf("gusset: corrupt ring record (length %d)", n)
+			return completionRec{}, fmt.Errorf("gusset: corrupt ring record (length %d)", n)
 		}
 		// Ordered after the acquire load of the sequence in ringReady.
 		copy(tr.ringData[:n], unsafe.Slice((*byte)(unsafe.Add(rec, inlineHeaderBytes)), n))
-		data = tr.ringData[:n]
-		w &^= ffi.InlineRecordFlag
+		out.data = tr.ringData[:n]
+		w &^= ffi.InlineRecordFlag | ffi.InlineErrorFlag
+	} else if w&ffi.InlineErrorFlag != 0 {
+		return completionRec{}, fmt.Errorf("gusset: corrupt ring record (bare ticket with error flag)")
 	}
 	if w == 0 {
 		// Tickets start at 1 and a ring slot never carries a wake token, so a
 		// zero id is a corrupt slot, not a completion.
-		return 0, nil, false, fmt.Errorf("gusset: corrupt ring record (ticket 0)")
+		return completionRec{}, fmt.Errorf("gusset: corrupt ring record (ticket 0)")
 	}
+	out.ticket = w
 	atomic.StoreUint64((*uint64)(slot), tr.head+tr.ring.Capacity)
 	tr.head++
 	tr.completed()
-	return w, data, inline, nil
+	return out, nil
 }
 
 // overflowPending reports records the workers sent through the pipe that
@@ -238,31 +263,50 @@ func (tr *ticketReader) waitRing() error {
 
 // parseBuffered parses one whole record from bytes already read, without
 // reading more. size is 0 when no whole record is buffered.
-func (tr *ticketReader) parseBuffered() (ticket uint64, data []byte, inline bool, size int, err error) {
+func (tr *ticketReader) parseBuffered() (rec completionRec, size int, err error) {
 	b := tr.buf[tr.start:tr.end]
 	if len(b) < 8 {
-		return 0, nil, false, 0, nil
+		return completionRec{}, 0, nil
 	}
 	w := binary.NativeEndian.Uint64(b)
 	if w&ffi.InlineRecordFlag == 0 {
-		return w, nil, false, 8, nil
+		if w&ffi.InlineErrorFlag != 0 {
+			return completionRec{}, 0, fmt.Errorf("gusset: corrupt completion record (bare ticket with error flag)")
+		}
+		return completionRec{ticket: w}, 8, nil
 	}
 	if len(b) < inlineHeaderBytes {
-		return 0, nil, false, 0, nil
+		return completionRec{}, 0, nil
 	}
-	n := binary.NativeEndian.Uint64(b[8:inlineHeaderBytes])
+	isErr := w&ffi.InlineErrorFlag != 0
+	word1 := binary.NativeEndian.Uint64(b[8:inlineHeaderBytes])
+	var n uint64
+	var domainCode uint32
+	if isErr {
+		domainCode = uint32(word1 >> 32)
+		n = word1 & 0xFFFFFFFF
+	} else {
+		n = word1
+	}
 	if n > uint64(ffi.InlineResultMax) {
 		// Rust never writes this; a stream that does is not ours to parse.
-		return 0, nil, false, 0, fmt.Errorf("gusset: corrupt completion record (length %d)", n)
+		return completionRec{}, 0, fmt.Errorf("gusset: corrupt completion record (length %d)", n)
 	}
 	size = inlineHeaderBytes + (int(n)+7)&^7
 	if len(b) < size {
-		return 0, nil, false, 0, nil
+		return completionRec{}, 0, nil
 	}
-	if w&^ffi.InlineRecordFlag == 0 {
-		return 0, nil, false, 0, fmt.Errorf("gusset: corrupt completion record (inline ticket 0)")
+	ticket := w &^ (ffi.InlineRecordFlag | ffi.InlineErrorFlag)
+	if ticket == 0 {
+		return completionRec{}, 0, fmt.Errorf("gusset: corrupt completion record (inline ticket 0)")
 	}
-	return w &^ ffi.InlineRecordFlag, b[inlineHeaderBytes : inlineHeaderBytes+int(n)], true, size, nil
+	return completionRec{
+		ticket:     ticket,
+		data:       b[inlineHeaderBytes : inlineHeaderBytes+int(n)],
+		domainCode: domainCode,
+		inline:     true,
+		isErr:      isErr,
+	}, size, nil
 }
 
 // fillMode reads more pipe bytes after the buffered ones, with the given
@@ -286,24 +330,24 @@ func (tr *ticketReader) fillMode(mode int) error {
 //
 // A read error is returned only once the bytes read before it hold no whole
 // record, so a record that arrived with the error is still delivered.
-func (tr *ticketReader) nextPipe() (ticket uint64, data []byte, inline bool, err error) {
+func (tr *ticketReader) nextPipe() (completionRec, error) {
 	var readErr error
 	for {
-		t, d, in, size, err := tr.parseBuffered()
+		rec, size, err := tr.parseBuffered()
 		if err != nil {
-			return 0, nil, false, err
+			return completionRec{}, err
 		}
 		if size > 0 {
-			if t == 0 {
+			if rec.ticket == 0 {
 				// Without a ring nothing writes wake tokens, and tickets start at 1.
-				return 0, nil, false, fmt.Errorf("gusset: corrupt completion record (ticket 0)")
+				return completionRec{}, fmt.Errorf("gusset: corrupt completion record (ticket 0)")
 			}
 			tr.start += size
 			tr.completed()
-			return t, d, in, nil
+			return rec, nil
 		}
 		if readErr != nil {
-			return 0, nil, false, readErr
+			return completionRec{}, readErr
 		}
 		readErr = tr.fillMode(readSpin)
 	}
