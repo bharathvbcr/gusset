@@ -77,9 +77,44 @@ func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("no archive written: %v", err)
 	}
-	if err := verifyObject(strings.TrimSuffix(out, ".a")+".o", "ea_"); err != nil {
+	assertNoSideFiles(t, filepath.Dir(out))
+	memberPath := extractSingleMember(t, out)
+	if err := verifyObject(memberPath, "ea_"); err != nil {
 		t.Fatalf("sealed object does not verify: %v", err)
 	}
+}
+
+// assertNoSideFiles fails if any .o or .exports file exists in dir.
+func assertNoSideFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasSuffix(name, ".o") || strings.HasSuffix(name, ".exports") {
+			t.Errorf("leftover side-file %s in %s", name, dir)
+		}
+	}
+}
+
+// extractSingleMember reads the sole member of archive into a temp file and
+// returns its path.
+func extractSingleMember(t *testing.T, archive string) string {
+	t.Helper()
+	members, err := archiveMembers(archive)
+	if err != nil {
+		t.Fatalf("archiveMembers(%s): %v", archive, err)
+	}
+	if len(members) != 1 {
+		t.Fatalf("%s has %d members, want 1", archive, len(members))
+	}
+	p := filepath.Join(t.TempDir(), "member.o")
+	if err := os.WriteFile(p, members[0].data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func TestVerifyRejectsAnUnsealedObject(t *testing.T) {
@@ -145,7 +180,7 @@ func TestCommonSymbolsDoNotCrossTheSeal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seal: %v", err)
 		}
-		f, ferr := elf.Open(filepath.Join(dir, "sealed.o"))
+		f, ferr := elf.Open(extractSingleMember(t, out))
 		if ferr != nil {
 			t.Fatal(ferr)
 		}

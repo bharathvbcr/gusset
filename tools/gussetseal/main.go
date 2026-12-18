@@ -66,14 +66,27 @@ func main() {
 	verify := flag.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
 	stripLTO := flag.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
 	tree := flag.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
+	manifestPath := flag.String("manifest", "", "JSON manifest describing multiple engines to seal and optional observer registration file")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: gussetseal -prefix PREFIX -o OUT.a IN.a")
 		fmt.Fprintln(os.Stderr, "       gussetseal -prefix PREFIX -verify OBJ.o")
+		fmt.Fprintln(os.Stderr, "       gussetseal -manifest gussetseal.json")
 		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -o OUT.a IN.a")
 		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -tree DIR")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *manifestPath != "" {
+		if *stripLTO || *verify || *prefix != "" || *out != "" || *tree != "" || flag.NArg() != 0 {
+			flag.Usage()
+			os.Exit(2)
+		}
+		if err := runManifest(*manifestPath); err != nil {
+			fmt.Fprintf(os.Stderr, "gussetseal: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *stripLTO {
 		os.Exit(stripLTOMain(*out, *tree, flag.Args()))
 	}
@@ -153,14 +166,25 @@ func seal(archive, prefix, out string) error {
 	if _, err := os.Stat(archive); err != nil {
 		return err
 	}
-	obj := strings.TrimSuffix(out, ".a") + ".o"
+	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		return err
+	}
+
+	tmpDir, err := os.MkdirTemp("", "gussetseal-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	base := strings.TrimSuffix(filepath.Base(out), ".a")
+	obj := filepath.Join(tmpDir, base+".o")
 
 	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
 	defer cancel()
 
 	switch runtime.GOOS {
 	case "darwin":
-		list := strings.TrimSuffix(out, ".a") + ".exports"
+		list := filepath.Join(tmpDir, base+".exports")
 		if err := os.WriteFile(list, []byte("_"+prefix+"*\n"), 0o644); err != nil {
 			return err
 		}

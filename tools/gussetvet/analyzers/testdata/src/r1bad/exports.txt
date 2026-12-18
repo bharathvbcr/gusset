@@ -1,0 +1,3 @@
+# Test exports list
+wrapped_fn
+unwrapped_fn

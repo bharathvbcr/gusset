@@ -444,17 +444,118 @@ on Linux and macOS (`.github/workflows/adopter.yml`).
 
 ### Checking your shim with `gussetvet`
 
-`make install` puts `gussetvet` in `BINDIR`. Point it at the directory holding your
-cgo shim and at the list of C symbols that shim imports:
+`gussetvet` is a standard `go/analysis` vettool (isolated in `tools/gussetvet/go.mod`
+so root `gusset/go.mod` stays dependency-free) and also ships a `golangci-lint` v2
+module plugin in `tools/gussetvet/plugin`. It auto-discovers referenced cgo symbols
+and enforces all five Gusset static checks:
+
+- **R5 (`gussetr5`)**: every referenced C function carries `#cgo noescape` and `#cgo nocallback`, and no `//export` callbacks exist.
+- **R4 (`gussetr4`)**: no `C.free` or cgo preamble `free()` calls on Rust-owned memory.
+- **R1 (`gussetr1`)**: when `exports.txt` is present in a cgo package (or passed via `-gussetr1.exports`), every listed export has a Go wrapper.
+- **Buffer lifetime & write races (`gussetbuf`)**: no `Buffer.Bytes()` use after `Free()`/`Close()`, no returning `Buffer.Bytes()` past `defer Free()` or without keeping `*Buffer` alive, and no writes to `Buffer.Bytes()` while a `Submit` job is in flight.
+- **Submit tickets (`gussetsubmit`)**: every `Handle.Submit` ticket is collected with `Wait`, `WaitBuffer`, or `Discard` (or returned/stored for a caller).
+
+#### Option 1: `go vet -vettool`
+
+`make install` puts `gussetvet` in `BINDIR` (or build it from `tools/gussetvet`):
 
 ```bash
-gussetvet -exports engine-exports.txt ./internal/engine
+go vet -vettool=$(which gussetvet) ./...
+# For Option A (pkg-config) builds, also vet under the tag:
+go vet -vettool=$(which gussetvet) -tags gusset_pkgconfig ./...
 ```
 
-The list is one symbol per line (`#` comments allowed). It checks that each symbol
-carries `#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper, and that
-nothing in your module calls `C.free` or exports a Go callback. An empty or missing
-list is an error: nothing was checked.
+#### Option 2: `golangci-lint` module plugin
+
+Register `github.com/bharathvbcr/gusset/tools/gussetvet/plugin` in `.custom-gcl.yml`:
+
+```yaml
+version: v2.16.0
+plugins:
+  - module: github.com/bharathvbcr/gusset/tools/gussetvet
+    import: github.com/bharathvbcr/gusset/tools/gussetvet/plugin
+    version: latest
+```
+
+Build the custom binary with `golangci-lint custom` and enable `gussetvet` in `.golangci.yml`:
+
+```yaml
+version: "2"
+linters:
+  enable:
+    - gussetvet
+  settings:
+    custom:
+      gussetvet:
+        type: module
+        description: Gusset FFI boundary, allocator symmetry, Buffer.Bytes(), and Submit ticket rules.
+```
+
+#### Reusable GitHub Actions workflow template
+
+Drop this job into `.github/workflows/gusset-lint.yml` to run `gussetvet` on every pull request without custom shell scripts:
+
+```yaml
+name: Gusset Static Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  gussetvet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install gussetvet
+        run: go install github.com/bharathvbcr/gusset/tools/gussetvet@latest
+
+      - name: Run gussetvet via go vet
+        run: go vet -vettool="$(which gussetvet)" ./...
+```
+
+### Sealing multiple Rust engines with `gussetseal -manifest`
+
+When your binary links additional sealed Rust engines alongside `libgusset.a` (R14),
+describe them in one `gussetseal.json` manifest:
+
+```json
+{
+  "package": "engines",
+  "output_go": "zz_gusset_observers_gen.go",
+  "engines": [
+    {
+      "name": "engine_a",
+      "prefix": "ea_",
+      "input": "target/release/libengine_a.a",
+      "output": "sealed/libengine_a.a",
+      "live_bytes_fn": "engineALiveBytes"
+    },
+    {
+      "name": "engine_b",
+      "prefix": "eb_",
+      "input": "target/release/libengine_b.a",
+      "output": "sealed/libengine_b.a",
+      "live_bytes_fn": "engineBLiveBytes"
+    }
+  ]
+}
+```
+
+Run `gussetseal -manifest gussetseal.json`. Each archive is sealed and verified in an
+isolated temporary directory (leaving zero `.o` or `.exports` side-files on success or
+failure), and `output_go` is generated with an `init()` function that wires each
+engine's live-byte counter into `gusset.RegisterHeapObserver` so `gusset.AdviseMemoryLimit`
+accounts for all sealed-engine heaps automatically.
 
 ## 4. Use the handle
 
