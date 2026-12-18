@@ -13,11 +13,11 @@ import (
 func drainPipe(s *handleState) {
 	defer close(s.drainDone)
 	tr := newTicketReader(s.pipe)
-	if s.ring.Owner != nil {
+	if s.ring.Attached() {
 		tr.attachRing(s.ring)
 		// Runs before drainDone closes: close waits on drainDone, so by the
 		// time it returns nothing reads the ring any more.
-		defer ffi.RingRelease(s.ring.Owner)
+		defer s.ring.Release()
 	}
 	// Only a lone in-flight job earns the longer poll: under parallel load a
 	// completion is always pending, and polling between them took a core the

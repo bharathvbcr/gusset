@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -31,11 +30,11 @@ type callResult struct {
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
 type handleState struct {
-	ptr           unsafe.Pointer
+	ptr           ffi.Handle
 	callFlags     uint32
 	defaultOpcode uint32
 	sem           chan struct{}
-	// ring is the attached completion ring, if any (Owner nil when not).
+	// ring is the attached completion ring, if any (!Attached() when not).
 	// drainPipe releases it once it has stopped reading.
 	ring      ffi.Ring
 	poisoned  atomic.Bool
@@ -286,7 +285,7 @@ func (s *handleState) close() error {
 
 	// 1. Cancel in-flight jobs in Rust memory (R9, I3)
 	s.cgoMu.RLock()
-	if s.ptr != nil {
+	if s.ptr.Valid() {
 		_ = ffi.CancelAll(s.ptr)
 	}
 	s.cgoMu.RUnlock()
@@ -302,12 +301,12 @@ func (s *handleState) close() error {
 	toFree := s.takeUnclaimedLocked()
 	s.mu.Unlock()
 	for _, id := range toFree {
-		if id != 0 && s.ptr != nil {
+		if id != 0 && s.ptr.Valid() {
 			_ = ffi.BufFree(s.ptr, id)
 		}
 	}
 	err = ffi.HandleClose(s.ptr)
-	s.ptr = nil
+	s.ptr = ffi.Handle{}
 	s.cgoMu.Unlock()
 
 	// 3. Stop the drain reader. It used to wait for EOF, which needs every
@@ -362,7 +361,7 @@ func (s *handleState) enterCgo() bool {
 	if s.closed.Load() || !s.cgoMu.TryRLock() {
 		return false
 	}
-	if s.closed.Load() || s.ptr == nil {
+	if s.closed.Load() || !s.ptr.Valid() {
 		s.cgoMu.RUnlock()
 		return false
 	}
