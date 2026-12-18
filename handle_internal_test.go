@@ -809,8 +809,11 @@ func (s testSpanCarrier) SpanID() [8]byte   { return [8]byte{s.trace[0]} }
 
 var benchSink []byte
 
-func benchmarkCallNoop(b *testing.B, ctx context.Context) {
-	h, err := Open(WithDiagnosticEngine())
+type benchExtractorKey struct{}
+
+func benchmarkCallNoop(b *testing.B, ctx context.Context, opts ...Option) {
+	allOpts := append([]Option{WithDiagnosticEngine()}, opts...)
+	h, err := Open(allOpts...)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -831,6 +834,18 @@ func BenchmarkCallNoopBare(b *testing.B) { benchmarkCallNoop(b, context.Backgrou
 
 func BenchmarkCallNoopTraced(b *testing.B) {
 	benchmarkCallNoop(b, context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: [16]byte{1}}))
+}
+
+func BenchmarkCallNoopExtractor(b *testing.B) {
+	ctx := context.WithValue(context.Background(), benchExtractorKey{}, testSpanCarrier{trace: [16]byte{1}})
+	extractor := func(c context.Context) ([16]byte, [8]byte, bool) {
+		sc, ok := c.Value(benchExtractorKey{}).(testSpanCarrier)
+		if !ok {
+			return [16]byte{}, [8]byte{}, false
+		}
+		return sc.trace, [8]byte{sc.trace[0]}, true
+	}
+	benchmarkCallNoop(b, ctx, WithTraceExtractor(extractor))
 }
 
 func openFDCount(t *testing.T) int {

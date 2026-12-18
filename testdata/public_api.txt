@@ -15,6 +15,8 @@ const MaxPoolSize
 func (b *Buffer) Bytes() []byte
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
+func (d *LogDrainer) Close() error
+func (d *LogDrainer) Flush() int
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) Close() error
@@ -26,6 +28,7 @@ func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
 func AdviseMemoryLimit(total int64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
+func NewLogDrainer(handler slog.Handler, interval time.Duration) *LogDrainer
 func Open(opts ...Option) (*Handle, error)
 func Shutdown(drain time.Duration) error
 func Stats() AllocStats
@@ -35,6 +38,7 @@ func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
+func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Option
 type AllocStats struct {
 	LiveBytes  uint64
 	PeakBytes  uint64
@@ -45,6 +49,9 @@ type Buffer struct {
 }
 type Error = ffi.Error
 type Handle struct {
+	// contains filtered or unexported fields
+}
+type LogDrainer struct {
 	// contains filtered or unexported fields
 }
 type Option func(*handleConfig)

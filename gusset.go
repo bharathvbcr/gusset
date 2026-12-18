@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/traceextract"
 )
 
 // Re-exported error types and sentinels for errors.Is matching.
@@ -446,7 +447,7 @@ func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 //
 // An opcode that does not fit in the header's u32 is an error. Narrowing it
 // used to store the low 32 bits, and `1<<32` became 0 — the diagnostic engine.
-func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi.CallHeader, error) {
+func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, extractor func(context.Context) ([16]byte, [8]byte, bool)) (ffi.CallHeader, error) {
 	header := ffi.CallHeader{
 		Flags:    flags,
 		Reserved: defaultOpcode,
@@ -456,10 +457,13 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi
 		return header, nil
 	}
 
-	if sc, ok := ctx.Value(SpanContextKey).(TraceCarrier); ok && sc != nil {
-		if err := readTraceCarrier(sc, &header); err != nil {
-			return header, err
-		}
+	tid, sid, ok, err := traceextract.Extract(ctx, extractor, SpanContextKey)
+	if err != nil {
+		return header, err
+	}
+	if ok {
+		header.TraceID = tid
+		header.SpanID = sid
 	}
 
 	if opVal := ctx.Value(OpcodeContextKey); opVal != nil {
@@ -503,14 +507,13 @@ func stampTimeout(ctx context.Context, header *ffi.CallHeader) {
 // reflect would refuse carriers whose methods are nil-safe; recovering keeps
 // those working and costs nothing unless a carrier is present. The defer is
 // open-coded, so the hot path stays allocation-free.
-func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("gusset: trace carrier %T panicked: %v", sc, r)
-		}
-	}()
-	header.TraceID = sc.TraceID()
-	header.SpanID = sc.SpanID()
+func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) error {
+	tid, sid, err := traceextract.ReadCarrier(sc)
+	if err != nil {
+		return err
+	}
+	header.TraceID = tid
+	header.SpanID = sid
 	return nil
 }
 
