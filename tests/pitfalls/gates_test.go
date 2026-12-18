@@ -45,6 +45,9 @@ const cgocheckViolationEnv = "GUSSET_TEST_CGOCHECK_VIOLATE"
 //   - with it off, the violation must go through, which confirms the test is
 //     detecting the flag rather than something else.
 func TestGate_CgoCheck2IsArmedWhenRequested(t *testing.T) {
+	if !cgoprobe.Available {
+		t.Skip("cgocheck2 gate requires cgo")
+	}
 	if os.Getenv(cgocheckViolationEnv) == "1" {
 		// Child process: commit the violation and exit 0 if it was allowed.
 		cgoprobe.StoreGoPointerIntoCMemory()
