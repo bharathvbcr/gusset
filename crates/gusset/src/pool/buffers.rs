@@ -74,9 +74,10 @@ impl Handle {
         if self.poisoned.load(Ordering::Acquire) {
             return Err("handle is poisoned".to_string());
         }
+        let budget = self.active_budget();
         self.register(|| {
             Ok(BufferSlot::new(
-                RawBuffer::allocate(len)?,
+                RawBuffer::allocate_budgeted(len, budget)?,
                 false,
                 caller_held,
             ))
@@ -115,6 +116,13 @@ impl Handle {
         self.register(|| RawBuffer::from_bytes(data).map(BufferSlot::output))
     }
 
+    /// Copies `data` into a new buffer charged against the handle's buffer budget
+    /// without discarding completed results when the budget is full.
+    pub(crate) fn buf_from_bytes_charged(&self, data: &[u8]) -> Result<(u64, *mut u8), String> {
+        let budget = self.active_budget();
+        self.register(|| RawBuffer::from_bytes_charged(data, budget).map(BufferSlot::output))
+    }
+
     /// Registers an engine's `BufferAlloc` output as a result buffer, zero-copy.
     ///
     /// Runs on the worker after the engine's own `catch_unwind`, under the
@@ -132,9 +140,10 @@ impl Handle {
                 MAX_BUFFER_BYTES
             ));
         }
+        let budget = self.active_budget();
         let adopted = self.register(|| {
-            RawBuffer::adopt(out)
-                .or_else(|foreign| RawBuffer::from_bytes(&foreign))
+            RawBuffer::adopt_charged(out, budget.clone())
+                .or_else(|foreign| RawBuffer::from_bytes_charged(&foreign, budget))
                 .map(BufferSlot::output)
         });
         match adopted {
@@ -225,7 +234,7 @@ pub(super) fn materialize_result(handle: &Handle, result: JobResult) -> JobResul
             MAX_BUFFER_BYTES
         )),
         JobResult::Ok(data) if data.len() > MAX_INLINE_INPUT => {
-            match handle.buf_from_bytes(&data) {
+            match handle.buf_from_bytes_charged(&data) {
                 Ok((id, _)) => JobResult::Buffer(id),
                 Err(e) => JobResult::Err(e),
             }

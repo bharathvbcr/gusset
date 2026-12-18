@@ -34,7 +34,7 @@ func rawRingHandle(t *testing.T) (unsafe.Pointer, ffi.Ring, *os.File) {
 	}
 	_ = w.Close()
 	_ = syscall.SetNonblock(wfd, true)
-	h, err := ffi.HandleOpen(1, wfd)
+	h, err := ffi.HandleOpen(1, wfd, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

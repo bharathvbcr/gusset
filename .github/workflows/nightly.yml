@@ -203,7 +203,7 @@ jobs:
             --test rust_deadline --test rust_counting_flip \
             --test engine_registry_recovery --test boundary_props \
             --test log_ring_props --test log_ring_contention \
-            --test take_ownership
+            --test take_ownership --test buffer_budget_cap
 
       # These two compare /proc/self/{fd,task} with a baseline and hold under
       # ASan. resource_hygiene is not here: it counts glibc malloc arenas and

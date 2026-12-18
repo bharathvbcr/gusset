@@ -27,6 +27,7 @@ pub use engine::{
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
 
+use crate::ffi::alloc::BufferBudget;
 use crate::ffi::guard::install_panic_hook;
 use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
 use buffers::BufferSlot;
@@ -261,6 +262,9 @@ pub struct Handle {
     /// (`gusset_handle_ring`). Until then, and for any host that never does,
     /// completions go through the pipe.
     ring: std::sync::OnceLock<Arc<ring::Ring>>,
+    /// Per-handle ceiling on live Rust buffer bytes (`WithBufferBudget`).
+    /// `limit == 0` means unlimited.
+    budget: Arc<BufferBudget>,
 }
 
 /// Default worker count when the caller passes 0.
@@ -345,7 +349,18 @@ impl Handle {
     /// failures (`sys::set_nonblocking`). On success Gusset owns it and has made
     /// it non-blocking (and NOSIGPIPE on Darwin).
     pub fn open(pool_size: u32, pipe_write_fd: i32) -> Result<Arc<Self>, String> {
-        Self::open_classified(pool_size, pipe_write_fd).map_err(PoolError::into_message)
+        Self::open_classified(pool_size, pipe_write_fd, 0).map_err(PoolError::into_message)
+    }
+
+    /// Opens a new handle with a dedicated worker pool and a per-handle Rust
+    /// buffer budget in bytes (`0` means unlimited).
+    pub fn open_with_budget(
+        pool_size: u32,
+        pipe_write_fd: i32,
+        buffer_budget: u64,
+    ) -> Result<Arc<Self>, String> {
+        Self::open_classified(pool_size, pipe_write_fd, buffer_budget)
+            .map_err(PoolError::into_message)
     }
 
     /// [`Handle::open`] with the refusal classified: a pool size over the
@@ -354,6 +369,7 @@ impl Handle {
     pub(crate) fn open_classified(
         pool_size: u32,
         pipe_write_fd: i32,
+        buffer_budget: u64,
     ) -> Result<Arc<Self>, PoolError> {
         install_panic_hook();
 
@@ -427,6 +443,9 @@ impl Handle {
             respawn_lock: Mutex::new(()),
             inline_ok,
             ring: std::sync::OnceLock::new(),
+            budget: Arc::new(BufferBudget::new(
+                usize::try_from(buffer_budget).unwrap_or(usize::MAX),
+            )),
         });
 
         // Store weak self reference for worker threads. If this were skipped the
@@ -629,6 +648,27 @@ impl Handle {
     /// Returns pool size.
     pub fn pool_size(&self) -> usize {
         self.pool_size
+    }
+
+    /// Returns the handle's configured buffer budget (`0` = unlimited).
+    pub fn buffer_budget(&self) -> usize {
+        self.budget.limit()
+    }
+
+    /// Returns the handle's currently live budgeted Rust buffer bytes.
+    pub fn buffer_live_bytes(&self) -> usize {
+        self.budget.live_bytes()
+    }
+
+    /// Returns a cloned handle budget when a cap is configured, or `None`
+    /// when the handle is unlimited (`buffer_budget == 0`).
+    #[inline]
+    pub(crate) fn active_budget(&self) -> Option<Arc<BufferBudget>> {
+        if self.budget.is_limited() {
+            Some(Arc::clone(&self.budget))
+        } else {
+            None
+        }
     }
 }
 

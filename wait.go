@@ -122,7 +122,12 @@ func (s *handleState) waitBuffer(ctx context.Context, ticket uint64) (*Buffer, e
 		if hook := testHookBeforeTakeView.Load(); hook != nil {
 			(*hook)(s)
 		}
-		buf := newBufferFromRaw(s, takeID, res.data)
+		var charge int64
+		if s.bufBudget > 0 {
+			charge = int64(len(res.data))
+			s.chargeBudget(charge)
+		}
+		buf := newBufferCharged(s, takeID, res.data, charge)
 		s.cgoMu.RUnlock()
 		return buf, nil
 	}
