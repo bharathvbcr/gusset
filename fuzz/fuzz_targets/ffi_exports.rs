@@ -18,7 +18,10 @@
 #![no_main]
 #![allow(unsafe_code)]
 
-use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+use gusset::ffi::status::{
+    FfiStatus, FFI_BAD_ARG, FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_OK, FFI_PANIC,
+    FFI_POISONED, FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE,
+};
 use gusset::ffi::{
     gusset_abi_fields, gusset_abi_layout, gusset_alloc_stats, gusset_buf_alloc, gusset_buf_free,
     gusset_cancel, gusset_cancel_all, gusset_drain_logs, gusset_handle_close, gusset_handle_open,
@@ -95,7 +98,15 @@ struct Rig {
 fn documented(code: i32) -> bool {
     matches!(
         code,
-        FFI_OK | FFI_ERR | FFI_PANIC | FFI_POISONED | FFI_BAD_ARG
+        FFI_OK
+            | FFI_ERR
+            | FFI_PANIC
+            | FFI_POISONED
+            | FFI_BAD_ARG
+            | FFI_CANCELLED
+            | FFI_DEADLINE_EXCEEDED
+            | FFI_SHUTDOWN
+            | FFI_SHUTDOWN_INCOMPLETE
     )
 }
 
