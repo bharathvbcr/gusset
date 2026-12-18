@@ -30,6 +30,7 @@ use common::{make_pipe, read_ticket};
 fn both(call: impl Fn(*mut FfiStatus) -> i32) -> (i32, i32) {
     let mut st = FfiStatus::ok();
     let with = call(&mut st);
+    // SAFETY: `st` was initialized by `call(&mut st)` and is freed once here.
     unsafe { gusset_status_free(&mut st) };
     let without = call(ptr::null_mut());
     (with, without)
@@ -44,6 +45,7 @@ fn open(pool: u32) -> Open {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
     let mut st = FfiStatus::ok();
+    // SAFETY: `&mut handle` and `&mut st` are valid local out pointers.
     let code = unsafe { gusset_handle_open(pool, w, &mut handle, &mut st) };
     if code != FFI_OK {
         panic!("open failed with {code}");
@@ -52,8 +54,10 @@ fn open(pool: u32) -> Open {
 }
 
 fn close(o: Open) {
+    // SAFETY: `o.handle` was returned by `gusset_handle_open` and has not been closed yet; null status is allowed.
     let code = unsafe { gusset_handle_close(o.handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
+    // SAFETY: `o.read_fd` is the pipe read end created by `make_pipe()` and owned by `o`.
     unsafe { libc::close(o.read_fd) };
 }
 
@@ -63,6 +67,7 @@ fn submit(o: &Open, input: &[u8]) -> u64 {
         ..Default::default()
     };
     let mut ticket = 0u64;
+    // SAFETY: `o.handle` is live, `header` and `ticket` are valid locals, `input` is a valid slice, and null status is allowed.
     let code = unsafe {
         gusset_submit(
             o.handle,
@@ -85,6 +90,7 @@ fn handle_open_failure_reports_the_same_code_without_a_status() {
     let (with, without) = both(|st| {
         let mut h: *mut Handle = ptr::null_mut();
         // A negative fd is refused by Handle::open, after the null checks.
+        // SAFETY: `&mut h` is a valid local out pointer and `st` is either null or a valid `FfiStatus` from `both`.
         unsafe { gusset_handle_open(1, -1, &mut h, st) }
     });
     // FFI_BAD_ARG since DECISIONS.md 2026-10-24 (owner decision 2026-10-13): a
@@ -108,6 +114,7 @@ fn take_of_an_unknown_ticket_reports_the_same_code_without_a_status() {
         let mut id = 0u64;
         let mut p: *mut u8 = ptr::null_mut();
         let mut len = 0usize;
+        // SAFETY: `o.handle` is live, all out pointers are valid locals, and `st` is null or valid `FfiStatus`.
         unsafe { gusset_take(o.handle, 0xDEAD_BEEF, &mut id, &mut p, &mut len, st) }
     });
     assert_eq!(with, FFI_ERR, "control: the status path reports FFI_ERR");
@@ -128,6 +135,7 @@ fn take_of_a_panicked_job_reports_ffi_panic_without_a_status() {
     let mut id = 0u64;
     let mut p: *mut u8 = ptr::null_mut();
     let mut len = 0usize;
+    // SAFETY: `o.handle` is live, all out pointers are valid locals, and null status is allowed.
     let code = unsafe { gusset_take(o.handle, ticket, &mut id, &mut p, &mut len, ptr::null_mut()) };
     assert_eq!(
         code, FFI_PANIC,

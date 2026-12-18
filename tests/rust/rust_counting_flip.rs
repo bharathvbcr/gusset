@@ -25,6 +25,7 @@ fn a_buffer_counted_by_hand_is_uncounted_after_the_flag_flips() {
     // An adopter calling a non-global Counting directly flips the flag.
     let direct = Counting::new(System);
     let layout = Layout::from_size_align(64, 8).unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: `layout` has non-zero size (64) and power-of-two alignment (8); `p` is checked non-null before `dealloc`.
     unsafe {
         let p = direct.alloc(layout);
         assert!(!p.is_null());

@@ -41,6 +41,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
     assert_eq!(
+        // SAFETY: `&mut handle` is a valid local out pointer and null status is allowed.
         unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) },
         FFI_OK
     );
@@ -49,6 +50,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
     let header = CallHeader::default();
     let input = [0u8; 1];
     let mut ticket = 0u64;
+    // SAFETY: `handle` is live, `header` and `ticket` are valid locals, `input` is a valid slice, and null status is allowed.
     let code = unsafe {
         gusset_submit(
             handle,
@@ -67,6 +69,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
     let mut id = 0u64;
     let mut p: *mut u8 = ptr::null_mut();
     let mut len = 0usize;
+    // SAFETY: `handle` is live, all out pointers are valid locals, and null status is allowed.
     let code = unsafe { gusset_take(handle, ticket, &mut id, &mut p, &mut len, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
     assert_eq!(len, RESULT_LEN);
@@ -78,6 +81,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
         "a small result is copied into a registry buffer and returned unflagged"
     );
     assert_eq!(
+        // SAFETY: `gusset_take` returned a live registry buffer of `len` initialized bytes at `p`.
         unsafe { std::slice::from_raw_parts(p, len) },
         [7u8; RESULT_LEN]
     );
@@ -94,6 +98,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
         "the registry holds that buffer until it is freed"
     );
 
+    // SAFETY: `handle` is live and `id & !TAKE_OWNED_FLAG` is the buffer id returned by `gusset_take`.
     let code = unsafe { gusset_buf_free(handle, id & !TAKE_OWNED_FLAG, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
     assert_eq!(
@@ -103,6 +108,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
     );
 
     assert_eq!(
+        // SAFETY: `handle` was returned by `gusset_handle_open` and is closed once here; null status is allowed.
         unsafe { gusset_handle_close(handle, ptr::null_mut()) },
         FFI_OK
     );

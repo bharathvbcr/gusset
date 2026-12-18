@@ -20,6 +20,9 @@ links = "gusset"
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[lints]
+workspace = true
+
 [dependencies]
 static_assertions = "1.1"
 libc = "0.2"

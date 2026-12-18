@@ -44,6 +44,7 @@ fn register_engine_rejects_opcode_zero() {
         "the refused opcode-0 handler ran"
     );
     handle.close().must("close");
+    // SAFETY: `r` is the pipe read end created by `make_pipe()` and owned by this test.
     unsafe {
         libc::close(r);
     }
@@ -79,6 +80,7 @@ fn register_engine_does_not_overwrite_an_opcode() {
         other => panic!("unexpected result: {other:?}"),
     }
     handle.close().must("close");
+    // SAFETY: `r` is the pipe read end created by `make_pipe()` and owned by this test.
     unsafe {
         libc::close(r);
     }
@@ -165,6 +167,7 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
 
     poisoned.close().must("close poisoned");
     live.close().must("close live");
+    // SAFETY: `r1` and `r2` are the pipe read ends created by `make_pipe()` and owned by this test.
     unsafe {
         libc::close(r1);
         libc::close(r2);
@@ -231,6 +234,7 @@ fn close_returns_while_a_worker_ignores_cancel() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
+    // SAFETY: `r` is the pipe read end created by `make_pipe()` and owned by this test.
     unsafe {
         libc::close(r);
     }

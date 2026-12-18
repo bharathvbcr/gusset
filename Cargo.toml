@@ -15,12 +15,16 @@ repository = "https://github.com/bharathvbcr/gusset"
 homepage = "https://gusset.vbcr.dev"
 documentation = "https://docs.rs/gusset"
 
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [profile.dev]
 panic = "unwind"
 overflow-checks = true
 
 [profile.release]
 panic = "unwind"
+overflow-checks = true
 codegen-units = 1
 lto = "fat"
 opt-level = 3

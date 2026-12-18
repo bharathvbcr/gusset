@@ -19,3 +19,7 @@ crate-type = ["staticlib", "rlib"]
 gusset_core = { package = "gusset", path = "../../../crates/gusset" }
 
 [workspace]
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
