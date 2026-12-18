@@ -58,6 +58,9 @@ var gatedBenchmarks = []string{
 // manualOnlyBenchmarks are not in the bench job. The value is why, and it must
 // not be empty.
 var manualOnlyBenchmarks = map[string]string{
+	".:BenchmarkCallNoopExtractor":                "compares WithTraceExtractor against BenchmarkCallNoopBare/Traced via interleaved runs (not present on earlier base commits); run with `go test -run '^$' -bench 'BenchmarkCallNoop(Bare|Traced|Extractor)' -benchmem .`.",
+	".:BenchmarkDrainLogsEmpty":                   "verifies zero-allocation empty-ring DrainLogs polling in LogDrainer (0 B/op, 0 allocs/op); run with `go test -run '^$' -bench BenchmarkDrainLogsEmpty -benchmem .`.",
+	".:BenchmarkDrainLogsBurst":                   "compares LogDrainer's reusable 64 KiB buffer against per-poll 64 KiB allocation on a 100-event JSONL burst; run with `go test -run '^$' -bench BenchmarkDrainLogsBurst -benchmem .`.",
 	"bench:BenchmarkHandleChurn":                  "one Open plus Close is worker-thread start and join, dominated by the kernel and the runner's load, the same reason BenchmarkSupervisorRestart is manual-only; it swings past the gate's 10% between identical runs. Package bench runs whole, so every whole-package run excludes it with -skip (TestWholePackageBenchRunsSkipManualOnlyBenchmarks). Run it by hand with `go test -run '^$' -bench HandleChurn ./bench/`.",
 	"internal/isolate:BenchmarkSupervisorRestart": "one restart is a kill plus a process start and handshake, dominated by the kernel and the runner's load; it swings well past the gate's 10% between identical runs, so gating it would fail on noise. Record it with RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh OUT 1s COUNT BenchmarkSupervisorRestart.",
 

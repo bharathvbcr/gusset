@@ -4,6 +4,7 @@ use super::buffers::materialize_result;
 use super::engine::default_dispatch;
 use super::{lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
 use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
+use crate::ffi::{log_structured, LogContext, LogLevel};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -155,6 +156,7 @@ fn deliver(
     ticket: u64,
     result: JobResult,
     wants_inline: bool,
+    log_ctx: &LogContext,
     #[cfg(test)] trace: [u8; 16],
 ) {
     let Some(h) = weak.upgrade() else {
@@ -174,14 +176,18 @@ fn deliver(
         }),
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        h.complete(ticket, result, wants_inline)
+        h.complete(ticket, result, wants_inline, log_ctx)
     })) {
         if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
-            crate::ffi::log_event(&format!(
-                "gusset: panic while publishing the completion for ticket {}: {}; \
-                 the handle is poisoned and the ticket may have no completion",
-                ticket, msg
-            ));
+            log_structured(
+                LogLevel::Error,
+                &format!(
+                    "gusset: panic while publishing the completion for ticket {}: {}; \
+                     the handle is poisoned and the ticket may have no completion",
+                    ticket, msg
+                ),
+                log_ctx,
+            );
         }
     }
     // Test-only: a fault in `deliver` itself, past both inner guards.
@@ -228,11 +234,18 @@ impl Handle {
             let outcome = match s.ready.recv_timeout(left) {
                 Ok(r) => r,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    crate::ffi::log_event(&format!(
-                        "gusset: worker gusset-w{} did not report ready within {:?}; \
-                         continuing without confirmation of its sigaltstack",
-                        s.worker_id, WORKER_READY_TIMEOUT
-                    ));
+                    log_structured(
+                        LogLevel::Warn,
+                        &format!(
+                            "gusset: worker gusset-w{} did not report ready within {:?}; \
+                             continuing without confirmation of its sigaltstack",
+                            s.worker_id, WORKER_READY_TIMEOUT
+                        ),
+                        &LogContext {
+                            handle_id: Some(self.id),
+                            ..Default::default()
+                        },
+                    );
                     Ok(())
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
@@ -292,6 +305,7 @@ impl Handle {
             let exit_delay_ms = super::tests::injected_delay_ms(&super::tests::DELAY_AFTER_EXIT);
 
             let weak_clone = weak_handle.clone();
+            let handle_id = self.id;
             let exited = Arc::clone(&self.exited);
             let receiver_clone = Arc::clone(&self.receiver);
             // Monotonic, so a respawned worker never reuses a retired worker's name
@@ -328,12 +342,20 @@ impl Handle {
                     // process exits (status 141) — from a completion write, or
                     // from the panic hook printing to a closed stderr. Blocked
                     // here, the write returns EPIPE and is handled as an error.
+                    let worker_log_ctx = LogContext {
+                        handle_id: Some(handle_id),
+                        ..Default::default()
+                    };
                     if !sys::block_sigpipe_on_this_thread() {
-                        crate::ffi::log_event(&format!(
-                            "gusset: worker gusset-w{} could not block SIGPIPE; a write to a \
-                             closed pipe from this thread will terminate the process",
-                            worker_id
-                        ));
+                        log_structured(
+                            LogLevel::Warn,
+                            &format!(
+                                "gusset: worker gusset-w{} could not block SIGPIPE; a write to a \
+                                 closed pipe from this thread will terminate the process",
+                                worker_id
+                            ),
+                            &worker_log_ctx,
+                        );
                     }
 
                     // I5/R8: a staticlib never runs std::rt::init, so nothing has
@@ -363,7 +385,11 @@ impl Handle {
                                  (I5/R8)",
                                 worker_id
                             );
-                            crate::ffi::log_event(&format!("gusset: {}", msg));
+                            log_structured(
+                                LogLevel::Error,
+                                &format!("gusset: {}", msg),
+                                &worker_log_ctx,
+                            );
                             #[cfg(test)]
                             std::thread::sleep(std::time::Duration::from_millis(
                                 super::tests::FAILING_WORKER_MS.load(Ordering::Acquire),
@@ -382,19 +408,27 @@ impl Handle {
                     // until a deep engine blew the stack in production.
                     match sys::current_thread_stack_size() {
                         Some(got) if got < WORKER_STACK_SIZE => {
-                            crate::ffi::log_event(&format!(
-                                "gusset: worker gusset-w{} has a {} byte stack, below the \
-                                 requested {} bytes; deep engine recursion may overflow (I5/R8)",
-                                worker_id, got, WORKER_STACK_SIZE
-                            ));
+                            log_structured(
+                                LogLevel::Warn,
+                                &format!(
+                                    "gusset: worker gusset-w{} has a {} byte stack, below the \
+                                     requested {} bytes; deep engine recursion may overflow (I5/R8)",
+                                    worker_id, got, WORKER_STACK_SIZE
+                                ),
+                                &worker_log_ctx,
+                            );
                         }
                         Some(_) => {}
                         None => {
-                            crate::ffi::log_event(&format!(
-                                "gusset: worker gusset-w{} could not read back its stack size; \
-                                 the 8 MiB guarantee is unverified on this platform (I5/R8)",
-                                worker_id
-                            ));
+                            log_structured(
+                                LogLevel::Warn,
+                                &format!(
+                                    "gusset: worker gusset-w{} could not read back its stack size; \
+                                     the 8 MiB guarantee is unverified on this platform (I5/R8)",
+                                    worker_id
+                                ),
+                                &worker_log_ctx,
+                            );
                         }
                     }
 
@@ -406,11 +440,19 @@ impl Handle {
                             None => break,
                         };
                         let ticket = unit.ticket;
+                        let header = *unit.ctx.header();
+                        let job_log_ctx = LogContext {
+                            trace_id: Some(header.trace_id),
+                            span_id: Some(header.span_id),
+                            handle_id: Some(handle_id),
+                            opcode: Some(header.reserved),
+                            ticket: Some(ticket),
+                        };
                         #[cfg(test)]
-                        let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
+                        let kill_me = header.trace_id == super::tests::KILL_TRACE;
                         #[cfg(test)]
-                        let trace = unit.ctx.header().trace_id;
-                        let wants_inline = unit.ctx.header().flags
+                        let trace = header.trace_id;
+                        let wants_inline = header.flags
                             & crate::header::GUSSET_FLAG_INLINE_COMPLETION
                             != 0;
 
@@ -446,6 +488,7 @@ impl Handle {
                                 ticket,
                                 result,
                                 wants_inline,
+                                &job_log_ctx,
                                 #[cfg(test)]
                                 trace,
                             )
@@ -454,11 +497,15 @@ impl Handle {
                             if let JobResult::Panic { msg, .. } =
                                 caught_panic(&weak_clone, payload, |msg| msg)
                             {
-                                crate::ffi::log_event(&format!(
-                                    "gusset: panic delivering the completion for ticket {}: \
-                                     {}; the handle is poisoned",
-                                    ticket, msg
-                                ));
+                                log_structured(
+                                    LogLevel::Error,
+                                    &format!(
+                                        "gusset: panic delivering the completion for ticket {}: \
+                                         {}; the handle is poisoned",
+                                        ticket, msg
+                                    ),
+                                    &job_log_ctx,
+                                );
                             }
                             // `deliver` may not have reached its own removal.
                             if let Some(h) = weak_clone.upgrade() {

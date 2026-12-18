@@ -31,10 +31,11 @@ type callResult struct {
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
 type handleState struct {
-	ptr           unsafe.Pointer
-	callFlags     uint32
-	defaultOpcode uint32
-	sem           chan struct{}
+	ptr            unsafe.Pointer
+	callFlags      uint32
+	defaultOpcode  uint32
+	traceExtractor func(context.Context) ([16]byte, [8]byte, bool)
+	sem            chan struct{}
 	// ring is the attached completion ring, if any (Owner nil when not).
 	// drainPipe releases it once it has stopped reading.
 	ring      ffi.Ring
@@ -208,21 +209,22 @@ func Open(opts ...Option) (*Handle, error) {
 	}
 
 	state := &handleState{
-		ptr:           hPtr,
-		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
-		defaultOpcode: cfg.defaultOpcode,
-		bufBudget:     cfg.bufferBudget,
-		sem:           make(chan struct{}, cfg.poolSize),
-		ring:          ring,
-		pipe:          r,
-		drainDone:     make(chan struct{}),
-		closeDone:     make(chan struct{}),
-		pending:       make(map[uint64]chan callResult),
-		waitChans:     make([]chan callResult, 0, cfg.poolSize),
-		completed:     make(map[uint64]callResult),
-		semTickets:    make(map[uint64]struct{}),
-		abandoned:     make(map[uint64]struct{}),
-		takeIDs:       make(map[uint64]uint64),
+		ptr:            hPtr,
+		callFlags:      cfg.callFlags | ffi.FlagInlineCompletion,
+		defaultOpcode:  cfg.defaultOpcode,
+		traceExtractor: cfg.traceExtractor,
+		bufBudget:      cfg.bufferBudget,
+		sem:            make(chan struct{}, cfg.poolSize),
+		ring:           ring,
+		pipe:           r,
+		drainDone:      make(chan struct{}),
+		closeDone:      make(chan struct{}),
+		pending:        make(map[uint64]chan callResult),
+		waitChans:      make([]chan callResult, 0, cfg.poolSize),
+		completed:      make(map[uint64]callResult),
+		semTickets:     make(map[uint64]struct{}),
+		abandoned:      make(map[uint64]struct{}),
+		takeIDs:        make(map[uint64]uint64),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
