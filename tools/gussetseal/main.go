@@ -143,24 +143,51 @@ func checkPrefix(prefix string) error {
 	return nil
 }
 
-func seal(archive, prefix, out string) error {
+func seal(archive, prefix, out string) (retErr error) {
 	if err := checkPrefix(prefix); err != nil {
 		return err
 	}
 	if !strings.HasSuffix(out, ".a") {
 		return fmt.Errorf("output %q must end in .a", out)
 	}
-	if _, err := os.Stat(archive); err != nil {
+	inInfo, err := os.Stat(archive)
+	if err != nil {
 		return err
 	}
-	obj := strings.TrimSuffix(out, ".a") + ".o"
+	outInfo, err := os.Stat(out)
+	switch {
+	case err == nil:
+		if !os.SameFile(inInfo, outInfo) {
+			// A failed seal must leave nothing to link, not a previous build's
+			// archive.
+			if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("cannot remove existing %s: %w", out, err)
+			}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+
+	tmpDir, err := os.MkdirTemp(filepath.Dir(out), ".gussetseal-*")
+	if err != nil {
+		return fmt.Errorf("cannot create staging directory next to %s: %w", out, err)
+	}
+	defer func() {
+		if err := os.RemoveAll(tmpDir); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("cleanup %s: %w", tmpDir, err))
+		}
+	}()
+
+	base := strings.TrimSuffix(filepath.Base(out), ".a")
+	obj := filepath.Join(tmpDir, base+".o")
+	tmpOut := filepath.Join(tmpDir, filepath.Base(out))
 
 	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
 	defer cancel()
 
 	switch runtime.GOOS {
 	case "darwin":
-		list := strings.TrimSuffix(out, ".a") + ".exports"
+		list := filepath.Join(tmpDir, base+".exports")
 		if err := os.WriteFile(list, []byte("_"+prefix+"*\n"), 0o644); err != nil {
 			return err
 		}
@@ -215,18 +242,20 @@ func seal(archive, prefix, out string) error {
 	if err := verifyObject(obj, prefix); err != nil {
 		return fmt.Errorf("sealed object failed verification, %s not written: %w", out, err)
 	}
-	if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := run(ctx, env("AR", "ar"), "rcs", out, obj); err != nil {
+	if err := run(ctx, env("AR", "ar"), "rcs", tmpOut, obj); err != nil {
 		return err
 	}
 	// Verify what ships, not only what was verified: the archive must hold
 	// exactly the object that passed, byte for byte, plus only the padding
 	// Apple's ar writes.
-	if err := archiveHoldsExactly(out, obj); err != nil {
-		os.Remove(out)
-		return fmt.Errorf("%s does not hold the verified object, removed: %w", out, err)
+	if err := archiveHoldsExactly(tmpOut, obj); err != nil {
+		return fmt.Errorf("staged archive does not hold the verified object, %s not written: %w", out, err)
+	}
+	if err := os.Chmod(tmpOut, 0o644); err != nil {
+		return fmt.Errorf("cannot chmod %s: %w", tmpOut, err)
+	}
+	if err := os.Rename(tmpOut, out); err != nil {
+		return fmt.Errorf("cannot replace %s: %w", out, err)
 	}
 	return nil
 }
