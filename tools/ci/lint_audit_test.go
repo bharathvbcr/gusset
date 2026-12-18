@@ -77,14 +77,17 @@ func TestCargoDenyRunsBothWorkspacesWhateverTheFirstSays(t *testing.T) {
 		"both passes": {false, false},
 	} {
 		log := filepath.Join(t.TempDir(), "calls")
-		script := `case "$*" in *--manifest-path*) rc=` + b2s(c.failFuzz) + `;; *) rc=` + b2s(c.failRoot) + `;; esac
+		script := `case "$*" in *fuzz/Cargo.toml*) rc=` + b2s(c.failFuzz) + `;; *) rc=` + b2s(c.failRoot) + `;; esac
 echo "$*" >> "` + log + `"
 exit $rc`
 		path := shimDir(t, map[string]string{
 			"cargo-deny": `echo "cargo-deny ` + want + `"`,
 			"cargo":      script,
 		})
-		out, runErr := lint(t, map[string]string{"a.go": "package a\n"}, []string{path}, "cargo-deny")
+		out, runErr := lint(t, map[string]string{
+			"Cargo.toml":      "[workspace]\n",
+			"fuzz/Cargo.toml": "[workspace]\n",
+		}, []string{path}, "cargo-deny")
 		calls, _ := os.ReadFile(log)
 		if got := strings.Count(string(calls), "\n"); got != 2 {
 			t.Errorf("%s: cargo deny ran %d time(s), want 2 (root and fuzz):\n%s\n%s", name, got, calls, out)
