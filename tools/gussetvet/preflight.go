@@ -26,14 +26,6 @@ var valueFlags = map[string]bool{
 	"tag-matrix": true,
 }
 
-// knownBoolFlags are the boolean flags accepted by gussetvet.
-var knownBoolFlags = map[string]bool{
-	"nested-modules": true,
-	"r1":             true,
-	"r4":             true,
-	"r5":             true,
-}
-
 // passCovers describes what each analysis pass enforces, used in stderr warnings
 // whenever a pass is switched off on the command line.
 var passCovers = map[string]string{
