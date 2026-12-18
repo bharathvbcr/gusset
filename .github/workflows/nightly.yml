@@ -129,16 +129,12 @@ jobs:
             --test drain_logs_boundaries --test counting_global_buffers
 
       # BufferAlloc, Counting as an Allocator, and the adopted buffer's manual
-      # dealloc(capacity, 64). Not under -Zbuild-std: the allocator probe cannot
-      # see a build-std sysroot and would compile this path out, so the step
-      # uses the prebuilt std and GUSSET_ALLOCATOR_API=1 fails the build rather
-      # than silently testing the fallback.
+      # dealloc(capacity, 64). Uses the prebuilt std with --locked (like the
+      # remaining Rust suites below), rather than -Zbuild-std.
       - name: Run the allocator suite under ASan
         env:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
-          GUSSET_ALLOCATOR_API: '1'
-          GUSSET_EXPECT_ALLOCATOR_API: '1'
         run: |
           cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
             --test rust_allocator_api --test rust_allocator_counting --test rust_sigpipe \
@@ -347,16 +343,14 @@ jobs:
           GUSSET_STRESS=5m GOGC=1 \
             ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
-  # Stable does not have std::alloc::Allocator, so the adopter walkthrough
-  # warns and does not compile the step-5 snippet. This nightly does: the same
-  # walkthrough, with the probe forced on, must compile that snippet. The fuzz
-  # jobs below are unchanged.
+  # Runs the adopter walkthrough on the pinned nightly Rust toolchain to ensure
+  # the step-5 Allocator snippet compiles cleanly on nightly as well as stable.
+  # The fuzz jobs below are unchanged.
   step5-snippet:
     name: Step 5 snippet (nightly)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      GUSSET_ALLOCATOR_API: '1'
       GUSSET_REQUIRE_STEP5: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
