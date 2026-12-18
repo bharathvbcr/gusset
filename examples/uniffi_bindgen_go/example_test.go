@@ -78,7 +78,6 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 			cnt := t.opsCount
 			t.mu.Unlock()
 
-			w.WriteUint8(uniffi.StatusSuccess)
 			w.WriteFloat64(a + b)
 			w.WriteInt64(cnt)
 		case string(uniffi.OpSubtract):
@@ -87,7 +86,6 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 			cnt := t.opsCount
 			t.mu.Unlock()
 
-			w.WriteUint8(uniffi.StatusSuccess)
 			w.WriteFloat64(a - b)
 			w.WriteInt64(cnt)
 		case string(uniffi.OpMultiply):
@@ -96,43 +94,44 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 			cnt := t.opsCount
 			t.mu.Unlock()
 
-			w.WriteUint8(uniffi.StatusSuccess)
 			w.WriteFloat64(a * b)
 			w.WriteInt64(cnt)
 		case string(uniffi.OpDivide):
 			if b == 0.0 {
-				w.WriteUint8(uniffi.StatusError)
-				w.WriteInt32(int32(uniffi.MathErrDivisionByZero))
-				w.WriteString("division by zero")
-			} else {
-				t.mu.Lock()
-				t.opsCount++
-				cnt := t.opsCount
-				t.mu.Unlock()
-
-				w.WriteUint8(uniffi.StatusSuccess)
-				w.WriteFloat64(a / b)
-				w.WriteInt64(cnt)
+				return nil, &gusset.Error{
+					Code:       gusset.ErrGeneric.Code,
+					DomainCode: uint32(uniffi.MathErrDivisionByZero),
+					Msg:        "division by zero",
+				}
 			}
+			t.mu.Lock()
+			t.opsCount++
+			cnt := t.opsCount
+			t.mu.Unlock()
+
+			w.WriteFloat64(a / b)
+			w.WriteInt64(cnt)
 		case string(uniffi.OpSqrt):
 			if a < 0.0 {
-				w.WriteUint8(uniffi.StatusError)
-				w.WriteInt32(int32(uniffi.MathErrNegativeRoot))
-				w.WriteString("cannot compute square root of negative number")
-			} else {
-				t.mu.Lock()
-				t.opsCount++
-				cnt := t.opsCount
-				t.mu.Unlock()
-
-				w.WriteUint8(uniffi.StatusSuccess)
-				w.WriteFloat64(math.Sqrt(a))
-				w.WriteInt64(cnt)
+				return nil, &gusset.Error{
+					Code:       gusset.ErrGeneric.Code,
+					DomainCode: uint32(uniffi.MathErrNegativeRoot),
+					Msg:        "cannot compute square root of negative number",
+				}
 			}
+			t.mu.Lock()
+			t.opsCount++
+			cnt := t.opsCount
+			t.mu.Unlock()
+
+			w.WriteFloat64(math.Sqrt(a))
+			w.WriteInt64(cnt)
 		default:
-			w.WriteUint8(uniffi.StatusError)
-			w.WriteInt32(int32(uniffi.MathErrUnknownOp))
-			w.WriteString("unsupported operation: " + op)
+			return nil, &gusset.Error{
+				Code:       gusset.ErrGeneric.Code,
+				DomainCode: uint32(uniffi.MathErrUnknownOp),
+				Msg:        "unsupported operation: " + op,
+			}
 		}
 		return w.Bytes(), nil
 
@@ -158,7 +157,6 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 			res = makeReverse(res)
 		}
 
-		w.WriteUint8(uniffi.StatusSuccess)
 		w.WriteString(res)
 		w.WriteInt32(int32(len(res)))
 		return w.Bytes(), nil
@@ -186,7 +184,6 @@ func (t *referenceEngineTransport) Call(ctx context.Context, payload []byte) ([]
 			}
 		}
 
-		w.WriteUint8(uniffi.StatusSuccess)
 		w.WriteInt64(int64(delayMs))
 		w.WriteString("completed")
 		return w.Bytes(), nil
@@ -742,17 +739,15 @@ func TestAdversarial_ClientMalformedResponses(t *testing.T) {
 	ctx := context.Background()
 
 	malformedResponses := [][]byte{
-		{},                                      // completely empty
-		{0},                                     // status success but missing fields
-		{1},                                     // status error but missing code and message
-		{1, 0, 0, 0, 2},                         // status error + code, but missing message length
-		{1, 0, 0, 0, 2, 0, 0, 0, 5},             // status error + code + length 5, but missing message bytes
-		{1, 0, 0, 0, 2, 0xFF, 0xFF, 0xFF, 0xFF}, // status error + code + negative length
-		{0, 0, 0, 0, 0},                         // status success + 4 bytes (needs 8 for float64)
-		{0, 0, 0, 0, 0, 0, 0, 0},                // status success + empty string (4 bytes len) + only 3 bytes for int32/int64
-		{0, 0, 0, 0, 5},                         // status success + string length 5, but 0 bytes available
-		{99},                                    // completely unrecognized status code
-		{255, 255, 255, 255},                    // all 0xFF bytes
+		{},                          // completely empty
+		{0},                         // single byte
+		{0, 0, 0, 0},                // 4 bytes (too short for any response)
+		{0, 0, 0, 0, 0, 0, 0},       // empty string (4 bytes len) + only 3 bytes for int32
+		{0, 0, 0, 5},                // string length 5, but 0 bytes available
+		{0, 0, 0, 5, 'a', 'b'},      // string length 5, only 2 bytes available
+		{0xFF, 0xFF, 0xFF, 0xFF},    // negative string length
+		{0, 0, 0, 2, 0xFF, 0xFE, 0}, // invalid UTF-8 string
+		{1, 2, 3, 4, 5, 6, 7, 8, 9}, // 9 bytes (truncated int64 + string or float64 + int64)
 	}
 
 	for i, badResp := range malformedResponses {

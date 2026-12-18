@@ -19,10 +19,10 @@ pub mod sys;
 mod worker;
 
 pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
-pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
+pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED, DIAG_MODE_TYPED_ERROR};
 pub use engine::{
     clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    set_engine_handler, EngineFn,
+    register_typed_engine, set_engine_handler, set_typed_engine_handler, EngineFn,
 };
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
@@ -175,6 +175,73 @@ impl From<u64> for JobOutput {
     }
 }
 
+/// Structured error returned by an engine execution.
+///
+/// Carries a caller-defined `domain_code` (0 when unspecified, such as for
+/// plain `String` errors or runtime-generated refusals) alongside a UTF-8
+/// diagnostic message. `gusset_take` propagates `domain_code` into
+/// `FfiStatus.domain_code` without modifying completion ring or pipe framing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobError {
+    /// Caller-defined domain error code propagated into `FfiStatus.domain_code`.
+    pub domain_code: u32,
+    /// UTF-8 diagnostic error message.
+    pub message: String,
+}
+
+impl JobError {
+    /// Creates a `JobError` with an explicit domain error code and message.
+    pub fn new(domain_code: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain_code,
+            message: message.into(),
+        }
+    }
+
+    /// Creates a `JobError` with an explicit domain error code and an empty message.
+    pub fn code(domain_code: u32) -> Self {
+        Self {
+            domain_code,
+            message: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for JobError {}
+
+impl From<String> for JobError {
+    fn from(message: String) -> Self {
+        Self {
+            domain_code: 0,
+            message,
+        }
+    }
+}
+
+impl From<&str> for JobError {
+    fn from(message: &str) -> Self {
+        Self {
+            domain_code: 0,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<CancelReason> for JobError {
+    fn from(reason: CancelReason) -> Self {
+        Self {
+            domain_code: 0,
+            message: String::from(reason),
+        }
+    }
+}
+
 /// Result of job execution.
 #[derive(Debug)]
 pub enum JobResult {
@@ -183,7 +250,7 @@ pub enum JobResult {
     /// Succeeded with a Rust-owned buffer id (zero-copy egress, R16).
     Buffer(u64),
     /// Returned error.
-    Err(String),
+    Err(JobError),
     /// Panic caught by firewall with source location.
     Panic {
         /// Panic message string.

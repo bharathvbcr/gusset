@@ -105,6 +105,7 @@ typedef struct {
     const uint8_t* file;
     size_t file_len;
     uint32_t line;
+    uint32_t domain_code;
 } FfiStatus;
 
 /* Sizes and aligns are ordered: CallHeader, FfiStatus, AbiLayout, AllocStats. */

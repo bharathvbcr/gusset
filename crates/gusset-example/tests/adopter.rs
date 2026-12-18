@@ -122,10 +122,10 @@ fn adopter_engine_runs_and_displaces_the_diagnostic_engine() {
 
     // An unknown opcode is an engine error, not a panic and not a silent echo.
     match run(&handle, r, CallHeader::default(), &[99]) {
-        JobResult::Err(msg) => assert!(
-            msg.contains("unknown opcode"),
-            "expected an unknown-opcode error, got: {}",
-            msg
+        JobResult::Err(err) => assert!(
+            err.message.contains("unknown opcode") && err.domain_code == 0,
+            "expected an unknown-opcode error, got: {:?}",
+            err
         ),
         other => panic!("expected Err from the adopter engine, got {:?}", other),
     }
@@ -139,10 +139,10 @@ fn adopter_engine_runs_and_displaces_the_diagnostic_engine() {
         ..Default::default()
     };
     match run(&handle, r, flagged, &[1]) {
-        JobResult::Err(msg) => assert!(
-            msg.contains("unknown opcode"),
-            "the registered engine must win over the diagnostic flag, got: {}",
-            msg
+        JobResult::Err(err) => assert!(
+            err.message.contains("unknown opcode") && err.domain_code == 0,
+            "the registered engine must win over the diagnostic flag, got: {:?}",
+            err
         ),
         other => panic!(
             "diagnostic flag must not displace a registered engine, got {:?}",

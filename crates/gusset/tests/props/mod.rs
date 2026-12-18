@@ -579,9 +579,13 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
                 }
                 Ok(JobResult::Err(e)) => {
                     assert!(!diag, "diagnostic echo failed: {e}");
-                    assert!(e.contains("no engine handler registered"), "{e}");
+                    assert_eq!(
+                        e.domain_code, 0,
+                        "runtime error must have domain_code 0: {e}"
+                    );
+                    assert!(e.message.contains("no engine handler registered"), "{e}");
                     if h.reserved != 0 {
-                        assert!(e.contains(&format!("opcode {}", h.reserved)), "{e}");
+                        assert!(e.message.contains(&format!("opcode {}", h.reserved)), "{e}");
                     }
                 }
                 Ok(_) => panic!("unexpected result kind for a small echo"),
