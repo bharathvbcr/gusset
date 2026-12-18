@@ -47,6 +47,12 @@ jobs:
           toolchain: ${{ env.RUST_NIGHTLY }}
           components: miri
 
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
       # This previously ran `cargo miri test -p gusset --lib alloc header` against a
       # library that contained no unit tests whatsoever, so Miri reported success
       # having executed nothing. The pure modules now carry real tests
@@ -88,7 +94,7 @@ jobs:
       - name: Miri seed sweep over the ring handshake
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..32
-        run: cargo miri test -p gusset --lib pool::ring
+        run: go run ./tools/ci/cigate test-filtered -- cargo miri test -p gusset --lib pool::ring
 
   sanitizer:
     name: AddressSanitizer
@@ -265,10 +271,10 @@ jobs:
           go generate ./internal/ffi
 
       - name: Hammer under the race detector with GOGC=1
-        run: GUSSET_STRESS=5m GOGC=1 go test -race -run Hammer -count=1 -timeout 30m -v .
+        run: GUSSET_STRESS=5m GOGC=1 go run ./tools/ci/cigate test-filtered -- go test -race -run Hammer -count=1 -timeout 30m -v .
 
       - name: Hammer without the race detector (more operations)
-        run: GUSSET_STRESS=5m GOGC=1 go test -run Hammer -count=1 -timeout 30m -v .
+        run: GUSSET_STRESS=5m GOGC=1 go run ./tools/ci/cigate test-filtered -- go test -run Hammer -count=1 -timeout 30m -v .
 
   # The 2026-09-30 SIGSEGV (seed 1790763872967289580) was glibc faulting inside
   # gusset_take's 973-byte posix_memalign: the 992-byte tcache bin on that
@@ -315,9 +321,10 @@ jobs:
           cargo +stable build --locked --release -p gusset
           go generate ./internal/ffi
           go test -c -o hammer.test .
-          GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.perturb=165 \
-            GOTRACEBACK=crash GUSSET_STRESS=5m GOGC=1 \
-            ./hammer.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
+          go run ./tools/ci/cigate test-filtered \
+            -env GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.perturb=165 \
+            -env GOTRACEBACK=crash -env GUSSET_STRESS=5m -env GOGC=1 \
+            -- ./hammer.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
       # Rust instrumented with ASan, linked into a Go -asan binary, which brings
       # the ASan runtime and checks Go's own loads and stores, the unsafe.Slice
@@ -345,7 +352,7 @@ jobs:
             exit 1
           fi
           GUSSET_STRESS=5m GOGC=1 \
-            ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
+            go run ./tools/ci/cigate test-filtered -- ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
   # Stable does not have std::alloc::Allocator, so the adopter walkthrough
   # warns and does not compile the step-5 snippet. This nightly does: the same

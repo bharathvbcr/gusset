@@ -304,3 +304,99 @@ func TestGofmtStillExcludesBenchSeed(t *testing.T) {
 		t.Fatalf("exclusion or the real file is wrong: %v\n%s", err, out)
 	}
 }
+
+// $gobin must be prepended to PATH so pinned tools in GOBIN shadow older
+// system binaries already on PATH.
+func TestLintPrependsGoBinAheadOfSystemPath(t *testing.T) {
+	versions, err := os.ReadFile("versions.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantSC string
+	for _, l := range strings.Split(string(versions), "\n") {
+		if v, ok := strings.CutPrefix(l, "STATICCHECK_VERSION="); ok {
+			wantSC = strings.TrimPrefix(strings.TrimSpace(v), "v")
+		}
+	}
+	if wantSC == "" {
+		t.Fatal("versions.env pins no STATICCHECK_VERSION")
+	}
+
+	sysBin := t.TempDir()
+	goBin := t.TempDir()
+	// System staticcheck reports a stale version; GOBIN staticcheck reports the pinned version.
+	if err := os.WriteFile(filepath.Join(sysBin, "staticcheck"), []byte("#!/bin/sh\necho 'staticcheck 2020.1 (0.0.1)'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goBin, "staticcheck"), []byte("#!/bin/sh\necho 'staticcheck 2026.1 ("+wantSC+")'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"GOBIN=" + goBin,
+		"PATH=" + sysBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+	}
+	out, runErr := lint(t, map[string]string{
+		"go.mod": "module example.com/root\n\ngo 1.27\n",
+		"a.go":   "package root\n\nfunc F() {}\n",
+	}, env, "staticcheck")
+	if runErr != nil || !strings.Contains(out, "staticcheck PASS") {
+		t.Fatalf("lint.sh did not prefer GOBIN over system PATH: %v\n%s", runErr, out)
+	}
+}
+
+// Nested Go modules and nested standalone Cargo manifests must be discovered
+// and checked automatically without manual lists.
+func TestLintDiscoversNestedGoModulesAndCargoManifests(t *testing.T) {
+	// A vet bug planted inside a nested Go module must fail `lint.sh go-vet`.
+	out, err := lint(t, map[string]string{
+		"go.mod":         "module example.com/root\n\ngo 1.27\n",
+		"root.go":        "package root\n\nfunc Ok() {}\n",
+		"sub/go.mod":     "module example.com/sub\n\ngo 1.27\n",
+		"sub/bad_vet.go": "package sub\n\nimport \"fmt\"\n\nfunc Bad() { _ = fmt.Sprintf(\"%d\", \"not-an-int\") }\n",
+	}, nil, "go-vet")
+	if err == nil || !strings.Contains(out, "go-vet FAIL") {
+		t.Fatalf("vet bug in nested Go module sub/ was not caught:\n%s", out)
+	}
+	if !strings.Contains(out, "go vet [sub]") {
+		t.Errorf("expected nested module sub in output:\n%s", out)
+	}
+
+	// A nested standalone Cargo manifest must be checked by cargo-deny with --config deny.toml.
+	versions, err := os.ReadFile("versions.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantDeny string
+	for _, l := range strings.Split(string(versions), "\n") {
+		if v, ok := strings.CutPrefix(l, "CARGO_DENY_VERSION="); ok {
+			wantDeny = strings.TrimSpace(v)
+		}
+	}
+	logPath := filepath.Join(t.TempDir(), "cargo.log")
+	pathEnv := shimDir(t, map[string]string{
+		"cargo-deny": `echo "cargo-deny ` + wantDeny + `"`,
+		"cargo":      `echo "$*" >> "` + logPath + `"`,
+	})
+	out, err = lint(t, map[string]string{
+		"deny.toml":             "[advisories]\nversion = 2\n",
+		"Cargo.toml":            "[workspace]\nmembers = [\"crates/a\"]\n",
+		"crates/a/Cargo.toml":   "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+		"nested/Cargo.toml":     "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n\n[workspace]\n",
+		"other/deep/Cargo.toml": "[package]\nname = \"deep\"\nversion = \"0.1.0\"\n\n[workspace]\n",
+	}, []string{pathEnv}, "cargo-deny")
+	if err != nil || !strings.Contains(out, "cargo-deny PASS") {
+		t.Fatalf("cargo-deny failed on standalone manifests: %v\n%s", err, out)
+	}
+	calls, _ := os.ReadFile(logPath)
+	callsStr := string(calls)
+	if !strings.Contains(callsStr, "--manifest-path nested/Cargo.toml --config deny.toml check") {
+		t.Errorf("nested/Cargo.toml not checked with --config deny.toml:\n%s", callsStr)
+	}
+	if !strings.Contains(callsStr, "--manifest-path other/deep/Cargo.toml --config deny.toml check") {
+		t.Errorf("other/deep/Cargo.toml not checked with --config deny.toml:\n%s", callsStr)
+	}
+	if strings.Contains(callsStr, "crates/a/Cargo.toml") {
+		t.Errorf("workspace member crates/a/Cargo.toml should not be checked separately:\n%s", callsStr)
+	}
+}
