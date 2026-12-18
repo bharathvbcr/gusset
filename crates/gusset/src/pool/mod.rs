@@ -211,6 +211,7 @@ fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Represents an active Gusset runtime handle (I4).
 pub struct Handle {
+    id: u64,
     pool_size: usize,
     /// Completion-pipe write descriptor, or -1 when this handle does not own one.
     ///
@@ -315,6 +316,9 @@ static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 /// on every handle but the one that minted it, so `claim_output` refuses it.
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Handle-id counter shared by every handle in the process for structured log correlation.
+static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Reserves the next id, or refuses without advancing once the space is exhausted.
 fn reserve_id(counter: &AtomicU64) -> Result<u64, String> {
     loop {
@@ -408,6 +412,7 @@ impl Handle {
         let (sender, receiver) = JobQueue::new(pool_size * 2);
 
         let handle = Arc::new(Self {
+            id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
             pool_size,
             // Not owned yet: published below, only once the pool is fully up.
             pipe_write_fd: AtomicI32::new(-1),
@@ -462,6 +467,11 @@ impl Handle {
         }
 
         Ok(handle)
+    }
+
+    /// Process-unique handle identifier used in structured diagnostic log records.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Work units queued or running on this handle.
@@ -541,7 +551,7 @@ impl Handle {
         let ticket = reserve_id(&NEXT_TICKET)?;
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        let ctx = JobContext::new(header, Arc::clone(&cancel_flag));
+        let ctx = JobContext::with_ids(header, Arc::clone(&cancel_flag), self.id, ticket);
         let unit = WorkUnit {
             ticket,
             ctx,

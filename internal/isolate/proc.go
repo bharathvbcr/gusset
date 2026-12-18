@@ -172,6 +172,29 @@ type Proc struct {
 	// caller's deadline and the worker's exit are both ready. Nil outside
 	// tests; atomic for the same reason as killGate.
 	sendFailGate atomic.Pointer[func()]
+
+	// traceExtractor extracts trace and span IDs from a call context when
+	// gusset.SpanContextKey is not set (see WithTraceExtractor).
+	traceExtractor func(context.Context) ([16]byte, [8]byte, bool)
+}
+
+// Option configures a Proc started by [Start].
+type Option func(*procConfig)
+
+type procConfig struct {
+	traceExtractor func(context.Context) ([16]byte, [8]byte, bool)
+}
+
+// WithTraceExtractor configures a callback that extracts trace and span IDs
+// from the call context when [gusset.SpanContextKey] is not set.
+//
+// The extractor runs before pool permit acquisition with panic recovery,
+// matching [gusset.WithTraceExtractor]. Passing nil clears any previously
+// configured extractor.
+func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Option {
+	return func(c *procConfig) {
+		c.traceExtractor = fn
+	}
 }
 
 // Start runs cmd as a worker. cmd must run Serve reading its stdin and
@@ -181,8 +204,14 @@ type Proc struct {
 // command's environment cannot leave the child pointed at a dead descriptor.
 // cmd.Stdout and cmd.Stderr stay as the caller set them. ctx bounds the
 // handshake only: a worker that has not announced itself by then is killed.
-func Start(ctx context.Context, cmd *exec.Cmd) (*Proc, error) {
-	return start(ctx, cmd, nil, 0)
+func Start(ctx context.Context, cmd *exec.Cmd, opts ...Option) (*Proc, error) {
+	var cfg procConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return start(ctx, cmd, nil, 0, cfg.traceExtractor)
 }
 
 // start is Start with an optional supervisor signal. retire is nil for a Proc
@@ -190,7 +219,7 @@ func Start(ctx context.Context, cmd *exec.Cmd) (*Proc, error) {
 // return; the handshake failure path reaps the process that never became a
 // Proc. stall is the supervisor's StallTimeout; 0 turns the liveness rule off,
 // as it is for a bare Proc.
-func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.Duration) (*Proc, error) {
+func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.Duration, traceExtractor func(context.Context) ([16]byte, [8]byte, bool)) (*Proc, error) {
 	if ctx == nil {
 		return nil, gusset.ErrNilContext
 	}
@@ -253,18 +282,19 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 	}
 
 	p := &Proc{
-		cmd:        cmd,
-		stdin:      stdin,
-		rd:         rd,
-		sem:        make(chan struct{}, h.PoolSize),
-		writeMu:    make(chan struct{}, 1),
-		tickets:    make(map[uint64]*ticketState),
-		readerDone: make(chan struct{}),
-		procExited: make(chan struct{}),
-		closeDone:  make(chan struct{}),
-		retire:     retire,
-		stall:      stall,
-		pgid:       pgid,
+		cmd:            cmd,
+		stdin:          stdin,
+		rd:             rd,
+		sem:            make(chan struct{}, h.PoolSize),
+		writeMu:        make(chan struct{}, 1),
+		tickets:        make(map[uint64]*ticketState),
+		readerDone:     make(chan struct{}),
+		procExited:     make(chan struct{}),
+		closeDone:      make(chan struct{}),
+		retire:         retire,
+		stall:          stall,
+		pgid:           pgid,
+		traceExtractor: traceExtractor,
 	}
 	// Exactly one goroutine calls cmd.Wait. It runs beside the reader: Wait
 	// is what starts WaitDelay, and a grandchild holding the protocol write
@@ -605,7 +635,7 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 		return 0, true, gusset.ErrInputTooLarge
 	}
 	req := request{Op: opSubmit, In: in}
-	if err := readContext(ctx, &req); err != nil {
+	if err := readContext(ctx, &req, p.traceExtractor); err != nil {
 		return 0, true, err
 	}
 
@@ -1042,7 +1072,7 @@ func (p *Proc) close(budget time.Duration) error {
 	return p.closeErr
 }
 
-func readContext(ctx context.Context, req *request) error {
+func readContext(ctx context.Context, req *request, traceExtractor func(context.Context) ([16]byte, [8]byte, bool)) error {
 	if sc, ok := ctx.Value(gusset.SpanContextKey).(gusset.TraceCarrier); ok && sc != nil {
 		// `sc != nil` is true for an interface holding a typed nil. gusset's
 		// readTraceCarrier recovers the same panic; it is unexported, and a
@@ -1065,6 +1095,30 @@ func readContext(ctx context.Context, req *request) error {
 			return err
 		}
 		req.Trace = &trace
+	} else if traceExtractor != nil {
+		var trace [24]byte
+		var ok bool
+		err := func() (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("gusset: trace extractor panicked: %v", r)
+				}
+			}()
+			var tid [16]byte
+			var sid [8]byte
+			tid, sid, ok = traceExtractor(ctx)
+			if ok {
+				copy(trace[:16], tid[:])
+				copy(trace[16:], sid[:])
+			}
+			return nil
+		}()
+		if err != nil {
+			return err
+		}
+		if ok {
+			req.Trace = &trace
+		}
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
 		op, ok := v.(uint32)

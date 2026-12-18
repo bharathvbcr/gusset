@@ -146,54 +146,78 @@ fn describe_as_static(s: &str) -> String {
 
 const LOG_RING_CAPACITY: usize = 65536;
 
-/// Reference model of the log ring from its documentation (`log_event`,
-/// `append_line`, `gusset_drain_logs`). It evicts one line at a time, the
-/// specification `evict_cut` meets in a single cut.
+/// Reference model of the binary-framed log ring (`log_event`, `append_frame`,
+/// `gusset_drain_logs`). Stores whole messages and models frame-level eviction
+/// and whole-frame drains.
 #[derive(Default)]
 struct LogModel {
-    ring: Vec<u8>,
+    frames: VecDeque<Vec<u8>>,
+    total_bytes: usize,
 }
 
 impl LogModel {
     fn append(&mut self, line: &str) {
-        let max_payload = LOG_RING_CAPACITY - 1;
+        let max_payload = gusset::ffi::LOG_FRAME_MAX_LEN - gusset::ffi::LOG_FRAME_HEADER_LEN;
         let mut end = line.len().min(max_payload);
-        while !line.is_char_boundary(end) {
+        while end > 0 && !line.is_char_boundary(end) {
             end -= 1;
         }
-        let needed = end + 1;
-        while self.ring.len() + needed > LOG_RING_CAPACITY {
-            match self.ring.iter().position(|&b| b == b'\n') {
-                Some(nl) => {
-                    self.ring.drain(..=nl);
-                }
-                None => {
-                    self.ring.clear();
-                    break;
-                }
+        let msg = line.as_bytes()[..end].to_vec();
+        let frame_len = gusset::ffi::LOG_FRAME_HEADER_LEN + msg.len();
+        while self.total_bytes + frame_len > LOG_RING_CAPACITY {
+            if let Some(evicted) = self.frames.pop_front() {
+                self.total_bytes -= gusset::ffi::LOG_FRAME_HEADER_LEN + evicted.len();
+            } else {
+                break;
             }
         }
-        self.ring.extend_from_slice(&line.as_bytes()[..end]);
-        self.ring.push(b'\n');
+        self.total_bytes += frame_len;
+        self.frames.push_back(msg);
     }
 
-    /// Everything that fits; else through the last newline that fits; else
-    /// the longest prefix ending on a character boundary; else `cap` raw bytes.
-    fn drain(&mut self, cap: usize) -> Vec<u8> {
-        let n = if self.ring.len() <= cap {
-            self.ring.len()
-        } else if let Some(nl) = self.ring[..cap].iter().rposition(|&b| b == b'\n') {
-            nl + 1
-        } else {
-            // A cut before byte `c` is on a boundary when ring[c] is not a
-            // continuation byte.
-            (1..=cap)
-                .rev()
-                .find(|&c| self.ring[c] & 0xC0 != 0x80)
-                .unwrap_or(cap)
-        };
-        self.ring.drain(..n).collect()
+    /// Drains as many whole frames as fit within `cap`.
+    fn drain(&mut self, cap: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut used = 0usize;
+        while let Some(front) = self.frames.front() {
+            let flen = gusset::ffi::LOG_FRAME_HEADER_LEN + front.len();
+            if used + flen > cap {
+                break;
+            }
+            used += flen;
+            self.total_bytes -= flen;
+            if let Some(f) = self.frames.pop_front() {
+                out.push(f);
+            }
+        }
+        out
     }
+}
+
+pub fn decode_binary_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        assert!(
+            pos + gusset::ffi::LOG_FRAME_HEADER_LEN <= bytes.len(),
+            "truncated binary frame header at offset {pos}"
+        );
+        assert_eq!(bytes[pos], gusset::ffi::LOG_FRAME_MAGIC);
+        assert_eq!(bytes[pos + 1], gusset::ffi::LOG_FRAME_VERSION);
+        let len = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        assert!(
+            len >= gusset::ffi::LOG_FRAME_HEADER_LEN && pos + len <= bytes.len(),
+            "invalid binary frame length {len} at offset {pos}"
+        );
+        let msg = &bytes[pos + gusset::ffi::LOG_FRAME_HEADER_LEN..pos + len];
+        assert!(
+            std::str::from_utf8(msg).is_ok(),
+            "binary frame message is not valid UTF-8"
+        );
+        out.push(msg.to_vec());
+        pos += len;
+    }
+    out
 }
 
 /// One `gusset_drain_logs` into a `cap`-byte buffer: the bytes it reported
@@ -212,9 +236,8 @@ pub fn drain_everything() {
     while !drain_real(1 << 17).is_empty() {}
 }
 
-/// Interleaved `log_event` and `gusset_drain_logs` with fuzz-chosen line
-/// lengths and drain capacities, against the model. The ring is process
-/// global: callers own the process (a dedicated test binary or fuzz target).
+/// Interleaved `log_event` and `gusset_drain_logs` with fuzz-chosen message
+/// lengths and drain capacities, against the binary-frame model.
 pub fn check_log_ring(ops: &[u8]) {
     drain_everything();
     let mut model = LogModel::default();
@@ -223,7 +246,6 @@ pub fn check_log_ring(ops: &[u8]) {
         let (op, a, b) = (ops[i], ops[i + 1], ops[i + 2]);
         i += 3;
         if op & 1 == 0 {
-            // Line length: mostly short, sometimes around the whole budget.
             let len = match op >> 5 {
                 0..=4 => (a as usize) | ((b as usize & 1) << 8),
                 5 => LOG_RING_CAPACITY - 4 + (a as usize % 8),
@@ -238,58 +260,32 @@ pub fn check_log_ring(ops: &[u8]) {
             log_event(&line);
             model.append(&line);
         } else {
-            // Drain capacity: tiny (smaller than one character) to huge.
             let cap = match op >> 5 {
-                0 => 1 + (a as usize % 4),
+                0 => 1 + (a as usize % 64),
                 1..=3 => 1 + a as usize,
                 4..=5 => 1 + ((a as usize) << 8 | b as usize),
                 _ => 1 << 17,
             };
-            let before_front_ok = model.ring.first().is_none_or(|&c| c & 0xC0 != 0x80);
             let want = model.drain(cap);
-            let got = drain_real(cap);
+            let got_bytes = drain_real(cap);
+            let got = decode_binary_frames(&got_bytes);
             assert_eq!(
-                got.len(),
-                want.len(),
-                "drain({cap}) returned {} bytes, model {}",
-                got.len(),
-                want.len()
+                got, want,
+                "drain({cap}) decoded frames differ from binary model"
             );
-            assert!(got == want, "drain({cap}) bytes differ from the model");
-            // Progress: a non-empty ring always hands over something.
-            if got.is_empty() {
-                assert!(
-                    model.ring.is_empty(),
-                    "drain({cap}) returned 0 with bytes buffered"
-                );
-            }
-            // Whole characters whenever the cap can hold one and the ring was
-            // not already left mid-character by an earlier sub-character cap.
-            if cap >= 4 && before_front_ok {
-                assert!(
-                    std::str::from_utf8(&got).is_ok(),
-                    "drain({cap}) split a UTF-8 character"
-                );
-            }
         }
     }
-    // Final: the rest drains exactly and the ring is bounded.
-    let rest = std::mem::take(&mut model.ring);
-    assert!(rest.len() <= LOG_RING_CAPACITY);
-    let mut got = Vec::new();
+    assert!(model.total_bytes <= LOG_RING_CAPACITY);
+    let want_rest: Vec<Vec<u8>> = model.frames.into_iter().collect();
+    let mut got_rest = Vec::new();
     loop {
         let chunk = drain_real(1 << 17);
         if chunk.is_empty() {
             break;
         }
-        got.extend(chunk);
+        got_rest.extend(decode_binary_frames(&chunk));
     }
-    assert!(
-        got == rest,
-        "final drain differs: {} vs {} bytes",
-        got.len(),
-        rest.len()
-    );
+    assert_eq!(got_rest, want_rest, "final binary drain differs from model");
 }
 
 // ------------------------------------------------------------ completion ring

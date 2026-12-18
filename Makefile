@@ -106,6 +106,7 @@ test: linked-target-dir
 	cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go generate ./internal/ffi
 	go test -v ./...
+	cd contrib/otel && go vet ./... && go test -v ./...
 
 # The typed Go client of examples/uniffi_bindgen_go against its compiled Rust
 # engine, through a real handle. The example crate is the umbrella of
@@ -313,7 +314,7 @@ FUZZ_TARGETS ?= FuzzCallRefusesWithoutEngine FuzzDiagnosticEngineNeverAborts Fuz
 FUZZ_TARGETS_ROOT ?= FuzzTicketReaderPipeBytes FuzzRingSlotDecode \
 	FuzzTicketReaderPipeSplitReads FuzzTicketReaderPipeRecords FuzzTicketReaderFakeRing \
 	FuzzTicketReaderRustRing FuzzOpcodeFromContext FuzzReadTraceCarrier \
-	FuzzExtractCallHeaderDeadline FuzzHandleOpSequence
+	FuzzExtractCallHeaderDeadline FuzzHandleOpSequence FuzzDecodeLogFrames
 fuzz:
 	go generate ./internal/ffi
 	@for t in $(FUZZ_TARGETS); do \

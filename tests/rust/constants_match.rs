@@ -24,6 +24,12 @@ fn eval(expr: &str) -> u64 {
     if let Some((l, r)) = e.split_once("<<") {
         return eval(l) << eval(r);
     }
+    if let Some(hex) = e.strip_prefix("0x").or_else(|| e.strip_prefix("0X")) {
+        return match u64::from_str_radix(hex, 16) {
+            Ok(v) => v,
+            Err(_) => panic!("cannot evaluate hex constant expression {expr:?}"),
+        };
+    }
     let digits = e.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     match digits.parse::<u64>() {
         Ok(v) => v,
@@ -112,6 +118,7 @@ fn constants_agree_across_rust_c_and_go() {
     let handle_go = read_repo_file("handle.go");
     let options_go = read_repo_file("options.go");
     let buffer_go = read_repo_file("buffer.go");
+    let logs_go = read_repo_file("logs.go");
     assert_eq!(
         go_const(&options_go, "MaxPoolSize"),
         MAX_POOL_SIZE as u64,
@@ -126,6 +133,26 @@ fn constants_agree_across_rust_c_and_go() {
         go_const(&buffer_go, "MaxBufferBytes"),
         MAX_BUFFER_BYTES as u64,
         "Go MaxBufferBytes"
+    );
+    assert_eq!(
+        go_const(&logs_go, "logFrameMagic"),
+        gusset::ffi::LOG_FRAME_MAGIC as u64,
+        "Go logFrameMagic"
+    );
+    assert_eq!(
+        go_const(&logs_go, "logFrameVersion"),
+        gusset::ffi::LOG_FRAME_VERSION as u64,
+        "Go logFrameVersion"
+    );
+    assert_eq!(
+        go_const(&logs_go, "logFrameHeaderLen"),
+        gusset::ffi::LOG_FRAME_HEADER_LEN as u64,
+        "Go logFrameHeaderLen"
+    );
+    assert_eq!(
+        go_const(&logs_go, "logFrameMaxLen"),
+        gusset::ffi::LOG_FRAME_MAX_LEN as u64,
+        "Go logFrameMaxLen"
     );
     assert_eq!(
         TAKE_OWNED_FLAG,

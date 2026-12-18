@@ -9,6 +9,12 @@ const ExpectedStatsAlign
 const ExpectedStatsSize
 const ExpectedStatusAlign
 const ExpectedStatusSize
+const LogFlagHasTrace uint8
+const LogFlagTruncated uint8
+const LogLevelDebug LogLevel
+const LogLevelError LogLevel
+const LogLevelInfo LogLevel
+const LogLevelWarn LogLevel
 const MaxBufferBytes
 const MaxDrain
 const MaxPoolSize
@@ -23,9 +29,15 @@ func (h *Handle) NewBuffer(n int) (*Buffer, error)
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)
 func (h *Handle) Wait(ctx context.Context, ticket uint64) ([]byte, error)
 func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
+func (l LogLevel) String() string
+func (r LogRecord) HasTrace() bool
+func (r LogRecord) Truncated() bool
 func AdviseMemoryLimit(total int64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
+func DecodeLogFrames(data []byte, visit func(LogRecord)) int
+func DrainLogRecords(buf []byte, visit func(LogRecord)) int
 func DrainLogs(buf []byte) int
+func FormatLogRecord(dst []byte, rec LogRecord) []byte
 func Open(opts ...Option) (*Handle, error)
 func Shutdown(drain time.Duration) error
 func Stats() AllocStats
@@ -35,6 +47,7 @@ func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
+func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Option
 type AllocStats struct {
 	LiveBytes  uint64
 	PeakBytes  uint64
@@ -46,6 +59,18 @@ type Buffer struct {
 type Error = ffi.Error
 type Handle struct {
 	// contains filtered or unexported fields
+}
+type LogLevel uint8
+type LogRecord struct {
+	TimestampNS uint64
+	Level       LogLevel
+	Flags       uint8
+	Opcode      uint32
+	HandleID    uint64
+	Ticket      uint64
+	TraceID     [16]byte
+	SpanID      [8]byte
+	Message     []byte
 }
 type Option func(*handleConfig)
 type TraceCarrier interface {

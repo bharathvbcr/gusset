@@ -1,6 +1,7 @@
 package gusset
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
@@ -29,6 +30,7 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	traceExtractor    func(context.Context) ([16]byte, [8]byte, bool)
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.
@@ -134,5 +136,19 @@ func WithMaxUncollected(n int) Option {
 		c.maxUncollectedErr = nil
 		c.maxUncollected = n
 		c.maxUncollectedSet = true
+	}
+}
+
+// WithTraceExtractor configures a callback that extracts trace and span IDs
+// from the call context when [SpanContextKey] is not set.
+//
+// The extractor runs before pool permit acquisition (I4) with panic recovery,
+// so a panicking extractor returns an error without leaking a permit. It lets
+// optional adapters such as contrib/otel bridge third-party tracing contexts
+// into Gusset's CallHeader without adding tracing dependencies to the core
+// module. Passing nil clears any previously configured extractor.
+func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Option {
+	return func(c *handleConfig) {
+		c.traceExtractor = fn
 	}
 }

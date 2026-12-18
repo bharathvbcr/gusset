@@ -98,11 +98,23 @@ pub struct JobContext {
     deadline: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
     dequeued_at: Option<Instant>,
+    handle_id: u64,
+    ticket: u64,
 }
 
 impl JobContext {
     /// Creates a new job context with submit instant and cancel flag.
     pub fn new(header: CallHeader, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self::with_ids(header, cancel_flag, 0, 0)
+    }
+
+    /// Creates a new job context carrying the owning handle and ticket identifiers.
+    pub(crate) fn with_ids(
+        header: CallHeader,
+        cancel_flag: Arc<AtomicBool>,
+        handle_id: u64,
+        ticket: u64,
+    ) -> Self {
         let submit_instant = Instant::now();
         let deadline = resolve_deadline(submit_instant, header.timeout_ns);
         Self {
@@ -111,12 +123,24 @@ impl JobContext {
             deadline,
             cancel_flag,
             dequeued_at: None,
+            handle_id,
+            ticket,
         }
     }
 
     /// Returns a reference to the call header.
     pub fn header(&self) -> &CallHeader {
         &self.header
+    }
+
+    /// Returns the owning handle's process-unique identifier, or 0 if unset.
+    pub fn handle_id(&self) -> u64 {
+        self.handle_id
+    }
+
+    /// Returns the ticket identifier assigned to this work unit, or 0 if unset.
+    pub fn ticket(&self) -> u64 {
+        self.ticket
     }
 
     /// Returns the engine dispatch opcode passed in CallHeader.reserved (R9).

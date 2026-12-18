@@ -46,7 +46,16 @@ fn write_completion_gives_up_on_a_full_pipe_once_the_handle_closes() {
             closed.store(true, Ordering::Release);
         })
     };
-    let result = write_completion(&lock, &fd, &closed, 42, &42u64.to_ne_bytes());
+    let result = write_completion(
+        &lock,
+        &fd,
+        &closed,
+        crate::ffi::LogRecordMeta {
+            ticket: 42,
+            ..crate::ffi::LogRecordMeta::default()
+        },
+        &42u64.to_ne_bytes(),
+    );
     let elapsed = started.elapsed();
     closer.join().must("closer");
 
@@ -95,10 +104,18 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     assert_eq!(pipe_end, w);
     assert!(!handle.is_poisoned());
 
-    // A ticket no other test in this binary issues, to find its log line.
+    // A ticket no other test in this binary issues, to find its log record.
     let ticket = 0x0E07_C0DE_u64;
+    let trace_id = [0xAB; 16];
+    let span_id = [0xCD; 8];
+    let header = crate::header::CallHeader {
+        trace_id,
+        span_id,
+        reserved: 77,
+        ..crate::header::CallHeader::default()
+    };
     let _drain = lock_recover(&crate::ffi::LOG_RING_DRAIN_LOCK);
-    handle.complete(ticket, JobResult::Ok(Vec::new()), false);
+    handle.complete(ticket, JobResult::Ok(Vec::new()), false, header);
 
     assert!(
         handle.is_poisoned(),
@@ -116,10 +133,40 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
         }
         drained.extend_from_slice(&buf[..written]);
     }
-    let text = String::from_utf8_lossy(&drained);
+    let mut matched = false;
+    let mut pos = 0usize;
+    while pos + crate::ffi::LOG_FRAME_HEADER_LEN <= drained.len() {
+        assert_eq!(drained[pos], crate::ffi::LOG_FRAME_MAGIC);
+        assert_eq!(drained[pos + 1], crate::ffi::LOG_FRAME_VERSION);
+        let len = u16::from_le_bytes([drained[pos + 2], drained[pos + 3]]) as usize;
+        assert!(len >= crate::ffi::LOG_FRAME_HEADER_LEN && pos + len <= drained.len());
+        let msg =
+            String::from_utf8_lossy(&drained[pos + crate::ffi::LOG_FRAME_HEADER_LEN..pos + len]);
+        if msg.contains(&want) {
+            assert_eq!(drained[pos + 12], crate::ffi::LOG_LEVEL_ERROR);
+            assert_ne!(drained[pos + 13] & crate::ffi::LOG_FLAG_HAS_TRACE, 0);
+            let opcode = u32::from_le_bytes([
+                drained[pos + 14],
+                drained[pos + 15],
+                drained[pos + 16],
+                drained[pos + 17],
+            ]);
+            let handle_id =
+                u64::from_le_bytes(drained[pos + 18..pos + 26].try_into().unwrap_or([0; 8]));
+            let rec_ticket =
+                u64::from_le_bytes(drained[pos + 26..pos + 34].try_into().unwrap_or([0; 8]));
+            assert_eq!(opcode, 77);
+            assert_eq!(handle_id, handle.id());
+            assert_eq!(rec_ticket, ticket);
+            assert_eq!(&drained[pos + 34..pos + 50], &trace_id);
+            assert_eq!(&drained[pos + 50..pos + 58], &span_id);
+            matched = true;
+        }
+        pos += len;
+    }
     assert!(
-        text.lines().any(|l| l.contains(&want)),
-        "no log line for the failed write: {text:?}"
+        matched,
+        "no structured binary log frame for the failed write"
     );
 
     handle.pipe_write_fd.store(pipe_end, Ordering::Release);
@@ -158,7 +205,16 @@ fn write_completion_succeeds_once_a_stalled_reader_drains() {
         r
     });
 
-    let result = write_completion(&lock, &fd, &closed, 7, &7u64.to_ne_bytes());
+    let result = write_completion(
+        &lock,
+        &fd,
+        &closed,
+        crate::ffi::LogRecordMeta {
+            ticket: 7,
+            ..crate::ffi::LogRecordMeta::default()
+        },
+        &7u64.to_ne_bytes(),
+    );
     if let Err(e) = result {
         panic!("write must succeed once the reader drains, got {e:?}");
     }

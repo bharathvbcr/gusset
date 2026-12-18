@@ -34,7 +34,7 @@ pub(super) fn write_completion(
     lock: &Mutex<()>,
     fd: &AtomicI32,
     closed: &AtomicBool,
-    ticket: u64,
+    meta: crate::ffi::LogRecordMeta,
     record: &[u8],
 ) -> Result<(), WriteEnd> {
     let started = std::time::Instant::now();
@@ -56,12 +56,18 @@ pub(super) fn write_completion(
                 }
                 if !warned && started.elapsed() >= sys::WRITE_TICKET_TIMEOUT {
                     warned = true;
-                    crate::ffi::log_event(&format!(
-                        "gusset: completion pipe full for {:?}; reader is not draining \
-                         (ticket {} still waiting)",
-                        sys::WRITE_TICKET_TIMEOUT,
-                        ticket
-                    ));
+                    crate::ffi::log_record(
+                        crate::ffi::LogRecordMeta {
+                            level: crate::ffi::LOG_LEVEL_WARN,
+                            ..meta
+                        },
+                        &format!(
+                            "gusset: completion pipe full for {:?}; reader is not draining \
+                             (ticket {} still waiting)",
+                            sys::WRITE_TICKET_TIMEOUT,
+                            meta.ticket
+                        ),
+                    );
                 }
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(sys::WRITE_TICKET_MAX_BACKOFF);
@@ -140,7 +146,21 @@ impl Handle {
     /// for a caller that asked for inline records, travels in the record and
     /// is never stored; anything else is stored for `take` and announced by
     /// a bare ticket.
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        header: crate::header::CallHeader,
+    ) {
+        let meta = crate::ffi::LogRecordMeta {
+            level: crate::ffi::LOG_LEVEL_ERROR,
+            opcode: header.reserved,
+            handle_id: self.id(),
+            ticket,
+            trace_id: header.trace_id,
+            span_id: header.span_id,
+        };
         let ring = self.ring.get();
         let mut record = [0u8; INLINE_RECORD_MAX];
         let (len, stored) = match result {
@@ -160,13 +180,13 @@ impl Handle {
             }
         };
         let Some(r) = ring else {
-            self.publish_completion(ticket, &record[..len]);
+            self.publish_completion(meta, &record[..len]);
             return;
         };
         if r.try_publish(&record[..len]) {
             if r.take_waiter() {
                 // Ticket 0 is never issued: the reader drops it as a wake.
-                self.publish_completion(ticket, &0u64.to_ne_bytes());
+                self.publish_completion(meta, &0u64.to_ne_bytes());
             }
             return;
         }
@@ -176,9 +196,9 @@ impl Handle {
             if let Some(res) = stored {
                 lock_recover(&self.results).insert(ticket, res);
             }
-            self.publish_completion(ticket, &ticket.to_ne_bytes())
+            self.publish_completion(meta, &ticket.to_ne_bytes())
         } else {
-            self.publish_completion(ticket, &record[..len])
+            self.publish_completion(meta, &record[..len])
         };
         // Counted only once the record is in the pipe. The reader polls,
         // rather than parks, while the counter is ahead of what it has read,
@@ -192,22 +212,28 @@ impl Handle {
     /// Writes a completion ticket (see [`write_completion`] for the retry rule).
     ///
     /// Returns whether the record reached the pipe.
-    fn publish_completion(&self, ticket: u64, record: &[u8]) -> bool {
+    fn publish_completion(&self, meta: crate::ffi::LogRecordMeta, record: &[u8]) -> bool {
         match write_completion(
             &self.pipe_write_lock,
             &self.pipe_write_fd,
             &self.closed,
-            ticket,
+            meta,
             record,
         ) {
             Ok(()) => true,
             // Closing: the waiter is told "closed" by Go.
             Err(WriteEnd::Closed) => false,
             Err(WriteEnd::Failed(e)) => {
-                crate::ffi::log_event(&format!(
-                    "gusset: completion write failed for ticket {}: {}",
-                    ticket, e
-                ));
+                crate::ffi::log_record(
+                    crate::ffi::LogRecordMeta {
+                        level: crate::ffi::LOG_LEVEL_ERROR,
+                        ..meta
+                    },
+                    &format!(
+                        "gusset: completion write failed for ticket {}: {}",
+                        meta.ticket, e
+                    ),
+                );
                 // EPIPE/EBADF: the reader is gone for good. Refuse new work
                 // instead of accepting jobs whose completions cannot be delivered.
                 self.poisoned.store(true, Ordering::Release);

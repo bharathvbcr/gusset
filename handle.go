@@ -96,6 +96,9 @@ type handleState struct {
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// traceExtractor extracts trace and span IDs from a call context when
+	// SpanContextKey is not set (see WithTraceExtractor).
+	traceExtractor func(context.Context) ([16]byte, [8]byte, bool)
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -229,7 +232,8 @@ func Open(opts ...Option) (*Handle, error) {
 			}
 			return DefaultMaxUncollected
 		}(),
-		uncollectedCh: make(chan struct{}, 1),
+		uncollectedCh:  make(chan struct{}, 1),
+		traceExtractor: cfg.traceExtractor,
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))

@@ -94,10 +94,11 @@ type Factory func() (*exec.Cmd, error)
 // charges one restart, which pays for that replacement; a replacement that then
 // fails its hello is the restart already paid for and is not charged again.
 type Supervisor struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	factory Factory
-	policy  Policy
+	ctx            context.Context
+	cancel         context.CancelFunc
+	factory        Factory
+	policy         Policy
+	traceExtractor func(context.Context) ([16]byte, [8]byte, bool)
 	// now is the restart window's clock: time.Now, except in a test that must
 	// slide the window without sleeping. Set before first use, never after.
 	now func() time.Time
@@ -149,7 +150,7 @@ type startAttempt struct {
 // Submit. ctx is the supervisor's lifetime. Cancelling it stops further
 // starts and aborts a handshake already in progress; Close is what joins the
 // live process. policy's zero value is refused.
-func Supervise(ctx context.Context, factory Factory, policy Policy) (*Supervisor, error) {
+func Supervise(ctx context.Context, factory Factory, policy Policy, opts ...Option) (*Supervisor, error) {
 	if ctx == nil {
 		return nil, gusset.ErrNilContext
 	}
@@ -174,17 +175,24 @@ func Supervise(ctx context.Context, factory Factory, policy Policy) (*Supervisor
 	if policy.StallTimeout == 0 {
 		policy.StallTimeout = defaultStallTimeout
 	}
+	var cfg procConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &Supervisor{
-		ctx:     ctx,
-		cancel:  cancel,
-		factory: factory,
-		policy:  policy,
-		now:     time.Now,
-		next:    1,
-		tickets: make(map[uint64]supTicket),
-		kept:    make(map[*generation]struct{}),
-		done:    make(chan struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
+		factory:        factory,
+		policy:         policy,
+		traceExtractor: cfg.traceExtractor,
+		now:            time.Now,
+		next:           1,
+		tickets:        make(map[uint64]supTicket),
+		kept:           make(map[*generation]struct{}),
+		done:           make(chan struct{}),
 	}, nil
 }
 
@@ -560,7 +568,7 @@ func (s *Supervisor) finishAttempt(att *startAttempt) {
 	// Close still aborts a handshake, and a timeout is a failed hello that
 	// spends a restart where a cancelled lifetime does not.
 	sctx, cancel := context.WithTimeout(s.ctx, s.policy.StartTimeout)
-	p, err := start(sctx, cmd, notice, s.policy.StallTimeout)
+	p, err := start(sctx, cmd, notice, s.policy.StallTimeout, s.traceExtractor)
 	cancel()
 	if err != nil {
 		// A lifetime cancellation is Close (or the caller's ctx ending the

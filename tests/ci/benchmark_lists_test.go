@@ -79,6 +79,12 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip": "seed study; see BenchmarkBatch16.",
 	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
+
+	".:BenchmarkDrainLogsEmpty":            "measures zero-allocation empty-ring drain (0 B/op, 0 allocs/op); manual-only microbenchmark not part of the base-vs-head Call latency gate.",
+	".:BenchmarkDrainLogsBurst":            "compares binary DecodeLogFrames against JSONL parsing and 64 KiB per-poll copy inside one process; manual-only comparison benchmark.",
+	"contrib/otel:BenchmarkCallNoopBare":   "interleaved baseline arm inside the separate contrib/otel submodule for comparing OTel extraction overhead against Bare and Traced.",
+	"contrib/otel:BenchmarkCallNoopTraced": "interleaved SpanContextKey arm inside the separate contrib/otel submodule; see contrib/otel:BenchmarkCallNoopBare.",
+	"contrib/otel:BenchmarkCallNoopOTel":   "interleaved WithTracing() arm inside the separate contrib/otel submodule; verifies 2 B/op, 1 allocs/op and <=5% overhead vs Bare.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a
