@@ -191,6 +191,7 @@ bench: linked-target-dir
 # The thread-pressure half runs a fixed iteration count rather than a time
 # budget: each iteration dispatches 512 concurrent calls, so a 1s budget would
 # take minutes to no extra effect.
+BENCHTIME ?= 1s
 CROSS_SUFFIX ?= $(shell go env GOOS)-$(shell go env GOARCH)-go$(shell go env GOVERSION | sed 's/^go//')-rust$(shell rustc --version | cut -d' ' -f2).txt
 bench-crossover: linked-target-dir
 	cargo build --locked --release
@@ -206,11 +207,15 @@ bench-crossover: linked-target-dir
 	@# unattributable. The isolation stays because the cost is one process per
 	@# arm and the alternative is unfalsifiable.
 	@#
-	@# One output file rather than four because benchplot and benchstat both take
-	@# a set of benchmarks; record.sh assembles the arms after they all pass.
-	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
-		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
-		CrossoverParallel/RawCgo CrossoverParallel/Gusset
+	@# One output file for the in-process arms in bench/seed/go, and one for the
+	@# out-of-process IsolateIPC arm in internal/isolate (keeping internal/isolate
+	@# behind Go's internal package boundary); record.sh assembles each file's
+	@# arms after they all pass.
+	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+		CrossoverSerial/PureGo CrossoverSerial/RawCgo CrossoverSerial/SemCgo CrossoverSerial/Gusset \
+		CrossoverParallel/PureGo CrossoverParallel/RawCgo CrossoverParallel/SemCgo CrossoverParallel/Gusset
+	RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh bench/results/crossover/isolate-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+		CrossoverSerial/IsolateIPC CrossoverParallel/IsolateIPC
 	@# One transport per file, and count=1.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
@@ -222,23 +227,24 @@ bench-crossover: linked-target-dir
 	@# measurement.
 	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
 		'ThreadPressure/10000000it/RawCgo'
+	bench/record.sh bench/results/crossover/threads-semcgo-$(CROSS_SUFFIX) 5x 1 \
+		'ThreadPressure/10000000it/SemCgo'
 	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
 		'ThreadPressure/10000000it/Gusset'
 
 # The concurrency sweep the thread-cost chart is drawn from.
 #
 # bench-crossover answers "does blocking cgo grow the thread pool" at one
-# concurrency level. The curve is what tells the two shapes apart: blocking cgo
-# tracking concurrency against Gusset tracking the pool. `tools/benchplot` reads
-# exactly these two files, and named this target in three of its error messages
-# while the target did not exist — so the committed chart data had no documented
-# way to be regenerated.
+# concurrency level. The curve is what tells the shapes apart: blocking cgo
+# tracking concurrency against SemCgo and Gusset tracking the pool. `tools/benchplot`
+# reads these files.
 #
-# Isolation matters more here than anywhere else. Both transports in one process
-# makes every row report the same inherited high-water mark, and the chart then
-# draws two identical flat lines, which reads as "cgo is fine". The benchmark
-# withholds its absolute peak once it sees a second transport in the process, so
-# a contaminated run now fails benchplot rather than charting a false result.
+# Isolation matters more here than anywhere else. Multiple transports in one
+# process make every row report the same inherited high-water mark, and the
+# chart then draws identical flat lines, which reads as "cgo is fine". The
+# benchmark withholds its absolute peak once it sees a second transport in the
+# process, so a contaminated run now fails benchplot rather than charting a
+# false result.
 bench-scaling: linked-target-dir
 	cargo build --locked --release
 	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
@@ -261,6 +267,8 @@ bench-scaling: linked-target-dir
 	@# reintroduced in the target that was added later.
 	bench/record.sh bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/RawCgo'
+	bench/record.sh bench/results/crossover/scaling-semcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/SemCgo'
 	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
 
