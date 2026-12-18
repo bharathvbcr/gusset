@@ -16,12 +16,17 @@ func TestShutdownError_PanicIsNotBudgetExpiry(t *testing.T) {
 		t.Fatalf("FFI_OK: got %v, want nil", err)
 	}
 
-	expired := shutdownError(FFI_ERR)
+	expired := shutdownError(FFI_SHUTDOWN_INCOMPLETE)
 	if !errors.Is(expired, ErrShutdownIncomplete) {
-		t.Fatalf("FFI_ERR must be ErrShutdownIncomplete, got %v", expired)
+		t.Fatalf("FFI_SHUTDOWN_INCOMPLETE must be ErrShutdownIncomplete, got %v", expired)
 	}
-	if errors.Is(expired, ErrPanic) {
-		t.Fatalf("budget expiry must not match ErrPanic: %v", expired)
+	if errors.Is(expired, ErrPanic) || errors.Is(expired, ErrGeneric) {
+		t.Fatalf("budget expiry must not match ErrPanic or ErrGeneric: %v", expired)
+	}
+
+	generic := shutdownError(FFI_ERR)
+	if generic == nil || errors.Is(generic, ErrShutdownIncomplete) || errors.Is(generic, ErrPanic) {
+		t.Fatalf("FFI_ERR must not read as budget expiry or panic: %v", generic)
 	}
 
 	panicked := shutdownError(FFI_PANIC)

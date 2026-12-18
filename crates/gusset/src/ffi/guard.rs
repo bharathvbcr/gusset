@@ -1,7 +1,7 @@
 //! Panic firewall and FFI boundary guard (R1, R2, R3).
 #![allow(unsafe_code)]
 
-use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
+use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_SHUTDOWN};
 use crate::pool::PoolError;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
@@ -205,7 +205,8 @@ fn describe_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
 /// Structured error passed through ffi_guard_code to populate FfiStatus (R1, R2, R3).
 #[derive(Debug, Clone)]
 pub struct FfiError {
-    /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG).
+    /// Return status code (FFI_ERR, FFI_PANIC, FFI_POISONED, FFI_BAD_ARG,
+    /// FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE).
     pub code: i32,
     /// Detailed error message.
     pub msg: String,
@@ -231,13 +232,19 @@ impl From<String> for FfiError {
     }
 }
 
-/// A pool refusal keeps its class: the caller's argument is `FFI_BAD_ARG`, the
-/// rest `FFI_ERR` (`DECISIONS.md` 2026-10-24).
+/// A pool refusal keeps its class: the caller's argument is `FFI_BAD_ARG`,
+/// shutdown refusal is `FFI_SHUTDOWN`, and the rest `FFI_ERR`.
 impl From<PoolError> for FfiError {
     fn from(err: PoolError) -> Self {
         match err {
             PoolError::BadArg(msg) => Self {
                 code: FFI_BAD_ARG,
+                msg,
+                file: None,
+                line: 0,
+            },
+            PoolError::Shutdown(msg) => Self {
+                code: FFI_SHUTDOWN,
                 msg,
                 file: None,
                 line: 0,
