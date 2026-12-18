@@ -544,6 +544,9 @@ func TestGateWiring(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^CROSS_TARGETS \?=.*\bx86_64-apple-darwin\b`).MatchString(mk) {
 		t.Error("CROSS_TARGETS does not include x86_64-apple-darwin")
 	}
+	if !regexp.MustCompile(`(?m)^CROSS_TARGETS \?=.*\baarch64-unknown-linux-musl\b`).MatchString(mk) {
+		t.Error("CROSS_TARGETS does not include aarch64-unknown-linux-musl")
+	}
 	if !strings.Contains(matrix, "tools/ci/lint.sh "+"staticcheck") || !strings.Contains(mk, "tools/ci/lint.sh\n") {
 		t.Error("make lint and the CI lint job do not both run tools/ci/lint.sh")
 	}
@@ -784,13 +787,18 @@ func independentStepMismatches(want map[string][]string, lines []string) []strin
 // The race detector and the GOGC=1 pass both have to see internal/, including
 // internal/isolate, and tests/e2e (concurrent Close, budget and GC-stress tests). The -v log is what lists it; this pins the command lines.
 func TestRaceAndGOGCCoverInternal(t *testing.T) {
-	matrix := strings.Join(workflows(t)["matrix.yml"], "\n")
+	wfs := workflows(t)
+	matrix := strings.Join(wfs["matrix.yml"], "\n")
+	nightly := strings.Join(wfs["nightly.yml"], "\n")
 	for _, want := range []string{
 		"go test -race -v -timeout 20m . ./tests/e2e/... ./tests/pitfalls/... ./tests/panic_zoo/... ./internal/...",
 		"GOGC=1 go test -v -count=5 -timeout 20m . ./tests/e2e/... ./tests/panic_zoo/... ./tests/pitfalls/... ./internal/...",
 	} {
 		if !strings.Contains(matrix, want) {
-			t.Errorf("race job lost %q", want)
+			t.Errorf("matrix.yml race job lost %q", want)
+		}
+		if !strings.Contains(nightly, want) {
+			t.Errorf("nightly.yml race-macos job lost %q", want)
 		}
 	}
 }

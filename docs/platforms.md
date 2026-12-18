@@ -17,20 +17,24 @@ completion path works there.
 
 | Target | Status | Verified by |
 | :--- | :--- | :--- |
-| `aarch64-apple-darwin` | supported | `unit`, `soak`, `allocator-api`, `r14`, `adopter` (runtime); `cross` (compile) |
+| `aarch64-apple-darwin` | supported | `unit`, `cgocheck2`, `memlimit`, `soak`, `allocator-api`, `r14`, `adopter` (PR runtime); nightly `race-macos` (`-race` and `GOGC=1`); `cross` (compile) |
 | `x86_64-apple-darwin` | supported | `r14` under Rosetta on the arm64 runner (runtime); `cross` (compile) |
-| `x86_64-unknown-linux-gnu` | supported | `unit`, `race`, `soak`, `cgocheck2`, `memlimit`, `lint`, `bench`, `fuzz`, `r14`, `adopter`, the two floor jobs; nightly `sanitizer` (ASan), `miri`, `hammer`, `hammer-heap` (runtime) |
+| `x86_64-unknown-linux-gnu` | supported | `unit`, `race`, `soak`, `cgocheck2`, `memlimit`, `lint`, `bench`, `fuzz`, `r14`, `adopter`, the two floor jobs; nightly `sanitizer` (ASan), `miri`, `hammer`, `hammer-heap`, `step5-snippet`, `cargo-fuzz`, `go-fuzz` (runtime) |
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
-| `x86_64-unknown-linux-musl` | supported for what CI checks: a release build, the deep-recursion and thread-cap soak tests, the worker stack-size read-back, and the R14 sealed-staticlib harness. The rest of the Go and Rust suites does not run on musl | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `worker_stack_is_explicitly_sized_not_inherited`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (runtime); `cross` (compile) |
+| `x86_64-unknown-linux-musl` | supported | `musl` (full Rust workspace and Go suites on Go 1.27.5+ Alpine with `GUSSET_REQUIRE_LEAK_PROFILE=1`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (PR runtime); `cross` (compile) |
+| `aarch64-unknown-linux-musl` | supported | nightly `musl-arm64` (full Rust workspace and Go suites on native `ubuntu-24.04-arm` Go 1.27.5+ Alpine with `GUSSET_REQUIRE_LEAK_PROFILE=1`) (runtime); `cross` (compile) |
 | `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error |
 | other unix (FreeBSD, OpenBSD, illumos, …) | **not supported** | Rust build fails with the same named error |
 
-A job runs only where this table says. In particular macOS does not run
-`race`, `cgocheck2`, `memlimit`, `lint` or `bench` (the committed darwin
-benchmark file is from a local run), so the full race-detector pass and the
-`GOGC=1` pass have no macOS leg. The race detector runs on macOS only in the
-`allocator-api` interop stress and the `r14` harness. Job names are those of `.github/workflows/`; the
-runner list of each job is the authority if this table lags it.
+A job runs only where this table says. On macOS, PR CI runs `unit`, `cgocheck2`,
+`memlimit`, `soak`, `allocator-api`, `r14`, and `adopter`, while the full
+`-race` and `GOGC=1` passes run nightly in `race-macos` (macOS does not run
+`lint` or PR `bench`; the committed darwin benchmark file is from a local run).
+On Linux musl, PR CI runs the full Rust and Go suites on `x86_64-unknown-linux-musl`
+(`musl` and `r14-musl`) and compile-checks `aarch64-unknown-linux-musl` (`cross`),
+while nightly CI runs the full Rust and Go suites natively on `aarch64-unknown-linux-musl`
+(`musl-arm64`). Job names are those of `.github/workflows/`; the runner list of
+each job is the authority if this table lags it.
 
 `make cross` compile-checks the whole set in one command.
 
@@ -76,7 +80,7 @@ Two things close that gap:
    worker, so `worker_stack_is_explicitly_sized_not_inherited` distinguishes "Gusset
    sized this stack" from "the platform happened to agree" on *every* platform.
    Diagnostic engine mode 8 exposes the same value end to end through the real pool.
-2. **The `musl` CI job** runs two pitfall tests and the stack read-back where the default really is 128 KiB. It does not run the whole suite there.
+2. **The `musl` (PR x86_64) and `musl-arm64` (nightly arm64) CI jobs** run the full Rust workspace and Go test suites on Go 1.27.5+ Alpine where the default thread stack really is 128 KiB and Go's LTO-section rejection gate (`GO-2026-6853`) is active.
 
 A worker that ends up with less stack than requested logs it rather than degrading
 silently, the same way a failed `sigaltstack` does.
