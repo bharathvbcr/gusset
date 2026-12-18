@@ -23,12 +23,13 @@ import (
 	"io"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 // protocolVersion is checked in the worker's hello frame. A host and worker
 // built from different revisions refuse each other instead of misreading a
 // frame (the I6 rule, applied to the process contract).
-const protocolVersion = 1
+const protocolVersion = 2
 
 const (
 	opHello  = "hello"
@@ -72,9 +73,9 @@ type response struct {
 }
 
 // wireError carries a worker-side error. A *gusset.Error crosses as its
-// fields, so errors.Is by code, and the cancel-message matches
-// (context.DeadlineExceeded, ErrShutdown), work on the host unchanged.
-// Anything else crosses as a kind plus its text.
+// fields, so errors.Is by code (including runtime-only cancel and shutdown
+// codes) works on the host unchanged. Anything else crosses as a kind plus its
+// text.
 type wireError struct {
 	Code int    `json:"code,omitempty"`
 	Msg  string `json:"msg"`
@@ -114,9 +115,28 @@ func encodeError(err error) *wireError {
 	return &wireError{Msg: err.Error(), Kind: kind}
 }
 
+func isValidFFIErrorCode(code int) bool {
+	switch code {
+	case ffi.FFI_ERR,
+		ffi.FFI_PANIC,
+		ffi.FFI_POISONED,
+		ffi.FFI_BAD_ARG,
+		ffi.FFI_CANCELED,
+		ffi.FFI_DEADLINE_EXCEEDED,
+		ffi.FFI_SHUTDOWN,
+		ffi.FFI_SHUTDOWN_INCOMPLETE:
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *wireError) decode() error {
 	switch w.Kind {
 	case kindFFI:
+		if !isValidFFIErrorCode(w.Code) {
+			return &remoteError{msg: fmt.Sprintf("isolate: invalid FFI status code %d: %s", w.Code, w.Msg)}
+		}
 		return &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
 	case kindClosed:
 		return &remoteError{msg: w.Msg, base: gusset.ErrClosed}

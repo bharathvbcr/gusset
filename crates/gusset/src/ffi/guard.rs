@@ -1,7 +1,7 @@
 //! Panic firewall and FFI boundary guard (R1, R2, R3).
 #![allow(unsafe_code)]
 
-use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
+use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_SHUTDOWN};
 use crate::pool::PoolError;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
@@ -231,13 +231,19 @@ impl From<String> for FfiError {
     }
 }
 
-/// A pool refusal keeps its class: the caller's argument is `FFI_BAD_ARG`, the
-/// rest `FFI_ERR` (`DECISIONS.md` 2026-10-24).
+/// A pool refusal keeps its class: the caller's argument is `FFI_BAD_ARG`,
+/// shutdown refusal is `FFI_SHUTDOWN`, the rest `FFI_ERR` (`DECISIONS.md` 2026-10-24).
 impl From<PoolError> for FfiError {
     fn from(err: PoolError) -> Self {
         match err {
             PoolError::BadArg(msg) => Self {
                 code: FFI_BAD_ARG,
+                msg,
+                file: None,
+                line: 0,
+            },
+            PoolError::Shutdown(msg) => Self {
+                code: FFI_SHUTDOWN,
                 msg,
                 file: None,
                 line: 0,
