@@ -80,9 +80,10 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 // 2026-09-30), so results accumulate on the handle until Wait, Discard or
 // Close, up to a ceiling: [DefaultMaxUncollected] completed results, or
 // whatever [WithMaxUncollected] set (0 removes the ceiling). At the ceiling
-// Submit blocks, holding a pool permit, until a Wait, WaitBuffer or Discard
-// frees a slot, so a single goroutine that Submits past the ceiling without
-// collecting parks itself for good. The ceiling is soft by up to poolSize-1:
+// Submit releases its pool permit and blocks until a Wait, WaitBuffer or
+// Discard frees a slot (or the handle closes or is poisoned), so a single
+// goroutine that Submits past the ceiling without collecting parks itself for
+// good. The ceiling is soft by up to poolSize-1:
 // the check is not atomic with the result being stored, so submitters already
 // past it can still land their results. A ctx deadline (or cancel) is what ends
 // the block, and the error then matches both [ErrTooManyUncollected] and
@@ -196,61 +197,86 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		return 0, err
 	}
 
-	// Acquire semaphore slot. drainDone closes when the reader stops for good;
-	// after that no completion can be delivered, and a submitter parked here
-	// on a full pool used to stay parked until Close — forever, with a
-	// context that has no deadline.
-	select {
-	case s.sem <- struct{}{}:
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	case <-s.drainDone:
-		return 0, s.closedErr()
-	}
-
-	// In Go, select chooses pseudo-randomly when multiple channels are ready.
-	// If the context is already cancelled or expired, fail fast and release permit.
-	if err := ctx.Err(); err != nil {
-		<-s.sem
-		return 0, err
-	}
-
-	// drainExited again: a permit returned by a waiter told "handle closed"
-	// wakes a parked submitter after the reader is gone, and admitting it ran
-	// a job whose completion nobody would ever read.
-	if s.closed.Load() || s.drainExited.Load() {
-		<-s.sem
-		return 0, s.closedErr()
-	}
-	if s.poisoned.Load() {
-		<-s.sem
-		return 0, errHandlePoisoned
-	}
-
-	if s.maxUncollected > 0 {
-		s.mu.Lock()
-		for len(s.completed) >= s.maxUncollected && !s.closed.Load() && !s.drainExited.Load() {
-			s.mu.Unlock()
-			select {
-			case <-s.uncollectedCh:
-				s.mu.Lock()
-			case <-ctx.Done():
-				<-s.sem
-				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
-			case <-s.drainDone:
-				<-s.sem
+	// Acquire semaphore slot and enforce maxUncollected backpressure without
+	// holding a pool permit across an unbounded uncollected wait. stopCh closes
+	// immediately on handle close or poison; drainDone closes when the reader
+	// stops for good.
+	for {
+		select {
+		case s.sem <- struct{}{}:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-s.stopCh:
+			if s.closed.Load() || s.drainExited.Load() {
 				return 0, s.closedErr()
 			}
+			return 0, errHandlePoisoned
+		case <-s.drainDone:
+			return 0, s.closedErr()
 		}
+
+		// In Go, select chooses pseudo-randomly when multiple channels are ready.
+		// If the context is already cancelled or expired, fail fast and release permit.
+		if err := ctx.Err(); err != nil {
+			<-s.sem
+			return 0, err
+		}
+
+		// drainExited again: a permit returned by a waiter told "handle closed"
+		// wakes a parked submitter after the reader is gone, and admitting it ran
+		// a job whose completion nobody would ever read.
 		if s.closed.Load() || s.drainExited.Load() {
-			s.mu.Unlock()
 			<-s.sem
 			return 0, s.closedErr()
 		}
-		if len(s.completed)+1 < s.maxUncollected {
-			s.notifyUncollectedLocked()
+		if s.poisoned.Load() {
+			<-s.sem
+			return 0, errHandlePoisoned
+		}
+
+		if s.maxUncollected <= 0 {
+			break
+		}
+
+		s.mu.Lock()
+		if len(s.completed) < s.maxUncollected {
+			if len(s.completed)+1 < s.maxUncollected {
+				s.notifyUncollectedLocked()
+			}
+			s.mu.Unlock()
+			break
 		}
 		s.mu.Unlock()
+		// Release the permit before blocking on uncollected completions so
+		// parked submitters cannot starve active workers or other callers.
+		<-s.sem
+
+		for {
+			if s.closed.Load() || s.drainExited.Load() {
+				return 0, s.closedErr()
+			}
+			if s.poisoned.Load() {
+				return 0, errHandlePoisoned
+			}
+			s.mu.Lock()
+			below := len(s.completed) < s.maxUncollected
+			s.mu.Unlock()
+			if below {
+				break
+			}
+			select {
+			case <-s.uncollectedCh:
+			case <-ctx.Done():
+				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
+			case <-s.stopCh:
+				if s.closed.Load() || s.drainExited.Load() {
+					return 0, s.closedErr()
+				}
+				return 0, errHandlePoisoned
+			case <-s.drainDone:
+				return 0, s.closedErr()
+			}
+		}
 	}
 
 	stampTimeout(ctx, &header)
@@ -268,7 +294,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		s.cgoMu.RUnlock()
 		<-s.sem
 		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
-			s.poisoned.Store(true)
+			s.latchPoisoned()
 		}
 		return 0, err
 	}

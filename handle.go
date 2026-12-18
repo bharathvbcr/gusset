@@ -96,6 +96,11 @@ type handleState struct {
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// stopCh is closed once as soon as the handle is closed or poisoned, waking
+	// submitters parked on s.sem or s.maxUncollected immediately without waiting
+	// for worker joins or drainDone.
+	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
 // inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
@@ -230,6 +235,7 @@ func Open(opts ...Option) (*Handle, error) {
 			return DefaultMaxUncollected
 		}(),
 		uncollectedCh: make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -278,6 +284,7 @@ func (s *handleState) close() error {
 		<-s.closeDone
 		return s.closeErr
 	}
+	s.signalStop()
 	var err error
 	defer func() {
 		s.closeErr = err
@@ -367,4 +374,21 @@ func (s *handleState) enterCgo() bool {
 		return false
 	}
 	return true
+}
+
+// signalStop closes stopCh once to wake any submitter parked on s.sem or
+// s.maxUncollected when the handle begins closing or becomes poisoned.
+func (s *handleState) signalStop() {
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() {
+			close(s.stopCh)
+		})
+	}
+}
+
+// latchPoisoned records that the handle is poisoned (I2/R10) and wakes any
+// submitter parked on permits or uncollected backpressure.
+func (s *handleState) latchPoisoned() {
+	s.poisoned.Store(true)
+	s.signalStop()
 }

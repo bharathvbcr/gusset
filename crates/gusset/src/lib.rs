@@ -12,6 +12,7 @@
 //!
 //! Gusset is unix-only by construction (linux-gnu, linux-musl, macos darwin).
 
+#![cfg_attr(kani, feature(allocator_api))]
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
