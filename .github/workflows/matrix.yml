@@ -100,9 +100,7 @@ jobs:
       # The Go tests read the same golden file under `go test ./...` below.
       - name: Build and test the uniffi example engine
         if: success() || failure()
-        run: |
-          cargo clippy --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets -- -D warnings
-          cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
+        run: cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 
       # The golden bytes above tie each half to a file, not to each other. This
       # links the typed Go client to the compiled engine: the example crate's
@@ -359,8 +357,7 @@ jobs:
         if: success() || failure()
         run: tools/ci/lint.sh cargo-fmt
 
-      # Licenses and advisories, for the root workspace and for fuzz/, which is
-      # its own workspace and was outside the check.
+      # Licenses and advisories across every standalone Cargo workspace.
       - name: Cargo Deny
         if: success() || failure()
         run: tools/ci/lint.sh cargo-deny
@@ -564,10 +561,6 @@ jobs:
           if grep -q -- '--- SKIP' seal.txt; then
             echo "::error::a gussetseal test skipped"; exit 1
           fi
-
-      # The host is its own module, so the lint job's `go vet ./...` never sees it.
-      - name: Vet the harness host
-        run: cd bench/r14/host && go vet .
 
       - name: R14 harness
         run: |

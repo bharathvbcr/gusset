@@ -40,8 +40,13 @@ lint_not_verified=
 STEPS="gofmt go-vet gussetvet staticcheck govulncheck forbidden-patterns version-parity cargo-clippy cargo-fmt cargo-deny"
 
 gobin=$(go env GOBIN 2>/dev/null)
-[ -n "$gobin" ] || gobin="$(go env GOPATH 2>/dev/null)/bin"
-PATH="$PATH:$gobin"
+if [ -z "$gobin" ]; then
+	gopath=$(go env GOPATH 2>/dev/null)
+	[ -n "$gopath" ] && gobin="$gopath/bin"
+fi
+if [ -n "$gobin" ]; then
+	PATH="$gobin:$PATH"
+fi
 
 # need <tool> <wanted version substring> <install command>
 need() {
@@ -128,21 +133,115 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() { go vet ./...; }
+# Discover all tracked and untracked non-ignored go.mod files outside testdata/.
+# Fails closed if git ls-files fails or returns zero manifests.
+discover_go_manifests() {
+	out=$1
+	raw=$(git ls-files --cached --others --exclude-standard -- 'go.mod' '*/go.mod') || {
+		echo "lint.sh: git ls-files failed while discovering go.mod manifests" >&2
+		return 1
+	}
+	printf '%s\n' "$raw" | while IFS= read -r m; do
+		[ -n "$m" ] || continue
+		[ -f "$m" ] || continue
+		case "$m" in
+		testdata/* | */testdata/*) continue ;;
+		esac
+		printf '%s\n' "$m"
+	done | LC_ALL=C sort >"$out"
+	if [ ! -s "$out" ]; then
+		echo "lint.sh: discovered zero go.mod manifests; refusing to pass without checking anything" >&2
+		return 1
+	fi
+}
 
-# R5 enforcer.
+# Discover all tracked and untracked non-ignored standalone Cargo.toml workspace
+# roots outside testdata/ (root Cargo.toml or any manifest declaring [workspace],
+# so root workspace members are not double-linted). Fails closed on zero results.
+discover_cargo_manifests() {
+	out=$1
+	raw=$(git ls-files --cached --others --exclude-standard -- 'Cargo.toml' '*/Cargo.toml') || {
+		echo "lint.sh: git ls-files failed while discovering Cargo.toml manifests" >&2
+		return 1
+	}
+	printf '%s\n' "$raw" | while IFS= read -r m; do
+		[ -n "$m" ] || continue
+		[ -f "$m" ] || continue
+		case "$m" in
+		testdata/* | */testdata/*) continue ;;
+		esac
+		if [ "$m" = "Cargo.toml" ] || grep -Eq '^[[:space:]]*\[workspace\][[:space:]]*(#.*)?$' "$m"; then
+			printf '%s\n' "$m"
+		fi
+	done | LC_ALL=C sort >"$out"
+	if [ ! -s "$out" ]; then
+		echo "lint.sh: discovered zero Cargo.toml workspace manifests; refusing to pass without checking anything" >&2
+		return 1
+	fi
+}
+
+step_go_vet() {
+	manifests=$(mktemp) || {
+		echo "go-vet: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	if ! discover_go_manifests "$manifests"; then
+		rm -f "$manifests"
+		return 1
+	fi
+	rc=0
+	while IFS= read -r m; do
+		dir=$(dirname "$m")
+		echo "  [$m]"
+		(cd "$dir" && go vet ./...) || rc=1
+	done <"$manifests"
+	rm -f "$manifests"
+	return $rc
+}
+
+# R5 enforcer (scoped to the root cgo shim in internal/ffi and its exports.txt).
 step_gussetvet() { go run ./tools/gussetvet; }
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
 	# The version in the log is what a future "export data" failure is read against.
 	staticcheck -version
-	staticcheck ./...
+	manifests=$(mktemp) || {
+		echo "staticcheck: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	if ! discover_go_manifests "$manifests"; then
+		rm -f "$manifests"
+		return 1
+	fi
+	rc=0
+	while IFS= read -r m; do
+		dir=$(dirname "$m")
+		echo "  [$m]"
+		(cd "$dir" && staticcheck ./...) || rc=1
+	done <"$manifests"
+	rm -f "$manifests"
+	return $rc
 }
 
 step_govulncheck() {
 	need govulncheck "govulncheck@$GOVULNCHECK_VERSION" "go install golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" -version || return 1
-	govulncheck ./...
+	manifests=$(mktemp) || {
+		echo "govulncheck: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	if ! discover_go_manifests "$manifests"; then
+		rm -f "$manifests"
+		return 1
+	fi
+	rc=0
+	while IFS= read -r m; do
+		dir=$(dirname "$m")
+		echo "  [$m]"
+		(cd "$dir" && govulncheck ./...) || rc=1
+	done <"$manifests"
+	rm -f "$manifests"
+	return $rc
 }
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
@@ -298,19 +397,68 @@ vp_baked_commit() {
 
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
-# reach for unwrap.
-step_cargo_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
+# reach for unwrap. Nested standalone workspaces get an isolated --target-dir
+# (notably --target-dir examples/uniffi_bindgen_go/rust/target) so a global
+# CARGO_TARGET_DIR cannot land a nested libgusset.a on top of root target/.
+step_cargo_clippy() {
+	manifests=$(mktemp) || {
+		echo "cargo-clippy: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	if ! discover_cargo_manifests "$manifests"; then
+		rm -f "$manifests"
+		return 1
+	fi
+	rc=0
+	while IFS= read -r m; do
+		echo "  [$m]"
+		if [ "$m" = "Cargo.toml" ]; then
+			cargo clippy --locked --workspace --all-targets -- -D warnings || rc=1
+		else
+			dir=$(dirname "$m")
+			cargo clippy --locked --manifest-path "$m" --target-dir "$dir/target" --workspace --all-targets -- -D warnings || rc=1
+		fi
+	done <"$manifests"
+	rm -f "$manifests"
+	return $rc
+}
 
-step_cargo_fmt() { cargo fmt --all -- --check; }
+step_cargo_fmt() {
+	manifests=$(mktemp) || {
+		echo "cargo-fmt: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	if ! discover_cargo_manifests "$manifests"; then
+		rm -f "$manifests"
+		return 1
+	fi
+	rc=0
+	while IFS= read -r m; do
+		echo "  [$m]"
+		cargo fmt --manifest-path "$m" --all -- --check || rc=1
+	done <"$manifests"
+	rm -f "$manifests"
+	return $rc
+}
 
-# fuzz/ is its own workspace, so the root check never sees its dependencies.
+# Every standalone Cargo workspace runs: a failure in one must not hide the
+# verdict on the rest.
 step_cargo_deny() {
 	need cargo-deny "cargo-deny $CARGO_DENY_VERSION" "cargo install cargo-deny --locked --version $CARGO_DENY_VERSION" --version || return 1
-	# Both workspaces always run: a failure in the root must not hide the fuzz
-	# workspace's verdict, which is the point of the second invocation.
+	manifests=$(mktemp) || {
+		echo "cargo-deny: cannot create a temp file; the step did not run" >&2
+		return 1
+	}
+	if ! discover_cargo_manifests "$manifests"; then
+		rm -f "$manifests"
+		return 1
+	fi
 	deny_rc=0
-	cargo deny check || deny_rc=1
-	cargo deny --manifest-path fuzz/Cargo.toml check || deny_rc=1
+	while IFS= read -r m; do
+		echo "  [$m]"
+		cargo deny --manifest-path "$m" check || deny_rc=1
+	done <"$manifests"
+	rm -f "$manifests"
 	return $deny_rc
 }
 

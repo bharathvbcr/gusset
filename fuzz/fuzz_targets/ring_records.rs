@@ -2,6 +2,8 @@
 //! slots through raw pointers exactly as the Go reader does (gusset.h).
 #![no_main]
 #![allow(unsafe_code)]
+// libfuzzer_sys::fuzz_target! expands to Result::expect, which trips root clippy.toml's R3 rule.
+#![allow(clippy::disallowed_methods)]
 
 #[path = "../../crates/gusset/tests/props/mod.rs"]
 mod props;

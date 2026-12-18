@@ -17,6 +17,8 @@
 //! fresh one, so a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
 #![allow(unsafe_code)]
+// libfuzzer_sys::fuzz_target! expands to Result::expect, which trips root clippy.toml's R3 rule.
+#![allow(clippy::disallowed_methods)]
 
 use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 use gusset::ffi::{

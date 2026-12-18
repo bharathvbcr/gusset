@@ -2,6 +2,8 @@
 //! char-boundary prefix within the cap plus the marker, a prefix of the input.
 #![no_main]
 #![allow(unsafe_code)]
+// libfuzzer_sys::fuzz_target! expands to Result::expect, which trips root clippy.toml's R3 rule.
+#![allow(clippy::disallowed_methods)]
 
 #[path = "../../crates/gusset/tests/props/mod.rs"]
 mod props;
