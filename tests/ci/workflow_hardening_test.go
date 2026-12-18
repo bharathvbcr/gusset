@@ -175,3 +175,27 @@ func TestBuildJobsHoldNoWriteTokenAndPersistNoCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestReusableWorkflowUsesPinning(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"local reusable workflow", "    uses: ./.github/workflows/reusable-leading-edge.yml", true},
+		{"remote SHA-pinned reusable workflow", "    uses: bharathvbcr/gusset/.github/workflows/reusable-leading-edge.yml@4bf426aeaa18a3f70908b87f7385835be553bd9a # v0.0.4", true},
+		{"remote branch-pinned reusable workflow", "    uses: bharathvbcr/gusset/.github/workflows/reusable-leading-edge.yml@main # v0.0.4", false},
+		{"remote SHA-pinned without version comment", "    uses: bharathvbcr/gusset/.github/workflows/reusable-leading-edge.yml@4bf426aeaa18a3f70908b87f7385835be553bd9a", false},
+	}
+	verComment := regexp.MustCompile(`#\s*v\d`)
+	for _, tc := range cases {
+		m := usesLine.FindStringSubmatch(tc.line)
+		if m == nil {
+			t.Fatalf("%s: usesLine did not match %q", tc.name, tc.line)
+		}
+		ok := strings.HasPrefix(m[1], "./") || (pinnedUses.MatchString(m[1]) && verComment.MatchString(m[2]))
+		if ok != tc.want {
+			t.Errorf("%s: got ok=%v, want %v", tc.name, ok, tc.want)
+		}
+	}
+}

@@ -1,0 +1,754 @@
+name: Reusable Leading-Edge CI
+
+on:
+  workflow_call:
+    inputs:
+      go_rc_version:
+        description: 'Go release candidate version for the Go RC and GOEXPERIMENT=cgobindings lanes'
+        required: false
+        default: '1.28rc1'
+        type: string
+      rust_manifest_path:
+        description: 'Path to the Rust Cargo.toml manifest relative to the repository root'
+        required: false
+        default: 'Cargo.toml'
+        type: string
+      stage_mode:
+        description: 'How to stage libgusset.a with LTO sections stripped (go-generate or gosree-script)'
+        required: false
+        default: 'go-generate'
+        type: string
+      gusset_ref:
+        description: 'Optional 40-char commit SHA of bharathvbcr/gusset to check out as a sibling (third_party/gusset + ../gusset symlink)'
+        required: false
+        default: ''
+        type: string
+      run_rust_tests:
+        description: 'Run cargo test --locked --workspace in Rust and platform lanes'
+        required: false
+        default: true
+        type: boolean
+      run_gusset_soak:
+        description: 'Run Gusset thread-cap and goroutine-leak soak tests on Go tip'
+        required: false
+        default: false
+        type: boolean
+      run_x_tools:
+        description: 'Enable golang.org/x/tools latest-release and tip (@master) compatibility lanes'
+        required: false
+        default: false
+        type: boolean
+      run_cgo_disabled:
+        description: 'Enable CGO_ENABLED=0 pure-Go fallback lane'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  GUSSET_REQUIRE_PROBES: '1'
+
+jobs:
+  go-rc:
+    name: Go RC
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset_ref }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - name: Set up Go RC
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ inputs.go_rc_version }}
+          cache: false
+
+      - name: Build Rust release archive and stage for cgo
+        shell: bash
+        env:
+          RUST_MANIFEST_PATH: ${{ inputs.rust_manifest_path }}
+          STAGE_MODE: ${{ inputs.stage_mode }}
+        run: |
+          set -euo pipefail
+          [[ "$RUST_MANIFEST_PATH" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "invalid rust_manifest_path" >&2; exit 1; }
+          go version
+          cargo build --manifest-path "$RUST_MANIFEST_PATH" --locked --release
+          case "$STAGE_MODE" in
+            go-generate) go generate ./internal/ffi ;;
+            gosree-script) bash scripts/stage-gusset.sh ;;
+            *) echo "unsupported stage_mode: $STAGE_MODE" >&2; exit 1 ;;
+          esac
+
+      - name: Run Go vet and test suite on Go RC
+        shell: bash
+        env:
+          GOWORK: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
+
+  go-tip:
+    name: Go Tip
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset_ref }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - name: Build Rust release archive
+        shell: bash
+        env:
+          RUST_MANIFEST_PATH: ${{ inputs.rust_manifest_path }}
+        run: |
+          set -euo pipefail
+          [[ "$RUST_MANIFEST_PATH" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "invalid rust_manifest_path" >&2; exit 1; }
+          cargo build --manifest-path "$RUST_MANIFEST_PATH" --locked --release
+
+      - name: Set up Go bootstrap
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Go Tip from source
+        shell: bash
+        run: |
+          set -euo pipefail
+          gov="$(go env GOVERSION)"
+          bootstrap="$(go env GOROOT)"
+          echo "bootstrap ${gov} at ${bootstrap}"
+          ver="${gov#go}"
+          major="${ver%%.*}"
+          minor="${ver#*.}"
+          minor="${minor%%.*}"
+          minor="${minor%%[^0-9]*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; }; then
+            echo "bootstrap ${gov} is older than Go 1.26.0; src/cmd/dist/notgo126.go will refuse it" >&2
+            exit 1
+          fi
+          git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
+          cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash
+          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Confirm tests run on Go Tip
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          case "$(go version)" in
+            *devel*) ;;
+            *)
+              echo "expected a devel toolchain built from tip; got: $(go version)" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${GOROOT:-}" != "$HOME/gotip" ]; then
+            echo "GOROOT=${GOROOT:-<unset>} is not the tip tree at $HOME/gotip" >&2
+            exit 1
+          fi
+
+      - name: Stage archive for cgo
+        shell: bash
+        env:
+          STAGE_MODE: ${{ inputs.stage_mode }}
+        run: |
+          set -euo pipefail
+          case "$STAGE_MODE" in
+            go-generate) go generate ./internal/ffi ;;
+            gosree-script) bash scripts/stage-gusset.sh ;;
+            *) echo "unsupported stage_mode: $STAGE_MODE" >&2; exit 1 ;;
+          esac
+
+      - name: Run Go vet and test suite on Go Tip
+        shell: bash
+        env:
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -v -timeout 30m -count=1 ./...
+
+      - name: Run Gusset soak tests on Go Tip
+        if: ${{ inputs.run_gusset_soak }}
+        shell: bash
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: |
+          set -euo pipefail
+          go test -v -timeout 20m \
+            -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+            ./tests/pitfalls/
+
+  go-cgobindings:
+    name: GOEXPERIMENT=cgobindings
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset_ref }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - name: Set up Go RC for cgobindings
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ inputs.go_rc_version }}
+          cache: false
+
+      - name: Build Rust release archive and stage for cgo
+        shell: bash
+        env:
+          RUST_MANIFEST_PATH: ${{ inputs.rust_manifest_path }}
+          STAGE_MODE: ${{ inputs.stage_mode }}
+        run: |
+          set -euo pipefail
+          [[ "$RUST_MANIFEST_PATH" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "invalid rust_manifest_path" >&2; exit 1; }
+          cargo build --manifest-path "$RUST_MANIFEST_PATH" --locked --release
+          case "$STAGE_MODE" in
+            go-generate) go generate ./internal/ffi ;;
+            gosree-script) bash scripts/stage-gusset.sh ;;
+            *) echo "unsupported stage_mode: $STAGE_MODE" >&2; exit 1 ;;
+          esac
+
+      - name: Run Go vet and tests under GOEXPERIMENT=cgobindings
+        shell: bash
+        env:
+          GOEXPERIMENT: cgobindings
+          GOWORK: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          go version
+          go env GOEXPERIMENT
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
+
+  rust-beta:
+    name: Rust beta
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset_ref }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Set up Rust Beta
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: beta
+          components: clippy, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build and test Rust on beta and stage archive
+        shell: bash
+        env:
+          RUST_MANIFEST_PATH: ${{ inputs.rust_manifest_path }}
+          STAGE_MODE: ${{ inputs.stage_mode }}
+          RUN_RUST_TESTS: ${{ inputs.run_rust_tests }}
+        run: |
+          set -euo pipefail
+          [[ "$RUST_MANIFEST_PATH" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "invalid rust_manifest_path" >&2; exit 1; }
+          rustc --version
+          cargo clippy --manifest-path "$RUST_MANIFEST_PATH" --locked --workspace --all-targets -- -D warnings
+          if [ "$RUN_RUST_TESTS" = "true" ]; then
+            cargo test --manifest-path "$RUST_MANIFEST_PATH" --locked --workspace
+          fi
+          cargo build --manifest-path "$RUST_MANIFEST_PATH" --locked --release
+          case "$STAGE_MODE" in
+            go-generate) go generate ./internal/ffi ;;
+            gosree-script) bash scripts/stage-gusset.sh ;;
+            *) echo "unsupported stage_mode: $STAGE_MODE" >&2; exit 1 ;;
+          esac
+
+      - name: Run Go test suite against Rust beta archive
+        shell: bash
+        env:
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
+
+  rust-nightly:
+    name: Rust nightly (floating)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset_ref }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Set up Rust Nightly (floating)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: nightly
+          components: llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build and test Rust on floating nightly and stage archive
+        shell: bash
+        env:
+          RUST_MANIFEST_PATH: ${{ inputs.rust_manifest_path }}
+          STAGE_MODE: ${{ inputs.stage_mode }}
+          RUN_RUST_TESTS: ${{ inputs.run_rust_tests }}
+        run: |
+          set -euo pipefail
+          [[ "$RUST_MANIFEST_PATH" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "invalid rust_manifest_path" >&2; exit 1; }
+          rustc --version
+          if [ "$RUN_RUST_TESTS" = "true" ]; then
+            cargo test --manifest-path "$RUST_MANIFEST_PATH" --locked --workspace
+          fi
+          cargo build --manifest-path "$RUST_MANIFEST_PATH" --locked --release
+          case "$STAGE_MODE" in
+            go-generate) go generate ./internal/ffi ;;
+            gosree-script) bash scripts/stage-gusset.sh ;;
+            *) echo "unsupported stage_mode: $STAGE_MODE" >&2; exit 1 ;;
+          esac
+
+      - name: Run Go test suite against floating Rust nightly archive
+        shell: bash
+        env:
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
+
+  platform:
+    name: Platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset_ref }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: clippy, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build and test Rust on ${{ matrix.os }} and stage archive
+        shell: bash
+        env:
+          RUST_MANIFEST_PATH: ${{ inputs.rust_manifest_path }}
+          STAGE_MODE: ${{ inputs.stage_mode }}
+          RUN_RUST_TESTS: ${{ inputs.run_rust_tests }}
+        run: |
+          set -euo pipefail
+          [[ "$RUST_MANIFEST_PATH" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "invalid rust_manifest_path" >&2; exit 1; }
+          cargo clippy --manifest-path "$RUST_MANIFEST_PATH" --locked --workspace --all-targets -- -D warnings
+          if [ "$RUN_RUST_TESTS" = "true" ]; then
+            cargo test --manifest-path "$RUST_MANIFEST_PATH" --locked --workspace
+          fi
+          cargo build --manifest-path "$RUST_MANIFEST_PATH" --locked --release
+          case "$STAGE_MODE" in
+            go-generate) go generate ./internal/ffi ;;
+            gosree-script) bash scripts/stage-gusset.sh ;;
+            *) echo "unsupported stage_mode: $STAGE_MODE" >&2; exit 1 ;;
+          esac
+
+      - name: Run Go vet and test suite on ${{ matrix.os }}
+        shell: bash
+        env:
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
+
+  linux-musl:
+    name: Linux musl
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset_ref }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        run: |
+          set -eu
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Install musl toolchain
+        env:
+          GUSSET_REF: ${{ inputs.gusset_ref }}
+        run: |
+          set -eu
+          if [ -n "${GUSSET_REF:-}" ]; then
+            . third_party/gusset/tools/ci/versions.env
+          else
+            . tools/ci/versions.env
+          fi
+          apk add --no-cache build-base musl-dev binutils bash
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust release archive and stage on musl
+        env:
+          RUST_MANIFEST_PATH: ${{ inputs.rust_manifest_path }}
+          STAGE_MODE: ${{ inputs.stage_mode }}
+          RUN_RUST_TESTS: ${{ inputs.run_rust_tests }}
+        run: |
+          set -eu
+          case "$RUST_MANIFEST_PATH" in
+            ''|*[!A-Za-z0-9_./-]*) echo "invalid rust_manifest_path" >&2; exit 1 ;;
+          esac
+          if [ "$RUN_RUST_TESTS" = "true" ]; then
+            cargo test --manifest-path "$RUST_MANIFEST_PATH" --locked --workspace
+          fi
+          cargo build --manifest-path "$RUST_MANIFEST_PATH" --locked --release
+          case "$STAGE_MODE" in
+            go-generate) go generate ./internal/ffi ;;
+            gosree-script) bash scripts/stage-gusset.sh ;;
+            *) echo "unsupported stage_mode: $STAGE_MODE" >&2; exit 1 ;;
+          esac
+
+      - name: Run Go vet and test suite on musl
+        env:
+          GOWORK: 'off'
+        run: |
+          set -eu
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
+
+  x-tools:
+    name: golang.org/x/tools (${{ matrix.channel }})
+    if: ${{ inputs.run_x_tools }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [latest, tip]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset_ref }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset sibling
+        if: ${{ inputs.gusset_ref != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Rust release archive and stage for cgo
+        shell: bash
+        env:
+          RUST_MANIFEST_PATH: ${{ inputs.rust_manifest_path }}
+          STAGE_MODE: ${{ inputs.stage_mode }}
+        run: |
+          set -euo pipefail
+          [[ "$RUST_MANIFEST_PATH" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "invalid rust_manifest_path" >&2; exit 1; }
+          cargo build --manifest-path "$RUST_MANIFEST_PATH" --locked --release
+          case "$STAGE_MODE" in
+            go-generate) go generate ./internal/ffi ;;
+            gosree-script) bash scripts/stage-gusset.sh ;;
+            *) echo "unsupported stage_mode: $STAGE_MODE" >&2; exit 1 ;;
+          esac
+
+      - name: Upgrade golang.org/x/tools (${{ matrix.channel }})
+        shell: bash
+        env:
+          X_TOOLS_CHANNEL: ${{ matrix.channel }}
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          case "$X_TOOLS_CHANNEL" in
+            latest)
+              target="$(go list -m -versions golang.org/x/tools | awk '{print $NF}')"
+              test -n "$target"
+              echo "upgrading golang.org/x/tools to newest release ${target}"
+              go get "golang.org/x/tools@${target}"
+              ;;
+            tip)
+              echo "upgrading golang.org/x/tools to master tip"
+              go get golang.org/x/tools@master
+              ;;
+            *)
+              echo "unsupported channel: $X_TOOLS_CHANNEL" >&2
+              exit 1
+              ;;
+          esac
+          go mod tidy
+          go list -m golang.org/x/tools
+
+      - name: Run Go vet and test suite with upgraded golang.org/x/tools
+        shell: bash
+        env:
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
+
+  cgo-disabled:
+    name: CGO_ENABLED=0 pure-Go fallback
+    if: ${{ inputs.run_cgo_disabled }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Run Go vet and tests with CGO_ENABLED=0
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...

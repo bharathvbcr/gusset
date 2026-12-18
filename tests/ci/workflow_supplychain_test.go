@@ -45,6 +45,12 @@ var (
 	// needs.<job>.outputs and steps.<id>.outputs carry whatever an earlier job or
 	// step computed, which can be a branch name, a title or a file's content.
 	untrusted = regexp.MustCompile(`\$\{\{\s*(inputs\.|github\.event\.|github\.head_ref|needs\.[\w-]+\.outputs\.|steps\.[\w-]+\.outputs\.)`)
+	// workflowCallInputOnly matches ${{ inputs.* }} without any other untrusted
+	// context (github.event.*, head_ref, needs/steps outputs).
+	workflowCallInputOnly = regexp.MustCompile(`\$\{\{\s*inputs\.`)
+	nonInputUntrusted     = regexp.MustCompile(`\$\{\{\s*(github\.event\.|github\.head_ref|needs\.[\w-]+\.outputs\.|steps\.[\w-]+\.outputs\.)`)
+	workflowCallTrigger   = regexp.MustCompile(`^\s+workflow_call\s*:`)
+	withMappingKey        = regexp.MustCompile(`^\s+([A-Za-z0-9_.-]+):\s*\$\{\{`)
 )
 
 // buildStdExempt lists the commands exempt from --locked because they build
@@ -257,11 +263,31 @@ func topLevelPermissionViolations(name string, lines []string) []string {
 	return []string{name + ": no top-level `permissions:` block; jobs inherit the repository default token"}
 }
 
+// isWorkflowCall reports whether the workflow declares a `workflow_call:`
+// trigger before `jobs:`.
+func isWorkflowCall(lines []string) bool {
+	for _, l := range lines {
+		if jobsKey.MatchString(strings.TrimSuffix(l, "\r")) {
+			return false
+		}
+		if workflowCallTrigger.MatchString(l) {
+			return true
+		}
+	}
+	return false
+}
+
 // untrustedExpressionViolations reports ${{ inputs.* / github.event.* /
 // github.head_ref }} outside an env assignment. Interpolated into a `run:`
 // script it is shell injection; passed through env it is data.
+//
+// In a reusable `workflow_call` template, caller-supplied `inputs.*` may also
+// be passed to pinned action `with:` inputs other than `script:` (e.g. `ref:`
+// or `go-version:`). `run:`, `script:`, and all non-input untrusted contexts
+// remain forbidden everywhere.
 func untrustedExpressionViolations(name string, lines []string) []string {
 	var out []string
+	reusable := isWorkflowCall(lines)
 	for i, l := range lines {
 		if isComment(l) || !untrusted.MatchString(l) {
 			continue
@@ -277,6 +303,11 @@ func untrustedExpressionViolations(name string, lines []string) []string {
 		// `key: ${{` shape.
 		if envAssign.MatchString(l) && enclosingKey(lines, i) == "env:" {
 			continue
+		}
+		if reusable && enclosingKey(lines, i) == "with:" && workflowCallInputOnly.MatchString(l) && !nonInputUntrusted.MatchString(l) {
+			if m := withMappingKey.FindStringSubmatch(l); m != nil && m[1] != "script" {
+				continue
+			}
 		}
 		out = append(out, name+":"+strconv.Itoa(i+1)+": untrusted expression outside an env: block: "+t)
 	}
@@ -1107,5 +1138,57 @@ func TestPlantedViolationsAreCaught(t *testing.T) {
 	}
 	if len(lockedViolations("x", []string{"  cargo test --locked -p gusset -Zbuild-std"})) != 0 {
 		t.Error("a -Zbuild-std command that passes --locked was flagged")
+	}
+}
+
+func TestWorkflowCallInputRules(t *testing.T) {
+	reusable := []string{
+		"on:",
+		"  workflow_call:",
+		"    inputs:",
+		"      go_rc_version:",
+		"        type: string",
+		"jobs:",
+		"  go-rc:",
+		"    steps:",
+		"      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0",
+		"        with:",
+		"          go-version: ${{ inputs.go_rc_version }}",
+	}
+	if v := untrustedExpressionViolations("reusable.yml", reusable); len(v) != 0 {
+		t.Errorf("workflow_call non-script with: input was flagged: %v", v)
+	}
+	scriptInReusable := append(append([]string{}, reusable[:9]...),
+		"        with:",
+		"          script: ${{ inputs.go_rc_version }}",
+	)
+	if v := untrustedExpressionViolations("reusable.yml", scriptInReusable); len(v) == 0 {
+		t.Error("workflow_call with: script: ${{ inputs.* }} was not flagged")
+	}
+	runInReusable := append(append([]string{}, reusable[:8]...),
+		"      - run: echo ${{ inputs.go_rc_version }}",
+	)
+	if v := untrustedExpressionViolations("reusable.yml", runInReusable); len(v) == 0 {
+		t.Error("workflow_call run: ${{ inputs.* }} was not flagged")
+	}
+	headRefInReusable := append(append([]string{}, reusable[:9]...),
+		"        with:",
+		"          ref: ${{ github.head_ref }}",
+	)
+	if v := untrustedExpressionViolations("reusable.yml", headRefInReusable); len(v) == 0 {
+		t.Error("workflow_call with: ref: ${{ github.head_ref }} was not flagged")
+	}
+	dispatchWith := []string{
+		"on:",
+		"  workflow_dispatch:",
+		"jobs:",
+		"  build:",
+		"    steps:",
+		"      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0",
+		"        with:",
+		"          go-version: ${{ inputs.go_rc_version }}",
+	}
+	if v := untrustedExpressionViolations("dispatch.yml", dispatchWith); len(v) == 0 {
+		t.Error("workflow_dispatch with: ${{ inputs.* }} was not flagged")
 	}
 }
