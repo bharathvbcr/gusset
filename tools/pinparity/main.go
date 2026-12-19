@@ -13,11 +13,12 @@
 //     --default-toolchain, cargo +X, rustup toolchain install/default,
 //     RUSTUP_TOOLCHAIN, GOTOOLCHAIN) is on an allow list: the expected Go
 //     and Rust releases, the Rust floor's first release (rustFloorRelease),
-//     the listed two-part Rust versions, a dated RUST_NIGHTLY/RUST_BETA the
-//     same workflow defines, and a Go release candidate in leading-edge.yml
-//     only. Anything else fails, so a new spelling of "float" is refused
-//     rather than missed; an exempt module the listing did not return, and
-//     workflows that name no toolchain at all, fail too;
+//     the listed two-part Rust versions, a dated RUST_NIGHTLY the same
+//     workflow defines (a beta channel or a Go release candidate needs its
+//     own entry, added with the workflow that runs it). Anything else
+//     fails, so a new spelling of "float" is refused rather than missed; an
+//     exempt module the listing did not return, and workflows that name no
+//     toolchain at all, fail too;
 //   - optionally, a release-train manifest's gusset pin is within the lag
 //     limit of a sibling checkout.
 package main
@@ -65,12 +66,7 @@ var rustTwoPartAllowed = map[string]bool{"1.100": true, "1.97": true}
 // toolchain, each with the dated form its value must have.
 var datedChannelEnv = map[string]*regexp.Regexp{
 	"RUST_NIGHTLY": regexp.MustCompile(`^nightly-\d{4}-\d{2}-\d{2}$`),
-	"RUST_BETA":    regexp.MustCompile(`^beta-\d{4}-\d{2}-\d{2}$`),
 }
-
-// goRCWorkflows may name a Go release candidate (1.N.0-rc.M) besides the
-// release: the non-blocking leading-edge lanes exist to run one.
-var goRCWorkflows = map[string]bool{".github/workflows/leading-edge.yml": true}
 
 var (
 	reGoDirective        = regexp.MustCompile(`(?m)^go\s+(\S+)\s*$`)
@@ -88,10 +84,9 @@ var (
 	reRustupTCEnv    = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
 	reRustupInstall  = regexp.MustCompile(`\brustup[ \t]+(?:toolchain[ \t]+install|default|override[ \t]+set)[ \t]+(\S+)`)
 	reGoToolchainEnv = regexp.MustCompile(`\bGOTOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
-	reDatedEnvDef    = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY|RUST_BETA):[ \t]*(\S+)[ \t]*$`)
+	reDatedEnvDef    = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY):[ \t]*(\S+)[ \t]*$`)
 	reEnvExpr        = regexp.MustCompile(`^\$\{\{\s*env\.([A-Z_]+)\s*\}\}$`)
 	reShellVar       = regexp.MustCompile(`^\$\{?([A-Z_]+)\}?$`)
-	reGoRC           = regexp.MustCompile(`^\d+\.\d+\.0-rc\.\d+$`)
 	reYAMLComment    = regexp.MustCompile(`[ \t]+#.*$`)
 	reTrailingPunct  = regexp.MustCompile("[`'\",;)]+$")
 	reLeadingPunct   = regexp.MustCompile("^[`'\"(]+")
@@ -409,7 +404,7 @@ func workflowPinProblems(rel, text, expectedGo, expectedTC, expectedRust string)
 	for _, m := range reGoVersionField.FindAllStringSubmatch(text, -1) {
 		pins++
 		v := toolchainValue(m[1])
-		if v == expectedGo || (goRCWorkflows[rel] && reGoRC.MatchString(v)) {
+		if v == expectedGo {
 			continue
 		}
 		problems = append(problems, fmt.Sprintf("%s: go-version %s, expected %s", rel, v, expectedGo))

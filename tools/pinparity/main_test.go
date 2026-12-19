@@ -112,12 +112,12 @@ func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
 		{"undefined env", "          toolchain: ${{ env.RUST_NIGHTLY }}\n", "Rust toolchain ${{ env.RUST_NIGHTLY }},"},
 		{"unknown env", "env:\n  RUST_X: 1.100.1\njobs:\n          toolchain: ${{ env.RUST_X }}\n", "Rust toolchain ${{ env.RUST_X }},"},
 		{"undated nightly env", "env:\n  RUST_NIGHTLY: nightly\n", "RUST_NIGHTLY is \"nightly\", which is not a dated toolchain"},
-		{"undated beta env", "env:\n  RUST_BETA: beta\n", "RUST_BETA is \"beta\", which is not a dated toolchain"},
+		{"dated beta through an unlisted env", "env:\n  RUST_BETA: beta-2026-12-18\njobs:\n          toolchain: ${{ env.RUST_BETA }}\n", "Rust toolchain ${{ env.RUST_BETA }},"},
 		{"two-part go", "          go-version: '1.27'\n", "go-version 1.27, expected 1.27.5"},
 		{"caret go", "          go-version: ^1.27\n", "go-version ^1.27, expected 1.27.5"},
 		{"go expression", "          go-version: ${{ matrix.go }}\n", "go-version ${{ matrix.go }}, expected 1.27.5"},
 		{"stable go alias", "          go-version: stable\n", "go-version stable, expected 1.27.5"},
-		{"rc outside leading-edge", "          go-version: '1.28.0-rc.1'\n", "go-version 1.28.0-rc.1, expected 1.27.5"},
+		{"go release candidate", "          go-version: '1.28.0-rc.1'\n", "go-version 1.28.0-rc.1, expected 1.27.5"},
 		{"rustup default", "          rustup default stable\n", "Rust toolchain stable,"},
 		{"rustup-init from a variable", "          /tmp/rustup-init -y --default-toolchain \"$RUST_CHANNEL\"\n", "Rust toolchain $RUST_CHANNEL,"},
 		{"GOTOOLCHAIN auto", "          GOTOOLCHAIN=auto go build\n", "GOTOOLCHAIN auto, expected local or go1.27.5"},
@@ -133,13 +133,13 @@ func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
 	}
 }
 
-func TestGussetParity_DatedChannelsAndTheLeadingEdgeRCPass(t *testing.T) {
+func TestGussetParity_DatedNightlyReferencesPass(t *testing.T) {
 	files := baseFixture()
-	files[".github/workflows/leading-edge.yml"] = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\n  RUST_BETA: beta-2026-12-18\njobs:\n" +
-		"          toolchain: ${{ env.RUST_BETA }}\n          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
-		"          /tmp/rustup-init -y --default-toolchain \"$RUST_BETA\" --profile minimal\n" +
+	files[".github/workflows/nightly.yml"] = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\njobs:\n" +
+		"          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
+		"          /tmp/rustup-init -y --default-toolchain \"$RUST_NIGHTLY\" --profile minimal\n" +
 		"          RUSTFLAGS=-Zsanitizer=address cargo +${{ env.RUST_NIGHTLY }} build\n" +
-		"          go-version: '1.28.0-rc.1'\n          go-version: '1.27.5'\n" +
+		"          go-version: '1.27.5'\n" +
 		"          GOTOOLCHAIN: local\n          rustup toolchain install \"$RUST_NIGHTLY\" --profile minimal\n"
 	if probs := problemsFor(t, files); probs != "" {
 		t.Fatalf("expected no problems, got:\n%s", probs)
