@@ -178,6 +178,38 @@ func (r *fakeStressReporter) Errorf(format string, args ...any) {
 // Compile-time check that *testing.T satisfies stressReporter.
 var _ stressReporter = (*testing.T)(nil)
 
+// TestStressHarness_EchoVerifyRejectsCorruptedPayload proves that the hammer's
+// echo verifier catches single-byte corruption, truncation, and trailing
+// bytes (from #153).
+func TestStressHarness_EchoVerifyRejectsCorruptedPayload(t *testing.T) {
+	want := []byte{0, 1, 2, 3, 4, 5, 6, 7}
+	cases := []struct {
+		name    string
+		got     []byte
+		wantErr string
+	}{
+		{"identical payload", []byte{0, 1, 2, 3, 4, 5, 6, 7}, ""},
+		{"flipped byte", []byte{0, 1, 2, 0xff, 4, 5, 6, 7}, "first diff at 3"},
+		{"truncated payload", []byte{0, 1, 2, 3}, "got 4 bytes, want 8"},
+		{"extra trailing byte", []byte{0, 1, 2, 3, 4, 5, 6, 7, 8}, "got 9 bytes, want 8"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := checkEchoPayload(opEcho, tc.got, want)
+			if tc.wantErr == "" {
+				if msg != "" {
+					t.Fatalf("want no error, got %q", msg)
+				}
+				return
+			}
+			if !strings.Contains(msg, tc.wantErr) {
+				t.Fatalf("checkEchoPayload = %q, want substring %q", msg, tc.wantErr)
+			}
+		})
+	}
+}
+
 // TestStressHarness_KnownHoleLedger verifies bidirectional known-hole tracking:
 // active holes log with no error, stale holes fail once fixed, and every hole
 // record must carry both a non-empty id and a non-empty reason.

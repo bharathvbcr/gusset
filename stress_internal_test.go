@@ -328,11 +328,21 @@ func (hm *hammer) check(h *Handle, op int, err error, short bool) {
 	}
 }
 
-func (hm *hammer) verify(op int, got, want []byte) {
+// checkEchoPayload reports how got differs from want, or "" when they match.
+// It is the hammer's whole echo check, split out of verify so a planted
+// corruption can be run through it (from #153).
+func checkEchoPayload(op int, got, want []byte) string {
 	if !bytes.Equal(got, want) {
 		i := firstDiff(got, want)
-		hm.failf("%s: corrupted result: got %d bytes, want %d (first diff at %d: got % x, want % x)",
+		return fmt.Sprintf("%s: corrupted result: got %d bytes, want %d (first diff at %d: got % x, want % x)",
 			opNames[op], len(got), len(want), i, got[i:min(i+8, len(got))], want[i:min(i+8, len(want))])
+	}
+	return ""
+}
+
+func (hm *hammer) verify(op int, got, want []byte) {
+	if msg := checkEchoPayload(op, got, want); msg != "" {
+		hm.failf("%s", msg)
 		return
 	}
 	hm.okBytes.Add(int64(len(got)))
