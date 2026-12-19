@@ -9,11 +9,15 @@
 //     repository has none on purpose: the nightly, 1.97-skew and 1.100-floor
 //     CI legs select their toolchain with `rustup default`, which a
 //     rust-toolchain.toml would override);
-//   - no workflow uses a floating `go-version: 1.N.x` or a Rust `stable`, and
-//     every exact three-part Go or Rust version a workflow pins is the
-//     expected one. Two-part Rust floors ('1.100', '1.97'), dated nightlies
-//     and Go release candidates are deliberate and are not compared, and the
-//     floor's first release (rustFloorRelease) is allowed;
+//   - every toolchain a workflow names (go-version, toolchain,
+//     --default-toolchain, cargo +X, rustup toolchain install/default,
+//     RUSTUP_TOOLCHAIN, GOTOOLCHAIN) is on an allow list: the expected Go
+//     and Rust releases, the Rust floor's first release (rustFloorRelease),
+//     the listed two-part Rust versions, a dated RUST_NIGHTLY/RUST_BETA the
+//     same workflow defines, and a Go release candidate in leading-edge.yml
+//     only. Anything else fails, so a new spelling of "float" is refused
+//     rather than missed; an exempt module the listing did not return, and
+//     workflows that name no toolchain at all, fail too;
 //   - optionally, a release-train manifest's gusset pin is within the lag
 //     limit of a sibling checkout.
 package main
@@ -51,21 +55,67 @@ var goLineExempt = map[string]string{
 	"bench/seed/esc/go.mod": "1.24",
 }
 
+// rustTwoPartAllowed are the two-part Rust versions a workflow may name: the
+// rust-version floor (Cargo.toml rust-version = "1.100") and the 1.97 skew
+// engine of the allocator-api job. Both are deliberate and are not exact
+// releases, so they are listed rather than compared.
+var rustTwoPartAllowed = map[string]bool{"1.100": true, "1.97": true}
+
+// datedChannelEnv are the workflow env variables that may hold a Rust
+// toolchain, each with the dated form its value must have.
+var datedChannelEnv = map[string]*regexp.Regexp{
+	"RUST_NIGHTLY": regexp.MustCompile(`^nightly-\d{4}-\d{2}-\d{2}$`),
+	"RUST_BETA":    regexp.MustCompile(`^beta-\d{4}-\d{2}-\d{2}$`),
+}
+
+// goRCWorkflows may name a Go release candidate (1.N.0-rc.M) besides the
+// release: the non-blocking leading-edge lanes exist to run one.
+var goRCWorkflows = map[string]bool{".github/workflows/leading-edge.yml": true}
+
 var (
 	reGoDirective        = regexp.MustCompile(`(?m)^go\s+(\S+)\s*$`)
 	reToolchainDirective = regexp.MustCompile(`(?m)^toolchain\s+(\S+)\s*$`)
 	reRustChannel        = regexp.MustCompile(`(?m)^\s*channel\s*=\s*"([^"]+)"\s*$`)
-	reFloatingGo         = regexp.MustCompile(`(?m)^\s+go-version:\s*['"]?\d+\.\d+\.x['"]?\s*$`)
-	reFloatingRust       = regexp.MustCompile(`(?m)^\s+toolchain:\s*['"]?stable['"]?\s*$`)
-	reFloatingRustup     = regexp.MustCompile(`--default-toolchain\s+stable\b`)
-	reFloatingCargoPlus  = regexp.MustCompile(`\bcargo\s+\+stable\b`)
-	reExactCargoPlus     = regexp.MustCompile(`\bcargo\s+\+(\d+\.\d+\.\d+)\b`)
-	reFloatingRustupEnv  = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN\s*[=:]\s*['"]?stable\b`)
-	reExactRustupEnv     = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN\s*[=:]\s*['"]?(\d+\.\d+\.\d+)\b`)
-	reExactGo            = regexp.MustCompile(`(?m)^\s+go-version:\s*['"]?(\d+\.\d+\.\d+)['"]?\s*$`)
-	reExactRust          = regexp.MustCompile(`(?m)^\s+toolchain:\s*['"]?(\d+\.\d+\.\d+)['"]?\s*$`)
-	reExactRustup        = regexp.MustCompile(`--default-toolchain\s+['"]?(\d+\.\d+\.\d+)\b`)
+
+	// Every place a workflow names a toolchain. Each captured value must be on
+	// the allow list (allowedRust, allowedGo, allowedGoToolchain): a value
+	// that is not recognised fails, so a new spelling of "float" (beta, bare
+	// nightly, '1.27', ^1.27, a matrix expression) is refused, not missed.
+	reGoVersionField = regexp.MustCompile(`(?m)^[ \t-]*go-version:[ \t]*(.*?)[ \t]*$`)
+	reToolchainField = regexp.MustCompile(`(?m)^[ \t-]*toolchain:[ \t]*(.*?)[ \t]*$`)
+	reDefaultTC      = regexp.MustCompile(`--default-toolchain[ \t]+(\S+)`)
+	reCargoPlus      = regexp.MustCompile(`\bcargo[ \t]+\+(\$\{\{[^}]*\}\}|\S+)`)
+	reRustupTCEnv    = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
+	reRustupInstall  = regexp.MustCompile(`\brustup[ \t]+(?:toolchain[ \t]+install|default|override[ \t]+set)[ \t]+(\S+)`)
+	reGoToolchainEnv = regexp.MustCompile(`\bGOTOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
+	reDatedEnvDef    = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY|RUST_BETA):[ \t]*(\S+)[ \t]*$`)
+	reEnvExpr        = regexp.MustCompile(`^\$\{\{\s*env\.([A-Z_]+)\s*\}\}$`)
+	reShellVar       = regexp.MustCompile(`^\$\{?([A-Z_]+)\}?$`)
+	reGoRC           = regexp.MustCompile(`^\d+\.\d+\.0-rc\.\d+$`)
+	reYAMLComment    = regexp.MustCompile(`[ \t]+#.*$`)
+	reTrailingPunct  = regexp.MustCompile("[`'\",;)]+$")
+	reLeadingPunct   = regexp.MustCompile("^[`'\"(]+")
 )
+
+// toolchainValue strips what surrounds a toolchain in a workflow line: a YAML
+// comment, quotes, and the backtick or comma that ends it in prose or a list.
+func toolchainValue(raw string) string {
+	v := reYAMLComment.ReplaceAllString(strings.TrimSpace(raw), "")
+	v = reTrailingPunct.ReplaceAllString(v, "")
+	return reLeadingPunct.ReplaceAllString(v, "")
+}
+
+// envRef returns the variable a value reads (`${{ env.X }}`, `$X`, `${X}`),
+// or "" when the value is a literal.
+func envRef(v string) string {
+	if m := reEnvExpr.FindStringSubmatch(v); m != nil {
+		return m[1]
+	}
+	if m := reShellVar.FindStringSubmatch(v); m != nil {
+		return m[1]
+	}
+	return ""
+}
 
 type trainManifest struct {
 	LagLimits struct {
@@ -231,6 +281,15 @@ func checkGussetParity(opts options) []string {
 		}
 	}
 
+	// An exempt module the listing did not return means either the listing
+	// missed nested modules (and so checked fewer than it reports) or the
+	// module moved and the exemption now covers nothing. Both fail.
+	for rel := range goLineExempt {
+		if !contains(mods, rel) {
+			problems = append(problems, fmt.Sprintf("%s: exempt module not found among the go.mod files listed; the listing missed it or it moved, and goLineExempt must follow", rel))
+		}
+	}
+
 	rustTomlPath := filepath.Join(opts.Root, "rust-toolchain.toml")
 	if raw, err := os.ReadFile(rustTomlPath); err == nil {
 		got := "(missing)"
@@ -249,7 +308,7 @@ func checkGussetParity(opts options) []string {
 	if err != nil {
 		problems = append(problems, fmt.Sprintf("cannot read %s: %v", wfDir, err))
 	}
-	checked := 0
+	checked, pins := 0, 0
 	for _, e := range entries {
 		if e.IsDir() || (!strings.HasSuffix(e.Name(), ".yml") && !strings.HasSuffix(e.Name(), ".yaml")) {
 			continue
@@ -261,28 +320,15 @@ func checkGussetParity(opts options) []string {
 			continue
 		}
 		checked++
-		text := string(raw)
-		if reFloatingGo.MatchString(text) {
-			problems = append(problems, fmt.Sprintf("%s: contains floating go-version (1.N.x)", rel))
-		}
-		if reFloatingRust.MatchString(text) || reFloatingRustup.MatchString(text) || reFloatingCargoPlus.MatchString(text) || reFloatingRustupEnv.MatchString(text) {
-			problems = append(problems, fmt.Sprintf("%s: contains floating Rust stable toolchain", rel))
-		}
-		for _, m := range reExactGo.FindAllStringSubmatch(text, -1) {
-			if m[1] != expectedGo {
-				problems = append(problems, fmt.Sprintf("%s: go-version %s, expected %s", rel, m[1], expectedGo))
-			}
-		}
-		for _, re := range []*regexp.Regexp{reExactRust, reExactRustup, reExactCargoPlus, reExactRustupEnv} {
-			for _, m := range re.FindAllStringSubmatch(text, -1) {
-				if m[1] != expectedRust && m[1] != rustFloorRelease {
-					problems = append(problems, fmt.Sprintf("%s: Rust toolchain %s, expected %s", rel, m[1], expectedRust))
-				}
-			}
-		}
+		p, n := workflowPinProblems(rel, string(raw), expectedGo, expectedTC, expectedRust)
+		problems = append(problems, p...)
+		pins += n
 	}
 	if err == nil && checked == 0 {
 		problems = append(problems, fmt.Sprintf("%s holds no workflow files; nothing was checked", wfDir))
+	}
+	if checked > 0 && pins == 0 {
+		problems = append(problems, fmt.Sprintf("%s names no Go or Rust toolchain anywhere; the field patterns found nothing to check", wfDir))
 	}
 
 	if manifest != nil {
@@ -305,6 +351,76 @@ func checkGussetParity(opts options) []string {
 	}
 
 	return problems
+}
+
+// workflowPinProblems checks every toolchain one workflow names against the
+// allow list and returns the problems and how many pins it looked at.
+func workflowPinProblems(rel, text, expectedGo, expectedTC, expectedRust string) ([]string, int) {
+	var problems []string
+	pins := 0
+
+	defined := map[string]string{}
+	for _, m := range reDatedEnvDef.FindAllStringSubmatch(text, -1) {
+		v := toolchainValue(m[2])
+		defined[m[1]] = v
+		if !datedChannelEnv[m[1]].MatchString(v) {
+			problems = append(problems, fmt.Sprintf("%s: %s is %q, which is not a dated toolchain (%s)", rel, m[1], v, datedChannelEnv[m[1]]))
+		}
+	}
+
+	allowedRust := func(v string) bool {
+		if v == expectedRust || v == rustFloorRelease || rustTwoPartAllowed[v] {
+			return true
+		}
+		if name := envRef(v); name != "" {
+			_, ok := datedChannelEnv[name]
+			_, def := defined[name]
+			return ok && def
+		}
+		for _, re := range datedChannelEnv {
+			if re.MatchString(v) {
+				return true
+			}
+		}
+		return false
+	}
+	rust := func(v string) {
+		pins++
+		if !allowedRust(v) {
+			problems = append(problems, fmt.Sprintf("%s: Rust toolchain %s, expected %s (or another entry of the allow list in tools/pinparity)", rel, v, expectedRust))
+		}
+	}
+
+	for _, m := range reToolchainField.FindAllStringSubmatch(text, -1) {
+		rust(toolchainValue(m[1]))
+	}
+	for _, re := range []*regexp.Regexp{reDefaultTC, reCargoPlus, reRustupInstall} {
+		for _, m := range re.FindAllStringSubmatch(text, -1) {
+			rust(toolchainValue(m[1]))
+		}
+	}
+	for _, m := range reRustupTCEnv.FindAllStringSubmatch(text, -1) {
+		pins++
+		if v := toolchainValue(m[1]); v != expectedRust {
+			problems = append(problems, fmt.Sprintf("%s: Rust toolchain %s, expected %s (RUSTUP_TOOLCHAIN)", rel, v, expectedRust))
+		}
+	}
+
+	for _, m := range reGoVersionField.FindAllStringSubmatch(text, -1) {
+		pins++
+		v := toolchainValue(m[1])
+		if v == expectedGo || (goRCWorkflows[rel] && reGoRC.MatchString(v)) {
+			continue
+		}
+		problems = append(problems, fmt.Sprintf("%s: go-version %s, expected %s", rel, v, expectedGo))
+	}
+	for _, m := range reGoToolchainEnv.FindAllStringSubmatch(text, -1) {
+		pins++
+		if v := toolchainValue(m[1]); v != "local" && v != expectedTC {
+			problems = append(problems, fmt.Sprintf("%s: GOTOOLCHAIN %s, expected local or %s", rel, v, expectedTC))
+		}
+	}
+	return problems, pins
 }
 
 func contains(list []string, s string) bool {

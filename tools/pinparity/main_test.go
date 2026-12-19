@@ -7,7 +7,8 @@ import (
 	"testing"
 )
 
-const validWorkflow = "          toolchain: '1.100.1'\n          go-version: '1.27.5'\n" +
+const validWorkflow = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\njobs:\n" +
+	"          toolchain: '1.100.1'\n          go-version: '1.27.5'\n" +
 	"          toolchain: '1.100'\n          toolchain: '1.97'\n          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
 	"          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal\n"
 
@@ -86,13 +87,80 @@ func TestGussetParity_DetectsFloatingWorkflowToolchains(t *testing.T) {
 	files[".github/workflows/musl.yml"] = "          /tmp/rustup-init -y --default-toolchain stable --profile minimal\n          cargo +stable build --locked\n          RUSTUP_TOOLCHAIN=stable cargo build\n"
 	probs := problemsFor(t, files)
 	for _, want := range []string{
-		"matrix.yml: contains floating go-version",
-		"matrix.yml: contains floating Rust stable",
-		"musl.yml: contains floating Rust stable",
+		"matrix.yml: go-version 1.27.x, expected 1.27.5",
+		"matrix.yml: Rust toolchain stable, expected 1.100.1",
+		"musl.yml: Rust toolchain stable, expected 1.100.1",
+		"musl.yml: Rust toolchain stable, expected 1.100.1 (RUSTUP_TOOLCHAIN)",
 	} {
 		if !strings.Contains(probs, want) {
 			t.Errorf("missing %q in:\n%s", want, probs)
 		}
+	}
+	if n := strings.Count(probs, "musl.yml: Rust toolchain stable"); n != 3 {
+		t.Errorf("musl.yml: %d stable findings, want 3 (rustup-init, cargo +, RUSTUP_TOOLCHAIN):\n%s", n, probs)
+	}
+}
+
+// The workflow check is an allow list: any spelling it does not recognise
+// fails, so a new way to float is refused rather than missed. Each value here
+// passed the deny-list version of this tool.
+func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"bare beta", "          toolchain: beta\n", "Rust toolchain beta,"},
+		{"bare nightly", "          toolchain: nightly\n", "Rust toolchain nightly,"},
+		{"matrix expression", "          toolchain: ${{ matrix.channel }}\n", "Rust toolchain ${{ matrix.channel }},"},
+		{"undefined env", "          toolchain: ${{ env.RUST_NIGHTLY }}\n", "Rust toolchain ${{ env.RUST_NIGHTLY }},"},
+		{"unknown env", "env:\n  RUST_X: 1.100.1\njobs:\n          toolchain: ${{ env.RUST_X }}\n", "Rust toolchain ${{ env.RUST_X }},"},
+		{"undated nightly env", "env:\n  RUST_NIGHTLY: nightly\n", "RUST_NIGHTLY is \"nightly\", which is not a dated toolchain"},
+		{"undated beta env", "env:\n  RUST_BETA: beta\n", "RUST_BETA is \"beta\", which is not a dated toolchain"},
+		{"two-part go", "          go-version: '1.27'\n", "go-version 1.27, expected 1.27.5"},
+		{"caret go", "          go-version: ^1.27\n", "go-version ^1.27, expected 1.27.5"},
+		{"go expression", "          go-version: ${{ matrix.go }}\n", "go-version ${{ matrix.go }}, expected 1.27.5"},
+		{"stable go alias", "          go-version: stable\n", "go-version stable, expected 1.27.5"},
+		{"rc outside leading-edge", "          go-version: '1.28.0-rc.1'\n", "go-version 1.28.0-rc.1, expected 1.27.5"},
+		{"rustup default", "          rustup default stable\n", "Rust toolchain stable,"},
+		{"rustup-init from a variable", "          /tmp/rustup-init -y --default-toolchain \"$RUST_CHANNEL\"\n", "Rust toolchain $RUST_CHANNEL,"},
+		{"GOTOOLCHAIN auto", "          GOTOOLCHAIN=auto go build\n", "GOTOOLCHAIN auto, expected local or go1.27.5"},
+		{"unlisted two-part rust", "          toolchain: '1.98'\n", "Rust toolchain 1.98,"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := baseFixture()
+			files[".github/workflows/extra.yml"] = tc.body
+			if probs := problemsFor(t, files); !strings.Contains(probs, tc.want) {
+				t.Errorf("missing %q in:\n%s", tc.want, probs)
+			}
+		})
+	}
+}
+
+func TestGussetParity_DatedChannelsAndTheLeadingEdgeRCPass(t *testing.T) {
+	files := baseFixture()
+	files[".github/workflows/leading-edge.yml"] = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\n  RUST_BETA: beta-2026-12-18\njobs:\n" +
+		"          toolchain: ${{ env.RUST_BETA }}\n          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
+		"          /tmp/rustup-init -y --default-toolchain \"$RUST_BETA\" --profile minimal\n" +
+		"          RUSTFLAGS=-Zsanitizer=address cargo +${{ env.RUST_NIGHTLY }} build\n" +
+		"          go-version: '1.28.0-rc.1'\n          go-version: '1.27.5'\n" +
+		"          GOTOOLCHAIN: local\n          rustup toolchain install \"$RUST_NIGHTLY\" --profile minimal\n"
+	if probs := problemsFor(t, files); probs != "" {
+		t.Fatalf("expected no problems, got:\n%s", probs)
+	}
+}
+
+// A listing that does not return the exempt module either missed nested
+// modules or the module moved; neither may pass.
+func TestGussetParity_MissingExemptModuleFails(t *testing.T) {
+	files := baseFixture()
+	delete(files, "bench/seed/esc/go.mod")
+	if probs := problemsFor(t, files); !strings.Contains(probs, "bench/seed/esc/go.mod: exempt module not found") {
+		t.Errorf("a missing exempt module passed:\n%s", probs)
+	}
+}
+
+func TestGussetParity_WorkflowsThatNameNoToolchainFail(t *testing.T) {
+	files := baseFixture()
+	files[".github/workflows/matrix.yml"] = "name: x\non: push\n"
+	if probs := problemsFor(t, files); !strings.Contains(probs, "names no Go or Rust toolchain anywhere") {
+		t.Errorf("workflows with nothing to check passed:\n%s", probs)
 	}
 }
 
