@@ -83,7 +83,7 @@ func TestGussetParity_SeedEscExemptionIsByNameOnly(t *testing.T) {
 func TestGussetParity_DetectsFloatingWorkflowToolchains(t *testing.T) {
 	files := baseFixture()
 	files[".github/workflows/matrix.yml"] = "          toolchain: stable\n          go-version: '1.27.x'\n"
-	files[".github/workflows/musl.yml"] = "          /tmp/rustup-init -y --default-toolchain stable --profile minimal\n          cargo +stable build --locked\n"
+	files[".github/workflows/musl.yml"] = "          /tmp/rustup-init -y --default-toolchain stable --profile minimal\n          cargo +stable build --locked\n          RUSTUP_TOOLCHAIN=stable cargo build\n"
 	probs := problemsFor(t, files)
 	for _, want := range []string{
 		"matrix.yml: contains floating go-version",
@@ -99,13 +99,13 @@ func TestGussetParity_DetectsFloatingWorkflowToolchains(t *testing.T) {
 func TestGussetParity_DetectsWrongExactVersions(t *testing.T) {
 	files := baseFixture()
 	files[".github/workflows/matrix.yml"] = "          toolchain: '1.99.1'\n          go-version: '1.27.4'\n" +
-		"          /tmp/rustup-init -y --default-toolchain 1.99.0 --profile minimal\n          cargo +1.98.0 build\n" +
+		"          /tmp/rustup-init -y --default-toolchain 1.99.0 --profile minimal\n          cargo +1.98.0 build\n          RUSTUP_TOOLCHAIN=1.97.0 cargo build\n" +
 		"          toolchain: 1.100.0\n"
 	probs := problemsFor(t, files)
 	if strings.Contains(probs, "1.100.0") {
 		t.Errorf("the floor's first release was refused:\n%s", probs)
 	}
-	for _, want := range []string{"go-version 1.27.4, expected 1.27.5", "Rust toolchain 1.99.1, expected 1.100.1", "Rust toolchain 1.99.0, expected 1.100.1", "Rust toolchain 1.98.0, expected 1.100.1"} {
+	for _, want := range []string{"go-version 1.27.4, expected 1.27.5", "Rust toolchain 1.99.1, expected 1.100.1", "Rust toolchain 1.99.0, expected 1.100.1", "Rust toolchain 1.98.0, expected 1.100.1", "Rust toolchain 1.97.0, expected 1.100.1"} {
 		if !strings.Contains(probs, want) {
 			t.Errorf("missing %q in:\n%s", want, probs)
 		}

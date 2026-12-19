@@ -41,7 +41,7 @@ const (
 	// it is the one exact Rust version besides the release one a workflow
 	// may name.
 	rustFloorRelease = "1.100.0"
-	defaultMaxLag      = 50
+	defaultMaxLag    = 50
 )
 
 // goLineExempt names the modules allowed to keep their own go line, with the
@@ -60,6 +60,8 @@ var (
 	reFloatingRustup     = regexp.MustCompile(`--default-toolchain\s+stable\b`)
 	reFloatingCargoPlus  = regexp.MustCompile(`\bcargo\s+\+stable\b`)
 	reExactCargoPlus     = regexp.MustCompile(`\bcargo\s+\+(\d+\.\d+\.\d+)\b`)
+	reFloatingRustupEnv  = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN\s*[=:]\s*['"]?stable\b`)
+	reExactRustupEnv     = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN\s*[=:]\s*['"]?(\d+\.\d+\.\d+)\b`)
 	reExactGo            = regexp.MustCompile(`(?m)^\s+go-version:\s*['"]?(\d+\.\d+\.\d+)['"]?\s*$`)
 	reExactRust          = regexp.MustCompile(`(?m)^\s+toolchain:\s*['"]?(\d+\.\d+\.\d+)['"]?\s*$`)
 	reExactRustup        = regexp.MustCompile(`--default-toolchain\s+['"]?(\d+\.\d+\.\d+)\b`)
@@ -263,7 +265,7 @@ func checkGussetParity(opts options) []string {
 		if reFloatingGo.MatchString(text) {
 			problems = append(problems, fmt.Sprintf("%s: contains floating go-version (1.N.x)", rel))
 		}
-		if reFloatingRust.MatchString(text) || reFloatingRustup.MatchString(text) || reFloatingCargoPlus.MatchString(text) {
+		if reFloatingRust.MatchString(text) || reFloatingRustup.MatchString(text) || reFloatingCargoPlus.MatchString(text) || reFloatingRustupEnv.MatchString(text) {
 			problems = append(problems, fmt.Sprintf("%s: contains floating Rust stable toolchain", rel))
 		}
 		for _, m := range reExactGo.FindAllStringSubmatch(text, -1) {
@@ -271,7 +273,7 @@ func checkGussetParity(opts options) []string {
 				problems = append(problems, fmt.Sprintf("%s: go-version %s, expected %s", rel, m[1], expectedGo))
 			}
 		}
-		for _, re := range []*regexp.Regexp{reExactRust, reExactRustup, reExactCargoPlus} {
+		for _, re := range []*regexp.Regexp{reExactRust, reExactRustup, reExactCargoPlus, reExactRustupEnv} {
 			for _, m := range re.FindAllStringSubmatch(text, -1) {
 				if m[1] != expectedRust && m[1] != rustFloorRelease {
 					problems = append(problems, fmt.Sprintf("%s: Rust toolchain %s, expected %s", rel, m[1], expectedRust))
