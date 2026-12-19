@@ -419,6 +419,50 @@ func TestNestedModulesWithoutShimAreScanned(t *testing.T) {
 	}
 }
 
+// Ported from #177's TestPlantedManifestDriftIsCaught: a manifest added
+// anywhere in the tree must be linted without anyone editing a list. cigate
+// discovers manifests from git, so the drift check is that a planted
+// standalone Cargo.toml and a planted go.mod are found, and a workspace
+// member is not linted a second time as if it were standalone.
+func TestPlantedManifestsAreDiscovered(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"Cargo.toml":            "[workspace]\nmembers = [\"crates/a\"]\nresolver = \"2\"\n",
+		"crates/a/Cargo.toml":   "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+		"planted/rs/Cargo.toml": "[package]\nname = \"planted\"\nversion = \"0.1.0\"\n[workspace]\n",
+		"go.mod":                "module example.com/root\n\ngo 1.27\n",
+		"planted/go/go.mod":     "module example.com/planted\n\ngo 1.27\n",
+	}
+	for name, body := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}} {
+		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	cargo, err := discoverStandaloneCargoManifests(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Cargo.toml", "planted/rs/Cargo.toml"}; !slices.Equal(cargo, want) {
+		t.Errorf("standalone manifests = %v, want %v", cargo, want)
+	}
+	mods, err := discoverGoModules(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{".", "planted/go"}; !slices.Equal(mods, want) {
+		t.Errorf("go modules = %v, want %v", mods, want)
+	}
+}
+
 // -require-pass (ported from #181): an alternation filter whose second name
 // matches nothing still satisfies -min-passed, so each required name must be
 // among the passed tests.
