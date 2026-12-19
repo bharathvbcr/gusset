@@ -340,3 +340,63 @@ var (
 	_ = exec.Command
 	_ = math.IsNaN
 )
+
+// cigate lint called directly (not through lint.sh's own `need`) must also
+// refuse to report a step whose pinned tool is missing as passed: it is a
+// FAIL in the summary, the run exits non-zero, and the reason names the tool.
+func TestLintMissingToolIsNeverAPass(t *testing.T) {
+	root := t.TempDir()
+	if out, err := exec.Command("git", "-C", root, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module a\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", root, "add", "-A").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, out)
+	}
+	versions := filepath.Join(root, "versions.env")
+	if err := os.WriteFile(versions, []byte("STATICCHECK_VERSION=v0.8.2\nGOVULNCHECK_VERSION=v1.9.0\nCARGO_DENY_VERSION=0.20.2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// An empty GOBIN and a PATH with no Go tools: prependGoBin must not find them.
+	t.Setenv("GOBIN", t.TempDir())
+	t.Setenv("PATH", "/usr/bin:/bin")
+	steps := []string{"staticcheck", "govulncheck", "cargo-deny"}
+	var stdout, stderr bytes.Buffer
+	code := runLint(append([]string{"-root", root, "-versions", versions}, steps...), &stdout, &stderr)
+	out := stdout.String() + stderr.String()
+	if code == 0 {
+		t.Fatalf("cigate lint exited 0 with every pinned tool missing:\n%s", out)
+	}
+	if strings.Contains(out, "lint: every step passed") {
+		t.Errorf("cigate lint claimed every step passed:\n%s", out)
+	}
+	for _, s := range steps {
+		if strings.Contains(out, s+" PASS") {
+			t.Errorf("%s reported PASS although its tool is missing:\n%s", s, out)
+		}
+		if !strings.Contains(out, s+" FAIL") {
+			t.Errorf("summary lacks %q:\n%s", s+" FAIL", out)
+		}
+		if !strings.Contains(out, s+" is not installed") {
+			t.Errorf("no install hint for missing %s:\n%s", s, out)
+		}
+	}
+}
+
+// A versions.env that does not pin a tool must not turn the version check off:
+// with the pin absent any installed build would otherwise be accepted.
+func TestLintUnpinnedToolIsRefused(t *testing.T) {
+	root := t.TempDir()
+	versions := filepath.Join(root, "versions.env")
+	if err := os.WriteFile(versions, []byte("# no pins\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := runLint([]string{"-root", root, "-versions", versions, "staticcheck"}, &stdout, &stderr)
+	out := stdout.String() + stderr.String()
+	if code == 0 || strings.Contains(out, "staticcheck PASS") || !strings.Contains(out, "STATICCHECK_VERSION") {
+		t.Fatalf("staticcheck ran without a pin (exit %d):\n%s", code, out)
+	}
+}

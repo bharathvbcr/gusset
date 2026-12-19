@@ -281,6 +281,18 @@ func (c *lintConfig) installTools() error {
 	return nil
 }
 
+// pinned returns the version versions.env pins for key. A missing pin is an
+// error, not "accept whatever is installed": a check against an unpinned tool
+// would report PASS for a run nobody can reproduce.
+func (c *lintConfig) pinned(key string) (string, error) {
+	v := c.versions[key]
+	if v == "" {
+		fmt.Fprintf(c.stderr, "%s is not set in %s; the step did not run\n", key, c.versionsEnv)
+		return "", fmt.Errorf("%s not pinned", key)
+	}
+	return v, nil
+}
+
 func (c *lintConfig) needTool(tool, wantSubstr, installHint, versionFlag string) error {
 	pathVal := getEnv(c.env, "PATH")
 	bin, ok := lookPathInEnv(tool, pathVal)
@@ -884,11 +896,11 @@ func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
 }
 
 func (c *lintConfig) stepStaticcheck() error {
-	ver := c.versions["STATICCHECK_VERSION"]
-	want := ""
-	if ver != "" {
-		want = "(" + strings.TrimPrefix(ver, "v") + ")"
+	ver, err := c.pinned("STATICCHECK_VERSION")
+	if err != nil {
+		return err
 	}
+	want := "(" + strings.TrimPrefix(ver, "v") + ")"
 	if err := c.needTool("staticcheck", want, "go install honnef.co/go/tools/cmd/staticcheck@"+ver, "-version"); err != nil {
 		return err
 	}
@@ -947,11 +959,11 @@ func (c *lintConfig) stepStaticcheck() error {
 }
 
 func (c *lintConfig) stepGovulncheck() error {
-	ver := c.versions["GOVULNCHECK_VERSION"]
-	want := ""
-	if ver != "" {
-		want = "govulncheck@" + ver
+	ver, err := c.pinned("GOVULNCHECK_VERSION")
+	if err != nil {
+		return err
 	}
+	want := "govulncheck@" + ver
 	if err := c.needTool("govulncheck", want, "go install golang.org/x/vuln/cmd/govulncheck@"+ver, "-version"); err != nil {
 		return err
 	}
@@ -1228,11 +1240,11 @@ func (c *lintConfig) stepCargoFmt() error {
 }
 
 func (c *lintConfig) stepCargoDeny() error {
-	ver := c.versions["CARGO_DENY_VERSION"]
-	want := ""
-	if ver != "" {
-		want = "cargo-deny " + ver
+	ver, err := c.pinned("CARGO_DENY_VERSION")
+	if err != nil {
+		return err
 	}
+	want := "cargo-deny " + ver
 	if err := c.needTool("cargo-deny", want, "cargo install cargo-deny --locked --version "+ver, "--version"); err != nil {
 		return err
 	}

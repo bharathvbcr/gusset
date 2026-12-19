@@ -400,3 +400,41 @@ func TestLintDiscoversNestedGoModulesAndCargoManifests(t *testing.T) {
 		t.Errorf("workspace member crates/a/Cargo.toml should not be checked separately:\n%s", callsStr)
 	}
 }
+
+// A step whose pinned tool is absent could not run, so it must never be
+// summarised the way a step that ran and passed is. The PATH here keeps a
+// working `go` (the delegating cigate steps need it) but GOBIN is empty, so
+// staticcheck, govulncheck and cargo-deny are all missing.
+func TestMissingPinnedToolIsNeverReportedAsPass(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go is not on PATH")
+	}
+	onlyGo := t.TempDir()
+	if err := os.Symlink(goBin, filepath.Join(onlyGo, "go")); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"GOBIN=" + t.TempDir(),
+		"PATH=" + onlyGo + string(os.PathListSeparator) + "/usr/bin:/bin",
+	}
+	steps := []string{"staticcheck", "govulncheck", "cargo-deny"}
+	out, runErr := lint(t, map[string]string{"go.mod": "module a\n\ngo 1.27\n", "a.go": "package a\n"}, env, steps...)
+	if runErr == nil {
+		t.Fatalf("lint.sh exited 0 with every pinned tool missing:\n%s", out)
+	}
+	if strings.Contains(out, "lint: every step passed") {
+		t.Errorf("lint.sh claimed every step passed with tools missing:\n%s", out)
+	}
+	for _, s := range steps {
+		if strings.Contains(out, s+" PASS") {
+			t.Errorf("%s reported PASS although its tool is missing:\n%s", s, out)
+		}
+		if !strings.Contains(out, s+" FAIL") {
+			t.Errorf("summary lacks %q:\n%s", s+" FAIL", out)
+		}
+		if !strings.Contains(out, s+" is not installed") {
+			t.Errorf("no install hint for missing %s:\n%s", s, out)
+		}
+	}
+}
