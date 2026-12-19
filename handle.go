@@ -60,7 +60,7 @@ type callSlot struct {
 	ticket   atomic.Uint64
 	ch       chan callResult
 	takeID   uint64
-	_pad     [96]byte
+	_        [96]byte
 }
 
 // handleState owns the active Gusset runtime session resources (I4).
