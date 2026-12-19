@@ -844,10 +844,45 @@ func (c *lintConfig) stepGussetvet() error {
 			}
 		}
 	}
+	// Every other tracked Go module has no cgo shim of its own, but R4 (no
+	// C.free on Rust memory) and R5 (no //export callback) still hold there.
+	// Ported from #239: gussetvet -scan-module checks just those two rules.
+	mods, err := discoverGoModules(c.root)
+	if err != nil {
+		return err
+	}
+	for _, mod := range nestedModulesWithoutShim(mods, exportDirs) {
+		fmt.Fprintf(c.stdout, "  gussetvet [%s] (-scan-module)\n", mod)
+		if err := c.runCmd(c.root, c.env, "go", "run", gussetvetPkg, "-scan-module", mod); err != nil {
+			failed = true
+		}
+	}
 	if failed {
 		return errors.New("gussetvet failed")
 	}
 	return nil
+}
+
+// nestedModulesWithoutShim returns the modules other than the root that hold
+// no exports.txt shim directory. The root module is covered by the shim run.
+func nestedModulesWithoutShim(mods, exportDirs []string) []string {
+	var out []string
+	for _, mod := range mods {
+		if mod == "." {
+			continue
+		}
+		hasShim := false
+		for _, dir := range exportDirs {
+			if dir == mod || strings.HasPrefix(dir, mod+"/") {
+				hasShim = true
+				break
+			}
+		}
+		if !hasShim {
+			out = append(out, mod)
+		}
+	}
+	return out
 }
 
 // discoverCgoShimTags inspects non-test .go files in dir that import "C" and

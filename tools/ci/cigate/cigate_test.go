@@ -400,3 +400,20 @@ func TestLintUnpinnedToolIsRefused(t *testing.T) {
 		t.Fatalf("staticcheck ran without a pin (exit %d):\n%s", code, out)
 	}
 }
+
+// Every nested module without a shim of its own gets the R4/R5 module scan;
+// the root (covered by the shim run) and a module that holds a shim do not.
+func TestNestedModulesWithoutShimAreScanned(t *testing.T) {
+	mods := []string{".", "bench/r14/host", "bench/seed/esc", "examples/x"}
+	exportDirs := []string{"internal/ffi", "examples/x/ffi"}
+	got := nestedModulesWithoutShim(mods, exportDirs)
+	want := []string{"bench/r14/host", "bench/seed/esc"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("nestedModulesWithoutShim = %v, want %v", got, want)
+	}
+	// A planted module that is not listed anywhere is still scanned.
+	got = nestedModulesWithoutShim(append(mods, "planted/mod"), exportDirs)
+	if !slices.Contains(got, "planted/mod") {
+		t.Fatalf("planted module was not scanned: %v", got)
+	}
+}
