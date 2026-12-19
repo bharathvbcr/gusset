@@ -417,3 +417,53 @@ func TestNestedModulesWithoutShimAreScanned(t *testing.T) {
 		t.Fatalf("planted module was not scanned: %v", got)
 	}
 }
+
+// -require-pass (ported from #181): an alternation filter whose second name
+// matches nothing still satisfies -min-passed, so each required name must be
+// among the passed tests.
+func TestTestFilteredRequirePassNamesEachTest(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/sample\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := "package sample\n\nimport \"testing\"\n\nfunc TestAlpha(t *testing.T) {}\n\nfunc TestBeta(t *testing.T) {}\n"
+	if err := os.WriteFile(filepath.Join(dir, "sample_test.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"test-filtered", "-require-pass", "^TestAlpha$", "-require-pass", "^TestBeta$", "--",
+		"go", "test", "-run", "^(TestAlpha|TestBeta)$", "."}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("both required tests ran and passed, exit %d:\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	// TestGamma does not exist: TestAlpha alone satisfies -min-passed 1.
+	code = run([]string{"test-filtered", "-require-pass", "^TestAlpha$", "-require-pass", "^TestGamma$", "--",
+		"go", "test", "-run", "^(TestAlpha|TestGamma)$", "."}, &out, &errBuf)
+	if code == 0 {
+		t.Fatalf("a required test that matched nothing exited 0:\nstdout: %s\nstderr: %s", out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), `-require-pass "^TestGamma$"`) {
+		t.Errorf("diagnostic does not name the missing pattern:\n%s", errBuf.String())
+	}
+
+	errBuf.Reset()
+	if code := run([]string{"test-filtered", "-require-pass", "", "--", "go", "test", "."}, &out, &errBuf); code != 2 {
+		t.Errorf("an empty -require-pass pattern was accepted (exit %d): %s", code, errBuf.String())
+	}
+}
+
+func TestCountersCollectPassedNames(t *testing.T) {
+	cargo := countCargoPassed(strings.NewReader("running 2 tests\ntest pool::ring::a ... ok\ntest pool::ring::b ... ignored\n\ntest result: ok. 1 passed; 0 failed; 1 ignored\n"))
+	if cargo.count != 1 || !slices.Equal(cargo.names, []string{"pool::ring::a"}) {
+		t.Errorf("cargo: got %+v", cargo)
+	}
+	gobin := countGoBinPassed(strings.NewReader("=== RUN   TestX\n--- PASS: TestX (0.00s)\n--- FAIL: TestY (0.00s)\n"))
+	if gobin.count != 1 || !slices.Equal(gobin.names, []string{"TestX"}) {
+		t.Errorf("go-bin: got %+v", gobin)
+	}
+}

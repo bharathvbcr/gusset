@@ -35,12 +35,14 @@ func runTestFiltered(args []string, stdout, stderr io.Writer) int {
 	kind := fs.String("kind", "auto", "runner kind: auto, go, go-bin, cargo")
 	var extraEnv envList
 	fs.Var(&extraEnv, "env", "KEY=VALUE environment override for the child process (repeatable)")
+	var requirePass patternList
+	fs.Var(&requirePass, "require-pass", "regexp that must match the name of at least one passed test (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(stderr, "usage: cigate test-filtered [-min-passed N] [-kind auto|go|go-bin|cargo] [-env K=V]... -- <cmd> [args...]")
+		fmt.Fprintln(stderr, "usage: cigate test-filtered [-min-passed N] [-kind auto|go|go-bin|cargo] [-env K=V]... [-require-pass RE]... -- <cmd> [args...]")
 		return 2
 	}
 	if *minPassed < 1 {
@@ -59,7 +61,8 @@ func runTestFiltered(args []string, stdout, stderr io.Writer) int {
 		env = setEnv(env, k, v)
 	}
 
-	passed, exitCode, err := executeFilteredTest(resolvedKind, cmdArgs, env, stdout, stderr)
+	res, exitCode, err := executeFilteredTest(resolvedKind, cmdArgs, env, stdout, stderr)
+	passed := res.count
 	if err != nil {
 		fmt.Fprintf(stderr, "::error::cigate test-filtered: %v\n", err)
 		if exitCode != 0 {
@@ -74,8 +77,64 @@ func runTestFiltered(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "::error::cigate test-filtered: %d test(s) passed (need at least %d); a filtered test step that matched nothing is not a pass\n", passed, *minPassed)
 		return 1
 	}
+	if missing := missingRequiredPasses(requirePass, res.names); len(missing) > 0 {
+		for _, re := range missing {
+			fmt.Fprintf(stderr, "::error::cigate test-filtered: no passed test matches -require-pass %q; a filter that ran some other test is not a pass for this one\n", re.String())
+		}
+		return 1
+	}
 	fmt.Fprintf(stdout, "cigate test-filtered: %d test(s) passed\n", passed)
 	return 0
+}
+
+// patternList is a repeatable -require-pass flag. Each pattern must match the
+// name of at least one passed test: with an alternation such as
+// -run 'TestA|TestB', -min-passed alone is satisfied by TestA while TestB
+// silently matched nothing (ported from #181's --require-pass).
+type patternList []*regexp.Regexp
+
+func (p *patternList) String() string {
+	out := make([]string, 0, len(*p))
+	for _, re := range *p {
+		out = append(out, re.String())
+	}
+	return strings.Join(out, ",")
+}
+
+func (p *patternList) Set(v string) error {
+	if v == "" {
+		return errors.New("-require-pass: empty pattern matches every test")
+	}
+	re, err := regexp.Compile(v)
+	if err != nil {
+		return fmt.Errorf("-require-pass %q: %w", v, err)
+	}
+	*p = append(*p, re)
+	return nil
+}
+
+// passResult is what a runner observed: how many tests passed, and the names
+// of the passed tests it could see.
+type passResult struct {
+	count int
+	names []string
+}
+
+func missingRequiredPasses(required patternList, names []string) []*regexp.Regexp {
+	var missing []*regexp.Regexp
+	for _, re := range required {
+		found := false
+		for _, n := range names {
+			if re.MatchString(n) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, re)
+		}
+	}
+	return missing
 }
 
 func detectRunnerKind(cmdArgs []string) string {
@@ -97,7 +156,7 @@ func detectRunnerKind(cmdArgs []string) string {
 	return "go-bin"
 }
 
-func executeFilteredTest(kind string, cmdArgs, env []string, stdout, stderr io.Writer) (int, int, error) {
+func executeFilteredTest(kind string, cmdArgs, env []string, stdout, stderr io.Writer) (passResult, int, error) {
 	switch kind {
 	case "go":
 		return runGoTestJSON(cmdArgs, env, stdout, stderr)
@@ -106,7 +165,7 @@ func executeFilteredTest(kind string, cmdArgs, env []string, stdout, stderr io.W
 	case "cargo":
 		return runCargoTest(cmdArgs, env, stdout, stderr)
 	default:
-		return 0, 2, fmt.Errorf("unknown runner kind %q", kind)
+		return passResult{}, 2, fmt.Errorf("unknown runner kind %q", kind)
 	}
 }
 
@@ -131,33 +190,33 @@ func injectGoTestJSON(cmdArgs []string) []string {
 	return out
 }
 
-func runGoTestJSON(cmdArgs, env []string, stdout, stderr io.Writer) (int, int, error) {
+func runGoTestJSON(cmdArgs, env []string, stdout, stderr io.Writer) (passResult, int, error) {
 	args := injectGoTestJSON(cmdArgs)
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Env = env
 	cmd.Stderr = stderr
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return 0, 1, err
+		return passResult{}, 1, err
 	}
 	if err := cmd.Start(); err != nil {
-		return 0, 1, err
+		return passResult{}, 1, err
 	}
-	passed, parseErr := parseGoTestJSON(pipe, stdout)
+	res, parseErr := parseGoTestJSON(pipe, stdout)
 	waitErr := cmd.Wait()
 	if waitErr != nil {
-		return passed, exitCodeOf(waitErr), nil
+		return res, exitCodeOf(waitErr), nil
 	}
 	if parseErr != nil {
-		return passed, 1, parseErr
+		return res, 1, parseErr
 	}
-	return passed, 0, nil
+	return res, 0, nil
 }
 
-func parseGoTestJSON(r io.Reader, stdout io.Writer) (int, error) {
+func parseGoTestJSON(r io.Reader, stdout io.Writer) (passResult, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	passed := 0
+	var res passResult
 	for sc.Scan() {
 		line := sc.Bytes()
 		var ev goTestEvent
@@ -171,10 +230,11 @@ func parseGoTestJSON(r io.Reader, stdout io.Writer) (int, error) {
 			_, _ = io.WriteString(stdout, ev.Output)
 		}
 		if ev.Action == "pass" && ev.Test != "" {
-			passed++
+			res.count++
+			res.names = append(res.names, ev.Test)
 		}
 	}
-	return passed, sc.Err()
+	return res, sc.Err()
 }
 
 var goBinPassRe = regexp.MustCompile(`^\s*--- PASS:\s+(\S+)`)
@@ -194,7 +254,7 @@ func injectGoBinVerbose(cmdArgs []string) []string {
 	return out
 }
 
-func runGoBinTest(cmdArgs, env []string, stdout, stderr io.Writer) (int, int, error) {
+func runGoBinTest(cmdArgs, env []string, stdout, stderr io.Writer) (passResult, int, error) {
 	args := injectGoBinVerbose(cmdArgs)
 	var buf bytes.Buffer
 	cmd := exec.Command(args[0], args[1:]...)
@@ -202,55 +262,68 @@ func runGoBinTest(cmdArgs, env []string, stdout, stderr io.Writer) (int, int, er
 	cmd.Stdout = io.MultiWriter(stdout, &buf)
 	cmd.Stderr = io.MultiWriter(stderr, &buf)
 	err := cmd.Run()
-	passed := countGoBinPassed(&buf)
+	res := countGoBinPassed(&buf)
 	if err != nil {
-		return passed, exitCodeOf(err), nil
+		return res, exitCodeOf(err), nil
 	}
-	return passed, 0, nil
+	return res, 0, nil
 }
 
-func countGoBinPassed(r io.Reader) int {
+func countGoBinPassed(r io.Reader) passResult {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	passed := 0
+	var res passResult
 	for sc.Scan() {
-		if goBinPassRe.MatchString(sc.Text()) {
-			passed++
+		if m := goBinPassRe.FindStringSubmatch(sc.Text()); m != nil {
+			res.count++
+			res.names = append(res.names, m[1])
 		}
 	}
-	return passed
+	return res
 }
 
-var cargoResultRe = regexp.MustCompile(`test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;`)
+var (
+	cargoResultRe = regexp.MustCompile(`test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;`)
+	// libtest (and cargo miri, which runs it) prints one line per test.
+	cargoPassRe = regexp.MustCompile(`^test (\S+) \.\.\. ok$`)
+)
 
-func runCargoTest(cmdArgs, env []string, stdout, stderr io.Writer) (int, int, error) {
+func runCargoTest(cmdArgs, env []string, stdout, stderr io.Writer) (passResult, int, error) {
 	var buf bytes.Buffer
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Env = env
 	cmd.Stdout = io.MultiWriter(stdout, &buf)
 	cmd.Stderr = io.MultiWriter(stderr, &buf)
 	err := cmd.Run()
-	passed := countCargoPassed(&buf)
+	res := countCargoPassed(&buf)
 	if err != nil {
-		return passed, exitCodeOf(err), nil
+		return res, exitCodeOf(err), nil
 	}
-	return passed, 0, nil
+	return res, 0, nil
 }
 
-func countCargoPassed(r io.Reader) int {
+// countCargoPassed sums the "N passed" of every libtest summary (the count
+// that -min-passed reads) and collects the per-test "... ok" names that
+// -require-pass matches against.
+func countCargoPassed(r io.Reader) passResult {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	total := 0
+	var res passResult
 	for sc.Scan() {
-		m := cargoResultRe.FindStringSubmatch(sc.Text())
+		line := strings.TrimRight(sc.Text(), "\r")
+		if m := cargoPassRe.FindStringSubmatch(line); m != nil {
+			res.names = append(res.names, m[1])
+			continue
+		}
+		m := cargoResultRe.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}
 		if n, err := strconv.Atoi(m[1]); err == nil {
-			total += n
+			res.count += n
 		}
 	}
-	return total
+	return res
 }
 
 func exitCodeOf(err error) int {
