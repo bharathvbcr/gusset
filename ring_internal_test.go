@@ -378,10 +378,8 @@ func TestDrainExit_ParkedSubmitterIsRefusedNotParkedOrAdmitted(t *testing.T) {
 			if withWaiter {
 				go func() { _, err := h.Wait(ctx, busy); waited <- err }()
 				eventually(t, "the waiter to register", func() bool {
-					s.mu.Lock()
-					defer s.mu.Unlock()
-					_, ok := s.pending[busy]
-					return ok
+					_, _, st, ok := s.findSlot(busy)
+					return ok && st == slotWaiting
 				})
 			}
 
@@ -421,7 +419,7 @@ func TestDrainExit_ParkedSubmitterIsRefusedNotParkedOrAdmitted(t *testing.T) {
 			if err := h.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if n := len(s.sem); n != 0 {
+			if n := s.inFlightCount(); n != 0 {
 				t.Fatalf("%d permits held after Close (I4)", n)
 			}
 		})
@@ -455,10 +453,8 @@ func TestDrainExit_CauseIsRetainedAndStillErrClosed(t *testing.T) {
 	waited := make(chan error, 1)
 	go func() { _, err := h.Wait(ctx, busy); waited <- err }()
 	eventually(t, "the waiter to register", func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		_, ok := s.pending[busy]
-		return ok
+		_, _, st, ok := s.findSlot(busy)
+		return ok && st == slotWaiting
 	})
 
 	// killDrain ends the reader with a read-deadline error on an open handle.

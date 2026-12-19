@@ -20,7 +20,7 @@ pub(super) static LIVE_HANDLES: Mutex<Vec<Weak<Handle>>> = Mutex::new(Vec::new()
 
 /// Reports whether `gusset_shutdown` has been called and not yet re-armed.
 pub fn is_shutting_down() -> bool {
-    SHUTTING_DOWN.load(Ordering::Acquire)
+    SHUTTING_DOWN.load(Ordering::SeqCst)
 }
 
 /// Re-arms the runtime after a shutdown, allowing submissions again.
@@ -39,7 +39,7 @@ static INIT_SHUTDOWN: Mutex<()> = Mutex::new(());
 ///
 /// Returns the number of handles signalled.
 pub fn begin_shutdown() -> usize {
-    SHUTTING_DOWN.store(true, Ordering::Release);
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
 
     let mut registry = lock_recover(&LIVE_HANDLES);
     registry.retain(|w| w.strong_count() > 0);

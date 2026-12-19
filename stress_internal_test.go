@@ -341,14 +341,12 @@ func (hm *hammer) verify(op int, got, want []byte) {
 // ticketState describes where a ticket sits in the handle's bookkeeping, so a
 // stalled waiter's report says whether its completion was ever delivered.
 func ticketState(s *handleState, tk uint64) string {
+	_, _, st, live := s.findSlot(tk)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, live := s.semTickets[tk]
-	ch, waiting := s.pending[tk]
 	_, done := s.completed[tk]
-	_, gone := s.abandoned[tk]
-	return fmt.Sprintf("ticket %d live=%v waiter=%v delivered=%v completed=%v abandoned=%v permits %d/%d drainExited=%v",
-		tk, live, waiting, waiting && ch == nil, done, gone, len(s.sem), cap(s.sem), s.drainExited.Load())
+	s.mu.Unlock()
+	return fmt.Sprintf("ticket %d live=%v slotState=%d completed=%v permits %d/%d drainExited=%v",
+		tk, live, st, done, s.inFlightCount(), len(s.slots), s.drainExited.Load())
 }
 
 func firstDiff(a, b []byte) int {
@@ -775,12 +773,18 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 
 	for i, st := range all {
 		st.mu.Lock()
-		if n := len(st.sem); n != 0 {
+		if n := st.inFlightCount(); n != 0 {
 			t.Errorf("handle %d: %d pool permits still held after Close (I4)", i, n)
 		}
-		if n := len(st.semTickets) + len(st.pending) + len(st.completed) + len(st.abandoned) + len(st.takeIDs); n != 0 {
-			t.Errorf("handle %d: bookkeeping left behind: semTickets %d pending %d completed %d abandoned %d takeIDs %d",
-				i, len(st.semTickets), len(st.pending), len(st.completed), len(st.abandoned), len(st.takeIDs))
+		activeSlots := 0
+		for j := range st.slots {
+			if stateOf(st.slots[j].stateGen.Load()) != slotFree {
+				activeSlots++
+			}
+		}
+		if n := activeSlots + len(st.completed) + len(st.takeIDs); n != 0 {
+			t.Errorf("handle %d: bookkeeping left behind: activeSlots %d completed %d takeIDs %d",
+				i, activeSlots, len(st.completed), len(st.takeIDs))
 		}
 		st.mu.Unlock()
 		if n := st.bufBytes.Load(); n != 0 {
@@ -990,11 +994,17 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			s.mu.Lock()
-			n := len(s.semTickets) + len(s.pending) + len(s.completed) + len(s.abandoned) + len(s.takeIDs)
-			m := fmt.Sprintf("sem %d semTickets %d pending %d completed %d abandoned %d takeIDs %d",
-				len(s.sem), len(s.semTickets), len(s.pending), len(s.completed), len(s.abandoned), len(s.takeIDs))
+			activeSlots := 0
+			for j := range s.slots {
+				if stateOf(s.slots[j].stateGen.Load()) != slotFree {
+					activeSlots++
+				}
+			}
+			n := activeSlots + len(s.completed) + len(s.takeIDs)
+			m := fmt.Sprintf("inFlight %d activeSlots %d completed %d takeIDs %d",
+				s.inFlightCount(), activeSlots, len(s.completed), len(s.takeIDs))
 			s.mu.Unlock()
-			if n == 0 && len(s.sem) == 0 {
+			if n == 0 && s.inFlightCount() == 0 {
 				return
 			}
 			if time.Now().After(deadline) {

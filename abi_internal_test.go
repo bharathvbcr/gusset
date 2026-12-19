@@ -311,7 +311,7 @@ func TestSubmit_RefusesUnsupportedInputTypes(t *testing.T) {
 			t.Errorf("%s: error does not name the accepted types: %v", name, err)
 		}
 	}
-	if n := len(h.state.sem); n != 0 {
+	if n := h.state.inFlightCount(); n != 0 {
 		t.Fatalf("refused submits leaked %d pool permit(s)", n)
 	}
 

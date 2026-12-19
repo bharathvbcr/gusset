@@ -27,6 +27,42 @@ type callResult struct {
 	err  error
 }
 
+// callSlot lifecycle states, packed in the low 4 bits of callSlot.stateGen
+// alongside a 60-bit monotonic generation counter to prevent ABA reuse races.
+const (
+	slotFree      uint32 = 0 // in freeSlots; no ticket assigned
+	slotSubmitted uint32 = 1 // ticket assigned, running in Rust, no waiter yet
+	slotWaiting   uint32 = 2 // waiter registered on slot.ch
+	slotDelivered uint32 = 3 // deliver sent result to slot.ch; waiter is collecting
+	slotAbandoned uint32 = 4 // waiter timed out or discarded; deliver discards and frees
+)
+
+const slotStateMask uint64 = 0xF
+const slotGenShift = 4
+
+func makeStateGen(gen uint64, state uint32) uint64 {
+	return (gen << slotGenShift) | uint64(state)
+}
+
+func stateOf(sg uint64) uint32 {
+	return uint32(sg & slotStateMask)
+}
+
+func genOf(sg uint64) uint64 {
+	return sg >> slotGenShift
+}
+
+// callSlot holds the complete in-flight state for one concurrent call (I4).
+// Padded to 128 bytes (two x86-64 lines / one Apple Silicon line) so
+// neighboring slots mutated by concurrent goroutines never false-share.
+type callSlot struct {
+	stateGen atomic.Uint64
+	ticket   atomic.Uint64
+	ch       chan callResult
+	takeID   uint64
+	_        [96]byte
+}
+
 // handleState owns the active Gusset runtime session resources (I4).
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
@@ -34,7 +70,11 @@ type handleState struct {
 	ptr           unsafe.Pointer
 	callFlags     uint32
 	defaultOpcode uint32
-	sem           chan struct{}
+	// slots is a fixed poolSize array of cache-line-padded in-flight call slots.
+	// freeSlots enforces the I4 concurrency bound by holding the indices of
+	// currently free slots (cap == len(slots) == poolSize).
+	slots     []callSlot
+	freeSlots chan int
 	// ring is the attached completion ring, if any (Owner nil when not).
 	// drainPipe releases it once it has stopped reading.
 	ring      ffi.Ring
@@ -52,45 +92,34 @@ type handleState struct {
 	// closes, so every caller reports the same outcome.
 	closeDone chan struct{}
 	closeErr  error
-	// drainExited is set, under mu, when drainPipe stops reading. After that
-	// no completion can ever be delivered, so a new submission or waiter is
-	// refused instead of parking forever.
+	// drainExited is set when drainPipe stops reading. After that no completion
+	// can ever be delivered, so a new submission or waiter is refused instead
+	// of parking forever.
 	drainExited atomic.Bool
 	// drainErr is why drainPipe stopped, when it stopped with the handle
 	// still open. Stored before drainExited; see closedErr.
 	drainErr atomic.Pointer[drainExitError]
-	mu       sync.Mutex
-	cgoMu    sync.RWMutex
-	// pending maps a ticket to its waiter's channel. deliver, and drainPipe's
-	// exit when it sends "handle closed", set the entry to nil as they send;
-	// the waiter deletes it once it has collected (see collectLocked), so a
-	// ticket being collected still reads as busy.
-	pending map[uint64]chan callResult
-	// waitChans holds empty result channels for reuse (guarded by mu). A
-	// buffered channel of callResult is two allocations, the header and the
-	// buffer, and they were the only two a Call made. A channel is recycled
-	// only once it is empty and no longer referenced by pending: every send
-	// happens under mu and replaces the channel's pending entry with nil
-	// first, so nothing can send to one here. At most cap(sem) waiters exist
-	// at once (each holds a permit), so the list never outgrows that.
-	waitChans  []chan callResult
-	completed  map[uint64]callResult
-	semTickets map[uint64]struct{}
-	// abandoned holds tickets whose owner was released by its context before
-	// the engine finished. The permit stays in semTickets — the worker is still
-	// busy — and deliver reclaims both the result and the permit when the
-	// completion finally lands.
-	abandoned map[uint64]struct{}
-	// parkedWaiters counts waiters blocked on their result channel. A delivery
-	// to one readies it onto the reader's P, so drainPipe yields after it; with
-	// none parked the reader keeps polling (see ticketReader.pollPause).
+	// mu guards strictly cold paths: uncollected async results in completed and
+	// takeIDs, maxUncollected backpressure waits, Close teardown, and drainPipe
+	// error teardown. Normal Submit -> deliver -> Wait never acquires mu.
+	mu    sync.Mutex
+	cgoMu sync.RWMutex
+	// completed holds uncollected async results delivered when no waiter was
+	// registered on the ticket's callSlot (cold path, guarded by mu).
+	completed map[uint64]callResult
+	// uncollected mirrors len(completed) for lock-free fast-path checks in
+	// submitInput (both maxUncollected and early-completion detection).
+	uncollected atomic.Int32
+	// parkedWaiters counts waiters blocked on their result channel while quiet
+	// polling is active. A delivery to one readies it onto the reader's P, so
+	// drainPipe yields after it; with none parked the reader keeps polling.
 	parkedWaiters atomic.Int32
-	// quietProcs caches quietAt(runtime.GOMAXPROCS(0)), whose read takes the
+	// cachedProcs caches runtime.GOMAXPROCS(0), whose read takes the
 	// scheduler's global lock. drainPipe refreshes it every gomaxprocsRefresh.
-	quietProcs atomic.Bool
-	// takeIDs holds Rust buffer ids for large take() results until a waiter
-	// consumes them. Kept off callResult so the completion channel stays the
-	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
+	cachedProcs atomic.Int32
+	// takeIDs holds Rust buffer ids for large take() results stored in
+	// completed (cold path, guarded by mu). Hot-path deliveries store takeID
+	// directly in callSlot.takeID without locking.
 	takeIDs map[uint64]uint64
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
@@ -207,21 +236,25 @@ func Open(opts ...Option) (*Handle, error) {
 		}
 	}
 
+	slots := make([]callSlot, cfg.poolSize)
+	freeSlots := make(chan int, cfg.poolSize)
+	for i := range slots {
+		slots[i].ch = make(chan callResult, 1)
+		freeSlots <- i
+	}
+
 	state := &handleState{
 		ptr:           hPtr,
 		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
 		defaultOpcode: cfg.defaultOpcode,
 		bufBudget:     cfg.bufferBudget,
-		sem:           make(chan struct{}, cfg.poolSize),
+		slots:         slots,
+		freeSlots:     freeSlots,
 		ring:          ring,
 		pipe:          r,
 		drainDone:     make(chan struct{}),
 		closeDone:     make(chan struct{}),
-		pending:       make(map[uint64]chan callResult),
-		waitChans:     make([]chan callResult, 0, cfg.poolSize),
 		completed:     make(map[uint64]callResult),
-		semTickets:    make(map[uint64]struct{}),
-		abandoned:     make(map[uint64]struct{}),
 		takeIDs:       make(map[uint64]uint64),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
@@ -232,7 +265,7 @@ func Open(opts ...Option) (*Handle, error) {
 		uncollectedCh: make(chan struct{}, 1),
 	}
 
-	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+	state.cachedProcs.Store(int32(runtime.GOMAXPROCS(0)))
 
 	h := &Handle{state: state}
 
@@ -321,16 +354,26 @@ func (s *handleState) close() error {
 	<-s.drainDone
 	_ = s.pipe.Close()
 
-	// 4. Drain any remaining permits from untaken submitted tickets and clear
-	// any inline completions delivered before drainPipe exited.
-	// semTickets covers abandoned tickets too: their permits were deliberately
-	// left with the work, and the work is over now that the pool has joined.
+	// 4. Drain any remaining permits from untaken submitted or abandoned slots
+	// and clear any inline completions delivered before drainPipe exited.
+	// Slots in slotDelivered belong to a waiter that drainPipe already woke and
+	// that will return its own slot index upon collecting.
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
-	s.abandoned = make(map[uint64]struct{})
-	for ticket := range s.semTickets {
-		delete(s.semTickets, ticket)
-		<-s.sem
+	for i := range s.slots {
+		slot := &s.slots[i]
+		for {
+			sg := slot.stateGen.Load()
+			st := stateOf(sg)
+			if st != slotSubmitted && st != slotAbandoned {
+				break
+			}
+			if slot.stateGen.CompareAndSwap(sg, makeStateGen(genOf(sg), slotFree)) {
+				slot.ticket.Store(0)
+				s.freeSlots <- i
+				break
+			}
+		}
 	}
 	s.mu.Unlock()
 

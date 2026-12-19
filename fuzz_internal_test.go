@@ -1130,14 +1130,12 @@ func FuzzHandleOpSequence(f *testing.F) {
 		if !closed {
 			deadline := time.Now().Add(opBound)
 			for {
-				s.mu.Lock()
-				held, semHeld := len(s.semTickets), len(s.sem)
-				s.mu.Unlock()
-				if held == 0 && semHeld == 0 {
+				held := s.inFlightCount()
+				if held == 0 {
 					break
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("I4: %d tickets / %d permits still held with nothing live (%d abandoned)", held, semHeld, abandoned)
+					t.Fatalf("I4: %d slots/permits still held with nothing live (%d abandoned)", held, abandoned)
 				}
 				time.Sleep(100 * time.Microsecond)
 			}
@@ -1148,16 +1146,18 @@ func FuzzHandleOpSequence(f *testing.F) {
 		}
 
 		s.mu.Lock()
-		leftovers := len(s.sem) + len(s.semTickets) + len(s.completed) + len(s.takeIDs) + len(s.abandoned)
-		for _, ch := range s.pending {
-			if ch != nil {
-				leftovers++
+		activeSlots := 0
+		for i := range s.slots {
+			if stateOf(s.slots[i].stateGen.Load()) != slotFree {
+				activeSlots++
 			}
 		}
+		leftovers := s.inFlightCount() + activeSlots + len(s.completed) + len(s.takeIDs)
+		completedN, takeIDsN := len(s.completed), len(s.takeIDs)
 		s.mu.Unlock()
 		if leftovers != 0 {
-			t.Fatalf("after Close: sem %d semTickets %d completed %d takeIDs %d abandoned %d pending %v",
-				len(s.sem), len(s.semTickets), len(s.completed), len(s.takeIDs), len(s.abandoned), s.pending)
+			t.Fatalf("after Close: inFlight %d activeSlots %d completed %d takeIDs %d",
+				s.inFlightCount(), activeSlots, completedN, takeIDsN)
 		}
 		// I1: every Rust buffer this sequence created has been freed.
 		if live := Stats().LiveBytes; live > baseline {
