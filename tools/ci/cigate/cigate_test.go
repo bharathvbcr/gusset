@@ -65,13 +65,40 @@ func TestDiscoverGoModulesAndBuildTagsInRepo(t *testing.T) {
 			t.Errorf("osTags = %v, missing %q", tags.osTags, wantOS)
 		}
 	}
-	for _, wantCustom := range []string{"asan", "gusset_uniffi_engine"} {
+	for _, wantCustom := range []string{"gusset_uniffi_engine"} {
 		if !slices.Contains(tags.customTags, wantCustom) {
 			t.Errorf("customTags = %v, missing %q", tags.customTags, wantCustom)
 		}
 	}
+	// tests/pitfalls/asanflag_on_test.go is `//go:build asan`. That tag is
+	// set by `go test -asan`, like race and msan; vetting it with -tags asan
+	// built the runtime's asan files without the sanitizer, which fails to
+	// type-check on darwin (runtime2.go: constant overflows uintptr).
+	for _, toolchainTag := range []string{"asan", "race", "msan"} {
+		if slices.Contains(tags.customTags, toolchainTag) {
+			t.Errorf("customTags = %v includes the toolchain-set tag %q", tags.customTags, toolchainTag)
+		}
+	}
 	if !slices.Contains(tags.experimentTags, "simd") {
 		t.Errorf("experimentTags = %v, missing %q", tags.experimentTags, "simd")
+	}
+}
+
+// The forbidden-patterns audit greps every tracked .go file, this one's
+// source included, so neither a pattern nor its message may spell a pattern
+// out whole.
+func TestForbiddenPatternsDoNotMatchTheirOwnSource(t *testing.T) {
+	src, err := os.ReadFile("lint.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(forbiddenPatterns) == 0 {
+		t.Fatal("no forbidden patterns; the audit checks nothing")
+	}
+	for _, p := range forbiddenPatterns {
+		if strings.Contains(string(src), p.pattern) {
+			t.Errorf("lint.go contains %q verbatim, so the audit reports its own source", p.pattern)
+		}
 	}
 }
 

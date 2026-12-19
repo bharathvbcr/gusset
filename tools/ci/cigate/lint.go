@@ -33,18 +33,19 @@ var lintSteps = []string{
 	"cargo-deny",
 }
 
-// Split forbidden-pattern literals so the forbidden-patterns audit does not
-// fire on this file itself.
+// Split forbidden-pattern literals, in the messages as well as the patterns,
+// so the forbidden-patterns audit does not fire on this file itself.
+// TestForbiddenPatternsDoNotMatchTheirOwnSource holds both.
 var forbiddenPatterns = []struct {
 	pattern  string
 	message  string
 	codeOnly bool
 }{
 	{"//go:" + "link" + "name", "linkname forbidden (R13)", false},
-	{"asmcgo" + "call", "asmcgocall forbidden (R13)", true},
-	{"cgocheck" + "=0", "GODEBUG cgocheck=0 forbidden", false},
-	{"invalidptr" + "=0", "GODEBUG invalidptr=0 forbidden", false},
-	{"//" + "nolint", "//nolint is not honored by staticcheck; use //lint:ignore <CHECK> <reason>", false},
+	{"asmcgo" + "call", "asmcgo" + "call forbidden (R13)", true},
+	{"cgocheck" + "=0", "GODEBUG cgocheck" + "=0 forbidden", false},
+	{"invalidptr" + "=0", "GODEBUG invalidptr" + "=0 forbidden", false},
+	{"//" + "nolint", "//" + "nolint is not honored by staticcheck; use //lint:ignore <CHECK> <reason>", false},
 }
 
 type lintConfig struct {
@@ -431,7 +432,11 @@ func discoverModuleBuildTags(root, modDir string, allModules []string) (moduleTa
 		}
 		for _, tag := range tags {
 			switch {
-			case tag == "ignore" || tag == "cgo" || tag == "unix" || tag == "race" || tag == "msan":
+			// race, msan and asan are set by the toolchain flag of the same
+			// name (`go test -asan`), never by -tags: `go vet -tags asan`
+			// builds the runtime's asan files without the sanitizer, which
+			// does not type-check on darwin and checks a build nobody makes.
+			case tag == "ignore" || tag == "cgo" || tag == "unix" || tag == "race" || tag == "msan" || tag == "asan":
 				continue
 			case goReleaseTagRe.MatchString(tag) || knownGOARCH[tag]:
 				continue
