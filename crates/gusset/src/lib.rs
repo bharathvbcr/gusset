@@ -18,11 +18,6 @@
     improper_ctypes_definitions,
     missing_docs
 )]
-// Clippy checks `disallowed_macros` for `std::thread_local!` at the crate root,
-// so a module-level allow in `ffi::guard` cannot suppress it. `ffi::guard` uses
-// one strictly intra-call `Cell<Option<PanicLocation>>` (cleared before
-// `catch_unwind`, taken immediately on unwind; no cross-call state, R7).
-#![allow(clippy::disallowed_macros)]
 
 // Supported platform set, enforced rather than described.
 //

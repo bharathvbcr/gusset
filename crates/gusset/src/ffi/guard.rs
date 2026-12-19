@@ -3,7 +3,6 @@
 
 use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
 use crate::pool::PoolError;
-use std::cell::Cell;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
 
@@ -43,24 +42,34 @@ pub fn intern_file_string(file: &str) -> &'static str {
     leaked
 }
 
-use std::thread;
+use std::thread::{self, ThreadId};
 
-// Strictly intra-call panic location slot: cleared before `catch_unwind` on
-// FFI entry (`ffi_guard_code`) and worker job execution (`execute_unit`),
-// written by the panic hook during unwind on that same OS thread, and taken
-// immediately on `catch_unwind` `Err`. Never persists state across calls (R7).
-thread_local! {
-    static LAST_PANIC_LOCATION: Cell<Option<PanicLocation>> = const { Cell::new(None) };
-}
+/// Upper bound on remembered panic locations.
+///
+/// An entry is added by the hook and removed by `take_panic_location` on the same
+/// thread, immediately after `catch_unwind` returns. Panics that nobody takes —
+/// adopter code, threads Gusset does not own, a worker dying outside its
+/// `catch_unwind` — leave an entry behind, and `ThreadId`s are never reused, so an
+/// unbounded list grew forever and made every panic an O(n) scan of it.
+///
+/// Overflow evicts the oldest entry. Losing a location degrades one error message to
+/// "unknown", never to a wrong location: entries are keyed by thread id, so an
+/// evicted entry can only ever be missing, not mismatched.
+const MAX_PANIC_LOCATIONS: usize = 256;
+
+static PANIC_LOCATIONS: Mutex<Vec<(ThreadId, PanicLocation)>> = Mutex::new(Vec::new());
 
 /// Takes the last recorded panic location on the current thread.
 pub fn take_panic_location() -> Option<PanicLocation> {
-    LAST_PANIC_LOCATION.try_with(Cell::take).ok().flatten()
+    let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let id = thread::current().id();
+    let pos = list.iter().position(|(t, _)| *t == id)?;
+    Some(list.swap_remove(pos).1)
 }
 
 /// Installs the Gusset global panic hook once (R2).
 ///
-/// Records source location in thread-local storage for the firewall to read.
+/// Records source location keyed by thread id for the firewall to read.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
     // second caller (another handle opening, gusset_init) returned while the
@@ -80,7 +89,16 @@ pub fn install_panic_hook() {
                     file: intern_file_string(l.file()),
                     line: l.line(),
                 };
-                let _ = LAST_PANIC_LOCATION.try_with(|slot| slot.set(Some(loc)));
+                let id = thread::current().id();
+                let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = list.iter().position(|(t, _)| *t == id) {
+                    list[pos].1 = loc;
+                } else {
+                    if list.len() >= MAX_PANIC_LOCATIONS {
+                        list.remove(0);
+                    }
+                    list.push((id, loc));
+                }
             }
             if !thread::current()
                 .name()
@@ -92,11 +110,12 @@ pub fn install_panic_hook() {
     });
 }
 
-/// Number of panic locations currently remembered on this thread. Test and diagnostic use.
+/// Number of panic locations currently remembered. Test and diagnostic use.
 pub fn panic_location_count() -> usize {
-    LAST_PANIC_LOCATION
-        .try_with(|slot| usize::from(slot.get().is_some()))
-        .unwrap_or(0)
+    PANIC_LOCATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
 }
 
 const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
