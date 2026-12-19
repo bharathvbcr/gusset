@@ -8,7 +8,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
-	"weak"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -25,12 +24,16 @@ type Buffer struct {
 	// mu covers freed and data together. Free writes both; Bytes reads both.
 	// An atomic on freed alone still races the slice header: Bytes can load
 	// freed==false and then read data while Free nils it.
-	mu      sync.Mutex
-	id      uint64
-	state   *handleState
-	data    []byte
-	freed   atomic.Bool
-	cleanup runtime.Cleanup
+	mu    sync.Mutex
+	id    uint64
+	state *handleState
+	data  []byte
+	freed atomic.Bool
+	// inFlight guards the brief window between entering ffi.Submit and
+	// publishing the ticket in handleState.inFlightIDs. Placed after freed so
+	// it fits in the existing alignment padding without growing Buffer.
+	inFlight atomic.Int32
+	cleanup  runtime.Cleanup
 	// owner keeps the Handle reachable for as long as this Buffer is. The
 	// Handle's AddCleanup closes it when it becomes unreachable, and closing
 	// frees every Rust buffer of that handle — so a caller who kept only the
@@ -41,10 +44,6 @@ type Buffer struct {
 	// budgeted is the bytes this buffer holds against WithBufferBudget,
 	// returned exactly once by Free or the cleanup backstop.
 	budgeted int64
-	// inFlight counts submitted jobs currently reading this buffer as input.
-	// Incremented in submitInput before ffi.Submit and decremented in deliver,
-	// close, or submit-failure unwind paths. Buffer.Write refuses while > 0.
-	inFlight atomic.Int32
 }
 
 // ErrBufferBudget is returned by NewBuffer when the handle's live
@@ -155,14 +154,14 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, err
 	}
 
-	return newBufferCharged(s, id, slice, charge, true), nil
+	return newBufferCharged(s, id, slice, charge), nil
 }
 
 func newBufferFromRaw(s *handleState, id uint64, slice []byte) *Buffer {
-	return newBufferCharged(s, id, slice, 0, false)
+	return newBufferCharged(s, id, slice, 0)
 }
 
-func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64, registerWeak bool) *Buffer {
+func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64) *Buffer {
 	buf := &Buffer{
 		id:       id,
 		state:    s,
@@ -171,13 +170,6 @@ func newBufferCharged(s *handleState, id uint64, slice []byte, charge int64, reg
 	}
 
 	if id > 0 {
-		if registerWeak {
-			s.mu.Lock()
-			if !s.closed.Load() {
-				s.liveBufs[id] = weak.Make(buf)
-			}
-			s.mu.Unlock()
-		}
 		// AddCleanup backstop if caller forgets to explicitly Free.
 		buf.cleanup = runtime.AddCleanup(buf, func(info bufferCleanupInfo) {
 			releaseForgottenBuffer(info)
@@ -231,11 +223,6 @@ func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 // releaseForgottenBuffer frees a buffer whose Go owner became unreachable
 // without an explicit Free.
 func releaseForgottenBuffer(info bufferCleanupInfo) {
-	if info.id != 0 {
-		info.state.mu.Lock()
-		delete(info.state.liveBufs, info.id)
-		info.state.mu.Unlock()
-	}
 	_ = info.state.bufFreeCleanup(info.id)
 	info.state.releaseBudget(info.budgeted)
 }
@@ -386,7 +373,7 @@ func (b *Buffer) Write(fn func([]byte) error) error {
 	if b.freed.Load() {
 		return errors.New("gusset: buffer is freed")
 	}
-	if b.inFlight.Load() > 0 || (b.id != 0 && b.state.isUnregisteredBufInFlight(b.id)) {
+	if b.inFlight.Load() > 0 || (b.id != 0 && b.state.isBufInFlight(b.id)) {
 		return ErrBufferInFlight
 	}
 	defer runtime.KeepAlive(b)
@@ -434,11 +421,6 @@ func (b *Buffer) Free() error {
 	// and then b.mu, and the opposite order deadlocks.
 	var err error
 	if state != nil {
-		if id != 0 {
-			state.mu.Lock()
-			delete(state.liveBufs, id)
-			state.mu.Unlock()
-		}
 		err = state.bufFree(id)
 		state.releaseBudget(charge)
 	}

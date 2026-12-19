@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
-	"weak"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -93,16 +92,9 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
-	// inFlightBufs maps each in-flight ticket submitted with a caller *Buffer
-	// to that buffer so deliver and close can decrement its inFlight pin count.
-	inFlightBufs map[uint64]*Buffer
-	// liveBufs holds weak references to live caller-allocated Rust *Buffers
-	// keyed by buffer ID so submitInput can populate inFlightBufs without
-	// escaping its parameter (which would box every Submit([]byte) onto the heap).
-	liveBufs map[uint64]weak.Pointer[Buffer]
 	// inFlightIDs and inFlightIDCounts track in-flight jobs for Rust-backed
-	// WaitBuffer outputs submitted back as input (which skip weak.Make to avoid
-	// an extra allocation on WaitBuffer/CallBuffer).
+	// *Buffers by buffer ID (avoiding both *Buffer escape on Submit and any
+	// lock/allocation in NewBuffer or Free).
 	inFlightIDs      map[uint64]uint64
 	inFlightIDCounts map[uint64]int32
 	hasInFlightIDs   atomic.Bool
@@ -237,8 +229,6 @@ func Open(opts ...Option) (*Handle, error) {
 		semTickets:    make(map[uint64]struct{}),
 		abandoned:     make(map[uint64]struct{}),
 		takeIDs:       make(map[uint64]uint64),
-		inFlightBufs:  make(map[uint64]*Buffer),
-		liveBufs:      make(map[uint64]weak.Pointer[Buffer]),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
@@ -348,14 +338,9 @@ func (s *handleState) close() error {
 		delete(s.semTickets, ticket)
 		<-s.sem
 	}
-	for ticket, b := range s.inFlightBufs {
-		delete(s.inFlightBufs, ticket)
-		b.inFlight.Add(-1)
-	}
 	clear(s.inFlightIDs)
 	clear(s.inFlightIDCounts)
 	s.hasInFlightIDs.Store(false)
-	clear(s.liveBufs)
 	s.mu.Unlock()
 
 	return err
@@ -374,7 +359,7 @@ func shutdownCause(ctx context.Context, err error) error {
 	return err
 }
 
-func (s *handleState) isUnregisteredBufInFlight(id uint64) bool {
+func (s *handleState) isBufInFlight(id uint64) bool {
 	if !s.hasInFlightIDs.Load() {
 		return false
 	}

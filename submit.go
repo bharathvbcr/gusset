@@ -335,12 +335,12 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 		<-s.sem
 		return 0, errHandlePoisoned
 	}
-	if buf != nil {
+	if buf != nil && bufferID != 0 {
 		buf.inFlight.Add(1)
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
-		if buf != nil {
+		if buf != nil && bufferID != 0 {
 			buf.inFlight.Add(-1)
 		}
 		s.cgoMu.RUnlock()
@@ -357,37 +357,22 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	// between gusset_submit returning and this insert. deliver stored the
 	// result and left the permit, because the ticket was not in semTickets
 	// yet. Give the permit back now so a fire-and-forget Submit does not hold
-	// it for the life of the handle, and release any in-flight buffer pin.
+	// it for the life of the handle, and skip registering an in-flight pin.
 	releaseNow := false
 	if _, done := s.completed[ticket]; done {
 		delete(s.semTickets, ticket)
 		releaseNow = true
-		if buf != nil {
-			buf.inFlight.Add(-1)
+	} else if buf != nil && bufferID != 0 {
+		if s.inFlightIDs == nil {
+			s.inFlightIDs = make(map[uint64]uint64)
+			s.inFlightIDCounts = make(map[uint64]int32)
 		}
-	} else if buf != nil {
-		if bufferID == 0 {
-			// Go-heap buffer: ffi.Submit already copied rawInput inline before
-			// returning, so Rust never reads buf.data after this point.
-			buf.inFlight.Add(-1)
-		} else if wp, ok := s.liveBufs[bufferID]; ok {
-			if b := wp.Value(); b != nil {
-				s.inFlightBufs[ticket] = b
-			} else {
-				buf.inFlight.Add(-1)
-			}
-		} else {
-			// WaitBuffer output submitted back as input: track by buffer ID
-			// without allocating a weak.Pointer on every WaitBuffer.
-			buf.inFlight.Add(-1)
-			if s.inFlightIDs == nil {
-				s.inFlightIDs = make(map[uint64]uint64)
-				s.inFlightIDCounts = make(map[uint64]int32)
-			}
-			s.inFlightIDs[ticket] = bufferID
-			s.inFlightIDCounts[bufferID]++
-			s.hasInFlightIDs.Store(true)
-		}
+		s.inFlightIDs[ticket] = bufferID
+		s.inFlightIDCounts[bufferID]++
+		s.hasInFlightIDs.Store(true)
+	}
+	if buf != nil && bufferID != 0 {
+		buf.inFlight.Add(-1)
 	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()
