@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -458,12 +459,49 @@ func TestTestFilteredRequirePassNamesEachTest(t *testing.T) {
 }
 
 func TestCountersCollectPassedNames(t *testing.T) {
-	cargo := countCargoPassed(strings.NewReader("running 2 tests\ntest pool::ring::a ... ok\ntest pool::ring::b ... ignored\n\ntest result: ok. 1 passed; 0 failed; 1 ignored\n"))
-	if cargo.count != 1 || !slices.Equal(cargo.names, []string{"pool::ring::a"}) {
-		t.Errorf("cargo: got %+v", cargo)
+	cargo, err := countCargoPassed(strings.NewReader("running 2 tests\ntest pool::ring::a ... ok\ntest pool::ring::b ... ignored\n\ntest result: ok. 1 passed; 0 failed; 1 ignored\n"))
+	if err != nil || cargo.count != 1 || !slices.Equal(cargo.names, []string{"pool::ring::a"}) {
+		t.Errorf("cargo: got %+v, %v", cargo, err)
 	}
-	gobin := countGoBinPassed(strings.NewReader("=== RUN   TestX\n--- PASS: TestX (0.00s)\n--- FAIL: TestY (0.00s)\n"))
-	if gobin.count != 1 || !slices.Equal(gobin.names, []string{"TestX"}) {
-		t.Errorf("go-bin: got %+v", gobin)
+	gobin, err := countGoBinPassed(strings.NewReader("=== RUN   TestX\n--- PASS: TestX (0.00s)\n--- FAIL: TestY (0.00s)\n"))
+	if err != nil || gobin.count != 1 || !slices.Equal(gobin.names, []string{"TestX"}) {
+		t.Errorf("go-bin: got %+v, %v", gobin, err)
+	}
+}
+
+// A scanner that stops on a read error has not seen the rest of the output:
+// a pass line after the unreadable one must not be counted as a full run
+// (each counter returns the error, and the runners then fail closed).
+func TestCountersReportScanErrors(t *testing.T) {
+	huge := strings.Repeat("x", 5<<20) // longer than the 4 MiB line buffer
+	if _, err := countCargoPassed(strings.NewReader(huge + "\ntest result: ok. 3 passed; 0 failed;\n")); err == nil {
+		t.Error("countCargoPassed swallowed a scanner error")
+	}
+	if _, err := countGoBinPassed(strings.NewReader(huge + "\n--- PASS: TestX (0.00s)\n")); err == nil {
+		t.Error("countGoBinPassed swallowed a scanner error")
+	}
+	if _, err := parseGoTestJSON(strings.NewReader(huge+"\n"), io.Discard); err == nil {
+		t.Error("parseGoTestJSON swallowed a scanner error")
+	}
+}
+
+// End to end: a go-bin runner whose output overflows the scanner fails even
+// though the binary exited 0 and printed a PASS line.
+func TestTestFilteredFailsClosedOnUnreadableOutput(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	script := filepath.Join(t.TempDir(), "fake.test")
+	body := "#!" + sh + "\nhead -c 5242880 /dev/zero | tr '\\0' x\necho\necho '--- PASS: TestX (0.00s)'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"test-filtered", "-kind", "go-bin", "--", script}, &out, &errBuf); code == 0 {
+		t.Fatalf("unreadable output was reported as a pass:\n%s", errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "pass count not trusted") {
+		t.Errorf("diagnostic does not say the count is untrusted:\n%s", errBuf.String())
 	}
 }

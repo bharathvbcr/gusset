@@ -262,14 +262,17 @@ func runGoBinTest(cmdArgs, env []string, stdout, stderr io.Writer) (passResult, 
 	cmd.Stdout = io.MultiWriter(stdout, &buf)
 	cmd.Stderr = io.MultiWriter(stderr, &buf)
 	err := cmd.Run()
-	res := countGoBinPassed(&buf)
+	res, scanErr := countGoBinPassed(&buf)
 	if err != nil {
 		return res, exitCodeOf(err), nil
+	}
+	if scanErr != nil {
+		return res, 1, fmt.Errorf("reading test output: %w; pass count not trusted", scanErr)
 	}
 	return res, 0, nil
 }
 
-func countGoBinPassed(r io.Reader) passResult {
+func countGoBinPassed(r io.Reader) (passResult, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	var res passResult
@@ -279,7 +282,9 @@ func countGoBinPassed(r io.Reader) passResult {
 			res.names = append(res.names, m[1])
 		}
 	}
-	return res
+	// A read error (a line over the 4 MiB buffer) ends the loop early; the
+	// count so far is not the run's count.
+	return res, sc.Err()
 }
 
 var (
@@ -295,9 +300,12 @@ func runCargoTest(cmdArgs, env []string, stdout, stderr io.Writer) (passResult, 
 	cmd.Stdout = io.MultiWriter(stdout, &buf)
 	cmd.Stderr = io.MultiWriter(stderr, &buf)
 	err := cmd.Run()
-	res := countCargoPassed(&buf)
+	res, scanErr := countCargoPassed(&buf)
 	if err != nil {
 		return res, exitCodeOf(err), nil
+	}
+	if scanErr != nil {
+		return res, 1, fmt.Errorf("reading test output: %w; pass count not trusted", scanErr)
 	}
 	return res, 0, nil
 }
@@ -305,7 +313,7 @@ func runCargoTest(cmdArgs, env []string, stdout, stderr io.Writer) (passResult, 
 // countCargoPassed sums the "N passed" of every libtest summary (the count
 // that -min-passed reads) and collects the per-test "... ok" names that
 // -require-pass matches against.
-func countCargoPassed(r io.Reader) passResult {
+func countCargoPassed(r io.Reader) (passResult, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	var res passResult
@@ -323,7 +331,7 @@ func countCargoPassed(r io.Reader) passResult {
 			res.count += n
 		}
 	}
-	return res
+	return res, sc.Err()
 }
 
 func exitCodeOf(err error) int {
