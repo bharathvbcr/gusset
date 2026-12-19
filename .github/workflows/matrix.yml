@@ -293,7 +293,9 @@ jobs:
   lint:
     name: Lint & Boundary Audits
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 30, not 20: the check-specs step builds the pinned devcouncil CLI (a
+    # release Rust staticlib plus a Go binary) before it validates specs/.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -366,6 +368,28 @@ jobs:
       - name: Cargo Deny
         if: success() || failure()
         run: tools/ci/lint.sh cargo-deny
+
+      # DevCouncil 7-layer specification schema and strictness gate. Builds the
+      # pinned devcouncil CLI from bharathvbcr/DevCouncil against this checkout
+      # and runs `make check-specs`; fails loudly if install or validation fails.
+      - name: Check specs (devcouncil)
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          . tools/ci/versions.env
+          work="$RUNNER_TEMP/devcouncil-build"
+          rm -rf "$work"
+          mkdir -p "$work/DevCouncil" "$work/bin"
+          ln -s "$GITHUB_WORKSPACE" "$work/gusset"
+          git -C "$work/DevCouncil" init -q
+          git -C "$work/DevCouncil" fetch -q --depth 1 https://github.com/bharathvbcr/DevCouncil.git "$DEVCOUNCIL_COMMIT"
+          git -C "$work/DevCouncil" checkout -q FETCH_HEAD
+          RUSTUP_TOOLCHAIN=1.100.1 cargo build --release --locked \
+            --manifest-path "$work/DevCouncil/rust/gusset-engine/Cargo.toml" \
+            --target-dir "$work/DevCouncil/rust/gusset-engine/target"
+          eval "$("$work/DevCouncil/rust/gusset-engine/cgo-env.sh" --no-build --export)"
+          (cd "$work/DevCouncil/backend/go_orchestrator" && go build -o "$work/bin/devcouncil" ./cmd/devcouncil)
+          PATH="$work/bin:$PATH" make check-specs
 
   cgocheck2:
     name: cgocheck2 (R6, R16)
