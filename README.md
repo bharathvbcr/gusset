@@ -11,7 +11,7 @@
   <a href="https://github.com/bharathvbcr/gusset/releases"><img src="https://img.shields.io/github/v/release/bharathvbcr/gusset?include_prereleases&sort=semver" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(glibc%20%26%20musl)-lightgrey" alt="Platforms">
-  <img src="https://img.shields.io/badge/stack-Go%201.27+%20%7C%20Rust%201.100+%20%7C%20C%20ABI-orange" alt="Tech Stack">
+  <img src="https://img.shields.io/badge/stack-Go%201.27.5+%20%7C%20Rust%201.100+%20%7C%20C%20ABI-orange" alt="Tech Stack">
 </p>
 
 <p align="center">
@@ -242,7 +242,7 @@ Building and testing Gusset needs the tools below. `make` installs none of them;
 
 | Tool | Version | Needed for | Check |
 | :--- | :--- | :--- | :--- |
-| **Go** | 1.27 or later (`go` line in `go.mod`) | the Go side and every Go test | `go version` |
+| **Go** | 1.27.5 or later (`go` line in `go.mod`) | the Go side and every Go test | `go version` |
 | **Rust**, via [rustup](https://rustup.rs) | 1.100 or later (`rust-version` in `Cargo.toml`) | building `libgusset.a` | `rustc --version` |
 | **An `objcopy` that runs** | `llvm-objcopy`, the `llvm-tools` rustup component, or on Linux binutils `objcopy` | `go generate ./internal/ffi`, which strips LLVM bitcode from the archive (see below) | `rustup component add llvm-tools` |
 | **A C compiler and `ar`** | whatever cgo accepts | cgo, and the Go tests that compile small C objects | `command -v cc ar` |
