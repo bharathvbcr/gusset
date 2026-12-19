@@ -432,7 +432,10 @@ jobs:
           # The libasan that -asan links proves nothing about the Rust side.
           # Only an instrumented gusset_take calls into it, and a binary linked
           # against the plain archive (or a cached link of it) has no such call.
-          if ! objdump -d --disassemble=gusset_take hammer-asan.test | grep -q '__asan'; then
+          # To a file, not a pipe: under pipefail, `grep -q` exiting on the first
+          # match can kill objdump with SIGPIPE and fail the check it passed.
+          objdump -d --disassemble=gusset_take hammer-asan.test > gusset_take.asm
+          if ! grep -q '__asan' gusset_take.asm; then
             echo "::error::gusset_take in the hammer binary is not ASan-instrumented"
             exit 1
           fi
@@ -487,7 +490,9 @@ jobs:
           CGO_LDFLAGS="-L$RUNNER_TEMP -ltsan_go_shim" go test -race -c -o hammer-tsan.test .
           # Mirror hammer-heap's __asan guard: fail if gusset_take was linked
           # without TSan instrumentation.
-          if ! objdump -d --disassemble=gusset_take hammer-tsan.test | grep -q '__tsan'; then
+          # To a file, not a pipe (see hammer-heap): pipefail plus `grep -q`.
+          objdump -d --disassemble=gusset_take hammer-tsan.test > gusset_take.asm
+          if ! grep -q '__tsan' gusset_take.asm; then
             echo "::error::gusset_take in the hammer binary is not TSan-instrumented"
             exit 1
           fi
