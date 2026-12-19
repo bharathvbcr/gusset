@@ -20,7 +20,7 @@ permissions:
 # jobs did exactly that between nightly-2026-10-01 and -10-05. Bump this and
 # RUST_NIGHTLY in matrix.yml together, in a commit of their own.
 env:
-  RUST_NIGHTLY: nightly-2026-10-05
+  RUST_NIGHTLY: nightly-2026-12-18
   # Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
   # skipping, so a probe that did not run cannot read as a pass. Set here and
   # nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
