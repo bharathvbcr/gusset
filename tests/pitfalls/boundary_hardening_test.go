@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -164,8 +165,8 @@ func TestPitfall_BoundaryRefusalsAreSentinels(t *testing.T) {
 	_, err = h.Submit(ctx, (*gusset.Buffer)(nil))
 	is("nil Submit buffer", err, gusset.ErrNilBuffer, "gusset: buffer is nil")
 
-	_, err = h.Call(ctx, make([]byte, 4097))
-	is("4097-byte Call", err, gusset.ErrInputTooLarge,
+	_, err = h.Submit(ctx, make([]byte, 4097))
+	is("4097-byte Submit", err, gusset.ErrInputTooLarge,
 		"gusset: []byte input exceeds 4096-byte copy limit; use NewBuffer")
 	if errors.Is(err, gusset.ErrNilBuffer) || errors.Is(err, gusset.ErrClosed) {
 		t.Fatalf("over-limit input matches an unrelated sentinel: %v", err)
