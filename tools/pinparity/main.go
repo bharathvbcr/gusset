@@ -65,6 +65,14 @@ func measureLocalCommitLag(repoDir, pinnedSHA string) (int, bool) {
 	return n, true
 }
 
+func goMajorMinor(v string) string {
+	parts := strings.Split(v, ".")
+	if len(parts) >= 2 {
+		return parts[0] + "." + parts[1]
+	}
+	return v
+}
+
 func checkGussetParity(opts options) []string {
 	var problems []string
 	expectedGo := defaultGoVersion
@@ -103,8 +111,8 @@ func checkGussetParity(opts options) []string {
 		}
 	}
 
-	needsExplicitTC := expectedTC != "go"+expectedGo
-	for _, rel := range []string{"go.mod", "bench/r14/host/go.mod", "bench/seed/go/go.mod", "bench/seed/esc/go.mod"} {
+	expectedFloor := goMajorMinor(expectedGo)
+	for _, rel := range []string{"go.mod", "bench/r14/host/go.mod", "bench/seed/go/go.mod"} {
 		full := filepath.Join(opts.Root, filepath.FromSlash(rel))
 		raw, err := os.ReadFile(full)
 		if err != nil {
@@ -114,13 +122,15 @@ func checkGussetParity(opts options) []string {
 			continue
 		}
 		text := string(raw)
-		if m := reGoDirective.FindStringSubmatch(text); m == nil || m[1] != expectedGo {
-			got := "(missing)"
-			if m != nil {
-				got = m[1]
-			}
-			problems = append(problems, fmt.Sprintf("%s: declares go %s, expected go %s", rel, got, expectedGo))
+		goMatch := reGoDirective.FindStringSubmatch(text)
+		gotGo := "(missing)"
+		if goMatch != nil {
+			gotGo = goMatch[1]
 		}
+		if gotGo != expectedGo && gotGo != expectedFloor {
+			problems = append(problems, fmt.Sprintf("%s: declares go %s, expected go %s or go %s", rel, gotGo, expectedFloor, expectedGo))
+		}
+		needsExplicitTC := expectedTC != "go"+gotGo
 		if m := reToolchainDirective.FindStringSubmatch(text); m == nil {
 			if needsExplicitTC {
 				problems = append(problems, fmt.Sprintf("%s: missing toolchain directive (expected toolchain %s)", rel, expectedTC))

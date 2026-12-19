@@ -31,7 +31,7 @@ func makeGussetFixture(t *testing.T, goMod, rustToml, workflow string) string {
 func TestGussetParity_Valid(t *testing.T) {
 	dir := makeGussetFixture(
 		t,
-		"module github.com/bharathvbcr/gusset\n\ngo 1.27.5\n",
+		"module github.com/bharathvbcr/gusset\n\ngo 1.27\n\ntoolchain go1.27.5\n",
 		"[toolchain]\nchannel = \"1.100.0\"\n",
 		"          toolchain: '1.100.0'\n          go-version: '1.27.5'\n",
 	)
@@ -43,7 +43,7 @@ func TestGussetParity_Valid(t *testing.T) {
 func TestGussetParity_DetectsFloatingWorkflowToolchains(t *testing.T) {
 	dir := makeGussetFixture(
 		t,
-		"module github.com/bharathvbcr/gusset\n\ngo 1.27.5\n",
+		"module github.com/bharathvbcr/gusset\n\ngo 1.27\n\ntoolchain go1.27.5\n",
 		"[toolchain]\nchannel = \"1.100.0\"\n",
 		"          toolchain: stable\n          go-version: '1.27.x'\n",
 	)
@@ -56,24 +56,33 @@ func TestGussetParity_DetectsFloatingWorkflowToolchains(t *testing.T) {
 func TestGussetParity_DetectsMissingToolchainDirectiveWhenRequired(t *testing.T) {
 	dir := makeGussetFixture(
 		t,
-		"module github.com/bharathvbcr/gusset\n\ngo 1.27.0\n",
+		"module github.com/bharathvbcr/gusset\n\ngo 1.27\n",
 		"[toolchain]\nchannel = \"1.100.0\"\n",
 		"          toolchain: '1.100.0'\n          go-version: '1.27.5'\n",
 	)
-	manifestPath := filepath.Join(dir, "manifest.json")
-	if err := os.WriteFile(manifestPath, []byte(`{"toolchains":{"go":"1.27.0","go_toolchain":"go1.27.5","rust":"1.100.0"},"lag_limits":{"max_commits":50}}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	probs := strings.Join(checkGussetParity(options{Root: dir, ManifestPath: manifestPath}), "\n")
+	probs := strings.Join(checkGussetParity(options{Root: dir}), "\n")
 	if !strings.Contains(probs, "missing toolchain directive") {
 		t.Fatalf("expected missing toolchain directive, got: %s", probs)
+	}
+}
+
+func TestGussetParity_DetectsToolchainMismatch(t *testing.T) {
+	dir := makeGussetFixture(
+		t,
+		"module github.com/bharathvbcr/gusset\n\ngo 1.27\n\ntoolchain go1.27.4\n",
+		"[toolchain]\nchannel = \"1.100.0\"\n",
+		"          toolchain: '1.100.0'\n          go-version: '1.27.5'\n",
+	)
+	probs := strings.Join(checkGussetParity(options{Root: dir}), "\n")
+	if !strings.Contains(probs, "declares toolchain go1.27.4, expected toolchain go1.27.5") {
+		t.Fatalf("expected toolchain mismatch error, got: %s", probs)
 	}
 }
 
 func TestGussetParity_DetectsLagOverflow(t *testing.T) {
 	dir := makeGussetFixture(
 		t,
-		"module github.com/bharathvbcr/gusset\n\ngo 1.27.5\n",
+		"module github.com/bharathvbcr/gusset\n\ngo 1.27\n\ntoolchain go1.27.5\n",
 		"[toolchain]\nchannel = \"1.100.0\"\n",
 		"          toolchain: '1.100.0'\n          go-version: '1.27.5'\n",
 	)
