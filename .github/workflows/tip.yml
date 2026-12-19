@@ -31,7 +31,7 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
 
       - name: Build Rust static library
         run: cargo build --locked --release
