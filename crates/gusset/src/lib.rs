@@ -18,11 +18,6 @@
     improper_ctypes_definitions,
     missing_docs
 )]
-// `ffi::guard::PANIC_LOCATION` uses `std::thread_local!` strictly within a
-// single synchronous panic unwind on one OS thread (never persisted across FFI
-// calls, preserving R7). rustc 1.100 ignores item/module-level allows on
-// `std::thread_local!`, so the allow sits at the crate root.
-#![allow(clippy::disallowed_macros)]
 
 // Supported platform set, enforced rather than described.
 //
