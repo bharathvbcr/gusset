@@ -35,5 +35,6 @@ jobs:
 
       - name: Run pin parity and lag gate
         run: |
+          set -euo pipefail
           go run ./tools/pinparity
           go test -v ./tools/pinparity/...

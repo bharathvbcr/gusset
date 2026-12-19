@@ -58,6 +58,7 @@ jobs:
       # -tags gusset_pkgconfig leg, so a runner image that loses it fails loudly.
       - name: Install pkg-config
         run: |
+          set -euo pipefail
           if command -v pkg-config >/dev/null 2>&1; then
             exit 0
           fi
@@ -71,5 +72,6 @@ jobs:
         env:
           WORKDIR: ${{ runner.temp }}/adopter
         run: |
+          set -euo pipefail
           mkdir -p "$WORKDIR"
           tests/adopter/walkthrough.sh

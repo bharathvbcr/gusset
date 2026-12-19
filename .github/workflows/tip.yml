@@ -52,6 +52,7 @@ jobs:
 
       - name: Set up Go Tip
         run: |
+          set -euo pipefail
           gov="$(go env GOVERSION)"
           bootstrap="$(go env GOROOT)"
           echo "bootstrap ${gov} at ${bootstrap}"
@@ -74,6 +75,7 @@ jobs:
 
       - name: Confirm the test steps run on tip
         run: |
+          set -euo pipefail
           go version
           case "$(go version)" in
             *devel*) ;;
@@ -104,6 +106,7 @@ jobs:
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: |
+          set -euo pipefail
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/

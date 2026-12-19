@@ -101,6 +101,7 @@ jobs:
       - name: Build and test the uniffi example engine
         if: success() || failure()
         run: |
+          set -euo pipefail
           cargo clippy --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets -- -D warnings
           cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 
@@ -131,6 +132,7 @@ jobs:
         env:
           GOEXPERIMENT: simd
         run: |
+          set -euo pipefail
           go vet ./...
           go test -timeout 10m ./...
           go run ./tools/ci/cigate test-filtered -- go test -run SIMD -count=1 ./bench
@@ -182,6 +184,7 @@ jobs:
         env:
           GOTOOLCHAIN: local
         run: |
+          set -euo pipefail
           go vet ./...
           go test -timeout 10m ./...
 
@@ -225,6 +228,7 @@ jobs:
 
       - name: Rust and Go tests on the floor
         run: |
+          set -euo pipefail
           cargo test --locked --workspace
           go test -timeout 10m ./...
 
@@ -437,6 +441,7 @@ jobs:
         run: go generate ./internal/ffi
       - name: Allocator stats and AdviseMemoryLimit under a Go heap cap
         run: |
+          set -euo pipefail
           GOMEMLIMIT=256MiB go run ./tools/ci/cigate test-filtered -- go test -v -count=1 \
             -run 'TestPitfall_AllocatorStatsAndLimit|TestMemLimit' \
             -timeout 10m ./tests/pitfalls/
@@ -569,6 +574,7 @@ jobs:
       - name: Add x86_64-apple-darwin (Rosetta leg)
         if: runner.os == 'macOS'
         run: |
+          set -euo pipefail
           arch -x86_64 /usr/bin/true || { echo "::error::Rosetta is not available"; exit 1; }
           rustup target add x86_64-apple-darwin
           rustup target add --toolchain 1.97 x86_64-apple-darwin
@@ -585,6 +591,7 @@ jobs:
       # tee would hide a failure.
       - name: gussetseal tests
         run: |
+          set -euo pipefail
           set -o pipefail
           go test -count=1 -v ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
@@ -597,6 +604,7 @@ jobs:
 
       - name: R14 harness
         run: |
+          set -euo pipefail
           set -o pipefail
           bench/r14/run.sh | tee r14.txt
           if grep -q '^SKIPPED' r14.txt; then
@@ -609,6 +617,7 @@ jobs:
           R14_TARGET: x86_64-apple-darwin
           GOARCH: amd64
         run: |
+          set -euo pipefail
           set -o pipefail
           bench/r14/run.sh | tee r14-x86.txt
           if grep -q '^SKIPPED' r14-x86.txt; then
@@ -664,6 +673,7 @@ jobs:
       # against its published sha256, not Alpine's `rustup` package.
       - name: Install toolchain
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils
           apk info -v | sort
@@ -684,6 +694,7 @@ jobs:
 
       - name: gussetseal tests
         run: |
+          set -euo pipefail
           set -o pipefail
           go test -count=1 -v ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
@@ -692,6 +703,7 @@ jobs:
 
       - name: R14 harness
         run: |
+          set -euo pipefail
           set -o pipefail
           bench/r14/run.sh | tee r14.txt
           if grep -q '^SKIPPED' r14.txt; then
@@ -729,6 +741,7 @@ jobs:
       # pinned, checksummed rustup-init are explained at the r14-musl job.
       - name: Install toolchain
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev
           apk info -v | sort
@@ -749,6 +762,7 @@ jobs:
 
       - name: Deep recursion and worker stack sizing
         run: |
+          set -euo pipefail
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
@@ -787,6 +801,7 @@ jobs:
 
       - name: Windows must fail with a named error, not a symbol cascade
         run: |
+          set -euo pipefail
           rustup target add x86_64-pc-windows-msvc
           if cargo check --locked -p gusset --target x86_64-pc-windows-msvc 2>err.txt; then
             echo "::error::a Windows build succeeded; docs/platforms.md says it cannot"
@@ -804,6 +819,7 @@ jobs:
       # that did not see the named refusal is that hole again.
       - name: FreeBSD must fail with a named error, not a symbol cascade
         run: |
+          set -euo pipefail
           rustup target add x86_64-unknown-freebsd
           if cargo check --locked -p gusset --target x86_64-unknown-freebsd 2>err.txt; then
             echo "::error::a FreeBSD build succeeded; docs/platforms.md says it cannot"
@@ -823,6 +839,7 @@ jobs:
 
       - name: illumos must fail with a named error, not a symbol cascade
         run: |
+          set -euo pipefail
           rustup target add x86_64-unknown-illumos
           if cargo check --locked -p gusset --target x86_64-unknown-illumos 2>err.txt; then
             echo "::error::an illumos build succeeded; docs/platforms.md says it cannot"
@@ -848,6 +865,7 @@ jobs:
 
       - name: Non-cgo and Windows Go builds must fail with a named error
         run: |
+          set -euo pipefail
           if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then
             echo "::error::a CGO_ENABLED=0 build succeeded; docs/platforms.md says it cannot"
             exit 1
@@ -901,6 +919,7 @@ jobs:
 
       - name: Install benchstat
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           go install "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION"
 
@@ -1061,6 +1080,7 @@ jobs:
       - name: Fail when nothing was compared
         if: (success() || failure()) && env.BENCH_NOT_COMPARED == '1'
         run: |
+          set -euo pipefail
           echo "::error title=Benchmark regression gate did not run::NOT COMPARED, failing the job; set allow_no_base on a manual run to accept this."
           exit 1
 
