@@ -18,13 +18,6 @@
     improper_ctypes_definitions,
     missing_docs
 )]
-// R7 bans thread_local! for state that must survive across FFI calls or
-// goroutine migrations. The single exception is `ffi::guard`'s per-thread
-// panic location slot, which is written by the panic hook while unwinding and
-// immediately taken on the same OS thread before `catch_unwind` returns.
-// clippy 1.100 ignores module/item-level allows on `std::thread_local!`,
-// so this allow must live at the crate root.
-#![allow(clippy::disallowed_macros)]
 
 // Supported platform set, enforced rather than described.
 //
