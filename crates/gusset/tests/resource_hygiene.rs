@@ -111,8 +111,9 @@ fn handles_release_descriptors_threads_and_mappings() {
         one_lifetime(4, false);
         one_lifetime(4, true);
     }
-    let base = baseline(idle_threads);
+    let _ = baseline(idle_threads);
     let base_maps = maps();
+    let base = baseline(idle_threads);
 
     // What one open handle holds, so the report shows what was released.
     let mut peak = base;

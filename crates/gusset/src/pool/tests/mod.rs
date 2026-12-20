@@ -616,8 +616,9 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
         lifetime();
         failed_open();
     }
-    let base = baseline(idle_threads);
+    let _ = baseline(idle_threads);
     let base_maps = maps();
+    let base = baseline(idle_threads);
     for _ in 0..rounds {
         lifetime();
     }

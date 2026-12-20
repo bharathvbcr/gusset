@@ -55,11 +55,31 @@ impl Usage {
     /// Descriptors and threads come back exactly. Mappings may end below the
     /// baseline, never above: glibc evicting a cached thread stack shrinks the
     /// address space without anything leaking.
+    ///
+    /// On glibc, `mallopt(M_ARENA_MAX, 1)` keeps malloc on `[heap]` (`brk`),
+    /// which [`mapped_bytes`] already excludes, so any growth in `maps` or
+    /// `mapped_bytes` is a handle mapping. On musl, `mallocng` backs its
+    /// size-class slabs with anonymous `rw-p` `mmap`s (not `[heap]`) and has no
+    /// `brk`-only knob, so ordinary heap traffic can retain a few slab pages
+    /// (observed 12–24 KiB across 2,000–4,000 lifetimes) independent of round
+    /// count. Allowing a small constant slab budget on musl keeps the check
+    /// honest: even one leaked 4 KiB page per lifetime over 250 rounds is
+    /// 1 MiB, and a leaked sigaltstack or worker stack is tens of MiB.
     pub fn leaked_since(self, base: Usage) -> bool {
+        #[cfg(target_env = "musl")]
+        const MAPS_SLACK: usize = 8;
+        #[cfg(not(target_env = "musl"))]
+        const MAPS_SLACK: usize = 0;
+
+        #[cfg(target_env = "musl")]
+        const BYTES_SLACK: usize = 256 * 1024;
+        #[cfg(not(target_env = "musl"))]
+        const BYTES_SLACK: usize = 0;
+
         self.fds != base.fds
             || self.threads != base.threads
-            || self.maps > base.maps
-            || self.mapped_bytes > base.mapped_bytes
+            || self.maps > base.maps.saturating_add(MAPS_SLACK)
+            || self.mapped_bytes > base.mapped_bytes.saturating_add(BYTES_SLACK)
     }
 }
 

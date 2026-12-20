@@ -228,27 +228,40 @@ impl Drop for SigAltStackGuard {
 mod unmapped_record {
     use std::sync::Mutex;
 
-    static UNMAPPED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    const CAP: usize = 256;
 
-    fn lock() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    struct Ring {
+        slots: [Option<(usize, usize)>; CAP],
+        next: usize,
+    }
+
+    static UNMAPPED: Mutex<Ring> = Mutex::new(Ring {
+        slots: [None; CAP],
+        next: 0,
+    });
+
+    fn lock() -> std::sync::MutexGuard<'static, Ring> {
         // A panicking test thread poisons the lock; the record stays valid.
         UNMAPPED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn note(base: usize, len: usize) {
-        lock().push((base, len));
+        let mut r = lock();
+        let i = r.next;
+        r.slots[i] = Some((base, len));
+        r.next = (i + 1) % CAP;
     }
 
     /// Removes one matching entry and reports whether there was one.
     pub(super) fn take(base: usize, len: usize) -> bool {
-        let mut v = lock();
-        match v.iter().position(|&e| e == (base, len)) {
-            Some(i) => {
-                v.swap_remove(i);
-                true
+        let mut r = lock();
+        for slot in &mut r.slots {
+            if *slot == Some((base, len)) {
+                *slot = None;
+                return true;
             }
-            None => false,
         }
+        false
     }
 }
 
