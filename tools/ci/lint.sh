@@ -130,8 +130,8 @@ step_gofmt() {
 
 step_go_vet() { go vet ./...; }
 
-# R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+# R5/R4/R1 enforcer (nested module under tools/gussetvet).
+step_gussetvet() { go -C tools/gussetvet run . "$(pwd)/internal/ffi"; }
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1

@@ -672,3 +672,103 @@ func Init() { C.myservice_engine_init() }
 		t.Fatalf("a wrapper in wrap_%s.go: exit %d, want 0; stderr: %s", runtime.GOOS, code, stderr.String())
 	}
 }
+
+func TestR5RejectsNonTargetPackageDirectivesAndTrampolines(t *testing.T) {
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/adopter\n\ngo 1.27\n")
+	ffi := filepath.Join(mod, "internal", "ffi")
+	other := filepath.Join(mod, "pkg", "other")
+	if err := os.MkdirAll(ffi, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, ffi, "exports.txt", "gusset_submit\n")
+	write(t, ffi, "ffi.go", `package ffi
+/*
+#cgo noescape gusset_submit
+#cgo nocallback gusset_submit
+extern void gusset_submit(void);
+*/
+import "C"
+func Submit() { C.gusset_submit() }
+`)
+	// Non-target package missing directives + direct and transitive C trampolines + sibling .c file.
+	write(t, other, "bypass.go", `package other
+/*
+extern void gusset_submit(void);
+extern void sib_entry(void);
+static void direct_tramp(void) { gusset_submit(); }
+*/
+import "C"
+func Bad() {
+	C.gusset_submit()
+	C.direct_tramp()
+	C.sib_entry()
+}
+`)
+	write(t, other, "helper.c", `extern void gusset_submit(void);
+static void inner(void) { gusset_submit(); }
+void sib_entry(void) { inner(); }
+`)
+
+	var stdout, stderr strings.Builder
+	code := run(ffi, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-target package bypasses to fail, got exit 0:\n%s", stdout.String())
+	}
+	got := stderr.String()
+	for _, want := range []string{
+		"missing '#cgo noescape gusset_submit'",
+		"missing '#cgo nocallback gusset_submit'",
+		"C trampoline direct_tramp reaches export gusset_submit",
+		"C trampoline sib_entry reaches export gusset_submit (sib_entry -> inner -> gusset_submit)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestR4RejectsReallocMacrosParensFnPtrsAndSiblingC(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "go.mod", "module example.com/r4mod\n\ngo 1.27\n")
+	write(t, dir, "bad.go", `package r4mod
+/*
+#include <stdlib.h>
+#define MY_FREE free
+#define GROW(p, n) realloc(p, n)
+static void p1(void *p) { (free)(p); }
+static void p2(void *p) { MY_FREE(p); }
+static void* p3(void *p, size_t n) { return GROW(p, n); }
+static void p4(void) { void (*fn)(void*) = free; (void)fn; }
+*/
+import "C"
+import "unsafe"
+func Bad(p unsafe.Pointer) { _ = C.realloc(p, 8) }
+`)
+	write(t, dir, "sib.c", `#include <stdlib.h>
+void sib_free(void *p) { (free)(p); }
+void* sib_realloc(void *p, size_t n) { return realloc(p, n); }
+`)
+
+	v, err := checkAllocatorSymmetry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(v, "\n")
+	for _, want := range []string{
+		"bad.go:13: R4: C.realloc",
+		"bad.go:6: R4: free",
+		"bad.go:7: R4: free",
+		"bad.go:8: R4: realloc",
+		"bad.go:9: R4: free",
+		"sib.c:2: R4: free",
+		"sib.c:3: R4: realloc",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}
