@@ -1,6 +1,6 @@
 module altbench
 
-go 1.27
+go 1.27.5
 
 // Benchmark-only module for comparing cgo-free alternatives (wazero, purego)
 // against pure Go on the same rs_spin loop. Kept separate from the root module
