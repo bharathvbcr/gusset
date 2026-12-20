@@ -1,6 +1,6 @@
 module wasmbench
 
-go 1.27
+go 1.27.5
 
 // Benchmark-only module. It depends on wazero, links libffibench.a for the
 // raw-cgo baseline, and imports Gusset via a local replace, keeping all
