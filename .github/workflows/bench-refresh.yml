@@ -75,10 +75,10 @@ jobs:
         with:
           toolchain: '1.100'
 
-      - name: Set up Go 1.27.x
+      - name: Set up Go 1.27.5
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Verify bare-metal host readiness
@@ -194,10 +194,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
 
-      - name: Set up Go 1.27.x (baseline & bootstrap)
+      - name: Set up Go 1.27.5 (baseline & bootstrap)
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Install pinned benchstat
@@ -207,7 +207,7 @@ jobs:
           go install "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - name: Build Go 1.28/tip from Go 1.27.x bootstrap
+      - name: Build Go 1.28/tip from Go 1.27.5 bootstrap
         run: |
           set -eu
           bootstrap="$(go env GOROOT)"
