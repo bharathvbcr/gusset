@@ -2,7 +2,7 @@
 
 ## 1. Technical Context
 
-- **Languages**: Rust (`crates/gusset`, `crates/gusset-example`, edition and `rust-version = "1.100"` in `Cargo.toml`) and Go (`go.mod` line `go 1.27`). The Go module is `github.com/bharathvbcr/gusset`.
+- **Languages**: Rust (`crates/gusset`, `crates/gusset-example`, edition and `rust-version = "1.100"` in `Cargo.toml`) and Go (`go.mod` line `go 1.27.5`). The Go module is `github.com/bharathvbcr/gusset`.
 - **Boundary**: cgo into a Rust `staticlib`. Exactly 17 `pub unsafe extern "C"` exports (`internal/ffi/exports.txt`); the hand-maintained header is `internal/ffi/gusset.h`, and the cgo bridge is `internal/ffi/ffi.go`.
 - **Rust layout**: `crates/gusset/src/ffi/` (guard, status, field table, allocation exports), `crates/gusset/src/pool/` (worker pool, completion ring and pipe, queue, engine registry, lifecycle, diagnostic engine, buffers), `crates/gusset/src/alloc.rs` (counting allocator), `crates/gusset/src/header.rs` (`CallHeader`).
 - **Go layout**: `gusset.go`, `handle.go`, `options.go`, `submit.go`, `wait.go`, `buffer.go`, `stats.go`, `drain.go`, `ticket_reader.go`, `tickets.go`.
