@@ -623,6 +623,12 @@ jobs:
   # What is fixed instead: the repository list and signing keys come from the
   # pinned image, and apk verifies every package against them. The step prints
   # the installed set so a run's toolchain is on record.
+  # GitHub Actions does not support JavaScript actions (actions/checkout,
+  # actions/upload-artifact) inside Alpine containers on Linux Arm64 runners
+  # ("JavaScript Actions in Alpine containers are only supported on x64 Linux
+  # runners. Detected Linux Arm64"). Each musl matrix job therefore checks out
+  # on the host runner and runs its Alpine workload via `docker run` with the
+  # digest-pinned multi-arch image.
   r14-musl:
     name: R14 sealed staticlibs (musl, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -631,7 +637,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -639,8 +644,17 @@ jobs:
 
       # rustup-init is the pinned download from tools/ci/versions.env, checked
       # against its published sha256, not Alpine's `rustup` package.
-      - name: Install toolchain
+      - name: Run R14 sealed staticlibs suite in Alpine musl container
         run: |
+          set -euo pipefail
+          env | grep '^GUSSET_' > /tmp/gusset.env
+          # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+          docker run --rm -i \
+            --env-file /tmp/gusset.env \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c \
+            sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils
           apk info -v | sort
@@ -669,27 +683,22 @@ jobs:
             fi
             sleep 5
           done
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
 
-      - name: gussetseal tests
-        run: |
-          set -o pipefail
           go test -count=1 -v ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
             echo "::error::a gussetseal test skipped"; exit 1
           fi
 
-      - name: R14 harness
-        run: |
-          set -o pipefail
           bench/r14/run.sh | tee r14.txt
           if grep -q '^SKIPPED' r14.txt; then
             echo "::error::an R14 scenario skipped"; exit 1
           fi
+          EOF
 
       # run.sh prints the tail of a failed run's stderr, and keeps the whole file
-      # here: a runner is gone when the job ends. A container job's workspace is
-      # the checkout, so the path is the same as in the r14 job.
+      # here: a runner is gone when the job ends. The container bind-mounts the
+      # checkout at /work, so the path is the same as in the r14 job.
       - name: Keep the R14 harness stderr
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -706,7 +715,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -721,8 +729,17 @@ jobs:
       # cargo refused to build (exit 101) on every run. rustup installs the
       # develop channel instead of lowering the floor. The image digest and the
       # pinned, checksummed rustup-init are explained at the r14-musl job.
-      - name: Install toolchain
+      - name: Run musl stack, unwind, and panic-firewall suite in Alpine container
         run: |
+          set -euo pipefail
+          env | grep '^GUSSET_' > /tmp/gusset.env
+          # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+          docker run --rm -i \
+            --env-file /tmp/gusset.env \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c \
+            sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev
           apk info -v | sort
@@ -742,20 +759,14 @@ jobs:
           esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
 
-      - name: Build Rust release
-        run: cargo build --locked --release
+          cargo build --locked --release
+          # build-base brings binutils, whose objcopy removes the archive's LTO
+          # sections. The image's Go is older than 1.27.4 today; this keeps the job
+          # working the day the pinned image moves.
+          go generate ./internal/ffi
 
-      # build-base brings binutils, whose objcopy removes the archive's LTO
-      # sections. The image's Go is older than 1.27.4 today; this keeps the job
-      # working the day the pinned image moves.
-      - name: Stage the archive cgo links
-        run: go generate ./internal/ffi
-
-      - name: Deep recursion and worker stack sizing
-        run: |
-          set -o pipefail
           go test -v -count=1 -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/ | tee stack.txt
@@ -763,9 +774,6 @@ jobs:
             echo "::error::a musl stack test skipped"; exit 1
           fi
 
-      - name: Panic firewall and handle poisoning
-        run: |
-          set -o pipefail
           go test -v -count=1 ./tests/panic_zoo/... | tee panic_zoo.txt
           if grep -q -- '--- SKIP' panic_zoo.txt; then
             echo "::error::a panic_zoo test skipped"; exit 1
@@ -775,14 +783,12 @@ jobs:
             echo "::error::TestPitfall_HandlePoisoning skipped"; exit 1
           fi
 
-      # Reads the stack size back off the worker that ran the job. On musl this
-      # fails loudly if the explicit 8 MiB request were ever dropped, instead of
-      # waiting for a deep engine to overflow 128 KiB in production.
-      - name: Worker stack is explicitly sized
-        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
-
-      - name: Rust unwind buffer reclamation
-        run: cargo test --locked -p gusset --test rust_unwind_reclaim
+          # Reads the stack size back off the worker that ran the job. On musl this
+          # fails loudly if the explicit 8 MiB request were ever dropped, instead of
+          # waiting for a deep engine to overflow 128 KiB in production.
+          cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+          cargo test --locked -p gusset --test rust_unwind_reclaim
+          EOF
 
   # Rust 1.102 enables static-pie by default on all *-linux-musl targets. Verify
   # both default static-pie linkage and explicit -C target-feature=-crt-static
@@ -796,14 +802,22 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install toolchain (Rust beta)
+      - name: Run Rust beta static-pie and -crt-static checks in Alpine container
         run: |
+          set -euo pipefail
+          env | grep '^GUSSET_' > /tmp/gusset.env
+          # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+          docker run --rm -i \
+            --env-file /tmp/gusset.env \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c \
+            sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils
           apk info -v | sort
@@ -823,12 +837,10 @@ jobs:
           esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain beta --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustc" -vV
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc -vV
 
-      - name: Verify default static-pie musl linkage
-        run: |
-          set -o pipefail
+          # Default static-pie musl linkage
           cargo build --locked --release
           go generate ./internal/ffi
           go test -v -count=1 ./tests/panic_zoo/... | tee beta_static_pie_zoo.txt
@@ -848,11 +860,8 @@ jobs:
             echo "::error::a gussetseal test skipped under beta static-pie"; exit 1
           fi
 
-      - name: Verify -C target-feature=-crt-static musl linkage
-        env:
-          RUSTFLAGS: -C force-frame-pointers=yes -C target-feature=-crt-static
-        run: |
-          set -o pipefail
+          # Explicit -C target-feature=-crt-static (dynamic musl) linkage
+          export RUSTFLAGS="-C force-frame-pointers=yes -C target-feature=-crt-static"
           cargo build --locked --release
           go generate ./internal/ffi
           go test -v -count=1 ./tests/panic_zoo/... | tee beta_dyn_zoo.txt
@@ -867,6 +876,7 @@ jobs:
           fi
           cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
           cargo test --locked -p gusset --test rust_unwind_reclaim
+          EOF
 
   cross:
     name: Cross-compile (supported platform set)

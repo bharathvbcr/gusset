@@ -264,6 +264,94 @@ func TestEveryContainerImageIsPinnedByDigest(t *testing.T) {
 	}
 }
 
+var arm64RunnerRef = regexp.MustCompile(`(?i)\b(?:ubuntu-[^\s,\]]*-arm(?:64)?|linux-arm64)\b`)
+
+// alpineContainerOnArm64Violations reports any job that combines a job-level
+// Alpine `container:` with an arm64 Linux runner and a JavaScript action
+// (`uses:` other than `docker://`). GitHub Actions rejects this combination at
+// runner startup ("JavaScript Actions in Alpine containers are only supported
+// on x64 Linux runners. Detected Linux Arm64"); arm64 Alpine jobs must run
+// `actions/checkout` on the host runner and invoke `docker run` with the pinned
+// Alpine image instead.
+func alpineContainerOnArm64Violations(name string, lines []string) []string {
+	var out []string
+	for _, job := range splitJobs(lines) {
+		jl := strings.Split(job, "\n")
+		hasAlpineContainer := false
+		for i, l := range jl {
+			if isComment(l) {
+				continue
+			}
+			m := imageKeyLine.FindStringSubmatch(l)
+			if m == nil {
+				continue
+			}
+			if m[1] == "image" && !inImageBlock(jl, i) {
+				continue
+			}
+			v, _ := splitComment(m[2])
+			if v != "" && strings.Contains(strings.ToLower(unquote(v)), "alpine") {
+				hasAlpineContainer = true
+				break
+			}
+		}
+		if !hasAlpineContainer {
+			continue
+		}
+		if !arm64RunnerRef.MatchString(job) {
+			continue
+		}
+		hasJSAction := false
+		for _, l := range jl {
+			if isComment(l) {
+				continue
+			}
+			if m := usesLine.FindStringSubmatch(l); m != nil && !strings.HasPrefix(m[1], "docker://") {
+				hasJSAction = true
+				break
+			}
+		}
+		if hasJSAction {
+			out = append(out, name+" "+jobName(jl)+": uses a job-level Alpine container on an arm64 runner with JavaScript actions (unsupported by GitHub Actions; use docker run from the host runner)")
+		}
+	}
+	return out
+}
+
+func TestNoAlpineJobContainerOnArm64Runner(t *testing.T) {
+	for name, lines := range workflows(t) {
+		for _, v := range alpineContainerOnArm64Violations(name, lines) {
+			t.Error(v)
+		}
+	}
+}
+
+func TestPlantedAlpineArm64ContainerIsCaught(t *testing.T) {
+	const digest = "sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c"
+	const checkout = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+	badMatrix := "jobs:\n  musl:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, ubuntu-24.04-arm]\n    container: golang:1.27-alpine@" + digest + " # c\n    steps:\n" + checkout
+	badDirect := "jobs:\n  musl:\n    runs-on: ubuntu-24.04-arm\n    container:\n      image: golang:1.27-alpine@" + digest + " # c\n    steps:\n" + checkout
+	goodX64 := "jobs:\n  musl:\n    runs-on: ubuntu-latest\n    container: golang:1.27-alpine@" + digest + " # c\n    steps:\n" + checkout
+	goodDockerRun := "jobs:\n  musl:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, ubuntu-24.04-arm]\n    steps:\n" + checkout + "      - name: Run in Alpine\n        run: docker run --rm golang:1.27-alpine@" + digest + " true\n"
+
+	for name, src := range map[string]string{
+		"matrix with ubuntu-24.04-arm": badMatrix,
+		"direct ubuntu-24.04-arm":      badDirect,
+	} {
+		if got := alpineContainerOnArm64Violations("planted.yml", strings.Split(src, "\n")); len(got) == 0 {
+			t.Errorf("%s: planted Alpine container on arm64 runner was not caught", name)
+		}
+	}
+	for name, src := range map[string]string{
+		"x64 runner with container":    goodX64,
+		"arm64 runner with docker run": goodDockerRun,
+	} {
+		if got := alpineContainerOnArm64Violations("planted.yml", strings.Split(src, "\n")); len(got) != 0 {
+			t.Errorf("%s: compliant workflow was flagged: %v", name, got)
+		}
+	}
+}
+
 func TestRustupInitIsPinnedAndVerified(t *testing.T) {
 	runs := 0
 	for name, lines := range workflows(t) {
