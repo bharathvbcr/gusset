@@ -199,11 +199,11 @@ func TestWaitInto_AndCallInto_ReuseAndGrow(t *testing.T) {
 	if _, err := nilH.CallInto(ctx, []byte{0}, nil); !errors.Is(err, ErrNilHandle) {
 		t.Fatalf("nil CallInto = %v, want ErrNilHandle", err)
 	}
-	//nolint:staticcheck // testing nil context guard
+	//lint:ignore SA1012 a nil context is the input under test
 	if _, err := h.WaitInto(nil, 1, nil); !errors.Is(err, ErrNilContext) {
 		t.Fatalf("nil ctx WaitInto = %v, want ErrNilContext", err)
 	}
-	//nolint:staticcheck // testing nil context guard
+	//lint:ignore SA1012 a nil context is the input under test
 	if _, err := h.CallInto(nil, []byte{0}, nil); !errors.Is(err, ErrNilContext) {
 		t.Fatalf("nil ctx CallInto = %v, want ErrNilContext", err)
 	}
