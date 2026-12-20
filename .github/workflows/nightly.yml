@@ -68,16 +68,16 @@ jobs:
           # Instant::now() is a host clock read, which Miri refuses under isolation.
           MIRIFLAGS: -Zmiri-disable-isolation
         run: |
-          set -o pipefail
+          set -euo pipefail
           cargo miri test -p gusset --lib 2>&1 | tee miri.txt
           # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
           # or the worker threads — so "0 passed" is a reachable state if the pure
-          # modules ever lose their tests. Assert on what actually executed, not
-          # just on the exit code.
-          passed=$(grep -oE '[0-9]+ passed' miri.txt | head -1 | grep -oE '[0-9]+')
-          echo "miri executed: ${passed:-0} test(s)"
-          if [ "${passed:-0}" -eq 0 ]; then
-            echo "::error::Miri executed zero tests; the job proves nothing"
+          # modules ever lose their tests. Assert on a concrete executed-test floor,
+          # matching matrix.yml, not just on the exit code.
+          passed=$(grep -oE '[0-9]+ passed' miri.txt | awk '{ sum += $1 } END { print sum + 0 }')
+          echo "miri executed: ${passed} test(s)"
+          if [ "${passed}" -lt 40 ]; then
+            echo "::error::Miri executed only ${passed} test(s); expected at least 40"
             exit 1
           fi
 

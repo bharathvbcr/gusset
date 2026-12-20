@@ -1076,3 +1076,50 @@ jobs:
             tests/pitfalls/testdata/
             testdata/fuzz/
           if-no-files-found: ignore
+
+  miri:
+    name: Miri Undefined Behavior Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: miri
+
+      - name: Confirm the lib actually has tests for Miri to run
+        run: |
+          count=$(cargo test --locked -p gusset --lib -- --list 2>/dev/null | grep -c ': test$' || true)
+          echo "lib unit tests: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no lib unit tests; a Miri run over nothing is not a check"
+            exit 1
+          fi
+
+      - name: Run Miri on pure modules
+        env:
+          # Instant::now() is a host clock read, which Miri refuses under isolation.
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          set -euo pipefail
+          cargo miri test -p gusset --lib 2>&1 | tee miri.txt
+          # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
+          # or the worker threads — so enforce a concrete floor on executed tests.
+          passed=$(grep -oE '[0-9]+ passed' miri.txt | awk '{ sum += $1 } END { print sum + 0 }')
+          echo "miri executed: ${passed} test(s)"
+          if [ "${passed}" -lt 40 ]; then
+            echo "::error::Miri executed only ${passed} test(s); expected at least 40"
+            exit 1
+          fi
+
+      # Bounded smoke sweep over the ring's Dekker handshake; the full 32-seed
+      # sweep runs in nightly.yml.
+      - name: Miri seed sweep over the ring handshake (smoke)
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..4
+        run: cargo miri test -p gusset --lib pool::ring
