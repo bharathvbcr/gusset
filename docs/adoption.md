@@ -125,26 +125,36 @@ Registration is a Rust API, so the umbrella crate has to export its own entry po
 for Go to call:
 
 ```rust
+use gusset_core::ffi::guard::drop_panic_payload;
 use gusset_core::{set_engine_handler, JobContext};
 
 /// # Safety
 /// Call once, before the first submission. Safe to call across FFI.
+/// Returns 0 on success, or -1 if Rust panicked during initialization.
 #[no_mangle]
-pub extern "C" fn myservice_engine_init() {
-    set_engine_handler(|ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
-        // Cooperative cancellation between work units (I3, R9). `?` converts
-        // the CancelReason into the message Go maps to context.Canceled /
-        // context.DeadlineExceeded. An Err returned after a failed check is
-        // reported as the cancel whatever its text, so your own wording works too.
-        ctx.check()?;
+pub unsafe extern "C" fn myservice_engine_init() -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        set_engine_handler(|ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
+            // Cooperative cancellation between work units (I3, R9). `?` converts
+            // the CancelReason into the message Go maps to context.Canceled /
+            // context.DeadlineExceeded. An Err returned after a failed check is
+            // reported as the cancel whatever its text, so your own wording works too.
+            ctx.check()?;
 
-        // Validate at the boundary. Return Err for bad input; never panic and
-        // never `from_utf8_unchecked`.
-        let text = std::str::from_utf8(input)
-            .map_err(|e| format!("input is not valid UTF-8: {}", e))?;
+            // Validate at the boundary. Return Err for bad input; never panic and
+            // never `from_utf8_unchecked`.
+            let text = std::str::from_utf8(input)
+                .map_err(|e| format!("input is not valid UTF-8: {}", e))?;
 
-        Ok(my_engine::run(text).into_bytes())
-    });
+            Ok(my_engine::run(text).into_bytes())
+        });
+    })) {
+        Ok(()) => 0,
+        Err(payload) => {
+            drop_panic_payload(payload);
+            -1
+        }
+    }
 }
 ```
 
@@ -156,14 +166,38 @@ package main
 /*
 #cgo noescape myservice_engine_init
 #cgo nocallback myservice_engine_init
-void myservice_engine_init(void);
+int myservice_engine_init(void);
 */
 import "C"
 
-func registerEngine() { C.myservice_engine_init() }
+import "errors"
+
+func registerEngine() error {
+	if rc := C.myservice_engine_init(); rc != 0 {
+		return errors.New("myservice_engine_init failed or panicked")
+	}
+	return nil
+}
 ```
 
-Call `registerEngine()` before the first `Call`, `Submit`, or `NewBuffer`.
+Call `registerEngine()` before the first `Call`, `Submit`, or `NewBuffer` and
+check its error.
+
+> **Guard every custom `extern "C"` export and every C++ boundary (I2, R2).**
+> Since Rust 1.81, an uncaught Rust panic escaping an `extern "C"` function
+> aborts the entire Go process with `SIGABRT`. Wrap every adopter export (such
+> as `myservice_engine_init` and `myservice_reset_engines`) in `catch_unwind`,
+> dispose of the payload with `drop_panic_payload` (so a panicking payload
+> destructor cannot unwind either), and return a negative error code.
+>
+> - **Never use `extern "C-unwind"`.** It allows unwinding to propagate across
+>   FFI into Go/cgo frames that have no Rust unwinder; Gusset's CI lint bans it.
+> - **Wrap C++ exceptions before they reach Rust.** `std::panic::catch_unwind`
+>   only catches Rust unwinding panics, not C++ foreign exceptions (whose
+>   behavior across `catch_unwind` is unspecified: abort or an opaque foreign
+>   payload). If your umbrella crate links a C++ library, wrap every C++ entry
+>   point in a `try { ... } catch (...)` C++ shim that converts exceptions into
+>   C error codes before returning to Rust.
 
 **If you forget, every submission is refused** with
 
@@ -263,6 +297,7 @@ it exports its init (step 2 above). Have the init and the reset share one
 function that installs every engine:
 
 ```rust
+use gusset_core::ffi::guard::drop_panic_payload;
 use gusset_core::{clear_engine_handlers, register_engine, set_engine_handler};
 
 fn install_engines() -> Result<(), String> {
@@ -271,11 +306,21 @@ fn install_engines() -> Result<(), String> {
     register_engine(OP_SEARCH, search_engine(State::new()))     // refused if already registered
 }
 
+/// # Safety
 /// Call after Close on a poisoned handle and before the next Open.
+/// Returns 0 on success, 1 on registration error, or -1 if Rust panicked.
 #[no_mangle]
-pub extern "C" fn myservice_reset_engines() -> i32 {
-    clear_engine_handlers(); // the global engine AND every opcode entry
-    if install_engines().is_ok() { 0 } else { 1 }
+pub unsafe extern "C" fn myservice_reset_engines() -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        clear_engine_handlers(); // the global engine AND every opcode entry
+        if install_engines().is_ok() { 0 } else { 1 }
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            drop_panic_payload(payload);
+            -1
+        }
+    }
 }
 ```
 

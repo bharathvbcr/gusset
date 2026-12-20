@@ -221,7 +221,10 @@ import (
 )
 
 func main() {
-	registerEngine()
+	if err := registerEngine(); err != nil {
+		fmt.Fprintln(os.Stderr, "register:", err)
+		os.Exit(1)
+	}
 	h, err := gusset.Open(gusset.WithPoolSize(2))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "open:", err)

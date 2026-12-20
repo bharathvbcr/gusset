@@ -187,6 +187,7 @@ step_forbidden_patterns() {
 	}
 	check '//go:linkname' 'linkname forbidden (R13)'
 	check 'asmcgocall' 'asmcgocall forbidden (R13)' code-only
+	check 'extern "C-unwind"' 'extern "C-unwind" forbidden (R2): unwinding across FFI aborts or causes UB in Go' code-only
 	check 'cgocheck=0' 'GODEBUG cgocheck=0 forbidden'
 	check 'invalidptr=0' 'GODEBUG invalidptr=0 forbidden'
 	# //nolint is golangci-lint syntax; staticcheck ignores it, so the

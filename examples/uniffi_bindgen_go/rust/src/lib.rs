@@ -35,21 +35,31 @@ const MATH_ERR_NEGATIVE_ROOT: i32 = 3;
 
 static OPERATIONS_COUNTER: AtomicI64 = AtomicI64::new(0);
 
+fn run_guarded_init<F: FnOnce() -> i32>(f: F) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            gusset_core::ffi::guard::drop_panic_payload(payload);
+            -1
+        }
+    }
+}
+
 /// Registers the UniFFI engine with Gusset under `opcode`, for Go to call once
 /// at startup before the first submission. A Go handle reaches it with
 /// `gusset.WithOpcode(opcode)`.
 ///
 /// Returns 0 when the engine is registered, and -1 when `register_engine`
-/// refused: `opcode` is 0, or an engine already holds it. A nonzero opcode
-/// rather than `set_engine_handler`'s global slot, so registering this engine
-/// never displaces another one, nor the diagnostic engine Gusset's own tests
-/// use on opcode 0, in the same process.
+/// refused (`opcode` is 0, or an engine already holds it) or if initialization
+/// panicked. A nonzero opcode rather than `set_engine_handler`'s global slot,
+/// so registering this engine never displaces another one, nor the diagnostic
+/// engine Gusset's own tests use on opcode 0, in the same process.
 #[no_mangle]
 pub extern "C" fn init_uniffi_engine(opcode: u32) -> i32 {
-    match register_engine(opcode, uniffi_dispatch_handler) {
+    run_guarded_init(|| match register_engine(opcode, uniffi_dispatch_handler) {
         Ok(()) => 0,
         Err(_) => -1,
-    }
+    })
 }
 
 /// Dispatch handler registered with Gusset's worker pool.
@@ -386,6 +396,20 @@ mod tests {
         assert_eq!(init_uniffi_engine(0x55), -1, "duplicate must be refused");
         assert_eq!(init_uniffi_engine(0x56), 0, "another opcode is free");
         clear_engine_handlers();
+    }
+
+    #[test]
+    fn guarded_init_catches_panics_and_panicking_destructors() {
+        assert_eq!(run_guarded_init(|| 0), 0);
+        assert_eq!(run_guarded_init(|| panic!("simulated init panic")), -1);
+
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("payload destructor panicked");
+            }
+        }
+        assert_eq!(run_guarded_init(|| std::panic::panic_any(Bomb)), -1);
     }
 
     #[test]

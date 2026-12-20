@@ -11,7 +11,8 @@ use crate::pool::ring::Ring;
 use crate::pool::{Handle, JobResult};
 use alloc::{get_alloc_stats, AllocStats};
 use guard::{
-    drop_panic_payload, extract_panic_payload, ffi_guard_code, install_panic_hook, FfiError,
+    drop_panic_payload, enter_ffi_guard_frame, extract_panic_payload, ffi_guard_code,
+    install_panic_hook, take_panic_location, FfiError,
 };
 use static_assertions::{assert_eq_align, assert_eq_size};
 use status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
@@ -276,6 +277,7 @@ unsafe fn refuse_poisoned(status: *mut FfiStatus) -> i32 {
 /// If non-null, `out` must point to valid writable memory for an `AbiLayout` struct.
 #[no_mangle]
 pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
+    let _guard_frame = enter_ffi_guard_frame();
     if !out.is_null() {
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let layout = AbiLayout {
@@ -318,6 +320,7 @@ pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
 /// of the call. Rust does not retain either pointer.
 #[no_mangle]
 pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, cap: u32) -> u32 {
+    let _guard_frame = enter_ffi_guard_frame();
     // A zero count cannot be a successful report: the table is non-empty, and
     // Go's init refuses anything other than ABI_FIELD_COUNT. Default is that zero.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -352,6 +355,7 @@ pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, c
 /// Safe to call across FFI. Modifies global process panic state.
 #[no_mangle]
 pub unsafe extern "C" fn gusset_init() -> i32 {
+    let _guard_frame = enter_ffi_guard_frame();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
         fault::trip();
@@ -363,6 +367,7 @@ pub unsafe extern "C" fn gusset_init() -> i32 {
         // goes through extract_panic_payload: dropping it here as `Err(_)` let a
         // payload whose destructor panics unwind out of `extern "C"`.
         Err(payload) => {
+            let _ = take_panic_location();
             let msg = extract_panic_payload(payload);
             log_event(&format!("gusset: init panicked: {}", msg));
             FFI_PANIC
@@ -386,6 +391,7 @@ pub unsafe extern "C" fn gusset_init() -> i32 {
 /// Safe to call across FFI.
 #[no_mangle]
 pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
+    let _guard_frame = enter_ffi_guard_frame();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Before pool::shutdown: a test that arms the fault must not leave the
         // process-wide shutdown latch set for every other test in the binary.
@@ -404,6 +410,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
     })) {
         Ok(code) => code,
         Err(payload) => {
+            let _ = take_panic_location();
             let msg = extract_panic_payload(payload);
             log_event(&format!("gusset: shutdown panicked: {}", msg));
             FFI_PANIC
@@ -757,6 +764,7 @@ pub unsafe extern "C" fn gusset_handle_ring(
 /// closing a handle twice (see `gusset_handle_close`).
 #[no_mangle]
 pub unsafe extern "C" fn gusset_ring_release(ring: *const Ring) {
+    let _guard_frame = enter_ffi_guard_frame();
     if ring.is_null() {
         return;
     }
@@ -774,6 +782,7 @@ pub unsafe extern "C" fn gusset_ring_release(ring: *const Ring) {
 /// If non-null, `status` must point to a valid `FfiStatus` struct.
 #[no_mangle]
 pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
+    let _guard_frame = enter_ffi_guard_frame();
     if !status.is_null() {
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             (*status).free_msg();
@@ -790,6 +799,7 @@ pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
 /// If non-null, `out` must point to valid writable memory for an `AllocStats` struct.
 #[no_mangle]
 pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
+    let _guard_frame = enter_ffi_guard_frame();
     if !out.is_null() {
         let stats = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(get_alloc_stats)) {
             Ok(s) => s,
@@ -820,6 +830,7 @@ pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
 /// `buf` must point to at least `len` writable bytes. `out_written` must point to valid writable memory.
 #[no_mangle]
 pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written: *mut usize) {
+    let _guard_frame = enter_ffi_guard_frame();
     if buf.is_null() || len == 0 || out_written.is_null() {
         if !out_written.is_null() {
             unsafe {

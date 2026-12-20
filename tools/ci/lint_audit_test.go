@@ -52,6 +52,26 @@ func TestForbiddenAuditStillPassesACleanTree(t *testing.T) {
 	}
 }
 
+// extern "C-unwind" is forbidden in code (R2) but permitted in // prose comments.
+func TestForbiddenAuditRejectsExternCUnwindInCodeOnly(t *testing.T) {
+	abi := `extern "C-` + `unwind"`
+	out, err := lint(t, map[string]string{
+		"a.go": "package a\n",
+		"b.rs": "pub " + abi + " fn bad() {}\n",
+	}, nil, "forbidden-patterns")
+	if err == nil || !strings.Contains(out, "forbidden-patterns FAIL") {
+		t.Fatalf("extern C-unwind in Rust code passed the audit: %v\n%s", err, out)
+	}
+
+	out, err = lint(t, map[string]string{
+		"a.go": "package a\n",
+		"b.rs": "// never use " + abi + " in FFI exports\nfn ok() {}\n",
+	}, nil, "forbidden-patterns")
+	if err != nil || !strings.Contains(out, "forbidden-patterns PASS") {
+		t.Fatalf("extern C-unwind in a // comment failed the audit: %v\n%s", err, out)
+	}
+}
+
 // cargo-deny runs over the root workspace and over fuzz/, and a failure in the
 // first must not hide the second's verdict.
 func TestCargoDenyRunsBothWorkspacesWhateverTheFirstSays(t *testing.T) {
