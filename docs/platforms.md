@@ -5,8 +5,12 @@
 Gusset supports **linux-gnu, linux-musl and macOS**. `crates/gusset/src/lib.rs`
 fails the build with a named error on any other target, including Windows and
 other unix systems, rather than letting it fail deep inside `pool::sys` with a
-pile of missing `libc` symbols. cgo is required: a Go build with `CGO_ENABLED=0`
-or `GOOS=windows` fails with `gusset requires cgo on a unix target`.
+pile of missing `libc` symbols. cgo on Linux or macOS is required: `internal/ffi/ffi.go`
+is guarded with `//go:build (linux || darwin) && cgo`, and `internal/ffi/unsupported.go`
+(`//go:build !(linux || darwin) || !cgo`) fails any Go build with `CGO_ENABLED=0`,
+Go 1.28 `CGO_ENABLED=bindings` (where the `cgo` build tag is false), `GOOS=windows`,
+or non-Linux/macOS Unix targets (`freebsd`, `openbsd`, `netbsd`, `illumos`, `solaris`,
+`aix`) with `gusset requires cgo on a unix target (Linux or macOS); see docs/platforms.md`.
 
 This page exists because the CI matrix used to list a `cross` job covering
 `windows/amd64-gnu`, and no such job existed. A documented Windows leg that never
@@ -23,7 +27,7 @@ completion path works there.
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
 | `x86_64-unknown-linux-musl` | supported for what CI checks: a release build, the deep-recursion and thread-cap soak tests, the worker stack-size read-back, and the R14 sealed-staticlib harness. The rest of the Go and Rust suites does not run on musl | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `worker_stack_is_explicitly_sized_not_inherited`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (runtime); `cross` (compile) |
 | `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error |
-| other unix (FreeBSD, OpenBSD, illumos, …) | **not supported** | Rust build fails with the same named error |
+| other unix (FreeBSD, OpenBSD, NetBSD, illumos, Solaris, AIX, …) | **not supported** | Rust and Go builds fail with named errors (`lib.rs` `compile_error!`, `internal/ffi/unsupported.go`) |
 
 A job runs only where this table says. In particular macOS does not run
 `race`, `cgocheck2`, `memlimit`, `lint` or `bench` (the committed darwin

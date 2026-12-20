@@ -452,9 +452,33 @@ gussetvet -exports engine-exports.txt ./internal/engine
 ```
 
 The list is one symbol per line (`#` comments allowed). It checks that each symbol
-carries `#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper, and that
-nothing in your module calls `C.free` or exports a Go callback. An empty or missing
+carries `#cgo noescape` and `#cgo nocallback` (R5) — in classic `import "C"` preambles
+or Go 1.28 `//cgo:func` pragmas — has a Go wrapper (R1), and that
+nothing in your module calls `C.free` (R4) or exports a Go callback (R5). An empty or missing
 list is an error: nothing was checked.
+
+#### Running `gussetvet` via `go vet -vettool` and Go 1.28 `go.vet`
+
+To integrate Gusset's R1, R4, and R5 checks into standard `go vet` workflows
+(Go 1.26+), build the isolated `go/analysis` driver in `tools/gussetvet/analyzer`
+(kept in its own `go.mod` so the root `gusset` runtime module stays zero-dependency):
+
+```bash
+(cd tools/gussetvet/analyzer && go build -o /usr/local/bin/gussetvet-analyzer .)
+go vet -vettool=/usr/local/bin/gussetvet-analyzer ./internal/ffi
+```
+
+Pass `-exports=engine-exports.txt` when your export list is not named
+`exports.txt` inside the checked package directory.
+
+On Go 1.28 with `GOEXPERIMENT=vetfiles` (`golang/go#82690`), you can register
+`gussetvet-analyzer` in a module-root `go.vet` file so `go vet ./...` runs it
+automatically:
+
+```text
+# go.vet (requires Go 1.28+ with GOEXPERIMENT=vetfiles)
+vettool github.com/bharathvbcr/gusset/tools/gussetvet/analyzer
+```
 
 ## 4. Use the handle
 

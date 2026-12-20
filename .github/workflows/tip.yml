@@ -108,6 +108,53 @@ jobs:
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
 
+      - name: Cross-target build-tag verification on Go Tip
+        run: |
+          set -euo pipefail
+          for target in freebsd:amd64 openbsd:amd64 netbsd:amd64 illumos:amd64 solaris:amd64 aix:ppc64 windows:amd64; do
+            os="${target%%:*}"
+            arch="${target##*:}"
+            files="$(GOOS="$os" GOARCH="$arch" CGO_ENABLED=1 go list -f '{{.GoFiles}} {{.CgoFiles}}' ./internal/ffi)"
+            echo "$os/$arch CGO_ENABLED=1: $files"
+            echo "$files" | grep -q "unsupported.go"
+            ! echo "$files" | grep -q "ffi.go"
+            if GOOS="$os" GOARCH="$arch" CGO_ENABLED=1 go build ./internal/ffi >err.txt 2>&1; then
+              echo "::error::gusset/internal/ffi unexpectedly built for $os/$arch with CGO_ENABLED=1"
+              exit 1
+            fi
+            grep -q "gusset requires cgo on a unix target" err.txt
+            grep -q "docs/platforms.md" err.txt
+          done
+          for target in linux:amd64 darwin:arm64; do
+            os="${target%%:*}"
+            arch="${target##*:}"
+            files="$(GOOS="$os" GOARCH="$arch" CGO_ENABLED=1 go list -f '{{.GoFiles}} {{.CgoFiles}}' ./internal/ffi)"
+            echo "$os/$arch CGO_ENABLED=1: $files"
+            echo "$files" | grep -q "ffi.go"
+            ! echo "$files" | grep -q "unsupported.go"
+          done
+          rm -f err.txt
+
+      - name: FFI and shutdown parity under GOEXPERIMENT=noruntimecgopurego
+        env:
+          GOEXPERIMENT: noruntimecgopurego
+        run: |
+          go test -v -count=1 -timeout 15m ./internal/ffi/... ./tests/shutdown/...
+
+      - name: Informational GOEXPERIMENT=cgobindings CGO_ENABLED=bindings check
+        run: |
+          set +e
+          files="$(GOEXPERIMENT=cgobindings CGO_ENABLED=bindings go list -f '{{.GoFiles}} {{.CgoFiles}}' ./internal/ffi 2>&1)"
+          list_rc=$?
+          echo "go list (exit $list_rc): $files"
+          build_out="$(GOEXPERIMENT=cgobindings CGO_ENABLED=bindings go build ./internal/ffi 2>&1)"
+          build_rc=$?
+          echo "go build (exit $build_rc): $build_out"
+          if [ "$build_rc" -eq 0 ]; then
+            echo "::warning::GOEXPERIMENT=cgobindings CGO_ENABLED=bindings built ./internal/ffi unexpectedly; verify build tags"
+          fi
+          exit 0
+
   # The matrix said failure here opens an issue tagged `toolchain`. It did not:
   # the job just went red on a schedule nobody watches, which is the same as
   # not running. A scheduled job whose failure nobody sees is not a gate.
