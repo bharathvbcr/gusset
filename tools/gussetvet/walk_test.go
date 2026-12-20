@@ -168,3 +168,28 @@ func TestWalkMatchesGoList(t *testing.T) {
 		}
 	}
 }
+
+// Sibling .c files follow the exact same module-boundary rules as .go files:
+// scanned in module packages and locally replaced modules, skipped in nested
+// modules, testdata, _-prefixed, dot-prefixed, and root target/vendor dirs.
+func TestWalkScansSiblingCFilesFollowingGoModBoundaries(t *testing.T) {
+	cFreeSrc := "#include <stdlib.h>\nvoid drop(void *p) { free(p); }\n"
+	root := tree(t, map[string]string{
+		"go.mod":                "module example.com/app\n\ngo 1.27\n\nreplace example.com/dep => ./dep\n",
+		"plain/bad.c":           cFreeSrc,
+		"dep/go.mod":            "module example.com/dep\n\ngo 1.27\n",
+		"dep/bad.c":             cFreeSrc,
+		"nested/go.mod":         "module example.com/nested\n\ngo 1.27\n",
+		"nested/bad.c":          cFreeSrc,
+		"target/bad.c":          cFreeSrc,
+		"vendor/bad.c":          cFreeSrc,
+		"testdata/bad.c":        cFreeSrc,
+		"_old/bad.c":            cFreeSrc,
+		".hidden/bad.c":         cFreeSrc,
+		"internal/target/bad.c": cFreeSrc,
+	})
+	want := []string{"dep/bad.c", "internal/target/bad.c", "plain/bad.c"}
+	if got := reported(t, root); !eq(got, want) {
+		t.Fatalf("reported %v, want %v", got, want)
+	}
+}
