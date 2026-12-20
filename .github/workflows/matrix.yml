@@ -728,7 +728,6 @@ jobs:
             target: x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -739,15 +738,27 @@ jobs:
       # stack is 128 KiB against 8 MiB on glibc and darwin, so a deep-recursion
       # test anywhere else passes whether or not Gusset set the stack size.
       # The multi-arch Go 1.27.5 image also enforces GO-2026-6853 LTO-section
-      # rejection on both architectures. The image digest and pinned, checksummed
+      # rejection on both architectures. We invoke `docker run` rather than a
+      # job-level `container:` because GitHub Actions does not support
+      # JavaScript actions (actions/checkout) inside Alpine containers on
+      # Linux ARM64 runners. The image digest and pinned, checksummed
       # rustup-init are explained at the r14-musl job.
-      - name: Install toolchain
+      - name: Build and test inside Alpine musl container
         env:
           MUSL_TARGET: ${{ matrix.target }}
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: |
+          docker run --rm -i \
+            -v "$PWD:/work" \
+            -w /work \
+            -e MUSL_TARGET \
+            -e GUSSET_REQUIRE_LEAK_PROFILE \
+            golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+            sh -eu -s <<'EOF'
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils git bash
           apk info -v | sort
+          git config --global --add safe.directory /work
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$MUSL_TARGET/rustup-init"
           case "$MUSL_TARGET" in
             x86_64-unknown-linux-musl)
@@ -763,28 +774,13 @@ jobs:
           esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal --component llvm-tools
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Build Rust release
-        run: cargo build --locked --release
-
-      # build-base brings binutils, whose objcopy (along with llvm-tools)
-      # removes the archive's LTO sections. The image's Go (1.27.5) has the
-      # LTO-section refusal of 1.27.4 (GO-2026-6853), so the job cannot link
-      # without this step.
-      - name: Stage the archive cgo links
-        run: go generate ./internal/ffi
-
-      - name: Run Rust tests
-        run: cargo test --locked --workspace
-
-      - name: Run Rust tests (release)
-        run: cargo test --locked --workspace --release
-
-      - name: Run Go test suite
-        env:
-          GUSSET_REQUIRE_LEAK_PROFILE: '1'
-        run: go test -v -timeout 15m ./...
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --locked --release
+          go generate ./internal/ffi
+          cargo test --locked --workspace
+          cargo test --locked --workspace --release
+          go test -v -timeout 15m ./...
+          EOF
 
   cross:
     name: Cross-compile (supported platform set)

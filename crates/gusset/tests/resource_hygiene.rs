@@ -121,6 +121,7 @@ fn handles_release_descriptors_threads_and_mappings() {
         peak.fds = peak.fds.max(u.fds);
         peak.threads = peak.threads.max(u.threads);
         peak.maps = peak.maps.max(u.maps);
+        peak.guard_maps = peak.guard_maps.max(u.guard_maps);
         peak.mapped_bytes = peak.mapped_bytes.max(u.mapped_bytes);
     }
     let after_success = settled(base);

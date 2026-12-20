@@ -42,12 +42,22 @@ pub fn mapped_bytes(maps: &[String]) -> usize {
         .sum()
 }
 
-/// Open descriptors, threads, `/proc/self/maps` lines and the bytes they map.
+/// Guard-page mappings (`---p`) in `/proc/self/maps`. Both worker thread
+/// stacks and `sigaltstack` allocations install a `PROT_NONE` guard page;
+/// musl's `mallocng` allocator does not.
+pub fn guard_maps(maps: &[String]) -> usize {
+    maps.iter()
+        .filter(|line| line.split_whitespace().nth(1) == Some("---p"))
+        .count()
+}
+
+/// Open descriptors, threads, `/proc/self/maps` lines, guard pages, and the bytes they map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
     pub fds: usize,
     pub threads: usize,
     pub maps: usize,
+    pub guard_maps: usize,
     pub mapped_bytes: usize,
 }
 
@@ -55,11 +65,29 @@ impl Usage {
     /// Descriptors and threads come back exactly. Mappings may end below the
     /// baseline, never above: glibc evicting a cached thread stack shrinks the
     /// address space without anything leaking.
+    ///
+    /// On musl (`mallocng`), small/medium heap allocations live in anonymous
+    /// `rw-p` `mmap` slabs rather than `[heap]` (`brk`), and there is no
+    /// `M_ARENA_MAX` knob to force them onto `brk`. A few tens of KiB of slab
+    /// cache can appear after warm-up without any handle resource leaking.
+    /// Guard pages (`---p` — thread stacks and `sigaltstack`s) are still
+    /// checked strictly, and `mapped_bytes` is bounded to 1 MiB of slab slack
+    /// (far below a single 8 MiB worker stack or any per-lifetime leak over
+    /// 250–2000 rounds).
     pub fn leaked_since(self, base: Usage) -> bool {
-        self.fds != base.fds
-            || self.threads != base.threads
-            || self.maps > base.maps
-            || self.mapped_bytes > base.mapped_bytes
+        if self.fds != base.fds || self.threads != base.threads {
+            return true;
+        }
+        #[cfg(target_env = "musl")]
+        {
+            const MUSL_SLAB_SLACK: usize = 1 << 20; // 1 MiB
+            self.guard_maps > base.guard_maps
+                || self.mapped_bytes > base.mapped_bytes.saturating_add(MUSL_SLAB_SLACK)
+        }
+        #[cfg(not(target_env = "musl"))]
+        {
+            self.maps > base.maps || self.mapped_bytes > base.mapped_bytes
+        }
     }
 }
 
@@ -70,6 +98,7 @@ pub fn usage() -> Usage {
         fds: count_dir("/proc/self/fd"),
         threads: count_dir("/proc/self/task"),
         maps: maps.len(),
+        guard_maps: guard_maps(&maps),
         mapped_bytes: mapped_bytes(&maps),
     }
 }
