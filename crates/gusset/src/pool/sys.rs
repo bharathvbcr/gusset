@@ -41,7 +41,11 @@ pub struct RawBuffer {
     layout: Layout,
 }
 
+// SAFETY: `RawBuffer` exclusively owns its `System`-allocated byte buffer and has no
+// thread-local affinity, so transferring ownership across threads is sound.
 unsafe impl Send for RawBuffer {}
+// SAFETY: Shared references to `RawBuffer` only expose immutable slice views or the raw
+// address; callers synchronize any FFI mutation externally before reading.
 unsafe impl Sync for RawBuffer {}
 
 impl RawBuffer {
@@ -63,6 +67,7 @@ impl RawBuffer {
         // System, not the global allocator: buffer memory is counted by Gusset
         // alone (see count_buffer_alloc), so it must not also pass through an
         // installed Counting.
+        // SAFETY: `check_buffer_len` verified `len > 0`, so `layout` has non-zero size.
         let ptr = unsafe {
             if zeroed {
                 System.alloc_zeroed(layout)
@@ -85,6 +90,8 @@ impl RawBuffer {
     pub fn from_bytes(src: &[u8]) -> std::result::Result<Self, String> {
         // Every byte is overwritten below, so zeroing first would be waste.
         let buf = Self::allocate_with(src.len(), false)?;
+        // SAFETY: `src` is valid for `src.len()` readable bytes, `buf.ptr` is freshly
+        // allocated for `src.len()` writable bytes, and the regions cannot overlap.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len());
         }
@@ -134,6 +141,8 @@ impl RawBuffer {
 
     /// Returns a slice view of the buffer memory.
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` was allocated (or adopted) with at least `self.len`
+        // initialized bytes and remains valid for the lifetime of `&self`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -151,6 +160,8 @@ impl RawBuffer {
 impl Drop for RawBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated from `System` with `self.layout` (either
+            // directly in `allocate_with` or via `BufferAlloc`) and is freed exactly once.
             unsafe {
                 System.dealloc(self.ptr, self.layout);
             }
@@ -165,6 +176,8 @@ impl Drop for RawBuffer {
 /// (Go's runtime owns it), and only writes from Gusset's own workers need the
 /// EPIPE-instead-of-signal behaviour.
 pub fn block_sigpipe_on_this_thread() -> bool {
+    // SAFETY: `set` is a stack-local `sigset_t` initialized via `sigemptyset`/`sigaddset`,
+    // and `pthread_sigmask` only updates the calling thread's signal mask.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -184,6 +197,9 @@ pub struct SigAltStackGuard {
 impl Drop for SigAltStackGuard {
     fn drop(&mut self) {
         if !self.map_base.is_null() {
+            // SAFETY: `self.map_base` and `self.map_len` came from `mmap` in
+            // `install_sigaltstack`; we only unmap after `sigaltstack(SS_DISABLE)` succeeds
+            // on the stack we installed, ensuring no signal handler still references it.
             unsafe {
                 // Read before touching anything: disabling first would clobber
                 // an alternate stack something else installed over ours (an
@@ -265,6 +281,8 @@ mod unmapped_record {
 /// Reading the size back off the thread distinguishes the two on every platform,
 /// which is what makes R8 testable without a musl host.
 pub fn current_thread_stack_size() -> Option<usize> {
+    // SAFETY: `pthread_self()` is always valid for the calling thread, and
+    // `pthread_get_stacksize_np` only reads its stack size.
     #[cfg(target_vendor = "apple")]
     unsafe {
         // Darwin has no pthread_getattr_np; this is the documented equivalent and
@@ -277,6 +295,8 @@ pub fn current_thread_stack_size() -> Option<usize> {
         }
     }
 
+    // SAFETY: `attr` and `size` are valid stack-local out-parameters; `pthread_getattr_np`
+    // initializes `attr` for the calling thread and `pthread_attr_destroy` frees it.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     unsafe {
         // glibc and musl both provide pthread_getattr_np. The attr owns a cpuset
@@ -316,6 +336,7 @@ pub const SIGALTSTACK_MIN: usize = 64 * 1024;
 pub fn sigaltstack_size() -> usize {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `getauxval` is a read-only query of the process auxiliary vector.
         let min = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) } as usize;
         // The frame plus room for Go's handler, which needs ~32 KiB below it
         // (needm on a thread Go did not create).
@@ -334,6 +355,9 @@ pub fn sigaltstack_size() -> usize {
 /// Go requires SA_ONSTACK handlers to have an alternate stack on threads it did
 /// not create; see [`sigaltstack_size`] for what that does and does not buy.
 pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
+    // SAFETY: Allocates an anonymous mapping of `stack_size + page` bytes, marks the
+    // leading guard page `PROT_NONE`, and registers the remaining `stack_size` bytes as
+    // this thread's alternate signal stack; on any failure the mapping is unmapped.
     unsafe {
         let page = match libc::sysconf(libc::_SC_PAGESIZE) {
             p if p > 0 => p as usize,
@@ -418,6 +442,7 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
     let mut backoff = std::time::Duration::ZERO;
 
     while !remaining.is_empty() {
+        // SAFETY: `remaining` is a valid byte slice of length `remaining.len()` and `fd >= 0`.
         let n = unsafe {
             libc::write(
                 fd,
@@ -480,6 +505,8 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
 /// F_GETPIPE_SZ and is left alone — tests hand in other descriptor kinds, and
 /// the ownership contract for those is checked elsewhere.
 pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
+    // SAFETY: `F_GETPIPE_SZ` and `F_SETPIPE_SZ` operate only on the kernel pipe buffer
+    // metadata for `fd` and take an integer argument; invalid fds return an error code.
     #[cfg(target_os = "linux")]
     unsafe {
         let cur = libc::fcntl(fd, libc::F_GETPIPE_SZ);
@@ -534,8 +561,9 @@ pub fn check_pipe_write_end(fd: i32) -> Result<()> {
     if flags < 0 {
         return Err(Error::last_os_error());
     }
-    // SAFETY: `st` is a valid out-pointer and fstat only reads the descriptor.
+    // SAFETY: `libc::stat` is a plain-old-data C struct valid when zero-initialized.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is a valid out-pointer and `fstat` only reads metadata for `fd`.
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(Error::last_os_error());
     }
@@ -970,6 +998,7 @@ mod tests {
     }
 
     fn write_errno(value: i32) {
+        // SAFETY: `__error` returns a valid pointer to this thread's `errno`.
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
@@ -977,12 +1006,11 @@ mod tests {
             target_os = "tvos"
         ))]
         unsafe {
-            // SAFETY: `__error` is this thread's errno address.
             *libc::__error() = value;
         }
+        // SAFETY: `__errno_location` returns a valid pointer to this thread's `errno`.
         #[cfg(target_os = "linux")]
         unsafe {
-            // SAFETY: `__errno_location` is this thread's errno address.
             *libc::__errno_location() = value;
         }
         #[cfg(not(any(
@@ -1535,11 +1563,8 @@ mod kernel_tests {
                 }
                 if std::is_x86_feature_detected!("avx512bw") {
                     // SAFETY: guarded by the detection above.
-                    assert_eq!(
-                        unsafe { sum_squares_avx512(&data) },
-                        want,
-                        "avx512, len {len}"
-                    );
+                    let got = unsafe { sum_squares_avx512(&data) };
+                    assert_eq!(got, want, "avx512, len {len}");
                 }
             }
         }

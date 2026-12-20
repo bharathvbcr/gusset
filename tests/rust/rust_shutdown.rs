@@ -106,6 +106,7 @@ fn spawn_drainer(fd: i32) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8];
         loop {
+            // SAFETY: `buf` provides 8 writable bytes for `read(2)` on the live pipe read end `fd`.
             let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n <= 0 {
                 return;
@@ -182,6 +183,7 @@ fn shutdown_drains_in_flight_work_and_then_refuses_submissions() {
 
     assert!(handle.close().is_ok());
     let _ = drainer.join();
+    // SAFETY: `r` is the read end created by `make_pipe` and the drainer thread has already joined.
     unsafe {
         libc::close(r);
     }

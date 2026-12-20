@@ -55,3 +55,14 @@ pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
 pub use header::{CallHeader, CancelReason, JobContext};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use pool::{clear_engine_handlers, register_engine, set_engine_handler, Handle, JobOutput};
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn integer_overflow_panics_in_release_profile() {
+        let max = std::hint::black_box(u64::MAX);
+        let one = std::hint::black_box(1u64);
+        let _ = std::hint::black_box(max + one);
+    }
+}

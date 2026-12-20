@@ -48,6 +48,7 @@ fn guarded_panic(marker: &str, body: impl FnOnce() -> Result<(), FfiError>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let mut status = FfiStatus::ok();
+    // SAFETY: `&mut status` points to an initialised local `FfiStatus` valid for the duration of `ffi_guard_code`.
     let outcome = unsafe { ffi_guard_code(&mut status, body) };
     std::panic::set_hook(previous);
 
@@ -61,14 +62,14 @@ fn guarded_panic(marker: &str, body: impl FnOnce() -> Result<(), FfiError>) {
         !status.msg.is_null(),
         "a panic status must carry its message"
     );
-    let text = String::from_utf8_lossy(unsafe {
-        std::slice::from_raw_parts(status.msg as *const u8, status.msg_len)
-    })
-    .into_owned();
+    // SAFETY: `status.msg` was checked non-null and holds `status.msg_len` initialised bytes allocated by `ffi_guard_code`.
+    let msg_bytes = unsafe { std::slice::from_raw_parts(status.msg as *const u8, status.msg_len) };
+    let text = String::from_utf8_lossy(msg_bytes).into_owned();
     assert!(
         text.contains(marker),
         "panic must be the intentional unwind ({marker}), not an earlier failure: {text}"
     );
+    // SAFETY: `status` was populated by `ffi_guard_code` and is freed once here.
     unsafe { gusset_status_free(&mut status) };
 }
 
@@ -76,6 +77,7 @@ fn guarded_panic(marker: &str, body: impl FnOnce() -> Result<(), FfiError>) {
 fn open_handle() -> (*mut Handle, i32) {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
+    // SAFETY: `w` is a live pipe write fd, `&mut handle` is a valid out-pointer, and null `status` is permitted.
     let code = unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK, "gusset_handle_open");
     assert!(!handle.is_null());
@@ -113,6 +115,7 @@ fn reclaim_registered_buffer_after_guarded_panic(handle: *mut Handle, free_it: b
     let mut held = 0usize;
     guarded_panic("unwind-reclaim-registered", || {
         let mut p: *mut u8 = ptr::null_mut();
+        // SAFETY: `handle` is a live handle opened by `gusset_handle_open`, `&mut id`/`&mut p` are valid locals, and null `status` is permitted.
         let code = unsafe { gusset_buf_alloc(handle, N, &mut id, &mut p, ptr::null_mut()) };
         assert_eq!(code, FFI_OK, "gusset_buf_alloc");
         assert_ne!(id, 0, "the buffer must be registered in the handle");
@@ -129,6 +132,7 @@ fn reclaim_registered_buffer_after_guarded_panic(handle: *mut Handle, free_it: b
         "a buffer registered in the handle is owned by it: the unwind must neither free nor leak it"
     );
     if free_it {
+        // SAFETY: `handle` is a live handle and `id` is a live buffer ID allocated above; null `status` is permitted.
         let code = unsafe { gusset_buf_free(handle, id, ptr::null_mut()) };
         assert_eq!(code, FFI_OK, "gusset_buf_free");
         assert_eq!(
@@ -189,8 +193,10 @@ fn guarded_panic_reclaims_counted_bytes_with_an_open_handle() {
         live() > opened,
         "the unfreed registered buffer must still be held before close"
     );
+    // SAFETY: `handle` is a live handle opened by `gusset_handle_open` and closed once here; null `status` is permitted.
     let code = unsafe { gusset_handle_close(handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK, "gusset_handle_close");
+    // SAFETY: `read_end` is the read end created by `make_pipe` and owned solely by this test.
     unsafe { libc::close(read_end) };
     assert_eq!(
         live(),

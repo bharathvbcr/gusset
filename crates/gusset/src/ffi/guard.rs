@@ -270,6 +270,7 @@ where
     F: FnOnce() -> Result<R, FfiError>,
 {
     if !status.is_null() {
+        // SAFETY: Caller guarantees non-null `status` is valid and writable for `FfiStatus`.
         unsafe {
             ptr::write(status, FfiStatus::ok());
         }
@@ -283,6 +284,7 @@ where
     match unwind_result {
         Ok(Ok(val)) => {
             if !status.is_null() {
+                // SAFETY: `status` is non-null and was initialized with `FfiStatus::ok()` above.
                 unsafe {
                     (*status).code = FFI_OK;
                 }
@@ -302,6 +304,8 @@ where
                     Some(f) => (f.as_ptr(), f.len()),
                     None => (ptr::null(), 0),
                 };
+                // SAFETY: `status` is non-null, valid, writable, and currently holds `FfiStatus::ok()`
+                // which owns no heap message.
                 unsafe {
                     ptr::write(
                         status,
@@ -339,6 +343,8 @@ where
                         }
                     }
                 };
+                // SAFETY: `status` is non-null, valid, writable, and currently holds `FfiStatus::ok()`
+                // which owns no heap message.
                 unsafe {
                     ptr::write(status, st);
                 }
@@ -360,12 +366,15 @@ mod tests {
         if st.msg.is_null() {
             return String::new();
         }
+        // SAFETY: `st` was populated by `ffi_guard_code` / `FfiStatus::new_err`, so
+        // non-null `st.msg` points to `st.msg_len` valid initialized bytes.
         let bytes = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) };
         String::from_utf8_lossy(bytes).into_owned()
     }
 
     #[test]
     fn the_code_survives_a_null_status() {
+        // SAFETY: Null `status` is explicitly permitted by `ffi_guard_code`.
         let r: Result<(), i32> = unsafe {
             ffi_guard_code(ptr::null_mut(), || {
                 Err(FfiError {
@@ -377,9 +386,11 @@ mod tests {
             })
         };
         assert_eq!(r, Err(FFI_BAD_ARG));
+        // SAFETY: Null `status` is explicitly permitted by `ffi_guard_code`.
         let r: Result<(), i32> =
             unsafe { ffi_guard_code(ptr::null_mut(), || -> Result<(), FfiError> { panic!("p") }) };
         assert_eq!(r, Err(FFI_PANIC));
+        // SAFETY: Null `status` is explicitly permitted by `ffi_guard_code`.
         let r = unsafe { ffi_guard_code(ptr::null_mut(), || Ok(7u8)) };
         assert_eq!(r, Ok(7));
     }
@@ -387,22 +398,27 @@ mod tests {
     #[test]
     fn a_status_message_is_freed_once_and_a_second_free_is_a_no_op() {
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus`.
         let r: Result<(), i32> =
             unsafe { ffi_guard_code(&mut st, || Err(FfiError::from("engine said no"))) };
         assert_eq!(r, Err(FFI_ERR));
         assert_eq!(st.code, FFI_ERR);
         assert_eq!(msg_of(&st), "engine said no");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
         assert!(st.msg.is_null());
         assert_eq!(st.msg_len, 0);
         // Miri reports a double free here if the first call left the pointer.
+        // SAFETY: `st` is valid and its message pointer was cleared by the first free.
         unsafe { gusset_status_free(&mut st) };
+        // SAFETY: `gusset_status_free` explicitly accepts a null pointer as a no-op.
         unsafe { gusset_status_free(ptr::null_mut()) };
     }
 
     #[test]
     fn non_string_and_self_destructing_payloads_are_contained() {
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(7u8)
@@ -410,6 +426,7 @@ mod tests {
         };
         assert_eq!(st.code, FFI_PANIC);
         assert_eq!(msg_of(&st), "Unknown Rust panic payload");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
 
         struct Bomb;
@@ -418,26 +435,31 @@ mod tests {
                 panic!("payload destructor");
             }
         }
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus` whose prior message was freed.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(Bomb)
             })
         };
         assert_eq!(st.code, FFI_PANIC);
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
     }
 
     #[test]
     fn an_error_message_is_capped_on_a_char_boundary() {
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 Err(FfiError::from("€".repeat(20_000)))
             })
         };
+        // SAFETY: `ffi_guard_code` allocated `st.msg` with `st.msg_len` initialized bytes.
         let bytes = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) };
         assert!(bytes.len() <= MAX_PANIC_PAYLOAD_BYTES + "... [truncated]".len());
         assert!(std::str::from_utf8(bytes).is_ok());
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
     }
 
@@ -453,31 +475,38 @@ mod tests {
         }
 
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus`.
         let _: Result<(), i32> =
             unsafe { ffi_guard_code(&mut st, || Err(FfiError::from("engine said no"))) };
         assert_eq!(st.code, FFI_ERR);
         assert_no_location(&st, "engine error");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
 
         let mut st = FfiStatus::bad_arg("handle is null");
         assert_no_location(&st, "bad_arg");
+        // SAFETY: `st` was constructed by `FfiStatus::bad_arg`.
         unsafe { gusset_status_free(&mut st) };
 
         let mut st = FfiStatus::poisoned("handle is poisoned");
         assert_no_location(&st, "poisoned");
+        // SAFETY: `st` was constructed by `FfiStatus::poisoned`.
         unsafe { gusset_status_free(&mut st) };
 
         // The panic path still reports where it happened: this file.
         install_panic_hook();
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus`.
         let _: Result<(), i32> =
             unsafe { ffi_guard_code(&mut st, || -> Result<(), FfiError> { panic!("located") }) };
         assert_eq!(st.code, FFI_PANIC);
         assert!(!st.file.is_null(), "a caught panic must keep its location");
+        // SAFETY: `st.file` is a non-null interned `&'static str` pointer of length `st.file_len`.
         let file = unsafe { std::slice::from_raw_parts(st.file, st.file_len) };
         let file = String::from_utf8_lossy(file);
         assert!(file.ends_with("ffi/guard.rs"), "panic location: {file}");
         assert!(st.line > 0);
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
     }
 
@@ -486,6 +515,7 @@ mod tests {
         let mut st = FfiStatus::ok();
 
         // 1. Box<str>
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(Box::<str>::from("boxed str payload"))
@@ -493,9 +523,11 @@ mod tests {
         };
         assert_eq!(st.code, FFI_PANIC);
         assert_eq!(msg_of(&st), "boxed str payload");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
 
         // 2. i32
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus` whose prior message was freed.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(42i32)
@@ -503,6 +535,7 @@ mod tests {
         };
         assert_eq!(st.code, FFI_PANIC);
         assert_eq!(msg_of(&st), "panic payload (i32): 42");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
 
         // 3. Double-panic destructor bomb with non-string secondary payload
@@ -518,12 +551,14 @@ mod tests {
                 std::panic::panic_any(InnerBomb);
             }
         }
+        // SAFETY: `&mut st` is a valid, writable stack-local `FfiStatus` whose prior message was freed.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(RecursiveBomb)
             })
         };
         assert_eq!(st.code, FFI_PANIC);
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
     }
 }

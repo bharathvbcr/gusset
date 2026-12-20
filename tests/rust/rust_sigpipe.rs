@@ -16,15 +16,19 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn a_closed_completion_pipe_does_not_kill_the_process() {
+    // SAFETY: Restoring `SIG_DFL` for `SIGPIPE` is safe in this isolated test binary before worker threads are spawned.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 
     let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: `fds` is a valid 2-element `i32` array for `pipe(2)`.
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(rc, 0);
     let (r, w) = (fds[0], fds[1]);
     let h = match Handle::open(1, w) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };
+    // SAFETY: `r` is the read end created by `pipe(2)` above and owned solely by this test.
     unsafe { libc::close(r) };
 
     let header = CallHeader {

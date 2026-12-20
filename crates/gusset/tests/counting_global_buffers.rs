@@ -39,30 +39,31 @@ fn check(what: &str, delta: isize, want: usize) {
 #[test]
 fn a_go_visible_buffer_is_counted_once_under_a_counting_global_allocator() {
     let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: `fds` is a valid two-element array for `pipe(2)` to populate.
+    let pipe_rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(pipe_rc, 0);
     let mut handle: *mut Handle = ptr::null_mut();
-    assert_eq!(
-        unsafe { gusset_handle_open(1, fds[1], &mut handle, ptr::null_mut()) },
-        FFI_OK
-    );
+    // SAFETY: `handle` is a valid out pointer, `fds[1]` is an open pipe write end, and null status is allowed.
+    let open_rc = unsafe { gusset_handle_open(1, fds[1], &mut handle, ptr::null_mut()) };
+    assert_eq!(open_rc, FFI_OK);
 
     let before = live();
     let mut id = 0u64;
     let mut p: *mut u8 = ptr::null_mut();
+    // SAFETY: `handle` is live and `id`/`p` are valid writable out pointers; null status is allowed.
     let code = unsafe { gusset_buf_alloc(handle, 8 * MIB, &mut id, &mut p, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
     assert!(!p.is_null());
     check("gusset_buf_alloc", live() - before, 8 * MIB);
 
-    assert_eq!(
-        unsafe { gusset_buf_free(handle, id, ptr::null_mut()) },
-        FFI_OK
-    );
+    // SAFETY: `handle` is live and `id` is the buffer allocated above.
+    let free_rc = unsafe { gusset_buf_free(handle, id, ptr::null_mut()) };
+    assert_eq!(free_rc, FFI_OK);
     check("gusset_buf_free", live() - before, 0);
 
-    assert_eq!(
-        unsafe { gusset_handle_close(handle, ptr::null_mut()) },
-        FFI_OK
-    );
+    // SAFETY: `handle` is a live handle from `gusset_handle_open` closed exactly once.
+    let close_rc = unsafe { gusset_handle_close(handle, ptr::null_mut()) };
+    assert_eq!(close_rc, FFI_OK);
+    // SAFETY: `fds[0]` is the pipe read end owned by this test.
     unsafe { libc::close(fds[0]) };
 }

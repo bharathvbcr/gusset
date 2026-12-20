@@ -45,9 +45,11 @@ fn overwriting_an_error_status_releases_its_message() {
     let before = live();
     for _ in 0..ROUNDS {
         let mut st = guard_style_error();
+        // SAFETY: `&mut st` is a valid, aligned local `FfiStatus`; this control arm intentionally overwrites without freeing the old message to prove the counter detects the leak.
         unsafe {
             std::ptr::write(&mut st, FfiStatus::poisoned("handle is poisoned"));
         }
+        // SAFETY: `st` holds the newly written `FfiStatus::poisoned` value whose message is freed once here.
         unsafe { st.free_msg() };
     }
     let leaked = live().saturating_sub(before);
@@ -62,6 +64,7 @@ fn overwriting_an_error_status_releases_its_message() {
     // Fixed: overwrite frees the guard's message first. One round outside the
     // window first, so anything the path allocates once is not counted.
     let mut warm = guard_style_error();
+    // SAFETY: `&mut warm` points to an initialised local `FfiStatus`; `overwrite` frees its prior message before replacing it, and `free_msg` releases the replacement.
     unsafe {
         FfiStatus::overwrite(&mut warm, FfiStatus::poisoned("handle is poisoned"));
         warm.free_msg();
@@ -69,9 +72,11 @@ fn overwriting_an_error_status_releases_its_message() {
     let before = live();
     for _ in 0..ROUNDS {
         let mut st = guard_style_error();
+        // SAFETY: `&mut st` points to an initialised local `FfiStatus` whose prior message `overwrite` releases before writing the new status.
         unsafe {
             FfiStatus::overwrite(&mut st, FfiStatus::poisoned("handle is poisoned"));
         }
+        // SAFETY: `st` holds the status installed by `FfiStatus::overwrite` and is freed once here.
         unsafe { st.free_msg() };
     }
     let delta = live().saturating_sub(before);

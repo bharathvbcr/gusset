@@ -118,3 +118,6 @@ harness = false
 name = "alloc_counters"
 path = "benches/alloc_counters.rs"
 harness = false
+
+[lints]
+workspace = true
