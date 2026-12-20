@@ -414,7 +414,8 @@ esac
 # shellcheck disable=SC2086
 [ $# -gt 0 ] || set -- $STEPS
 
-# setup-go's '1.27.x' floats, so the compiler a run used is part of its result.
+# A local run may use any Go at or above go.mod's line, so the compiler a run
+# used is part of its result.
 echo "toolchain: $(go version)"
 
 summary=""
