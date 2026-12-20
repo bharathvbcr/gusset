@@ -24,12 +24,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
-	"reflect"
 	"runtime/metrics"
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/gusset/internal/callctx"
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
@@ -478,19 +477,7 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi
 // Submit calls it after the permit wait, so time spent queued on a full pool
 // is not handed to Rust as time the job may still run (R9, I3).
 func stampTimeout(ctx context.Context, header *ffi.CallHeader) {
-	if ctx == nil {
-		return
-	}
-	if err := ctx.Err(); err != nil {
-		header.TimeoutNS = 1 // Already expired or cancelled
-	} else if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining > 0 {
-			header.TimeoutNS = uint64(remaining.Nanoseconds())
-		} else {
-			header.TimeoutNS = 1 // Already expired
-		}
-	}
+	header.TimeoutNS = callctx.RelativeTimeoutNS(ctx)
 }
 
 // readTraceCarrier copies the carrier's ids into the header, turning a panic in
@@ -503,41 +490,16 @@ func stampTimeout(ctx context.Context, header *ffi.CallHeader) {
 // reflect would refuse carriers whose methods are nil-safe; recovering keeps
 // those working and costs nothing unless a carrier is present. The defer is
 // open-coded, so the hot path stays allocation-free.
-func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("gusset: trace carrier %T panicked: %v", sc, r)
-		}
-	}()
-	header.TraceID = sc.TraceID()
-	header.SpanID = sc.SpanID()
+func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) error {
+	tid, sid, err := callctx.ReadTraceCarrier(sc)
+	if err != nil {
+		return err
+	}
+	header.TraceID = tid
+	header.SpanID = sid
 	return nil
 }
 
 func opcodeFromContext(opVal any) (uint32, error) {
-	const reject = "gusset: opcode does not fit in uint32"
-	if v, ok := opVal.(uint32); ok { // ContextWithOpcode's type: no reflection
-		return v, nil
-	}
-	// Any integer kind, named types included (`type Op uint16`). The explicit
-	// type switch this replaced accepted int/int32/int64/uint/uint64 only, so
-	// a uint8, uint16 or a named opcode type was refused with an error that
-	// said "must be a 32-bit unsigned integer" about a value that was one.
-	rv := reflect.ValueOf(opVal)
-	switch rv.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n := rv.Int()
-		if n < 0 || n > math.MaxUint32 {
-			return 0, errors.New(reject)
-		}
-		return uint32(n), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		n := rv.Uint()
-		if n > math.MaxUint32 {
-			return 0, errors.New(reject)
-		}
-		return uint32(n), nil
-	default:
-		return 0, fmt.Errorf("gusset: opcode context value must be an integer, got %T", opVal)
-	}
+	return callctx.ParseOpcode(opVal)
 }

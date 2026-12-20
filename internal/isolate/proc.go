@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/callctx"
 )
 
 // closeBudget matches the in-process Close join budget (DECISIONS
@@ -618,7 +619,7 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 	}
 	// Stamped after the permit wait, so time queued here is not handed to
 	// the worker as time the job may still run (R9, I3).
-	req.TimeoutNS = relativeTimeout(ctx)
+	req.TimeoutNS = callctx.RelativeTimeoutNS(ctx)
 
 	p.mu.Lock()
 	if err := p.refusalLocked(); err != nil {
@@ -1044,50 +1045,23 @@ func (p *Proc) close(budget time.Duration) error {
 
 func readContext(ctx context.Context, req *request) error {
 	if sc, ok := ctx.Value(gusset.SpanContextKey).(gusset.TraceCarrier); ok && sc != nil {
-		// `sc != nil` is true for an interface holding a typed nil. gusset's
-		// readTraceCarrier recovers the same panic; it is unexported, and a
-		// second public entry point is not part of this contract, so the
-		// recover is duplicated here. A reflect nil check would refuse a
-		// carrier whose methods are nil-safe.
-		var trace [24]byte
-		err := func() (err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("gusset: trace carrier %T panicked: %v", sc, r)
-				}
-			}()
-			tid, sid := sc.TraceID(), sc.SpanID()
-			copy(trace[:16], tid[:])
-			copy(trace[16:], sid[:])
-			return nil
-		}()
+		tid, sid, err := callctx.ReadTraceCarrier(sc)
 		if err != nil {
 			return err
 		}
+		var trace [24]byte
+		copy(trace[:16], tid[:])
+		copy(trace[16:], sid[:])
 		req.Trace = &trace
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
-		op, ok := v.(uint32)
-		if !ok {
-			return fmt.Errorf("isolate: opcode context value must be uint32 (gusset.ContextWithOpcode), got %T", v)
+		op, err := callctx.ParseOpcode(v)
+		if err != nil {
+			return err
 		}
 		req.Opcode = &op
 	}
 	return nil
-}
-
-func relativeTimeout(ctx context.Context) uint64 {
-	if ctx.Err() != nil {
-		return 1
-	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return 0
-	}
-	if remaining := time.Until(deadline); remaining > 0 {
-		return uint64(remaining.Nanoseconds())
-	}
-	return 1
 }
 
 // replaceEnv drops every entry of key and appends key=value. The worker's
