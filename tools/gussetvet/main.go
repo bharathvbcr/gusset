@@ -259,6 +259,16 @@ func checkDirectives(ctx *build.Context, dir string, exports []string) ([]string
 			refs = append(refs, sel.Sel.Name)
 			return true
 		})
+		for _, sym := range cgoFuncBindings(file) {
+			if !exportSet[sym] {
+				continue
+			}
+			sawCgo = true
+			if !seen[sym] {
+				seen[sym] = true
+				refs = append(refs, sym)
+			}
+		}
 		files = append(files, cgoFile{filename: filename, refs: refs})
 	}
 	if !sawCgo {
@@ -424,7 +434,7 @@ func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, 
 	fset := token.NewFileSet()
 	used := map[string]bool{}
 	for _, filename := range filenames {
-		file, err := parser.ParseFile(fset, filename, nil, 0)
+		file, err := parser.ParseFile(fset, filename, nil, parser.ParseComments)
 		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", filename, err)
 		}
@@ -436,6 +446,9 @@ func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, 
 			}
 			return true
 		})
+		for _, sym := range cgoFuncBindings(file) {
+			used[sym] = true
+		}
 	}
 	var violations []string
 	for _, fn := range exports {
@@ -445,10 +458,52 @@ func checkWrappers(ctx *build.Context, dir string, exports []string) ([]string, 
 		}
 		if !used[fn] {
 			violations = append(violations, fmt.Sprintf(
-				"%s: R1: export %s has no Go wrapper (no C.%s reference)", dir, fn, fn))
+				"%s: R1: export %s has no Go wrapper (no C.%s reference or //cgo:func binding)", dir, fn, fn))
 		}
 	}
 	return violations, nil
+}
+
+// cgoFuncBindings returns the C symbol names bound by Go 1.28 //cgo:func
+// pragmas in file. Supported forms:
+//   - `//cgo:func <c_symbol>` (binds the named C symbol)
+//   - `//cgo:func` attached to `func <name>(...)` (binds <name>)
+//   - `//cgo:func <go_name> <c_symbol>` attached to `func <go_name>(...)` (binds <c_symbol>)
+//
+// Ordinary prose comments (`// cgo:func ...` with a leading space) are ignored.
+func cgoFuncBindings(file *ast.File) []string {
+	docOf := make(map[*ast.CommentGroup]string)
+	for _, d := range file.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Doc != nil && fn.Name != nil {
+			docOf[fn.Doc] = fn.Name.Name
+		}
+	}
+	var syms []string
+	for _, cg := range file.Comments {
+		fnName := docOf[cg]
+		for _, c := range cg.List {
+			text := c.Text
+			if text != "//cgo:func" && !strings.HasPrefix(text, "//cgo:func ") && !strings.HasPrefix(text, "//cgo:func\t") {
+				continue
+			}
+			fields := strings.Fields(strings.TrimPrefix(text, "//cgo:func"))
+			switch len(fields) {
+			case 0:
+				if fnName != "" {
+					syms = append(syms, fnName)
+				}
+			case 1:
+				syms = append(syms, fields[0])
+			default:
+				if fnName != "" && fields[0] == fnName {
+					syms = append(syms, fields[1])
+				} else {
+					syms = append(syms, fields[0])
+				}
+			}
+		}
+	}
+	return syms
 }
 
 type preambleLine struct {

@@ -672,3 +672,126 @@ func Init() { C.myservice_engine_init() }
 		t.Fatalf("a wrapper in wrap_%s.go: exit %d, want 0; stderr: %s", runtime.GOOS, code, stderr.String())
 	}
 }
+
+func TestCgoFuncPragmaDirectivesAndWrappers(t *testing.T) {
+	exports := []string{"gusset_init", "gusset_submit", "gusset_cancel"}
+
+	t.Run("compliant //cgo:func bindings pass R5 and R1", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "bindings.go", `package ffi
+
+/*
+#cgo noescape gusset_init
+#cgo nocallback gusset_init
+#cgo noescape gusset_submit
+#cgo nocallback gusset_submit
+#cgo noescape gusset_cancel
+#cgo nocallback gusset_cancel
+*/
+import "C"
+
+//cgo:func gusset_init
+func initRuntime() int32
+
+//cgo:func
+func gusset_submit() int32
+
+//cgo:func cancelJob gusset_cancel
+func cancelJob() int32
+`)
+		if v, err := checkDirectives(buildContext(nil), dir, exports); err != nil || len(v) != 0 {
+			t.Fatalf("compliant //cgo:func bindings failed R5: %v %v", v, err)
+		}
+		if v, err := checkWrappers(buildContext(nil), dir, exports); err != nil || len(v) != 0 {
+			t.Fatalf("compliant //cgo:func bindings failed R1: %v %v", v, err)
+		}
+	})
+
+	t.Run("missing noescape or nocallback fails R5", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "bindings.go", `package ffi
+
+/*
+#cgo nocallback gusset_init
+#cgo noescape gusset_submit
+*/
+import "C"
+
+//cgo:func gusset_init
+func initRuntime() int32
+
+//cgo:func
+func gusset_submit() int32
+`)
+		v, err := checkDirectives(buildContext(nil), dir, []string{"gusset_init", "gusset_submit"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(v, "\n")
+		if len(v) != 2 ||
+			!strings.Contains(got, "'#cgo noescape gusset_init'") ||
+			!strings.Contains(got, "'#cgo nocallback gusset_submit'") {
+			t.Fatalf("want missing noescape for gusset_init and nocallback for gusset_submit, got:\n%s", got)
+		}
+	})
+
+	t.Run("binding without any #cgo preamble fails R5 with missing directives", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "bindings.go", `package ffi
+
+//cgo:func gusset_init
+func initRuntime() int32
+`)
+		v, err := checkDirectives(buildContext(nil), dir, []string{"gusset_init"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(v, "\n")
+		if len(v) != 2 ||
+			!strings.Contains(got, "'#cgo noescape gusset_init'") ||
+			!strings.Contains(got, "'#cgo nocallback gusset_init'") {
+			t.Fatalf("want both missing directives for gusset_init, got:\n%s", got)
+		}
+	})
+
+	t.Run("mixed C.<name> and //cgo:func bindings pass R5 and R1", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "mixed.go", `package ffi
+
+/*
+#cgo noescape gusset_init
+#cgo nocallback gusset_init
+#cgo noescape gusset_submit
+#cgo nocallback gusset_submit
+*/
+import "C"
+
+func Init() { C.gusset_init() }
+
+//cgo:func gusset_submit
+func submit() int32
+`)
+		if v, err := checkDirectives(buildContext(nil), dir, []string{"gusset_init", "gusset_submit"}); err != nil || len(v) != 0 {
+			t.Fatalf("mixed bindings failed R5: %v %v", v, err)
+		}
+		if v, err := checkWrappers(buildContext(nil), dir, []string{"gusset_init", "gusset_submit"}); err != nil || len(v) != 0 {
+			t.Fatalf("mixed bindings failed R1: %v %v", v, err)
+		}
+	})
+
+	t.Run("prose comment with space after // does not satisfy R1", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "doc.go", `package ffi
+
+// cgo:func gusset_init
+func initRuntime() int32 { return 0 }
+`)
+		v, err := checkWrappers(buildContext(nil), dir, []string{"gusset_init"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(v) != 1 || !strings.Contains(v[0], "R1: export gusset_init has no Go wrapper") {
+			t.Fatalf("prose comment must not satisfy R1, got %v", v)
+		}
+	})
+}

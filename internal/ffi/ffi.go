@@ -1,3 +1,5 @@
+//go:build (linux || darwin) && cgo
+
 //go:generate go run gen.go
 
 package ffi

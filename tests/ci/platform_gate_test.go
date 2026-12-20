@@ -26,7 +26,7 @@ func TestACommentIsNotAnUnsupportedPlatformCheck(t *testing.T) {
 		"    steps:",
 		"      # cargo check --locked -p gusset --target x86_64-unknown-freebsd",
 		"      # gusset supports Linux and macOS only pthread_getattr_np E0425",
-		"      # CGO_ENABLED=0 go build ./... gusset requires cgo on a unix target docs/platforms.md",
+		"      # CGO_ENABLED=0 go build ./... gusset requires CGO_ENABLED=1 on Linux or macOS docs/platforms.md",
 		"      - name: looks like a gate",
 		"        run: |",
 		"          # if cargo check --locked -p gusset --target x86_64-unknown-freebsd 2>err.txt; then",
@@ -35,7 +35,7 @@ func TestACommentIsNotAnUnsupportedPlatformCheck(t *testing.T) {
 		"          # if cargo check --locked -p gusset --target x86_64-unknown-illumos 2>err.txt; then",
 		"          # if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then",
 		"          # if GOOS=windows go build ./... >err.txt 2>&1; then",
-		"          # grep -q \"gusset requires cgo on a unix target\"",
+		"          # grep -q \"gusset requires CGO_ENABLED=1 on Linux or macOS\"",
 		"          # grep -q \"docs/platforms.md\"",
 		"          # make cross",
 		"          # x86_64-pc-windows-msvc",
@@ -125,7 +125,7 @@ func hasRustNamedRefusal(steps [][]string, target string, cascade bool) bool {
 func hasGoNamedRefusal(steps [][]string) bool {
 	cgo := "if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then"
 	win := "if GOOS=windows go build ./... >err.txt 2>&1; then"
-	phrase := `grep -q "gusset requires cgo on a unix target"`
+	phrase := `grep -q "gusset requires CGO_ENABLED=1 on Linux or macOS"`
 	doc := `grep -q "docs/platforms.md"`
 	for _, st := range steps {
 		code := stepCode(st)
