@@ -1,6 +1,6 @@
 module github.com/bharathvbcr/gusset
 
-go 1.27
+go 1.27.5
 
 require golang.org/x/tools v0.54.0
 
