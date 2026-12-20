@@ -601,15 +601,15 @@ jobs:
           path: bench/r14/target/**/*.stderr
           if-no-files-found: ignore
 
-  # x86_64-unknown-linux-musl is in the supported set. Same container and
-  # toolchain setup as the musl job below.
+  # x86_64-unknown-linux-musl and aarch64-unknown-linux-musl are in the
+  # supported set. Same container and toolchain setup as the musl jobs below.
   #
   # The image is pinned by the digest of the multi-arch index that
   # golang:1.27-alpine resolved to on 2026-10-24 (Go 1.27.3 on Alpine 3.24.3,
   # built 2026-10-21; its linux/amd64 manifest is sha256:bff16a94...). A tag
   # can be moved under a required check; a digest cannot. The cost is that this
   # job no longer floats with the Go 1.27.x patch the other jobs get from
-  # setup-go: it tests Go 1.27.3 until the digest is bumped. Bump both musl jobs
+  # setup-go: it tests Go 1.27.3 until the digest is bumped. Bump all musl jobs
   # together (tests/ci fails if they differ):
   #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
   #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
@@ -624,9 +624,13 @@ jobs:
   # pinned image, and apk verifies every package against them. The step prints
   # the installed set so a run's toolchain is on record.
   r14-musl:
-    name: R14 sealed staticlibs (musl)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: R14 sealed staticlibs (musl, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -640,8 +644,20 @@ jobs:
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils
           apk info -v | sort
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
           for attempt in 1 2 3; do
@@ -678,14 +694,18 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: r14-musl-stderr
+          name: r14-musl-stderr-${{ matrix.os }}
           path: bench/r14/target/**/*.stderr
           if-no-files-found: ignore
 
   musl:
-    name: musl (I5, R8)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: musl (I5, R8, unwind, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -695,7 +715,8 @@ jobs:
       # R8's only real enforcer. musl's default thread stack is 128 KiB against
       # 8 MiB on glibc and darwin, so a deep-recursion test anywhere else passes
       # whether or not Gusset set the stack size — it proves the platform, not the
-      # runtime. This job is the one place the difference is in play.
+      # runtime. This job is the one place the difference is in play, and also
+      # exercises panic-firewall unwinding and buffer reclamation on musl.
       # Alpine's packaged rust is 1.96.1, below rust-version = "1.100", so
       # cargo refused to build (exit 101) on every run. rustup installs the
       # develop channel instead of lowering the floor. The image digest and the
@@ -705,8 +726,20 @@ jobs:
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev
           apk info -v | sort
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -722,15 +755,118 @@ jobs:
 
       - name: Deep recursion and worker stack sizing
         run: |
-          go test -v -timeout 20m \
+          set -o pipefail
+          go test -v -count=1 -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
-            ./tests/pitfalls/
+            ./tests/pitfalls/ | tee stack.txt
+          if grep -q -- '--- SKIP' stack.txt; then
+            echo "::error::a musl stack test skipped"; exit 1
+          fi
+
+      - name: Panic firewall and handle poisoning
+        run: |
+          set -o pipefail
+          go test -v -count=1 ./tests/panic_zoo/... | tee panic_zoo.txt
+          if grep -q -- '--- SKIP' panic_zoo.txt; then
+            echo "::error::a panic_zoo test skipped"; exit 1
+          fi
+          go test -v -count=1 -run '^TestPitfall_HandlePoisoning$' ./tests/pitfalls/ | tee poison.txt
+          if grep -q -- '--- SKIP' poison.txt; then
+            echo "::error::TestPitfall_HandlePoisoning skipped"; exit 1
+          fi
 
       # Reads the stack size back off the worker that ran the job. On musl this
       # fails loudly if the explicit 8 MiB request were ever dropped, instead of
       # waiting for a deep engine to overflow 128 KiB in production.
       - name: Worker stack is explicitly sized
         run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+
+      - name: Rust unwind buffer reclamation
+        run: cargo test --locked -p gusset --test rust_unwind_reclaim
+
+  # Rust 1.102 enables static-pie by default on all *-linux-musl targets. Verify
+  # both default static-pie linkage and explicit -C target-feature=-crt-static
+  # linkage (dynamic musl) across x86_64 and arm64 Alpine containers, including
+  # panic unwinding, buffer reclamation, and ELF sealing.
+  musl-beta:
+    name: musl Rust beta static-pie (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain (Rust beta)
+        run: |
+          . tools/ci/versions.env
+          apk add --no-cache build-base musl-dev binutils
+          apk info -v | sort
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain beta --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" -vV
+
+      - name: Verify default static-pie musl linkage
+        run: |
+          set -o pipefail
+          cargo build --locked --release
+          go generate ./internal/ffi
+          go test -v -count=1 ./tests/panic_zoo/... | tee beta_static_pie_zoo.txt
+          if grep -q -- '--- SKIP' beta_static_pie_zoo.txt; then
+            echo "::error::a panic_zoo test skipped under beta static-pie"; exit 1
+          fi
+          go test -v -count=1 \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_HandlePoisoning' \
+            ./tests/pitfalls/ | tee beta_static_pie_pitfalls.txt
+          if grep -q -- '--- SKIP' beta_static_pie_pitfalls.txt; then
+            echo "::error::a pitfall test skipped under beta static-pie"; exit 1
+          fi
+          cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+          cargo test --locked -p gusset --test rust_unwind_reclaim
+          go test -count=1 -v ./tools/gussetseal | tee beta_static_pie_seal.txt
+          if grep -q -- '--- SKIP' beta_static_pie_seal.txt; then
+            echo "::error::a gussetseal test skipped under beta static-pie"; exit 1
+          fi
+
+      - name: Verify -C target-feature=-crt-static musl linkage
+        env:
+          RUSTFLAGS: -C force-frame-pointers=yes -C target-feature=-crt-static
+        run: |
+          set -o pipefail
+          cargo build --locked --release
+          go generate ./internal/ffi
+          go test -v -count=1 ./tests/panic_zoo/... | tee beta_dyn_zoo.txt
+          if grep -q -- '--- SKIP' beta_dyn_zoo.txt; then
+            echo "::error::a panic_zoo test skipped under -crt-static"; exit 1
+          fi
+          go test -v -count=1 \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_HandlePoisoning' \
+            ./tests/pitfalls/ | tee beta_dyn_pitfalls.txt
+          if grep -q -- '--- SKIP' beta_dyn_pitfalls.txt; then
+            echo "::error::a pitfall test skipped under -crt-static"; exit 1
+          fi
+          cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+          cargo test --locked -p gusset --test rust_unwind_reclaim
 
   cross:
     name: Cross-compile (supported platform set)
@@ -747,6 +883,7 @@ jobs:
             x86_64-unknown-linux-gnu,
             aarch64-unknown-linux-gnu,
             x86_64-unknown-linux-musl,
+            aarch64-unknown-linux-musl,
             x86_64-apple-darwin,
             aarch64-apple-darwin
 

@@ -298,8 +298,10 @@ func TestRustupPinsAreWellFormed(t *testing.T) {
 	if v := vars["RUSTUP_VERSION"]; !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(v) {
 		t.Errorf("tools/ci/versions.env RUSTUP_VERSION=%q, want an exact x.y.z", v)
 	}
-	if v := vars["RUSTUP_INIT_SHA256_X86_64_MUSL"]; !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(v) {
-		t.Errorf("tools/ci/versions.env RUSTUP_INIT_SHA256_X86_64_MUSL=%q, want 64 lowercase hex", v)
+	for _, k := range []string{"RUSTUP_INIT_SHA256_X86_64_MUSL", "RUSTUP_INIT_SHA256_AARCH64_MUSL"} {
+		if v := vars[k]; !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(v) {
+			t.Errorf("tools/ci/versions.env %s=%q, want 64 lowercase hex", k, v)
+		}
 	}
 }
 
@@ -387,10 +389,17 @@ func TestPlantedImageViolationsAreCaught(t *testing.T) {
 		"a redirect onto a longer name":    pinned(okCheck, "cat /tmp/x > /tmp/rustup-init.new", "/tmp/rustup-init -y"),
 		"a download of something else":     pinned(okCheck, `wget -q -O /tmp/other "https://example.invalid/other"`, "/tmp/rustup-init -y"),
 		"long options after -y":            pinned(okCheck, "", "/tmp/rustup-init -y --default-toolchain stable"),
+		"arch-switched x86_64 and aarch64": verifiedMultiArch,
 	} {
 		if v := rustupInitViolations("x", step(body)); len(v) != 0 {
 			t.Errorf("%s: the compliant form was flagged: %v", name, v)
 		}
+	}
+	if v := rustupInitViolations("x", step(`. tools/ci/versions.env
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          /tmp/rustup-init -y`)); len(v) == 0 {
+		t.Error("aarch64 download verified with x86_64 checksum only was not caught")
 	}
 	// YAML keys are not read in a script: a Makefile target named image, or a
 	// word container after a colon, is not an image reference.
@@ -413,6 +422,23 @@ func TestPlantedImageViolationsAreCaught(t *testing.T) {
 const verified = `. tools/ci/versions.env
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal`
+
+const verifiedMultiArch = `. tools/ci/versions.env
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal`
 

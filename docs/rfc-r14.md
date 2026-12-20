@@ -170,7 +170,7 @@ eight on each platform with no skips, pass on all six.
 To reproduce, run `bench/r14/run.sh`, or `R14_TARGET=<triple> bench/r14/run.sh`
 for another target, adding `GOARCH` when the architecture differs. The `r14`
 CI job runs it on linux x86-64 and arm64 and on macos arm64 and x86-64
-(Rosetta); `r14-musl` runs it on Alpine x86-64. Both fail on any skipped test or
+(Rosetta); `r14-musl` runs it on Alpine x86-64 and arm64. Both fail on any skipped test or
 scenario.
 
 ## 5. What a sealed engine shares, and what it does not
@@ -180,7 +180,7 @@ scenario.
 | Panic runtime, payloads, `catch_unwind` | ✅ | | concurrent panics in all three archives |
 | Panic hook (`set_hook`) | ✅ | | B's exact hook count; the nolto naive link breaks it |
 | Personality routine | ✅ (local, plus a renamed `DW.ref` group on ELF) | | nocomdat control |
-| Unwinder (`_Unwind_*`) | on musl ✅ (std bundles libunwind, and the seal localizes it) | on glibc and darwin ✅ (libgcc_s / libSystem, language-agnostic, finds FDEs by PC) | musl and glibc legs |
+| Unwinder (`_Unwind_*`) | on musl ✅ under default `+crt-static` / Rust 1.102 `static-pie` (std bundles static `libunwind` as PIC objects, and the seal localizes it) | on glibc, darwin, and musl with `-C target-feature=-crt-static` ✅ (system unwinder, language-agnostic, finds FDEs by PC) | `r14`, `r14-musl`, and `musl-beta` legs |
 | `#[global_allocator]` | ✅ | | allocator check: B's 64 MiB invisible to A and Gusset |
 | `thread_local!`, std's panic count | ✅ | | thread-local check: 200 alternating panics on one OS thread |
 | libc heap, pthreads, signal dispositions, fds | | ✅ | the system's |

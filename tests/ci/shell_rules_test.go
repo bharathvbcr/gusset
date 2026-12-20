@@ -327,10 +327,19 @@ func rustupBodyViolations(who, text string) []string {
 	if !strings.Contains(text, "tools/ci/versions.env") {
 		out = append(out, who+"without sourcing tools/ci/versions.env")
 	}
-	for _, v := range []string{"RUSTUP_VERSION", "RUSTUP_INIT_SHA256_X86_64_MUSL"} {
-		if !strings.Contains(text, "$"+v) && !strings.Contains(text, "${"+v) {
-			out = append(out, who+"without using $"+v)
-		}
+	if !strings.Contains(text, "$RUSTUP_VERSION") && !strings.Contains(text, "${RUSTUP_VERSION") {
+		out = append(out, who+"without using $RUSTUP_VERSION")
+	}
+	hasX86 := strings.Contains(text, "$RUSTUP_INIT_SHA256_X86_64_MUSL") || strings.Contains(text, "${RUSTUP_INIT_SHA256_X86_64_MUSL")
+	hasArm := strings.Contains(text, "$RUSTUP_INIT_SHA256_AARCH64_MUSL") || strings.Contains(text, "${RUSTUP_INIT_SHA256_AARCH64_MUSL")
+	if !hasX86 && !hasArm {
+		out = append(out, who+"without using $RUSTUP_INIT_SHA256_X86_64_MUSL or $RUSTUP_INIT_SHA256_AARCH64_MUSL")
+	}
+	if strings.Contains(text, "x86_64-unknown-linux-musl") && !hasX86 {
+		out = append(out, who+"downloads x86_64-unknown-linux-musl without using $RUSTUP_INIT_SHA256_X86_64_MUSL")
+	}
+	if strings.Contains(text, "aarch64-unknown-linux-musl") && !hasArm {
+		out = append(out, who+"downloads aarch64-unknown-linux-musl without using $RUSTUP_INIT_SHA256_AARCH64_MUSL")
 	}
 	if setPlusE.MatchString(text) {
 		out = append(out, who+"in a body that runs `set +e`, so a failed check does not stop it")
@@ -342,7 +351,7 @@ func rustupBodyViolations(who, text string) []string {
 		path := strings.Trim(run.words[0], `"'`)
 		end, ok := checksumBefore(text[:run.start], path)
 		if !ok {
-			out = append(out, who+"("+strconv.Quote(path)+") without an earlier `sha256sum -c` line that checks that path against $RUSTUP_INIT_SHA256_X86_64_MUSL and whose failure stops the step")
+			out = append(out, who+"("+strconv.Quote(path)+") without an earlier `sha256sum -c` line that checks that path against $RUSTUP_INIT_SHA256_X86_64_MUSL or $RUSTUP_INIT_SHA256_AARCH64_MUSL and whose failure stops the step")
 			continue
 		}
 		if w := rewritesPath(text[end:run.start], path); w != "" {
@@ -387,7 +396,10 @@ func checksumBefore(before, path string) (end int, ok bool) {
 	for _, l := range strings.SplitAfter(before, "\n") {
 		m := sha256Check.FindStringIndex(l)
 		if m != nil &&
-			(strings.Contains(l, "$RUSTUP_INIT_SHA256_X86_64_MUSL") || strings.Contains(l, "${RUSTUP_INIT_SHA256_X86_64_MUSL")) &&
+			(strings.Contains(l, "$RUSTUP_INIT_SHA256_X86_64_MUSL") ||
+				strings.Contains(l, "${RUSTUP_INIT_SHA256_X86_64_MUSL") ||
+				strings.Contains(l, "$RUSTUP_INIT_SHA256_AARCH64_MUSL") ||
+				strings.Contains(l, "${RUSTUP_INIT_SHA256_AARCH64_MUSL")) &&
 			want.MatchString(l) &&
 			checkStopsStep(l[:m[0]], l[m[1]:]) {
 			end, ok = off+m[1], true

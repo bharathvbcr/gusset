@@ -21,7 +21,8 @@ completion path works there.
 | `x86_64-apple-darwin` | supported | `r14` under Rosetta on the arm64 runner (runtime); `cross` (compile) |
 | `x86_64-unknown-linux-gnu` | supported | `unit`, `race`, `soak`, `cgocheck2`, `memlimit`, `lint`, `bench`, `fuzz`, `r14`, `adopter`, the two floor jobs; nightly `sanitizer` (ASan), `miri`, `hammer`, `hammer-heap` (runtime) |
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
-| `x86_64-unknown-linux-musl` | supported for what CI checks: a release build, the deep-recursion and thread-cap soak tests, the worker stack-size read-back, and the R14 sealed-staticlib harness. The rest of the Go and Rust suites does not run on musl | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `worker_stack_is_explicitly_sized_not_inherited`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (runtime); `cross` (compile) |
+| `x86_64-unknown-linux-musl` | supported | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `./tests/panic_zoo/...`, `TestPitfall_HandlePoisoning`, `worker_stack_is_explicitly_sized_not_inherited`, `rust_unwind_reclaim`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`), `musl-beta` (Rust 1.102 `static-pie` default and `-C target-feature=-crt-static`) on `ubuntu-latest` (runtime); `cross` (compile) |
+| `aarch64-unknown-linux-musl` | supported | `musl`, `r14-musl`, `musl-beta` (same suites as `x86_64-unknown-linux-musl`) on native `ubuntu-24.04-arm` (runtime); `cross` (compile) |
 | `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error |
 | other unix (FreeBSD, OpenBSD, illumos, …) | **not supported** | Rust build fails with the same named error |
 
@@ -76,7 +77,16 @@ Two things close that gap:
    worker, so `worker_stack_is_explicitly_sized_not_inherited` distinguishes "Gusset
    sized this stack" from "the platform happened to agree" on *every* platform.
    Diagnostic engine mode 8 exposes the same value end to end through the real pool.
-2. **The `musl` CI job** runs two pitfall tests and the stack read-back where the default really is 128 KiB. It does not run the whole suite there.
+2. **The `musl` CI job** runs on both `ubuntu-latest` (`x86_64-unknown-linux-musl`) and `ubuntu-24.04-arm` (`aarch64-unknown-linux-musl`) in a digest-pinned `golang:1.27-alpine` container, executing the deep-recursion and thread-cap soak tests, `./tests/panic_zoo/...`, `TestPitfall_HandlePoisoning`, `worker_stack_is_explicitly_sized_not_inherited`, and `rust_unwind_reclaim` where the OS thread stack default really is 128 KiB.
+
+### musl `static-pie` linkage contract
+
+Rust 1.102 enables `static-pie` by default on all `*-linux-musl` targets while keeping `+crt-static` (so Rust's `std` bundles static `libunwind` inside `libgusset.a`). Because Go cgo binaries on Alpine link dynamically against system musl libraries (`-lpthread -lm -ldl`), `libgusset.a` must remain compatible with both:
+
+- **Default musl linkage (`static-pie` / `+crt-static`)**: Rust emits PIC relocatable objects with bundled `libunwind`. `go generate ./internal/ffi` strips LTO bitcode sections and `tools/gussetseal` partially links and localizes symbols via `ld -r --whole-archive` + `objcopy`.
+- **Dynamic musl linkage (`-C target-feature=-crt-static`)**: Rust links against the system dynamic musl libc/unwinder.
+
+The `musl-beta` CI matrix job verifies both linkage modes on `ubuntu-latest` (`x86_64`) and `ubuntu-24.04-arm` (`aarch64`) using the Rust `beta` channel across panic zoo, handle poisoning, deep recursion, worker stack read-back, `rust_unwind_reclaim`, and `tools/gussetseal`.
 
 A worker that ends up with less stack than requested logs it rather than degrading
 silently, the same way a failed `sigaltstack` does.
