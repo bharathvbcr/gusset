@@ -757,6 +757,45 @@ pub(super) fn sigaltstack_should_fail() -> bool {
     *lock_recover(&ALTSTACK_FAIL_ARMED_BY) == Some(thread::current().id())
 }
 
+/// Two-stage rendezvous for `submit_classified` right before it acquires
+/// `cancel_flags`, scoped to one thread so parallel unit tests never hit it.
+struct BeforeCancelFlagsHook {
+    thread: thread::ThreadId,
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+static BEFORE_CANCEL_FLAGS_HOOK: Mutex<Option<BeforeCancelFlagsHook>> = Mutex::new(None);
+
+fn arm_before_cancel_flags_hook(
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) {
+    *lock_recover(&BEFORE_CANCEL_FLAGS_HOOK) = Some(BeforeCancelFlagsHook {
+        thread: thread::current().id(),
+        reached,
+        release,
+    });
+}
+
+pub(super) fn pause_before_cancel_flags_lock() {
+    let hook = {
+        let mut slot = lock_recover(&BEFORE_CANCEL_FLAGS_HOOK);
+        if slot
+            .as_ref()
+            .is_some_and(|h| h.thread == thread::current().id())
+        {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(hook) = hook {
+        let _ = hook.reached.send(());
+        let _ = hook.release.recv();
+    }
+}
+
 /// I2: a panic after the engine call, in storing or announcing the result,
 /// still completes the ticket. The worker comment promised this ("whatever
 /// unwinds here, the ticket still gets a completion") but the result path ran
