@@ -126,8 +126,12 @@ impl Handle {
         self.close_within(Self::CLOSE_JOIN_BUDGET)
     }
 
-    /// [`close`](Self::close) with an explicit join budget. Tests use a short one.
-    pub(super) fn close_within(&self, budget: std::time::Duration) -> Result<(), String> {
+    /// [`close`](Self::close) with an explicit join budget.
+    ///
+    /// Repeated calls with very short budgets on wedged workers will spawn
+    /// detached `gusset-close` OS threads, each retaining an `Arc` to the pool
+    /// until its workers exit so pool memory is never freed under live workers.
+    pub fn close_within(&self, budget: std::time::Duration) -> Result<(), String> {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }

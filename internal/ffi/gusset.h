@@ -165,6 +165,11 @@ int32_t gusset_init(void);
 int32_t gusset_shutdown(uint32_t drain_ms);
 int32_t gusset_handle_open(uint32_t pool_size, int32_t pipe_write_fd, GussetHandle** out_handle, FfiStatus* status);
 int32_t gusset_handle_close(GussetHandle* handle, FfiStatus* status);
+/* Like gusset_handle_close, but bounds the worker join to timeout_ms
+ * milliseconds instead of the 30-second default. If workers are still running
+ * at expiry, a detached gusset-close thread keeps the pool allocated until
+ * they exit and this call returns FFI_ERR. */
+int32_t gusset_handle_close_timeout(GussetHandle* handle, uint32_t timeout_ms, FfiStatus* status);
 int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint8_t* input_ptr, size_t input_len, uint64_t buffer_id, uint64_t* out_ticket, FfiStatus* status);
 /* Takes the result of a completed ticket. On FFI_OK, *out_buf_id is 0 or the id
  * of a Rust-owned result buffer.

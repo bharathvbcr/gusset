@@ -302,15 +302,20 @@ func TestDiscard_RunningTicketKeepsItsPermitUntilTheWorkStops(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Mode 9: 1.5 s without checking for cancellation. It was 300 ms against a
-	// 50 ms probe, so a host that stalled this goroutine for 250 ms let the job
-	// finish and the probe succeed, which reads as an I4 breach and is not one.
+	// Warm up the worker pool so the worker thread is spawned and polling, then
+	// submit mode 9 (1.5 s without checking cancellation) and let it enter the
+	// engine before Discard cancels it: Discard now requests cooperative
+	// cancellation, so cancelling before dequeue legitimately skips execution.
+	if _, err := h.Call(ctx, []byte{0}); err != nil {
+		t.Fatal(err)
+	}
 	const jobRuns = 1500 * time.Millisecond
 	submitted := time.Now()
 	ticket, err := h.Submit(ctx, []byte{9, byte(jobRuns / (10 * time.Millisecond))})
 	if err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(25 * time.Millisecond)
 	if err := h.Discard(ticket); err != nil {
 		t.Fatalf("Discard of a running ticket: %v", err)
 	}

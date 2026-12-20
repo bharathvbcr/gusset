@@ -7,6 +7,7 @@ gusset_cancel
 gusset_cancel_all
 gusset_drain_logs
 gusset_handle_close
+gusset_handle_close_timeout
 gusset_handle_open
 gusset_handle_ring
 gusset_init

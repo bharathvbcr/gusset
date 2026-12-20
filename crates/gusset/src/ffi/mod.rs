@@ -486,6 +486,48 @@ pub unsafe extern "C" fn gusset_handle_close(handle: *mut Handle, status: *mut F
     }
 }
 
+/// 5b. Closes a handle and joins worker threads for at most `timeout_ms` milliseconds.
+///
+/// Delegates to [`Handle::close_within`], keeping [`gusset_handle_close`] unchanged
+/// as the 30-second default. If workers are still running when `timeout_ms` expires,
+/// a detached `gusset-close` thread retains the `Arc` until they exit so pool memory
+/// is never freed under live workers, and this call returns `FFI_ERR`.
+///
+/// Tradeoff: repeated calls with very short timeouts against wedged workers will
+/// spawn detached `gusset-close` OS threads until those workers eventually exit.
+///
+/// # Safety
+///
+/// `handle` must be a valid handle pointer previously returned by `gusset_handle_open`.
+/// Ownership semantics are identical to [`gusset_handle_close`].
+#[no_mangle]
+pub unsafe extern "C" fn gusset_handle_close_timeout(
+    handle: *mut Handle,
+    timeout_ms: u32,
+    status: *mut FfiStatus,
+) -> i32 {
+    if handle.is_null() {
+        return unsafe { refuse_arg(status, "handle is null") };
+    }
+
+    let res = unsafe {
+        ffi_guard_code(status, || {
+            let arc = Arc::from_raw(handle);
+            // On a timed-out join, close_within keeps another Arc on the joiner.
+            // Dropping this one then does not free the pool under a worker
+            // that is still inside an engine call.
+            let joined = arc.close_within(std::time::Duration::from_millis(timeout_ms as u64));
+            drop(arc);
+            joined.map_err(FfiError::from)
+        })
+    };
+
+    match res {
+        Ok(()) => FFI_OK,
+        Err(code) => code,
+    }
+}
+
 /// 6. Submits work to the handle pool (R16).
 ///
 /// Returns `FFI_BAD_ARG` for a null pointer, an inline input over the

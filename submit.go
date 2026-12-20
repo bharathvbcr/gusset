@@ -204,6 +204,8 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	case s.sem <- struct{}{}:
 	case <-ctx.Done():
 		return 0, ctx.Err()
+	case <-s.closing:
+		return 0, s.closedErr()
 	case <-s.drainDone:
 		return 0, s.closedErr()
 	}
@@ -237,6 +239,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 			case <-ctx.Done():
 				<-s.sem
 				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
+			case <-s.closing:
+				<-s.sem
+				return 0, s.closedErr()
 			case <-s.drainDone:
 				<-s.sem
 				return 0, s.closedErr()

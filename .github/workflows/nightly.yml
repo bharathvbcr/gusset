@@ -125,7 +125,7 @@ jobs:
           cargo test -p gusset -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
             --test rust_runtime --test rust_shutdown \
-            --test ffi_null_status --test engine_error_bounded \
+            --test ffi_null_status --test ffi_close_timeout --test engine_error_bounded \
             --test drain_logs_boundaries --test counting_global_buffers
 
       # BufferAlloc, Counting as an Allocator, and the adopted buffer's manual

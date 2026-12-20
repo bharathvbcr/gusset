@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"runtime"
 	"sync"
@@ -37,9 +38,12 @@ type handleState struct {
 	sem           chan struct{}
 	// ring is the attached completion ring, if any (Owner nil when not).
 	// drainPipe releases it once it has stopped reading.
-	ring      ffi.Ring
-	poisoned  atomic.Bool
-	closed    atomic.Bool
+	ring     ffi.Ring
+	poisoned atomic.Bool
+	closed   atomic.Bool
+	// closing is closed immediately once closed transitions from false to true,
+	// waking parked submitters and waiters without waiting for worker join.
+	closing   chan struct{}
 	pipe      *os.File
 	drainDone chan struct{}
 	// bufBudget caps live NewBuffer bytes (0 = unlimited); bufBytes is the
@@ -214,6 +218,7 @@ func Open(opts ...Option) (*Handle, error) {
 		bufBudget:     cfg.bufferBudget,
 		sem:           make(chan struct{}, cfg.poolSize),
 		ring:          ring,
+		closing:       make(chan struct{}),
 		pipe:          r,
 		drainDone:     make(chan struct{}),
 		closeDone:     make(chan struct{}),
@@ -273,11 +278,107 @@ func (h *Handle) Close() error {
 	return err
 }
 
+// defaultCloseTimeoutMS matches Rust's Handle::CLOSE_JOIN_BUDGET (30s).
+const defaultCloseTimeoutMS uint32 = 30000
+
+// closeTimeoutMillis converts ctx's remaining deadline into milliseconds for
+// gusset_handle_close_timeout. An already-cancelled or expired context yields
+// 0; a context without a deadline defaults to 30000 ms; positive remaining
+// durations clamp to [1, math.MaxUint32].
+func closeTimeoutMillis(ctx context.Context) uint32 {
+	if ctx.Err() != nil {
+		return 0
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return defaultCloseTimeoutMS
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0
+	}
+	ms := remaining.Milliseconds()
+	if ms == 0 {
+		return 1
+	}
+	if ms > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(ms)
+}
+
+// CloseContext cancels pending work, joins the pool within ctx's deadline, and
+// releases resources.
+//
+// Unlike Close, which always uses Rust's 30-second join budget, CloseContext
+// passes the remaining context deadline (in milliseconds) to
+// gusset_handle_close_timeout so both the Go caller and the underlying cgo OS
+// thread are bounded by ctx. If workers are still running when the budget
+// expires, Rust hands them to a detached gusset-close OS thread that retains
+// the Arc until they exit (so pool memory is never freed under live workers)
+// and returns an error. Repeated calls with very short deadlines against wedged
+// workers will spawn detached gusset-close OS threads until those workers exit.
+//
+// If ctx is cancelled before its deadline, CloseContext returns ctx.Err()
+// immediately while the background close finishes teardown.
+func (h *Handle) CloseContext(ctx context.Context) error {
+	if h == nil || h.state == nil {
+		return ErrNilHandle
+	}
+	if ctx == nil {
+		return ErrNilContext
+	}
+	h.cleanup.Stop()
+	err := h.state.closeContext(ctx)
+	runtime.KeepAlive(h)
+	return err
+}
+
 func (s *handleState) close() error {
 	if s.closed.Swap(true) {
 		<-s.closeDone
 		return s.closeErr
 	}
+	close(s.closing)
+	return s.closeBody(0, false)
+}
+
+func (s *handleState) closeContext(ctx context.Context) error {
+	if s.closed.Swap(true) {
+		select {
+		case <-s.closeDone:
+			return s.closeErr
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	close(s.closing)
+
+	timeoutMS := closeTimeoutMillis(ctx)
+	if ctx.Done() == nil || ctx.Err() != nil {
+		return s.closeBody(timeoutMS, true)
+	}
+
+	go func() {
+		_ = s.closeBody(timeoutMS, true)
+	}()
+
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	case <-ctx.Done():
+		// If ctx expired by deadline, gusset_handle_close_timeout was given that
+		// same deadline and is returning from cgo now; wait for closeDone so we
+		// return Rust's timeout error and guarantee drainPipe/pipe teardown.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			<-s.closeDone
+			return s.closeErr
+		}
+		return ctx.Err()
+	}
+}
+
+func (s *handleState) closeBody(timeoutMS uint32, useTimeout bool) error {
 	var err error
 	defer func() {
 		s.closeErr = err
@@ -306,7 +407,11 @@ func (s *handleState) close() error {
 			_ = ffi.BufFree(s.ptr, id)
 		}
 	}
-	err = ffi.HandleClose(s.ptr)
+	if useTimeout {
+		err = ffi.HandleCloseTimeout(s.ptr, timeoutMS)
+	} else {
+		err = ffi.HandleClose(s.ptr)
+	}
 	s.ptr = nil
 	s.cgoMu.Unlock()
 

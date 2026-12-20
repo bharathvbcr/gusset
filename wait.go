@@ -83,6 +83,9 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		_ = s.bufFree(takeID)
 		return out, nil
 	}
+	if s.closed.Load() {
+		return nil, ErrClosed
+	}
 	return res.data, nil
 }
 
@@ -225,15 +228,46 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 	return callResult{}, 0, false, nil
 }
 
+// Cancel requests cooperative cancellation of a submitted job ticket (I3).
+//
+// Cancel sets the job's Rust cancel flag so an engine that polls
+// JobContext::check stops at its next check. Unlike Discard, Cancel does not
+// abandon or spend the ticket: a caller may still Wait on the ticket to observe
+// its cancellation or completion, or Discard it afterwards.
+//
+// Like gusset_cancel, Cancel is idempotent and returns nil even if the ticket
+// has already completed or is unknown. Once Close has begun it returns ErrClosed.
+func (h *Handle) Cancel(ticket uint64) error {
+	if h == nil || h.state == nil {
+		return ErrNilHandle
+	}
+	err := h.state.cancel(ticket)
+	runtime.KeepAlive(h)
+	return err
+}
+
+func (s *handleState) cancel(ticket uint64) error {
+	if s.closed.Load() || s.drainExited.Load() {
+		return s.closedErr()
+	}
+	if !s.enterCgo() {
+		return s.closedErr()
+	}
+	err := ffi.Cancel(s.ptr, ticket)
+	s.cgoMu.RUnlock()
+	if err != nil && (errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned)) {
+		s.poisoned.Store(true)
+	}
+	return err
+}
+
 // Discard gives up a submitted ticket's result without waiting for it.
 //
 // A result nobody Waits for is otherwise kept until Close (see Submit). For a
 // result already stored, Discard frees it now, Rust take buffer included. For
-// a job still running, the result is freed when it lands and the pool permit
-// comes back when the work stops, exactly as for a ticket abandoned at its
-// deadline (I4). Discard does not cancel the job: the work runs to completion,
-// and only its result is dropped. To stop it as well, Wait with a context that
-// is already cancelled.
+// a job still running, Discard requests cooperative cancellation in Rust so
+// engines polling JobContext::check stop promptly; the result is freed when it
+// lands and the pool permit comes back when the work stops (I4).
 //
 // A discarded ticket is spent: Wait and Discard on it return ErrUnknownTicket.
 // A ticket another goroutine is Waiting on returns ErrTicketBusy and stays
@@ -257,12 +291,21 @@ func (s *handleState) discard(ticket uint64) error {
 	}
 	s.mu.Lock()
 	_, takeID, done, err := s.claimLocked(ticket)
-	if !done && err == nil {
+	running := !done && err == nil
+	if running {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
 		s.abandoned[ticket] = struct{}{}
 	}
 	s.mu.Unlock()
+	if running && s.enterCgo() {
+		if cancelErr := ffi.Cancel(s.ptr, ticket); cancelErr != nil {
+			if errors.Is(cancelErr, ErrPanic) || errors.Is(cancelErr, ErrPoisoned) {
+				s.poisoned.Store(true)
+			}
+		}
+		s.cgoMu.RUnlock()
+	}
 	s.discardTake(takeID)
 	return err
 }
@@ -286,6 +329,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	s.mu.Unlock()
 
 	res, received := s.pollResult(ctx, ticketCh)
+	var closedWait bool
 	if !received {
 		// Counted before the receive, read by deliver after its send: see
 		// deliver's readied. Only with at most one call in flight, the one
@@ -302,6 +346,8 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		case res = <-ticketCh:
 			received = true
 		case <-ctx.Done():
+		case <-s.closing:
+			closedWait = true
 		}
 		if counted {
 			s.parkedWaiters.Add(-1)
@@ -319,16 +365,22 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		return res, takeID, nil
 	}
 
-	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
-	// read by an engine that calls JobContext::check, and an engine that
-	// never does — a tokenizer, a regex scan, a proof verifier — runs to
-	// completion regardless.
+	// ctx ended first (or the handle started closing). Ask Rust to stop when
+	// ctx ended; Close already calls CancelAll. This is all cancellation can
+	// be: the flag is only read by an engine that calls JobContext::check, and
+	// an engine that never does — a tokenizer, a regex scan, a proof verifier —
+	// runs to completion regardless.
 	// Never blocks: a close in progress cancels every job itself, and
 	// parking behind its worker join would hold this caller past the
 	// deadline it is returning for.
-	if s.enterCgo() {
+	if !closedWait && s.enterCgo() {
 		_ = ffi.Cancel(s.ptr, ticket)
 		s.cgoMu.RUnlock()
+	}
+
+	waitErr := ctx.Err()
+	if closedWait {
+		waitErr = s.closedErr()
 	}
 
 	// Detach rather than wait for the completion.
@@ -347,7 +399,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	s.mu.Lock()
 	select {
 	case res := <-ticketCh:
-		// Raced: the completion landed between ctx firing and this lock, so
+		// Raced: the completion landed between ctx/closing firing and this lock, so
 		// there is nothing to abandon and the permit is free now.
 		s.recycleWaitChanLocked(ticketCh)
 		takeID := s.collectLocked(ticket)
@@ -360,7 +412,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		if res.err != nil && errors.Is(res.err, ErrPanic) {
 			return callResult{}, 0, res.err
 		}
-		return callResult{}, 0, ctx.Err()
+		return callResult{}, 0, waitErr
 	default:
 		// Out of pending under mu with nothing sent: no send can reach it.
 		delete(s.pending, ticket)
@@ -368,7 +420,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	}
 	s.abandoned[ticket] = struct{}{}
 	s.mu.Unlock()
-	return callResult{}, 0, ctx.Err()
+	return callResult{}, 0, waitErr
 }
 
 // waiterSpin is how long a lone waiter polls for its result before parking.
@@ -396,6 +448,7 @@ func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res c
 		return callResult{}, false
 	}
 	done := ctx.Done()
+	closing := s.closing
 	start := time.Now()
 	for i := 0; ; i++ {
 		select {
@@ -406,6 +459,8 @@ func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res c
 		if i&7 == 7 {
 			select {
 			case <-done:
+				return callResult{}, false
+			case <-closing:
 				return callResult{}, false
 			default:
 			}

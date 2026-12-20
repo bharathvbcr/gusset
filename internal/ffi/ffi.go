@@ -47,6 +47,8 @@ package ffi
 #cgo nocallback gusset_handle_open
 #cgo noescape gusset_handle_close
 #cgo nocallback gusset_handle_close
+#cgo noescape gusset_handle_close_timeout
+#cgo nocallback gusset_handle_close_timeout
 #cgo noescape gusset_submit
 #cgo nocallback gusset_submit
 #cgo noescape gusset_take
@@ -484,6 +486,13 @@ func HandleOpen(poolSize uint32, pipeWriteFD int) (unsafe.Pointer, error) {
 func HandleClose(h unsafe.Pointer) error {
 	var st C.FfiStatus
 	return checkStatus(C.gusset_handle_close((*C.GussetHandle)(h), &st), &st)
+}
+
+// HandleCloseTimeout closes a Rust handle with an explicit worker-join timeout
+// in milliseconds.
+func HandleCloseTimeout(h unsafe.Pointer, timeoutMS uint32) error {
+	var st C.FfiStatus
+	return checkStatus(C.gusset_handle_close_timeout((*C.GussetHandle)(h), C.uint32_t(timeoutMS), &st), &st)
 }
 
 // Ring is an attached completion ring (gusset_handle_ring). Every pointer is
