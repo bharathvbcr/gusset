@@ -311,6 +311,10 @@ func TestDiscard_RunningTicketKeepsItsPermitUntilTheWorkStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Let the worker dequeue the job and enter mode 9's non-cooperative sleep:
+	// Discard now signals cancellation, so discarding while still queued lets
+	// the worker cancel before entering mode 9 and legitimately release the permit.
+	time.Sleep(20 * time.Millisecond)
 	if err := h.Discard(ticket); err != nil {
 		t.Fatalf("Discard of a running ticket: %v", err)
 	}
@@ -447,6 +451,8 @@ func TestErrClosed_EveryEntryPointAfterClose(t *testing.T) {
 	wantClosed(t, "NewBuffer", err, is)
 	wantClosed(t, "Discard(outstanding ticket)", h.Discard(outstanding), is)
 	wantClosed(t, "Discard(unknown ticket)", h.Discard(1<<62), is)
+	wantClosed(t, "Cancel(outstanding ticket)", h.Cancel(outstanding), is)
+	wantClosed(t, "Cancel(unknown ticket)", h.Cancel(1<<62), is)
 
 	// Buffer operations after Close are contract, not errors.
 	if b := buf.Bytes(); b != nil {

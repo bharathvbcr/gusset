@@ -37,9 +37,15 @@ type handleState struct {
 	sem           chan struct{}
 	// ring is the attached completion ring, if any (Owner nil when not).
 	// drainPipe releases it once it has stopped reading.
-	ring      ffi.Ring
-	poisoned  atomic.Bool
-	closed    atomic.Bool
+	ring     ffi.Ring
+	poisoned atomic.Bool
+	closed   atomic.Bool
+	// closing is closed immediately when close begins (after closed.Swap(true)
+	// succeeds), before CancelAll or cgoMu.Lock(). It broadcasts shutdown to
+	// parked submitters (s.sem, s.uncollectedCh) and waiters (waitInternal,
+	// pollResult) so they return ErrClosed immediately instead of stalling
+	// behind worker join.
+	closing   chan struct{}
 	pipe      *os.File
 	drainDone chan struct{}
 	// bufBudget caps live NewBuffer bytes (0 = unlimited); bufBytes is the
@@ -215,6 +221,7 @@ func Open(opts ...Option) (*Handle, error) {
 		sem:           make(chan struct{}, cfg.poolSize),
 		ring:          ring,
 		pipe:          r,
+		closing:       make(chan struct{}),
 		drainDone:     make(chan struct{}),
 		closeDone:     make(chan struct{}),
 		pending:       make(map[uint64]chan callResult),
@@ -273,11 +280,57 @@ func (h *Handle) Close() error {
 	return err
 }
 
+// CloseContext cancels pending work, begins joining the pool, and waits for
+// teardown to finish or for ctx to expire, whichever comes first.
+//
+// Like [Handle.Close], CloseContext signals shutdown to all parked callers
+// immediately via the closing broadcast channel. If ctx expires before the
+// Rust worker join completes, CloseContext returns ctx.Err() while the
+// background teardown goroutine continues owning Rust handle cleanup and cgoMu
+// exclusion safely within Rust's close join budget (30s).
+func (h *Handle) CloseContext(ctx context.Context) error {
+	if h == nil || h.state == nil {
+		return ErrNilHandle
+	}
+	if ctx == nil {
+		return ErrNilContext
+	}
+	h.cleanup.Stop()
+	err := h.state.closeContext(ctx)
+	runtime.KeepAlive(h)
+	return err
+}
+
 func (s *handleState) close() error {
 	if s.closed.Swap(true) {
 		<-s.closeDone
 		return s.closeErr
 	}
+	close(s.closing)
+	return s.finishClose()
+}
+
+func (s *handleState) closeContext(ctx context.Context) error {
+	if !s.closed.Swap(true) {
+		close(s.closing)
+		go func() {
+			_ = s.finishClose()
+		}()
+	}
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	default:
+	}
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *handleState) finishClose() error {
 	var err error
 	defer func() {
 		s.closeErr = err

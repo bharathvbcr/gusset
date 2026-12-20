@@ -83,6 +83,9 @@ func (s *handleState) wait(ctx context.Context, ticket uint64) ([]byte, error) {
 		_ = s.bufFree(takeID)
 		return out, nil
 	}
+	if s.closed.Load() {
+		return nil, ErrClosed
+	}
 	return res.data, nil
 }
 
@@ -225,19 +228,70 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 	return callResult{}, 0, false, nil
 }
 
+// Cancel signals cooperative cancellation for a submitted job ticket without
+// discarding its result.
+//
+// Cancellation is cooperative: the engine stops only if it polls
+// JobContext::check. The caller may still collect the ticket with Wait or
+// WaitBuffer (or drop it with Discard). If the ticket has already completed,
+// Cancel returns nil. If the ticket is unknown, already collected, or
+// abandoned, Cancel returns [ErrUnknownTicket]. Once Close has begun it returns
+// [ErrClosed].
+func (h *Handle) Cancel(ticket uint64) error {
+	if h == nil || h.state == nil {
+		return ErrNilHandle
+	}
+	err := h.state.cancel(ticket)
+	runtime.KeepAlive(h)
+	return err
+}
+
+func (s *handleState) cancel(ticket uint64) error {
+	if s.closed.Load() || s.drainExited.Load() {
+		return s.closedErr()
+	}
+	s.mu.Lock()
+	if s.closed.Load() || s.drainExited.Load() {
+		s.mu.Unlock()
+		return s.closedErr()
+	}
+	if _, done := s.completed[ticket]; done {
+		s.mu.Unlock()
+		return nil
+	}
+	if _, gone := s.abandoned[ticket]; gone {
+		s.mu.Unlock()
+		return ErrUnknownTicket
+	}
+	if _, live := s.semTickets[ticket]; !live {
+		s.mu.Unlock()
+		return ErrUnknownTicket
+	}
+	s.mu.Unlock()
+
+	if !s.enterCgo() {
+		return s.closedErr()
+	}
+	err := ffi.Cancel(s.ptr, ticket)
+	s.cgoMu.RUnlock()
+	if err != nil && (errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned)) {
+		s.poisoned.Store(true)
+	}
+	return err
+}
+
 // Discard gives up a submitted ticket's result without waiting for it.
 //
 // A result nobody Waits for is otherwise kept until Close (see Submit). For a
 // result already stored, Discard frees it now, Rust take buffer included. For
-// a job still running, the result is freed when it lands and the pool permit
-// comes back when the work stops, exactly as for a ticket abandoned at its
-// deadline (I4). Discard does not cancel the job: the work runs to completion,
-// and only its result is dropped. To stop it as well, Wait with a context that
-// is already cancelled.
+// a job still running, Discard signals cooperative cancellation to the engine,
+// drops the result when it lands, and returns the pool permit only once the
+// work actually stops, exactly as for a ticket abandoned at its deadline (I4).
 //
-// A discarded ticket is spent: Wait and Discard on it return ErrUnknownTicket.
-// A ticket another goroutine is Waiting on returns ErrTicketBusy and stays
-// that waiter's. Once Close has begun it returns ErrClosed.
+// A discarded ticket is spent: Wait, Cancel and Discard on it return
+// ErrUnknownTicket. A ticket another goroutine is Waiting on returns
+// ErrTicketBusy and stays that waiter's. Once Close has begun it returns
+// ErrClosed.
 func (h *Handle) Discard(ticket uint64) error {
 	if h == nil || h.state == nil {
 		return ErrNilHandle
@@ -257,12 +311,17 @@ func (s *handleState) discard(ticket uint64) error {
 	}
 	s.mu.Lock()
 	_, takeID, done, err := s.claimLocked(ticket)
-	if !done && err == nil {
+	cancelRunning := !done && err == nil
+	if cancelRunning {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
 		s.abandoned[ticket] = struct{}{}
 	}
 	s.mu.Unlock()
+	if cancelRunning && s.enterCgo() {
+		_ = ffi.Cancel(s.ptr, ticket)
+		s.cgoMu.RUnlock()
+	}
 	s.discardTake(takeID)
 	return err
 }
@@ -286,6 +345,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	s.mu.Unlock()
 
 	res, received := s.pollResult(ctx, ticketCh)
+	var closing bool
 	if !received {
 		// Counted before the receive, read by deliver after its send: see
 		// deliver's readied. Only with at most one call in flight, the one
@@ -302,6 +362,8 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		case res = <-ticketCh:
 			received = true
 		case <-ctx.Done():
+		case <-s.closing:
+			closing = true
 		}
 		if counted {
 			s.parkedWaiters.Add(-1)
@@ -317,6 +379,27 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 			return callResult{}, 0, res.err
 		}
 		return res, takeID, nil
+	}
+
+	if closing {
+		// Handle is closing. Detach the waiter immediately without releasing
+		// its worker permit early (I4); deliver or close() will reclaim the
+		// permit once the worker actually stops.
+		s.mu.Lock()
+		select {
+		case <-ticketCh:
+			s.recycleWaitChanLocked(ticketCh)
+			takeID := s.collectLocked(ticket)
+			s.mu.Unlock()
+			s.discardTake(takeID)
+			return callResult{}, 0, s.closedErr()
+		default:
+			delete(s.pending, ticket)
+			s.recycleWaitChanLocked(ticketCh)
+		}
+		s.abandoned[ticket] = struct{}{}
+		s.mu.Unlock()
+		return callResult{}, 0, s.closedErr()
 	}
 
 	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
@@ -406,6 +489,8 @@ func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res c
 		if i&7 == 7 {
 			select {
 			case <-done:
+				return callResult{}, false
+			case <-s.closing:
 				return callResult{}, false
 			default:
 			}

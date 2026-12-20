@@ -86,6 +86,10 @@ func drainPipe(s *handleState) {
 		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
 		// the reader's buffer, so they are copied out before the next read.
 		if inline {
+			if s.closed.Load() {
+				handOff(ticket, callResult{err: errDrainClosed}, 0)
+				continue
+			}
 			var out []byte
 			if len(inlineData) > 0 {
 				out = make([]byte, len(inlineData))
