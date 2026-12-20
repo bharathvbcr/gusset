@@ -200,10 +200,18 @@ func nightlyReportViolations(lines []string) []string {
 		case "report":
 			report = jl
 		case "miri":
-			v, ok := jobKey(jl, "timeout-minutes")
-			n, err := strconv.Atoi(v)
-			if !ok || err != nil || n <= 0 || n > 240 {
-				out = append(out, "miri: timeout-minutes is "+strconv.Quote(v)+"; want 1..240")
+			if _, reusable := jobKey(jl, "uses"); reusable {
+				v, ok := jobWithKey(jl, "timeout_minutes")
+				n, err := strconv.Atoi(v)
+				if !ok || err != nil || n <= 0 || n > 240 {
+					out = append(out, "miri: with.timeout_minutes is "+strconv.Quote(v)+"; want 1..240")
+				}
+			} else {
+				v, ok := jobKey(jl, "timeout-minutes")
+				n, err := strconv.Atoi(v)
+				if !ok || err != nil || n <= 0 || n > 240 {
+					out = append(out, "miri: timeout-minutes is "+strconv.Quote(v)+"; want 1..240")
+				}
 			}
 			miriBound = true
 			others = append(others, name)
@@ -292,5 +300,81 @@ func TestPlantedNightlyReportGapsAreCaught(t *testing.T) {
 	unbounded := strings.Replace(plantedNightly, "    runs-on: ubuntu-latest\n    steps:\n      - run: cargo miri", "    runs-on: ubuntu-latest\n    timeout-minutes: 360\n    steps:\n      - run: cargo miri", 1)
 	if got := strings.Join(nightlyReportViolations(strings.Split(unbounded, "\n")), "\n"); !strings.Contains(got, `timeout-minutes is "360"`) {
 		t.Errorf("a 6 h Miri bound was not reported; got:\n%s", got)
+	}
+	reusableUnbounded := strings.Replace(plantedNightly,
+		"    runs-on: ubuntu-latest\n    steps:\n      - run: cargo miri test -p gusset --lib",
+		"    uses: ./.github/workflows/miri-reusable.yml\n    with:\n      timeout_minutes: 360", 1)
+	if got := strings.Join(nightlyReportViolations(strings.Split(reusableUnbounded, "\n")), "\n"); !strings.Contains(got, `with.timeout_minutes is "360"`) {
+		t.Errorf("a 6 h reusable Miri bound was not reported; got:\n%s", got)
+	}
+	reusableMissing := strings.Replace(plantedNightly,
+		"    runs-on: ubuntu-latest\n    steps:\n      - run: cargo miri test -p gusset --lib",
+		"    uses: ./.github/workflows/miri-reusable.yml", 1)
+	if got := strings.Join(nightlyReportViolations(strings.Split(reusableMissing, "\n")), "\n"); !strings.Contains(got, `with.timeout_minutes is ""`) {
+		t.Errorf("a reusable Miri call without timeout_minutes was not reported; got:\n%s", got)
+	}
+}
+
+// TestMiriReusableWorkflowCallersStayInSync verifies that both matrix.yml and
+// nightly.yml invoke the shared miri-reusable.yml workflow with bounded
+// timeouts, the 40-test floor, and the same RUST_NIGHTLY pin as their workflow
+// env.
+func TestMiriReusableWorkflowCallersStayInSync(t *testing.T) {
+	all := workflows(t)
+	if _, ok := all["miri-reusable.yml"]; !ok {
+		t.Fatal("missing .github/workflows/miri-reusable.yml")
+	}
+	specs := []struct {
+		file       string
+		maxTimeout int
+		seedRange  string
+	}{
+		{"matrix.yml", 30, "0..4"},
+		{"nightly.yml", 240, "0..32"},
+	}
+	rustNightlyLine := regexp.MustCompile(`^  RUST_NIGHTLY:\s*(\S+)`)
+	for _, s := range specs {
+		lines := all[s.file]
+		var envPin string
+		for _, l := range lines {
+			if m := rustNightlyLine.FindStringSubmatch(l); m != nil {
+				envPin = strings.Trim(m[1], `"'`)
+				break
+			}
+		}
+		if envPin == "" {
+			t.Fatalf("%s: missing top-level RUST_NIGHTLY env pin", s.file)
+		}
+		var miriJob []string
+		for _, job := range splitJobs(lines) {
+			jl := strings.Split(job, "\n")
+			if jobName(jl) == "miri" {
+				miriJob = jl
+				break
+			}
+		}
+		if miriJob == nil {
+			t.Errorf("%s: missing miri job", s.file)
+			continue
+		}
+		if uses, _ := jobKey(miriJob, "uses"); strings.Trim(uses, `"'`) != "./.github/workflows/miri-reusable.yml" {
+			t.Errorf("%s miri: uses = %q, want ./.github/workflows/miri-reusable.yml", s.file, uses)
+		}
+		if pin, _ := jobWithKey(miriJob, "rust_nightly"); pin != envPin {
+			t.Errorf("%s miri: with.rust_nightly = %q, want %q (matching RUST_NIGHTLY)", s.file, pin, envPin)
+		}
+		if tv, _ := jobWithKey(miriJob, "timeout_minutes"); tv == "" {
+			t.Errorf("%s miri: missing with.timeout_minutes", s.file)
+		} else if n, err := strconv.Atoi(tv); err != nil || n <= 0 || n > s.maxTimeout {
+			t.Errorf("%s miri: with.timeout_minutes = %q, want 1..%d", s.file, tv, s.maxTimeout)
+		}
+		if mv, _ := jobWithKey(miriJob, "min_passed"); mv == "" {
+			t.Errorf("%s miri: missing with.min_passed", s.file)
+		} else if n, err := strconv.Atoi(mv); err != nil || n < 40 {
+			t.Errorf("%s miri: with.min_passed = %q, want >= 40", s.file, mv)
+		}
+		if sr, _ := jobWithKey(miriJob, "seed_range"); sr != s.seedRange {
+			t.Errorf("%s miri: with.seed_range = %q, want %q", s.file, sr, s.seedRange)
+		}
 	}
 }
