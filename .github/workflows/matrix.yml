@@ -844,6 +844,32 @@ jobs:
           fi
           echo "Go correctly refused non-cgo and Windows builds"
 
+      # R2: Cargo omits profile-level panic overrides from CARGO_CFG_PANIC in build.rs,
+      # so crates/gusset/src/lib.rs enforces #[cfg(not(panic = "unwind"))] with compile_error!.
+      # Assert both release and dev profile overrides fail with the declared R2 error.
+      - name: Panic=abort profile overrides must fail with a named error (R2)
+        run: |
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::release panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          if CARGO_PROFILE_DEV_PANIC=abort cargo check --locked -p gusset 2>err.txt; then
+            echo "::error::CARGO_PROFILE_DEV_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::dev panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile overrides correctly refused with the declared R2 error"
+
   bench:
     name: Benchmarks (R15)
     runs-on: ubuntu-latest
