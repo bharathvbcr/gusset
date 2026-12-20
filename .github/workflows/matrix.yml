@@ -66,7 +66,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       # The lint job runs clippy on x86_64 Linux only, so cfg(target_os =
@@ -146,11 +146,12 @@ jobs:
         if: success() || failure()
         run: sh bench/record_test.sh
 
-  # go.mod declares Go 1.27 (owner override of latest-minus-one, 2026-11-16,
-  # DECISIONS). Every other lane floats on the newest 1.27.x patch; this one
-  # pins the floor patch, 1.27.0, so behaviour that changed in a later patch
-  # (a runtime fix, a new go command check such as the LTO-section refusal of
-  # 1.27.4) is not mistaken for something the floor has.
+  # go.mod declares Go 1.27.5 (DECISIONS, 2026-12-19). Every setup-go step
+  # names that exact patch, so this lane and the others run the same release
+  # today; what this one adds is GOTOOLCHAIN=local, which fails if go.mod's
+  # go line ever moves past the floor the workflow installs instead of
+  # silently downloading a newer toolchain. The job name is a required check:
+  # keep it when the floor patch moves.
   go-floor:
     name: Go 1.27 floor
     runs-on: ubuntu-latest
@@ -168,7 +169,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.0'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build Rust static library
@@ -210,7 +211,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build Rust static library
@@ -255,7 +256,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Clippy
@@ -304,15 +305,13 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt, llvm-tools
 
-      # Floats on the 1.27 line so govulncheck scans the newest standard
-      # library; staticcheck's version is pinned in tools/ci/versions.env.
-      # check-latest ensures setup-go fetches the newest 1.27.x patch instead
-      # of stopping at an older 1.27.x pre-installed in the runner toolcache.
+      # The exact Go patch go.mod declares, so govulncheck scans that
+      # standard library; staticcheck's version is pinned in
+      # tools/ci/versions.env. Bump both together on a Go patch release.
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
-          check-latest: true
+          go-version: '1.27.5'
           cache: false
 
       - name: Install the pinned lint tools
@@ -381,7 +380,7 @@ jobs:
           toolchain: stable
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
       - name: Build Rust release
         run: cargo build --locked --release
@@ -406,7 +405,7 @@ jobs:
           toolchain: stable
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
       - name: Build Rust release
         run: cargo build --locked --release
@@ -442,7 +441,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build Rust release
@@ -476,7 +475,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build Rust release
@@ -553,7 +552,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       # Platform-specific tests live in _linux/_darwin files, so no test skips on
@@ -608,16 +607,17 @@ jobs:
   # toolchain setup as the musl job below.
   #
   # The image is pinned by the digest of the multi-arch index that
-  # golang:1.27-alpine resolved to on 2026-10-24 (Go 1.27.3 on Alpine 3.24.3,
-  # built 2026-10-21; its linux/amd64 manifest is sha256:bff16a94...). A tag
-  # can be moved under a required check; a digest cannot. The cost is that this
-  # job no longer floats with the Go 1.27.x patch the other jobs get from
-  # setup-go: it tests Go 1.27.3 until the digest is bumped. Bump both musl jobs
-  # together (tests/ci fails if they differ):
+  # golang:1.27.5-alpine resolved to on 2026-12-19 (the same index as
+  # golang:1.27-alpine and golang:1.27.5-alpine3.25 that day; image config
+  # GOLANG_VERSION=1.27.5, created 2026-12-16; its linux/amd64 manifest is
+  # sha256:bb0124fd...). A tag can be moved under a required check; a digest
+  # cannot. Every setup-go step names the same Go patch, so bump the digest
+  # with go.mod's go line and the setup-go pins. Bump both musl jobs together
+  # (tests/ci fails if they differ):
   #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
   #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
-  #     https://registry-1.docker.io/v2/library/golang/manifests/1.27-alpine
-  # or `crane digest golang:1.27-alpine`; take docker-content-digest.
+  #     https://registry-1.docker.io/v2/library/golang/manifests/1.27.5-alpine
+  # or `crane digest golang:1.27.5-alpine`; take docker-content-digest.
   #
   # apk packages are not version-pinned. Alpine's index keeps only the newest
   # build of each package, so `build-base=0.5-r4` stops resolving the day Alpine
@@ -630,7 +630,7 @@ jobs:
     name: R14 sealed staticlibs (musl)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -689,7 +689,7 @@ jobs:
     name: musl (I5, R8)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -718,8 +718,8 @@ jobs:
         run: cargo build --locked --release
 
       # build-base brings binutils, whose objcopy removes the archive's LTO
-      # sections. The image's Go is older than 1.27.4 today; this keeps the job
-      # working the day the pinned image moves.
+      # sections. The image's Go (1.27.5) has the LTO-section refusal of 1.27.4,
+      # so the job cannot link without this step.
       - name: Stage the archive cgo links
         run: go generate ./internal/ffi
 
@@ -819,7 +819,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Non-cgo and Windows Go builds must fail with a named error
@@ -872,7 +872,7 @@ jobs:
           toolchain: stable
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Install benchstat
@@ -1054,7 +1054,7 @@ jobs:
           toolchain: stable
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
       - name: Build Rust release
         run: cargo build --locked --release
