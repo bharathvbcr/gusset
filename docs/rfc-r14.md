@@ -180,7 +180,7 @@ scenario.
 | Panic runtime, payloads, `catch_unwind` | ✅ | | concurrent panics in all three archives |
 | Panic hook (`set_hook`) | ✅ | | B's exact hook count; the nolto naive link breaks it |
 | Personality routine | ✅ (local, plus a renamed `DW.ref` group on ELF) | | nocomdat control |
-| Unwinder (`_Unwind_*`) | on musl ✅ (std bundles libunwind, and the seal localizes it) | on glibc and darwin ✅ (libgcc_s / libSystem, language-agnostic, finds FDEs by PC) | musl and glibc legs |
+| Unwinder (`_Unwind_*`) | on musl ✅ (std bundles libunwind under default `+crt-static` / `static-pie`, and the seal localizes it; `-C target-feature=-crt-static` also links and seals cleanly against dynamic Alpine cgo) | on glibc and darwin ✅ (libgcc_s / libSystem, language-agnostic, finds FDEs by PC) | musl, `r14-musl-beta`, and glibc legs |
 | `#[global_allocator]` | ✅ | | allocator check: B's 64 MiB invisible to A and Gusset |
 | `thread_local!`, std's panic count | ✅ | | thread-local check: 200 alternating panics on one OS thread |
 | libc heap, pthreads, signal dispositions, fds | | ✅ | the system's |
