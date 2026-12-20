@@ -1,6 +1,6 @@
 module github.com/bharathvbcr/gusset/bench/alternatives
 
-go 1.27
+go 1.27.5
 
 // Isolated benchmark module for alternative Go-to-Rust boundary baselines.
 // Keeps purego, wazero, grpc, and protobuf out of the root module's go.mod
