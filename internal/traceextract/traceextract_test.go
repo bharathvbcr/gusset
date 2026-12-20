@@ -60,7 +60,7 @@ func TestExtract_ExtractorPrecedenceAndFallback(t *testing.T) {
 	}
 
 	// Nil context: returns ok == false, err == nil.
-	//nolint:staticcheck // intentionally testing nil context safety
+	//lint:ignore SA1012 intentionally testing nil context safety
 	tid, sid, ok, err = Extract(nil, func(context.Context) ([16]byte, [8]byte, bool) {
 		t.Fatal("extractor should not be called for nil ctx")
 		return [16]byte{}, [8]byte{}, false
