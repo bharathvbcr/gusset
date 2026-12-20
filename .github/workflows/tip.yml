@@ -43,7 +43,7 @@ jobs:
       #   found packages main (build.go) and building_Go_requires_Go_1_26_0_or_later (notgo126.go) in /home/runner/gotip/src/cmd/dist
       # make.bash takes the first `go` on PATH when GOROOT_BOOTSTRAP is unset,
       # and ubuntu-latest still has Go 1.24 in the toolcache. The pin matches
-      # the matrix (1.27.x), which is ahead of that floor.
+      # the matrix (1.27.5), which is ahead of that floor.
       - name: Set up Go bootstrap
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
