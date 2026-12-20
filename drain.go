@@ -11,7 +11,10 @@ import (
 
 // drainPipe reads completion records from the pipe and routes each result.
 func drainPipe(s *handleState) {
-	defer close(s.drainDone)
+	defer func() {
+		s.signalStop()
+		close(s.drainDone)
+	}()
 	tr := newTicketReader(s.pipe)
 	if s.ring.Owner != nil {
 		tr.attachRing(s.ring)

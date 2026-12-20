@@ -197,10 +197,15 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 		return 0, err
 	}
 
+	// Fail fast when the caller's context is already cancelled or expired,
+	// avoiding semaphore channel traffic and select setup on the hot path.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
 	// Acquire semaphore slot and enforce maxUncollected backpressure without
 	// holding a pool permit across an unbounded uncollected wait. stopCh closes
-	// immediately on handle close or poison; drainDone closes when the reader
-	// stops for good.
+	// on handle close, poison, or completion-reader exit.
 	for {
 		select {
 		case s.sem <- struct{}{}:
@@ -211,8 +216,6 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 				return 0, s.closedErr()
 			}
 			return 0, errHandlePoisoned
-		case <-s.drainDone:
-			return 0, s.closedErr()
 		}
 
 		// In Go, select chooses pseudo-randomly when multiple channels are ready.
@@ -273,8 +276,6 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 					return 0, s.closedErr()
 				}
 				return 0, errHandlePoisoned
-			case <-s.drainDone:
-				return 0, s.closedErr()
 			}
 		}
 	}
