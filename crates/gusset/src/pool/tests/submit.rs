@@ -1,7 +1,7 @@
 use super::{make_pipe, read_ticket, Must, INJECT_LOCK, REGISTRY_TEST_LOCK};
 use crate::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use crate::pool::{
-    lock_recover, register_engine, reserve_id, Handle, JobOutput, JobResult, ID_CEILING,
+    lock_recover, register_engine, reserve_id, sys, Handle, JobOutput, JobResult, ID_CEILING,
     MAX_INLINE_INPUT,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// already closed, that insert is a leak the worker will never clear unless
 /// the refused send takes it back out.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn submit_does_not_leave_a_cancel_flag_when_the_sender_is_gone() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -43,10 +42,7 @@ fn submit_does_not_leave_a_cancel_flag_when_the_sender_is_gone() {
     );
 
     handle.close().must("close");
-    // SAFETY: the read end is still owned by this test; close() took the write end.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// Advancing an id counter past the 63-bit ceiling wraps it onto ids that are
@@ -78,7 +74,6 @@ fn ids_stop_at_the_ceiling_instead_of_wrapping() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
 fn tickets_are_unique_across_handles() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let header = CallHeader {
@@ -108,10 +103,8 @@ fn tickets_are_unique_across_handles() {
     }
     a.close().must("close");
     b.close().must("close");
-    unsafe {
-        libc::close(ra);
-        libc::close(rb);
-    }
+    sys::test_pipe::close(ra);
+    sys::test_pipe::close(rb);
 }
 
 /// `SyncSender::send` blocks when the queue is full. Held across the sender
@@ -119,7 +112,6 @@ fn tickets_are_unique_across_handles() {
 /// the cancel-flag leak. `try_send` fails in microseconds and leaves
 /// `in_flight` unchanged.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn submit_on_a_full_queue_fails_without_blocking_or_leaking() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -175,16 +167,13 @@ fn submit_on_a_full_queue_fails_without_blocking_or_leaking() {
     assert!(accepted > 0, "the queue should accept at least one job");
 
     handle.close().must("close");
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// Large `JobResult::Ok` used to be copied into a fresh `RawBuffer` inside
 /// `gusset_take` — on the cgo thread, with an M pinned for the memcpy.
 /// Promoting on the worker keeps take() a pointer return (R16 egress).
 #[test]
-#[cfg_attr(miri, ignore)]
 fn large_ok_result_is_promoted_off_the_cgo_thread() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -245,9 +234,7 @@ fn large_ok_result_is_promoted_off_the_cgo_thread() {
 
     let _ = handle.buf_free(buf_id);
     handle.close().must("close");
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// `NewBuffer` reaches Rust through `gusset_buf_alloc`. That export, not
@@ -255,7 +242,6 @@ fn large_ok_result_is_promoted_off_the_cgo_thread() {
 /// returning the id is otherwise accepted, and the waiter's free releases
 /// memory Go still views.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn gusset_buf_alloc_marks_the_buffer_caller_held() {
     use crate::ffi::gusset_buf_alloc;
     use crate::ffi::status::{FfiStatus, FFI_OK};
@@ -328,9 +314,7 @@ fn gusset_buf_alloc_marks_the_buffer_caller_held() {
 
     let _ = handle.buf_free(id);
     handle.close().must("close");
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// The engine registry is one per process, so an engine can hold a buffer id
@@ -339,7 +323,6 @@ fn gusset_buf_alloc_marks_the_buffer_caller_held() {
 /// caller received B's bytes with no error, and A's buffer was never returned.
 /// A foreign id must be unknown on every handle but its own.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_foreign_handles_buffer_id_is_refused_as_an_output() {
     const OPCODE_RETURN_FOREIGN: u32 = 9202;
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
@@ -407,17 +390,14 @@ fn a_foreign_handles_buffer_id_is_refused_as_an_output() {
     let _ = b.buf_free(b_id);
     a.close().must("close a");
     b.close().must("close b");
-    unsafe {
-        libc::close(ra);
-        libc::close(rb);
-    }
+    sys::test_pipe::close(ra);
+    sys::test_pipe::close(rb);
 }
 
 /// R16: a raw inline slice above 4 KiB must be refused, not memcpy'd on the
 /// submit path. The Go side parks an M for the whole cgo call; a 1 MiB copy
 /// here is exactly the long cgo call the submit-and-return contract forbids.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn submit_rejects_inline_input_over_4kib() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -445,10 +425,7 @@ fn submit_rejects_inline_input_over_4kib() {
     }
 
     handle.close().must("close");
-    // SAFETY: the read end is still owned by this test; close() took the write end.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// Submits racing `close` either queue a unit the workers finish, or are
@@ -460,18 +437,13 @@ fn submit_rejects_inline_input_over_4kib() {
 /// flag is left for `in_flight` (which `gusset_shutdown` waits on) and no
 /// later submit is accepted.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
     let (r, w) = make_pipe();
     let handle = match Handle::open(2, w) {
         Ok(h) => h,
         Err(e) => panic!("open failed: {}", e),
     };
-    // SAFETY: fcntl on the read end this test owns. Completions are drained so
-    // a full pipe never holds a worker in its write backoff.
-    unsafe {
-        libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK);
-    }
+    sys::test_pipe::set_nonblocking(r).must("set_nonblocking");
     let header = CallHeader {
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
         ..Default::default()
@@ -484,10 +456,9 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
         scope.spawn(|| {
             let mut sink = [0u8; 4096];
             while !stop.load(Ordering::Acquire) {
-                // SAFETY: reading into a stack buffer from a descriptor this test owns.
-                let n = unsafe { libc::read(r, sink.as_mut_ptr().cast(), sink.len()) };
-                if n <= 0 {
-                    std::thread::yield_now();
+                match sys::test_pipe::read(r, &mut sink) {
+                    Ok(n) if n > 0 => {}
+                    _ => std::thread::yield_now(),
                 }
             }
         });
@@ -529,8 +500,5 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
         "a submit was accepted after close returned"
     );
     assert_eq!(handle.in_flight(), 0, "a refused submit left a cancel flag");
-    // SAFETY: the read end is still owned by this test; close() took the write end.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }

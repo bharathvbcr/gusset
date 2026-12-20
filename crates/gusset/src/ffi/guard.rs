@@ -3,7 +3,9 @@
 
 use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
 use crate::pool::PoolError;
-use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
+#[cfg(not(kani))]
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{set_hook, take_hook};
 use std::ptr;
 
 use std::sync::{Mutex, Once};
@@ -140,11 +142,11 @@ fn truncate_payload(mut s: String) -> String {
 /// never completed. A payload thrown by that destructor is leaked, not dropped:
 /// it may be another bomb, and recursing into it has no bound.
 pub fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
-    if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+    if let Err(second) = catch_unwind_or_kani(move || drop(payload)) {
         // The ordinary `panic!` payloads cannot panic when dropped. Forgetting
         // them leaked a box on every panicking destructor (Miri flags it).
         if second.is::<&'static str>() || second.is::<String>() {
-            let _ = catch_unwind(AssertUnwindSafe(move || drop(second)));
+            let _ = catch_unwind_or_kani(move || drop(second));
         } else {
             std::mem::forget(second);
         }
@@ -160,12 +162,11 @@ pub fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
 /// Consumes the payload and disposes of it through [`drop_panic_payload`]. Take
 /// the panic location first: disposal discards any location its own panic records.
 pub fn extract_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
-    let msg = catch_unwind(AssertUnwindSafe(|| describe_panic_payload(&*payload))).unwrap_or_else(
-        |desc_err| {
+    let msg =
+        catch_unwind_or_kani(|| describe_panic_payload(&*payload)).unwrap_or_else(|desc_err| {
             drop_panic_payload(desc_err);
             "Unknown Rust panic payload (description panicked)".to_string()
-        },
-    );
+        });
     drop_panic_payload(payload);
     msg
 }
@@ -253,6 +254,47 @@ impl From<&str> for FfiError {
     }
 }
 
+/// Runs `f` behind `std::panic::catch_unwind` on real builds, invoking `on_panic`
+/// if it unwinds. Under `cfg(kani)` (where `panic = "abort"` is required), runs `f`
+/// directly so Kani does not walk unreachable panic-disposal code.
+#[inline]
+pub(crate) fn catch_unwind_or<F, P, R>(f: F, on_panic: P) -> R
+where
+    F: FnOnce() -> R,
+    P: FnOnce(Box<dyn std::any::Any + Send>) -> R,
+{
+    #[cfg(not(kani))]
+    {
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(val) => val,
+            Err(payload) => on_panic(payload),
+        }
+    }
+    #[cfg(kani)]
+    {
+        let _ = on_panic;
+        f()
+    }
+}
+
+/// Runs `f` behind `std::panic::catch_unwind` on real builds, and directly
+/// under `cfg(kani)` (where `panic = "abort"` is required and Kani's codegen
+/// does not support the `catch_unwind` intrinsic).
+#[inline]
+pub(crate) fn catch_unwind_or_kani<F, R>(f: F) -> std::thread::Result<R>
+where
+    F: FnOnce() -> R,
+{
+    #[cfg(not(kani))]
+    {
+        catch_unwind(AssertUnwindSafe(f))
+    }
+    #[cfg(kani)]
+    {
+        Ok(f())
+    }
+}
+
 /// Executes a closure behind the panic firewall, populates `status` (R1, R2, R3)
 /// and returns the failure code, whatever `status` is.
 ///
@@ -278,40 +320,47 @@ where
     // Go reuses OS threads across cgo calls; drop any location an earlier,
     // already-handled panic on this thread left behind (see execute_unit).
     let _ = take_panic_location();
-    let unwind_result = catch_unwind(AssertUnwindSafe(f));
 
-    match unwind_result {
-        Ok(Ok(val)) => {
-            if !status.is_null() {
-                unsafe {
-                    (*status).code = FFI_OK;
+    catch_unwind_or(
+        || match f() {
+            Ok(val) => {
+                if !status.is_null() {
+                    unsafe {
+                        (*status).code = FFI_OK;
+                    }
                 }
+                Ok(val)
             }
-            Ok(val)
-        }
-        Ok(Err(ffi_err)) => {
-            if !status.is_null() {
-                // Capped like a panic payload. An engine's Err(String) is as
-                // unbounded as its input, and Go reads at most 64 KiB of a
-                // status message, cutting wherever that lands.
-                let msg = truncate_payload(ffi_err.msg);
-                let bytes = msg.as_bytes();
-                // No location is a null file, not a placeholder name: the
-                // field is read as a path in this crate.
-                let (file_ptr, file_len) = match ffi_err.file {
-                    Some(f) => (f.as_ptr(), f.len()),
-                    None => (ptr::null(), 0),
-                };
-                unsafe {
-                    ptr::write(
-                        status,
-                        FfiStatus::new_err(ffi_err.code, bytes, file_ptr, file_len, ffi_err.line),
-                    );
+            Err(ffi_err) => {
+                if !status.is_null() {
+                    // Capped like a panic payload. An engine's Err(String) is as
+                    // unbounded as its input, and Go reads at most 64 KiB of a
+                    // status message, cutting wherever that lands.
+                    let msg = truncate_payload(ffi_err.msg);
+                    let bytes = msg.as_bytes();
+                    // No location is a null file, not a placeholder name: the
+                    // field is read as a path in this crate.
+                    let (file_ptr, file_len) = match ffi_err.file {
+                        Some(f) => (f.as_ptr(), f.len()),
+                        None => (ptr::null(), 0),
+                    };
+                    unsafe {
+                        ptr::write(
+                            status,
+                            FfiStatus::new_err(
+                                ffi_err.code,
+                                bytes,
+                                file_ptr,
+                                file_len,
+                                ffi_err.line,
+                            ),
+                        );
+                    }
                 }
+                Err(ffi_err.code)
             }
-            Err(ffi_err.code)
-        }
-        Err(panic_payload) => {
+        },
+        |panic_payload| {
             // Location first: disposing of the payload can panic again and record
             // the destructor's location over the one that caused this failure.
             let loc = take_panic_location();
@@ -322,12 +371,9 @@ where
                 } else {
                     (ptr::null(), 0, 0)
                 };
-                let status_res = catch_unwind(AssertUnwindSafe(|| {
-                    FfiStatus::new_err(FFI_PANIC, msg.as_bytes(), file_ptr, file_len, line)
-                }));
-                let st = match status_res {
-                    Ok(s) => s,
-                    Err(p) => {
+                let st = catch_unwind_or(
+                    || FfiStatus::new_err(FFI_PANIC, msg.as_bytes(), file_ptr, file_len, line),
+                    |p| {
                         drop_panic_payload(p);
                         FfiStatus {
                             code: FFI_PANIC,
@@ -337,15 +383,15 @@ where
                             file_len,
                             line,
                         }
-                    }
-                };
+                    },
+                );
                 unsafe {
                     ptr::write(status, st);
                 }
             }
             Err(FFI_PANIC)
-        }
-    }
+        },
+    )
 }
 
 /// Pointer-level tests of the firewall and of status message ownership. Pure

@@ -19,7 +19,24 @@ use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
 // outside this crate's `src`.
 #[path = "../../../../../tests/rust/common/mod.rs"]
 mod common;
-use common::{make_pipe, read_ticket, Must};
+use common::Must;
+
+fn make_pipe() -> (i32, i32) {
+    sys::test_pipe::make_pipe()
+}
+
+fn read_ticket(r: i32) -> u64 {
+    let mut buf = [0u8; 8];
+    let mut got = 0;
+    while got < 8 {
+        match sys::test_pipe::read(r, &mut buf[got..]) {
+            Ok(0) => panic!("pipe closed before ticket arrived"),
+            Ok(n) => got += n,
+            Err(e) => panic!("read_ticket failed: {e}"),
+        }
+    }
+    u64::from_ne_bytes(buf)
+}
 
 /// Number of further worker spawns to allow before failing, or -1 to disable.
 ///
@@ -80,14 +97,18 @@ pub(super) fn spawn_should_fail() -> bool {
 /// sentinel and reading it off the far end tests identity, not just liveness.
 fn still_the_same_pipe(write_fd: i32, read_fd: i32) -> bool {
     let out: [u8; 1] = [0xA5];
-    // SAFETY: writing one byte from a valid stack buffer to a candidate fd.
-    let n = unsafe { libc::write(write_fd, out.as_ptr() as *const libc::c_void, 1) };
+    let n = match sys::test_pipe::write(write_fd, &out) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
     if n != 1 {
         return false;
     }
     let mut back = [0u8; 1];
-    // SAFETY: reading one byte into a valid stack buffer.
-    let n = unsafe { libc::read(read_fd, back.as_mut_ptr() as *mut libc::c_void, 1) };
+    let n = match sys::test_pipe::read(read_fd, &mut back) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
     n == 1 && back[0] == 0xA5
 }
 
@@ -97,11 +118,7 @@ fn still_the_same_pipe(write_fd: i32, read_fd: i32) -> bool {
 /// drop on a late failure path ran `close()` on a descriptor ownership had never
 /// transferred for. The caller then closed it again, and in a process that had
 /// meanwhile opened a file, the second close landed on an unrelated descriptor.
-///
-/// Miri cannot run pipe(2) or the worker threads, so this is skipped there; the
-/// fd-ownership logic it covers is not the kind Miri checks for.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn failed_open_leaves_the_completion_fd_with_the_caller() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -129,11 +146,8 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
     );
     assert_fd_flags_untouched(w, "an open that failed spawning its workers");
 
-    // SAFETY: both descriptors are still owned by this test.
-    unsafe {
-        libc::close(w);
-        libc::close(r);
-    }
+    sys::test_pipe::close(w);
+    sys::test_pipe::close(r);
 }
 
 /// The completion descriptor is closed by exactly one `close(2)`, however many
@@ -142,7 +156,6 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
 /// another thread's file once the number is reused, which no deterministic
 /// test can arrange.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn the_completion_descriptor_is_closed_by_exactly_one_close() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -152,8 +165,8 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
         handle.release_pipe_with(|fd| {
             sys::close_fd_with(fd, |f| {
                 closes.push(f);
-                // SAFETY: `f` is the descriptor this handle owns.
-                unsafe { libc::close(f) }
+                sys::test_pipe::close(f);
+                0
             })
         });
     }
@@ -165,8 +178,7 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
 
     // The real close path finds nothing left to close.
     handle.close().must("close");
-    // SAFETY: the read end belongs to this test.
-    unsafe { libc::close(r) };
+    sys::test_pipe::close(r);
 }
 
 /// A release after the first reaches the real `close(2)` with -1, never with
@@ -187,7 +199,6 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
 /// `close_fd` itself is out of scope here, as in the count test: it is accepted
 /// by design (see `sys::close_fd`).
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -207,31 +218,26 @@ fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
          must swap the number out for -1, not read it"
     );
 
-    // SAFETY: `w` was never closed by the handle, so this test still owns it,
-    // as it does the read end.
-    unsafe {
-        libc::close(w);
-        libc::close(r);
-    }
+    sys::test_pipe::close(w);
+    sys::test_pipe::close(r);
 }
 
 /// Fails if `fd` carries O_NONBLOCK, or (on Darwin) F_SETNOSIGPIPE: the two
 /// flags `open` sets on a descriptor it takes ownership of.
 fn assert_fd_flags_untouched(fd: i32, what: &str) {
-    // SAFETY: F_GETFL on a descriptor the caller owns reads its status flags.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    assert!(flags >= 0, "F_GETFL failed on the caller's descriptor");
-    assert_eq!(
-        flags & libc::O_NONBLOCK,
-        0,
+    assert!(
+        !sys::test_pipe::is_nonblocking(fd),
         "{what} left the caller's descriptor O_NONBLOCK: a refused open must not \
              mutate a descriptor it never took"
     );
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
+    #[cfg(all(
+        not(miri),
+        any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "watchos",
+            target_os = "tvos"
+        )
     ))]
     {
         // XNU's F_GETNOSIGPIPE (sys/fcntl.h); libc exports only SO_NOSIGPIPE.
@@ -253,7 +259,6 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
 /// descriptor whose ownership never transferred, and the caller went on
 /// writing to it with EAGAIN it had not asked for.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn refused_open_does_not_mutate_the_callers_descriptor() {
     let (r, w) = make_pipe();
 
@@ -268,11 +273,8 @@ fn refused_open_does_not_mutate_the_callers_descriptor() {
         "a refused open closed the caller's descriptor"
     );
 
-    // SAFETY: both descriptors are still owned by this test.
-    unsafe {
-        libc::close(w);
-        libc::close(r);
-    }
+    sys::test_pipe::close(w);
+    sys::test_pipe::close(r);
 }
 
 /// A worker's stack is 8 MiB because Gusset asked for it (I5, R8).
@@ -281,7 +283,6 @@ fn refused_open_does_not_mutate_the_callers_descriptor() {
 /// A deep-recursion probe cannot distinguish this from the platform default on
 /// glibc or darwin, which is why R8 previously had no gate outside a musl host.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn worker_stack_is_explicitly_sized_not_inherited() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -301,21 +302,7 @@ fn worker_stack_is_explicitly_sized_not_inherited() {
     };
 
     // Drain the completion ticket so the worker never blocks writing it.
-    let mut buf = [0u8; 8];
-    let mut got = 0usize;
-    while got < buf.len() {
-        // SAFETY: reading into a valid stack buffer from the pipe's read end.
-        let n = unsafe {
-            libc::read(
-                r,
-                buf.as_mut_ptr().add(got) as *mut libc::c_void,
-                buf.len() - got,
-            )
-        };
-        assert!(n > 0, "completion pipe read failed");
-        got += n as usize;
-    }
-    assert_eq!(u64::from_ne_bytes(buf), ticket);
+    assert_eq!(read_ticket(r), ticket);
 
     let result = match handle.take(ticket) {
         Ok(r) => r,
@@ -345,10 +332,7 @@ fn worker_stack_is_explicitly_sized_not_inherited() {
     );
 
     handle.close().must("close");
-    // SAFETY: the read end is still owned by this test; close() took the write end.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// The thread whose `Handle::open` sizes the pipe for bare tickets only,
@@ -363,14 +347,7 @@ pub(super) fn force_ticket_only() -> bool {
 
 /// True once the pipe has a completion to read, within `ms`.
 fn completion_ready_within(read_fd: i32, ms: i32) -> bool {
-    let mut pfd = libc::pollfd {
-        fd: read_fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd on the stack.
-    let n = unsafe { libc::poll(&mut pfd, 1, ms) };
-    n == 1 && pfd.revents & libc::POLLIN != 0
+    sys::test_pipe::poll_readable(read_fd, ms)
 }
 
 /// Trace id that makes the worker running the unit exit after completing
@@ -435,7 +412,6 @@ fn kill_workers(handle: &Handle, read_fd: i32, n: usize) {
 /// total failure (pool of 1) and a partial one (pool of 3, one of two
 /// replacements spawned before the failure).
 #[test]
-#[cfg_attr(miri, ignore)]
 fn failed_respawn_is_retried_by_the_next_submit() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let header = CallHeader {
@@ -492,10 +468,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
         );
 
         handle.close().must("close");
-        // SAFETY: the read end is still owned by this test.
-        unsafe {
-            libc::close(r);
-        }
+        sys::test_pipe::close(r);
     }
 }
 
@@ -509,144 +482,184 @@ fn failed_respawn_is_retried_by_the_next_submit() {
 /// itself alone and measures there.
 #[test]
 #[cfg(target_os = "linux")]
-#[cfg_attr(miri, ignore)]
 fn respawn_and_failed_open_release_threads_and_mappings() {
-    const CHILD: &str = "GUSSET_RESPAWN_HYGIENE_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let exe = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(e) => panic!("current_exe: {e}"),
+    #[cfg(miri)]
+    {
+        // Under Miri, subprocess re-exec and /proc/self are unavailable, but
+        // Miri itself checks for thread leaks and memory leaks directly. Run
+        // the same respawn and failed-open lifecycles in-process.
+        let _serialise = lock_recover(&INJECT_LOCK);
+        let header = CallHeader {
+            flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+            ..Default::default()
         };
-        let out = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "pool::tests::respawn_and_failed_open_release_threads_and_mappings",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            // glibc creates a malloc arena lazily, when a thread finds every
-            // existing one locked, and never unmaps it: a 132 KiB heap and
-            // the rest of its 64 MiB reservation, two lines of
-            // /proc/self/maps. How many arenas exist after N lifetimes
-            // depends on lock contention, up to 8 per CPU, so the count
-            // drifted by exactly those two lines in some runs and not
-            // others once Close gained its joiner thread. That is the
-            // allocator's cache, not a pool resource. One arena keeps
-            // malloc on the main heap, so every mmap left in the count is
-            // one the pool made: thread stacks and sigaltstacks. musl
-            // ignores the variable.
-            .env("MALLOC_ARENA_MAX", "1")
-            .output();
-        let out = match out {
-            Ok(o) => o,
-            Err(e) => panic!("re-exec failed: {e}"),
-        };
-        let text = String::from_utf8_lossy(&out.stdout).into_owned()
-            + &String::from_utf8_lossy(&out.stderr);
-        eprintln!("{text}");
-        assert!(out.status.success(), "isolated run failed");
-        assert!(
-            text.contains("1 passed"),
-            "isolated run did not run the test"
-        );
-        return;
-    }
-
-    use common::procfs::{baseline, maps, settled, usage};
-    // Before any handle exists: the count the baseline waits to see again.
-    let idle_threads = usage().threads;
-    let header = CallHeader {
-        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
-        ..Default::default()
-    };
-    let rounds: usize = std::env::var("GUSSET_HYGIENE_ROUNDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(250);
-
-    let lifetime = || {
         let (r, w) = make_pipe();
-        let handle = match Handle::open(4, w) {
-            Ok(h) => h,
-            Err(e) => panic!("open failed: {e}"),
-        };
-        // Two workers die and are respawned by the next submit.
-        kill_workers(&handle, r, 2);
-        if let Err(e) = handle.submit(header, &[0, 1], 0) {
-            panic!("submit failed: {e}");
-        }
+        let handle = Handle::open(2, w).must("open");
+        kill_workers(&handle, r, 1);
+        handle.submit(header, &[0, 1], 0).must("submit");
         assert!(completion_ready_within(r, 5_000));
         read_ticket(r);
-        // One more dies; its respawn fails once, then succeeds.
         kill_workers(&handle, r, 1);
         arm_spawn_failure(0);
         assert!(handle.submit(header, &[0, 1], 0).is_err());
         disarm_spawn_failure();
-        if let Err(e) = handle.submit(header, &[0, 1], 0) {
-            panic!("submit after a failed respawn failed: {e}");
-        }
+        handle.submit(header, &[0, 1], 0).must("submit after retry");
         assert!(completion_ready_within(r, 5_000));
         read_ticket(r);
-        assert_eq!(lock_recover(&handle.workers).len(), 4);
+        assert_eq!(lock_recover(&handle.workers).len(), 2);
         handle.close().must("close");
-        // SAFETY: the read end is still this test's.
-        unsafe {
-            libc::close(r);
-        }
-    };
-    let failed_open = || {
-        let (r, w) = make_pipe();
-        arm_spawn_failure(2);
-        let res = Handle::open(4, w);
-        disarm_spawn_failure();
-        assert!(res.is_err(), "injected spawn failure did not fail the open");
-        assert!(
-            still_the_same_pipe(w, r),
-            "failed open closed the caller's fd"
-        );
-        // SAFETY: both ends are still this test's.
-        unsafe {
-            libc::close(w);
-            libc::close(r);
-        }
-    };
+        sys::test_pipe::close(r);
 
-    for _ in 0..50 {
-        lifetime();
-        failed_open();
+        let (r2, w2) = make_pipe();
+        arm_spawn_failure(1);
+        let res = Handle::open(2, w2);
+        disarm_spawn_failure();
+        assert!(res.is_err());
+        assert!(still_the_same_pipe(w2, r2));
+        sys::test_pipe::close(w2);
+        sys::test_pipe::close(r2);
+        return;
     }
-    let base = baseline(idle_threads);
-    let base_maps = maps();
-    for _ in 0..rounds {
-        lifetime();
-    }
-    let after_respawns = settled(base);
-    for _ in 0..rounds {
-        failed_open();
-    }
-    let after_failed_opens = settled(base);
-    // A count says that something leaked; the mapping says what. A thread
-    // stack is a guard page and the stack below it, a sigaltstack the size
-    // `sys::sigaltstack_size` reports.
-    let new_maps: Vec<String> = maps()
-        .into_iter()
-        .filter(|line| !base_maps.contains(line))
-        .collect();
-    eprintln!(
-        "respawn hygiene over {rounds} lifetimes (3 respawns each, 1 after a failed \
+
+    #[cfg(not(miri))]
+    {
+        const CHILD: &str = "GUSSET_RESPAWN_HYGIENE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => panic!("current_exe: {e}"),
+            };
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "pool::tests::respawn_and_failed_open_release_threads_and_mappings",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                // glibc creates a malloc arena lazily, when a thread finds every
+                // existing one locked, and never unmaps it: a 132 KiB heap and
+                // the rest of its 64 MiB reservation, two lines of
+                // /proc/self/maps. How many arenas exist after N lifetimes
+                // depends on lock contention, up to 8 per CPU, so the count
+                // drifted by exactly those two lines in some runs and not
+                // others once Close gained its joiner thread. That is the
+                // allocator's cache, not a pool resource. One arena keeps
+                // malloc on the main heap, so every mmap left in the count is
+                // one the pool made: thread stacks and sigaltstacks. musl
+                // ignores the variable.
+                .env("MALLOC_ARENA_MAX", "1")
+                .output();
+            let out = match out {
+                Ok(o) => o,
+                Err(e) => panic!("re-exec failed: {e}"),
+            };
+            let text = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            eprintln!("{text}");
+            assert!(out.status.success(), "isolated run failed");
+            assert!(
+                text.contains("1 passed"),
+                "isolated run did not run the test"
+            );
+            return;
+        }
+
+        use common::procfs::{baseline, maps, settled, usage};
+        // Before any handle exists: the count the baseline waits to see again.
+        let idle_threads = usage().threads;
+        let header = CallHeader {
+            flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+            ..Default::default()
+        };
+        let rounds: usize = std::env::var("GUSSET_HYGIENE_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(250);
+
+        let lifetime = || {
+            let (r, w) = make_pipe();
+            let handle = match Handle::open(4, w) {
+                Ok(h) => h,
+                Err(e) => panic!("open failed: {e}"),
+            };
+            // Two workers die and are respawned by the next submit.
+            kill_workers(&handle, r, 2);
+            if let Err(e) = handle.submit(header, &[0, 1], 0) {
+                panic!("submit failed: {e}");
+            }
+            assert!(completion_ready_within(r, 5_000));
+            read_ticket(r);
+            // One more dies; its respawn fails once, then succeeds.
+            kill_workers(&handle, r, 1);
+            arm_spawn_failure(0);
+            assert!(handle.submit(header, &[0, 1], 0).is_err());
+            disarm_spawn_failure();
+            if let Err(e) = handle.submit(header, &[0, 1], 0) {
+                panic!("submit after a failed respawn failed: {e}");
+            }
+            assert!(completion_ready_within(r, 5_000));
+            read_ticket(r);
+            assert_eq!(lock_recover(&handle.workers).len(), 4);
+            handle.close().must("close");
+            // SAFETY: the read end is still this test's.
+            unsafe {
+                libc::close(r);
+            }
+        };
+        let failed_open = || {
+            let (r, w) = make_pipe();
+            arm_spawn_failure(2);
+            let res = Handle::open(4, w);
+            disarm_spawn_failure();
+            assert!(res.is_err(), "injected spawn failure did not fail the open");
+            assert!(
+                still_the_same_pipe(w, r),
+                "failed open closed the caller's fd"
+            );
+            // SAFETY: both ends are still this test's.
+            unsafe {
+                libc::close(w);
+                libc::close(r);
+            }
+        };
+
+        for _ in 0..50 {
+            lifetime();
+            failed_open();
+        }
+        let base = baseline(idle_threads);
+        let base_maps = maps();
+        for _ in 0..rounds {
+            lifetime();
+        }
+        let after_respawns = settled(base);
+        for _ in 0..rounds {
+            failed_open();
+        }
+        let after_failed_opens = settled(base);
+        // A count says that something leaked; the mapping says what. A thread
+        // stack is a guard page and the stack below it, a sigaltstack the size
+        // `sys::sigaltstack_size` reports.
+        let new_maps: Vec<String> = maps()
+            .into_iter()
+            .filter(|line| !base_maps.contains(line))
+            .collect();
+        eprintln!(
+            "respawn hygiene over {rounds} lifetimes (3 respawns each, 1 after a failed \
              spawn) and {rounds} partially spawned opens: baseline {base:?}, after respawns \
              {after_respawns:?}, after failed opens {after_failed_opens:?}; mappings not in the \
              baseline: {new_maps:#?}"
-    );
-    assert!(
-        !after_respawns.leaked_since(base),
-        "respawned workers leaked resources"
-    );
-    assert!(
-        !after_failed_opens.leaked_since(base),
-        "partial opens leaked resources"
-    );
+        );
+        assert!(
+            !after_respawns.leaked_since(base),
+            "respawned workers leaked resources"
+        );
+        assert!(
+            !after_failed_opens.leaked_since(base),
+            "partial opens leaked resources"
+        );
+    }
 }
 
 /// I4/I5: the completion descriptor must be the write end of a pipe. An open
@@ -655,45 +668,51 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 /// regular file or socket took 8-byte tickets that no reader would ever poll.
 /// Each is refused before a thread exists, and the caller's descriptor is
 /// left as it was handed in.
-///
-/// Not under Miri: the refusal reads the descriptor with fcntl(F_GETFL), which
-/// Miri does not support ("unsupported operation"), and the fd checks it covers
-/// are not the kind Miri checks for. No nightly Miri run reached it before
-/// 2026-10-23, because every run since 10-20 was cancelled earlier.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
     let (r, w) = make_pipe();
     let res = Handle::open(1, r);
     assert!(res.is_err(), "the read end of a pipe was accepted");
-    // SAFETY: both ends are still this test's.
-    unsafe {
-        libc::close(r);
-        libc::close(w);
+    sys::test_pipe::close(r);
+    sys::test_pipe::close(w);
+
+    #[cfg(miri)]
+    {
+        let non_pipe = sys::mock_pipe::make_non_pipe_fd();
+        let res = Handle::open(1, non_pipe);
+        sys::test_pipe::close(non_pipe);
+        assert!(res.is_err(), "a non-pipe descriptor was accepted");
+        assert!(
+            Handle::open(1, w).is_err(),
+            "a closed descriptor was accepted"
+        );
     }
 
-    // A regular file opened for writing: open, writable, not a pipe.
-    let path = std::env::temp_dir().join(format!("gusset-fdkind-{}", std::process::id()));
-    let scratch = std::fs::File::create(&path).must("create a scratch file");
-    let res = Handle::open(1, std::os::fd::AsRawFd::as_raw_fd(&scratch));
-    drop(scratch);
-    let _ = std::fs::remove_file(&path);
-    assert!(res.is_err(), "a regular file was accepted");
+    #[cfg(not(miri))]
+    {
+        // A regular file opened for writing: open, writable, not a pipe.
+        let path = std::env::temp_dir().join(format!("gusset-fdkind-{}", std::process::id()));
+        let scratch = std::fs::File::create(&path).must("create a scratch file");
+        let res = Handle::open(1, std::os::fd::AsRawFd::as_raw_fd(&scratch));
+        drop(scratch);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err(), "a regular file was accepted");
 
-    // A socket: writable, but not the pipe the reader polls.
-    let mut sv = [0i32; 2];
-    // SAFETY: sv is a valid two-element array.
-    assert_eq!(
-        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
-        0
-    );
-    let res = Handle::open(1, sv[0]);
-    // SAFETY: both ends are this test's.
-    unsafe {
-        libc::close(sv[0]);
-        libc::close(sv[1]);
+        // A socket: writable, but not the pipe the reader polls.
+        let mut sv = [0i32; 2];
+        // SAFETY: sv is a valid two-element array.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let res = Handle::open(1, sv[0]);
+        // SAFETY: both ends are this test's.
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
+        assert!(res.is_err(), "a socket was accepted");
     }
-    assert!(res.is_err(), "a socket was accepted");
 }
 
 /// Trace id that makes the worker panic after the engine returned, in the
@@ -709,7 +728,6 @@ pub(super) const DELIVER_PANIC_TRACE: [u8; 16] = *b"gusset:deliv-pnc";
 /// flight. Before, the payload was dropped silently: the handle stayed
 /// healthy and the cancel flag stayed registered, so a drain never finished.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -734,10 +752,7 @@ fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
         "an unexplained worker fault must poison"
     );
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// Whether the next worker spawned by the arming thread must behave as if its
@@ -763,7 +778,6 @@ pub(super) fn sigaltstack_should_fail() -> bool {
 /// outside both guards: the worker died between dequeue and write, and its Go
 /// waiter parked forever on a permit that never came back.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_panic_after_the_engine_still_completes_the_ticket() {
     let (r, w) = make_pipe();
     let handle = Handle::open(1, w).must("open");
@@ -791,17 +805,13 @@ fn a_panic_after_the_engine_still_completes_the_ticket() {
         std::thread::yield_now();
     }
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// I5/R8: a worker that cannot install its sigaltstack is a refused open and
 /// a refused respawn, not a running pool that logs once and then aborts the
 /// process on a stack-pressure signal.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_worker_without_sigaltstack_is_refused() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -853,8 +863,5 @@ fn a_worker_without_sigaltstack_is_refused() {
     assert!(completion_ready_within(r, 5_000));
     assert_eq!(read_ticket(r), t);
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }

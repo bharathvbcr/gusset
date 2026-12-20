@@ -38,6 +38,24 @@ pub struct AllocStats {
     pub alloc_count: usize,
 }
 
+static_assertions::const_assert_eq!(
+    std::mem::size_of::<AllocStats>(),
+    3 * std::mem::size_of::<usize>()
+);
+static_assertions::const_assert_eq!(
+    std::mem::align_of::<AllocStats>(),
+    std::mem::align_of::<usize>()
+);
+static_assertions::const_assert_eq!(std::mem::offset_of!(AllocStats, live_bytes), 0);
+static_assertions::const_assert_eq!(
+    std::mem::offset_of!(AllocStats, peak_bytes),
+    std::mem::size_of::<usize>()
+);
+static_assertions::const_assert_eq!(
+    std::mem::offset_of!(AllocStats, alloc_count),
+    2 * std::mem::size_of::<usize>()
+);
+
 /// A value that owns its cache lines, so nothing else shares one with it.
 ///
 /// 128 bytes, as `pool/ring.rs` pads its `Slot`: Apple cores have 128-byte lines
@@ -636,6 +654,14 @@ pub fn count_buffer_dealloc(size: usize) {
 }
 
 #[cfg(test)]
+pub(crate) static ALLOC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset_counting_active_for_test() {
+    COUNTING_ACTIVE.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -644,6 +670,9 @@ mod tests {
     /// delta for the same reason.
     #[test]
     fn accounting_is_balanced_saturating_and_peak_monotonic() {
+        let _guard = ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Gusset installs no global allocator (DECISIONS 2026-09-20); the
         // adopter does. A library that installed one would count every heap
         // allocation in this binary under the deltas below.
@@ -962,5 +991,98 @@ mod tests {
             "stored {stored}: must stop within the adds already in flight of the bound"
         );
         assert_eq!(c.snapshot().alloc_count, usize::MAX);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `add_saturating` never wraps or overflows for any `(init, n): (usize, usize)`,
+    /// and that once the stored value reaches `SATURATED`, `reported` returns `usize::MAX`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn add_saturating_never_wraps() {
+        let init: usize = kani::any();
+        let n: usize = kani::any();
+        let cell = AtomicUsize::new(init);
+
+        let ret = add_saturating(&cell, n);
+        let stored = cell.load(Ordering::Relaxed);
+
+        assert!(stored >= init, "stored value must never wrap below init");
+        assert!(ret >= init, "returned value must never wrap below init");
+
+        if init >= SATURATED {
+            assert_eq!(stored, init);
+            assert_eq!(ret, init);
+            assert_eq!(reported(stored), usize::MAX);
+        } else if n <= FAST_ADD_MAX {
+            // Headroom invariant guarantees `init + n` cannot overflow `usize`.
+            let expected = init + n;
+            assert_eq!(stored, expected);
+            assert_eq!(ret, expected);
+        } else {
+            let expected = init.saturating_add(n).min(SATURATED);
+            assert_eq!(stored, expected);
+            assert_eq!(ret, expected);
+            if init.checked_add(n).is_none() || init.saturating_add(n) >= SATURATED {
+                assert_eq!(reported(stored), usize::MAX);
+            }
+        }
+    }
+
+    /// Proves `Counters::dec_live` floors at zero and never underflows for any `(cur, sub)`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn dec_live_floors_at_zero() {
+        let cur: usize = kani::any();
+        let sub: usize = kani::any();
+        let c = Counters::new();
+        c.hot.live.store(cur, Ordering::Relaxed);
+
+        c.dec_live(sub);
+
+        let after = c.hot.live.load(Ordering::Relaxed);
+        assert_eq!(after, cur.saturating_sub(sub));
+        assert!(after <= cur);
+    }
+
+    /// Proves `realloc` / `count_resize` byte-delta accounting never overflows or underflows
+    /// for arbitrary `(live, old_size, new_size): (usize, usize, usize)`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn realloc_byte_delta_never_overflows_or_underflows() {
+        let live: usize = kani::any();
+        let old_size: usize = kani::any();
+        let new_size: usize = kani::any();
+
+        COUNTERS.hot.live.store(live, Ordering::Relaxed);
+        COUNTERS.peak.store(live, Ordering::Relaxed);
+        COUNTERS.hot.count.store(0, Ordering::Relaxed);
+
+        count_resize(old_size, new_size);
+
+        let after_live = COUNTERS.hot.live.load(Ordering::Relaxed);
+        let after_peak = COUNTERS.peak.load(Ordering::Relaxed);
+        let after_count = COUNTERS.hot.count.load(Ordering::Relaxed);
+
+        assert_eq!(after_count, 1);
+        if new_size > old_size {
+            let delta = new_size - old_size;
+            assert!(after_live >= live, "grow must not wrap live_bytes");
+            assert!(after_peak >= after_live, "peak must track grown live_bytes");
+            if live < SATURATED && delta <= FAST_ADD_MAX {
+                assert_eq!(after_live, live + delta);
+            }
+        } else if old_size > new_size {
+            let delta = old_size - new_size;
+            assert_eq!(after_live, live.saturating_sub(delta));
+            assert!(after_live <= live, "shrink must not underflow live_bytes");
+            assert_eq!(after_peak, live);
+        } else {
+            assert_eq!(after_live, live);
+            assert_eq!(after_peak, live);
+        }
     }
 }

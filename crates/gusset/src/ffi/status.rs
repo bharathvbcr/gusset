@@ -127,3 +127,88 @@ impl FfiStatus {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `FfiStatus::free_msg` is a safe no-op on null/empty messages and
+    /// cleanly frees + zeroes a valid `new_err` allocation without OOB or double-free.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn free_msg_is_safe_and_idempotent() {
+        let code: i32 = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+
+        let mut st = FfiStatus::new_err(code, &buf[..len], ptr::null(), 0, 0);
+        assert_eq!(st.code, code);
+        assert_eq!(st.msg_len, len);
+        assert_eq!(st.msg.is_null(), len == 0);
+
+        // SAFETY: `st` was constructed by `FfiStatus::new_err`.
+        unsafe {
+            st.free_msg();
+            assert!(st.msg.is_null());
+            assert_eq!(st.msg_len, 0);
+            // Second free is a guaranteed no-op.
+            st.free_msg();
+            assert!(st.msg.is_null());
+            assert_eq!(st.msg_len, 0);
+        }
+    }
+
+    /// Proves `FfiStatus::free_msg` ignores arbitrary `msg_len` when `msg` is null.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn free_msg_null_ptr_never_dereferences() {
+        let mut st = FfiStatus {
+            code: kani::any(),
+            msg: ptr::null_mut(),
+            msg_len: kani::any(),
+            file: ptr::null(),
+            file_len: 0,
+            line: 0,
+        };
+        // SAFETY: `msg` is null, so `free_msg` never dereferences or frees it.
+        unsafe {
+            st.free_msg();
+        }
+        assert!(st.msg.is_null());
+    }
+
+    /// Proves `FfiStatus::overwrite` releases the previous message and installs
+    /// the replacement cleanly for any combination of empty and non-empty messages.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn overwrite_frees_previous_and_replaces_without_oob() {
+        let code1: i32 = kani::any();
+        let code2: i32 = kani::any();
+        let len1: usize = kani::any();
+        let len2: usize = kani::any();
+        kani::assume(len1 <= 8 && len2 <= 8);
+        let b1: [u8; 8] = kani::any();
+        let b2: [u8; 8] = kani::any();
+
+        let mut st = FfiStatus::new_err(code1, &b1[..len1], ptr::null(), 0, 0);
+        let next = FfiStatus::new_err(code2, &b2[..len2], ptr::null(), 0, 0);
+
+        // SAFETY: `st` is initialized and owned by this frame; `next` is freshly allocated.
+        unsafe {
+            FfiStatus::overwrite(&mut st, next);
+            assert_eq!(st.code, code2);
+            assert_eq!(st.msg_len, len2);
+            assert_eq!(st.msg.is_null(), len2 == 0);
+            if len2 > 0 {
+                let slice = std::slice::from_raw_parts(st.msg, st.msg_len);
+                assert_eq!(slice[0], b2[0]);
+                assert_eq!(slice[len2 - 1], b2[len2 - 1]);
+            }
+            FfiStatus::overwrite(&mut st, FfiStatus::ok());
+            assert_eq!(st.code, FFI_OK);
+            assert!(st.msg.is_null());
+            assert_eq!(st.msg_len, 0);
+        }
+    }
+}

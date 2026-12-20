@@ -155,9 +155,10 @@ typedef struct GussetRing GussetRing;
 #define GUSSET_RING_SLOT_OFF_RECORD 8u
 
 void gusset_abi_layout(AbiLayout* out);
-/* Named-field offsets and sizes of the four structs above, in declaration
- * order: CallHeader, FfiStatus, AbiLayout, AllocStats. Writes min(cap, count)
- * entries into each non-null pointer and returns the full field count. */
+/* Named-field offsets and sizes of the crossing structs, in declaration
+ * order: CallHeader, FfiStatus, AbiLayout, AllocStats, RingShared, Slot.
+ * Writes min(cap, count) entries into each non-null pointer and returns the
+ * full field count. */
 uint32_t gusset_abi_fields(uint32_t* offsets, uint32_t* sizes, uint32_t cap);
 int32_t gusset_init(void);
 /* FFI_OK: drained. FFI_ERR: drain budget expired with work in flight.

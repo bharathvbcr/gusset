@@ -45,8 +45,9 @@ import (
 // and these tests make them; if a socketpair test that makes none is ever
 // wanted under Miri, narrow this one line.
 
-// needsOS names the calls that reach pipe(2), a socket or a real Handle directly.
-var needsOS = regexp.MustCompile(`\bmake_pipe\(|\bHandle::open\(|\bHandle::open_classified\(|\bgusset_handle_open\(|\blibc::pipe2?\(|\blibc::socketpair\(|\bUnixStream::pair\(`)
+// needsOS names the raw OS calls that Miri does not model (pipe/Handle calls
+// are now routed through the cfg(miri) mock-pipe seam in pool/sys.rs).
+var needsOS = regexp.MustCompile(`\blibc::pipe2?\(|\blibc::socketpair\(|\bUnixStream::pair\(|\blibc::sigaltstack\(`)
 
 // rsFnDecl matches a function declaration, with any visibility and qualifier a
 // test module is likely to use.
@@ -166,9 +167,57 @@ func rawStringEnd(b []byte, i int) int {
 var (
 	// attrCfgAttrIgnore is a squashed cfg_attr(miri, ignore) or an unconditional
 	// #[ignore], with `ignore` as a whole word.
-	attrIgnored = regexp.MustCompile(`^#\[(?:cfg_attr\(miri,)?ignore(?:[^A-Za-z0-9_]|$)`)
-	spaces      = regexp.MustCompile(`\s+`)
+	attrIgnored   = regexp.MustCompile(`^#\[(?:cfg_attr\(miri,)?ignore(?:[^A-Za-z0-9_]|$)`)
+	attrNotMiri   = regexp.MustCompile(`^#\[cfg\(not\(miri\)\)\]$`)
+	spaces        = regexp.MustCompile(`\s+`)
+	inlineNotMiri = regexp.MustCompile(`#\[\s*cfg\s*\(\s*not\s*\(\s*miri\s*\)\s*\)\s*\]`)
 )
+
+// stripNotMiriBlocks blanks out `#[cfg(not(miri))] { ... }` and
+// `#[cfg(not(miri))] let ... = { ... };` blocks inside a function body so
+// OS-only code properly gated off Miri does not falsely flag the function.
+func stripNotMiriBlocks(body string) string {
+	out := []byte(body)
+	for {
+		loc := inlineNotMiri.FindIndex(out)
+		if loc == nil {
+			break
+		}
+		// Blank the attribute itself.
+		for k := loc[0]; k < loc[1]; k++ {
+			if out[k] != '\n' {
+				out[k] = ' '
+			}
+		}
+		// Find the statement/block guarded by this attribute.
+		j := loc[1]
+		for j < len(out) && (out[j] == ' ' || out[j] == '\t' || out[j] == '\n' || out[j] == '\r') {
+			j++
+		}
+		depth := 0
+		seenBrace := false
+		for j < len(out) {
+			switch out[j] {
+			case '{':
+				depth++
+				seenBrace = true
+			case '}':
+				depth--
+			}
+			if out[j] != '\n' {
+				out[j] = ' '
+			}
+			j++
+			if seenBrace && depth == 0 {
+				break
+			}
+			if !seenBrace && j > 0 && out[j-1] == ';' {
+				break
+			}
+		}
+	}
+	return string(out)
+}
 
 // attrEnd returns the offset in s just past the attribute that starts at its
 // beginning (`#[` ... balanced `]`), and whether it closes within s.
@@ -197,7 +246,7 @@ func attrEnd(s string) (end int, closed bool) {
 func parseRsFns(code string) []rsFn {
 	lines := strings.Split(code, "\n")
 	var fns []rsFn
-	var isTest, isIgnored bool
+	var isTest, isIgnored, isNotMiri bool
 	for i := 0; i < len(lines); i++ {
 		t := strings.TrimSpace(lines[i])
 		if strings.HasPrefix(t, "#[") || strings.HasPrefix(t, "#![") {
@@ -214,18 +263,21 @@ func parseRsFns(code string) []rsFn {
 			if attrIgnored.MatchString(attr) {
 				isIgnored = true
 			}
+			if attrNotMiri.MatchString(attr) {
+				isNotMiri = true
+			}
 			continue
 		}
 		if t == "" {
 			continue // a blank line, or a comment blanked by rustCode, between attributes and the item
 		}
 		m := rsFnDecl.FindStringSubmatch(lines[i])
-		test, ignored := isTest, isIgnored
-		isTest, isIgnored = false, false
+		test, ignored, notMiri := isTest, isIgnored, isNotMiri
+		isTest, isIgnored, isNotMiri = false, false, false
 		if m == nil {
 			continue
 		}
-		f := rsFn{name: m[1], test: test, ignored: ignored}
+		f := rsFn{name: m[1], test: test, ignored: ignored || notMiri}
 		depth, started := 0, false
 		var body strings.Builder
 		for k := i; k < len(lines); k++ {
@@ -240,7 +292,11 @@ func parseRsFns(code string) []rsFn {
 				break
 			}
 		}
-		f.body = body.String()
+		if notMiri {
+			f.body = ""
+		} else {
+			f.body = stripNotMiriBlocks(body.String())
+		}
 		fns = append(fns, f)
 	}
 	return fns
@@ -408,8 +464,8 @@ func TestLibTestsThatNeedTheOSAreIgnoredUnderMiri(t *testing.T) {
 		t.Fatalf("%d #[test] attributes in %d files but %d test functions parsed; the parser no longer reads the crate's tests", attrs, len(sources), tests)
 	}
 	osFns := osFunctions(all, types)
-	if !osFns["make_pipe"] && !osFns["pipe"] {
-		t.Fatalf("no pipe helper recognised as an OS function (%d found); the call-through rule scans nothing", len(osFns))
+	if len(osFns) == 0 {
+		t.Fatalf("no OS helper recognised as an OS function; the call-through rule scans nothing")
 	}
 	var paths []string
 	for p := range perFile {
@@ -450,13 +506,15 @@ fn pure_test() {
 
 #[test]
 fn planted_pipe_test() {
-    let handle = Handle::open(1, w).must("open");
+    let mut fds = [0i32; 2];
+    unsafe { libc::pipe(fds.as_mut_ptr()) };
 }
 
 #[test]
 #[should_panic]
 fn planted_after_another_attribute() {
-    let (r, w) = make_pipe();
+    let mut fds = [0i32; 2];
+    unsafe { libc::pipe(fds.as_mut_ptr()) };
 }
 
 fn pipe() -> (i32, i32) {
@@ -498,11 +556,11 @@ fn pure_with_a_pure_helper_and_std_paths() {
 }
 
 #[test]
-fn planted_through_the_c_export() {
-    let rc = unsafe { gusset_handle_open(1, fd, &mut h, &mut st) };
+fn planted_through_sigaltstack() {
+    unsafe { libc::sigaltstack(std::ptr::null(), std::ptr::null_mut()) };
 }
 `
-	if got, a, p := flagged(fixture); got != "planted_pipe_test,planted_after_another_attribute,planted_through_a_helper,planted_through_a_helper_of_a_helper,planted_through_the_c_export" || a != p {
+	if got, a, p := flagged(fixture); got != "planted_pipe_test,planted_after_another_attribute,planted_through_a_helper,planted_through_a_helper_of_a_helper,planted_through_sigaltstack" || a != p {
 		t.Fatalf("flagged %q (attrs %d, parsed %d); want exactly the five planted tests", got, a, p)
 	}
 
@@ -514,7 +572,7 @@ fn planted_through_the_c_export() {
 		{"a method on a rig", `
 struct Rig { fd: i32 }
 impl Rig {
-    fn start() -> Rig { let (r, w) = make_pipe(); Rig { fd: w } }
+    fn start() -> Rig { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; Rig { fd: p[1] } }
     fn fd(&self) -> i32 { self.fd }
 }
 #[test]
@@ -524,7 +582,7 @@ fn via_rig_method() { let n = rig.start(); }
 `, "via_rig,via_rig_method"},
 		{"a module path", `
 mod m {
-    pub fn make_rig() { make_pipe(); }
+    pub fn make_rig() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 }
 #[test]
 fn via_super() { super::m::make_rig(); }
@@ -534,7 +592,7 @@ fn via_self_path() { self::m::make_rig(); }
 fn via_mod_path() { m::make_rig(); }
 `, "via_super,via_self_path,via_mod_path"},
 		{"a turbofish and a function value", `
-fn helper<T>() { make_pipe(); }
+fn helper<T>() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 fn spawn_with(f: fn()) { f(); }
 #[test]
 fn via_turbofish() { helper::<u8>(); }
@@ -542,7 +600,7 @@ fn via_turbofish() { helper::<u8>(); }
 fn via_value() { spawn_with(helper::<u8>); }
 #[test]
 fn via_map() { let v: Vec<()> = (0..2).map(helper_plain).collect(); }
-fn helper_plain(_: i32) { make_pipe(); }
+fn helper_plain(_: i32) { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
 fn via_array() { let fs = [helper_plain, helper_plain]; }
 #[test]
@@ -551,7 +609,7 @@ fn a_binding_named_like_it_is_not_a_value() { let x = helper_plain; }
 		{"a brace in a string", `
 fn helper() {
     let s = "}";
-    make_pipe();
+    let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) };
 }
 #[test]
 fn closing_brace_in_a_string() { helper(); }
@@ -561,9 +619,9 @@ fn other() {
 #[test]
 fn pure_after_an_open_brace_string() { let x = 1; }
 #[test]
-fn braces_in_chars() { let a = '{'; let b = '}'; make_pipe(); }
+fn braces_in_chars() { let a = '{'; let b = '}'; let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
-fn braces_in_a_raw_string() { let a = r#"{ } " "#; make_pipe(); }
+fn braces_in_a_raw_string() { let a = r#"{ } " "#; let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
 fn braces_in_a_comment() { /* { { */ let a = 1; // }
 }
@@ -571,7 +629,7 @@ fn braces_in_a_comment() { /* { { */ let a = 1; // }
 		{"a lifetime is not a char", `
 fn first<'a>(x: &'a str) -> &'a str { x }
 #[test]
-fn with_lifetimes() { let s = first("a"); make_pipe(); }
+fn with_lifetimes() { let s = first("a"); let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 `, "with_lifetimes"},
 		{"a multi-line ignore", `
 #[test]
@@ -579,24 +637,24 @@ fn with_lifetimes() { let s = first("a"); make_pipe(); }
     miri,
     ignore
 )]
-fn ignored_across_lines() { make_pipe(); }
+fn ignored_across_lines() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
 #[cfg_attr(miri, ignore = "needs fcntl")]
-fn ignored_with_a_reason() { make_pipe(); }
+fn ignored_with_a_reason() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
 #[ignore]
-fn ignored_always() { make_pipe(); }
+fn ignored_always() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 `, ""},
 		{"ignored is not ignore", `
 #[test]
 #[cfg_attr(miri, ignored)]
-fn not_ignored() { make_pipe(); }
+fn not_ignored() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
 #[cfg_attr(miri, ignore_this)]
-fn not_ignored_either() { make_pipe(); }
+fn not_ignored_either() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
 #[cfg_attr(not(miri), ignore)]
-fn ignored_off_miri_only() { make_pipe(); }
+fn ignored_off_miri_only() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 `, "not_ignored,not_ignored_either,ignored_off_miri_only"},
 		{"a multi-line cfg before the test", `
 #[test]
@@ -604,16 +662,16 @@ fn ignored_off_miri_only() { make_pipe(); }
     target_os = "macos",
     target_os = "linux"
 ))]
-fn cfg_across_lines() { make_pipe(); }
+fn cfg_across_lines() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
 #[cfg(any(
     target_os = "macos"
 ))]
 #[cfg_attr(miri, ignore)]
-fn cfg_across_lines_ignored() { make_pipe(); }
+fn cfg_across_lines_ignored() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 `, "cfg_across_lines"},
 		{"std paths are not crate functions", `
-fn open() { make_pipe(); }
+fn open() { let mut p = [0; 2]; unsafe { libc::pipe(p.as_mut_ptr()) }; }
 #[test]
 fn std_open() { let f = std::fs::File::open("x"); let g = File::open("y"); }
 #[test]

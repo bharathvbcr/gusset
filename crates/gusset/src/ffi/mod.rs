@@ -320,29 +320,29 @@ pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
 pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, cap: u32) -> u32 {
     // A zero count cannot be a successful report: the table is non-empty, and
     // Go's init refuses anything other than ABI_FIELD_COUNT. Default is that zero.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (off, sz) = fields::layout();
-        let take = (cap as usize).min(fields::ABI_FIELD_COUNT);
-        unsafe {
-            if !offsets.is_null() {
-                for (i, value) in off.iter().enumerate().take(take) {
-                    ptr::write(offsets.add(i), *value);
+    guard::catch_unwind_or(
+        || {
+            let (off, sz) = fields::layout();
+            let take = (cap as usize).min(fields::ABI_FIELD_COUNT);
+            unsafe {
+                if !offsets.is_null() {
+                    for (i, value) in off.iter().enumerate().take(take) {
+                        ptr::write(offsets.add(i), *value);
+                    }
+                }
+                if !sizes.is_null() {
+                    for (i, value) in sz.iter().enumerate().take(take) {
+                        ptr::write(sizes.add(i), *value);
+                    }
                 }
             }
-            if !sizes.is_null() {
-                for (i, value) in sz.iter().enumerate().take(take) {
-                    ptr::write(sizes.add(i), *value);
-                }
-            }
-        }
-        fields::ABI_FIELD_COUNT as u32
-    })) {
-        Ok(count) => count,
-        Err(payload) => {
+            fields::ABI_FIELD_COUNT as u32
+        },
+        |payload| {
             drop_panic_payload(payload);
             0
-        }
-    }
+        },
+    )
 }
 
 /// 2. Initializes the Gusset runtime and installs panic hook.
@@ -486,6 +486,36 @@ pub unsafe extern "C" fn gusset_handle_close(handle: *mut Handle, status: *mut F
     }
 }
 
+/// Validates `(input_ptr, input_len, buffer_id)` before constructing a slice.
+///
+/// Extracted so both `gusset_submit` and Kani proofs share the exact same
+/// bounds and null-pointer checks with zero overhead.
+#[inline]
+unsafe fn validate_submit_input<'a>(
+    input_ptr: *const u8,
+    input_len: usize,
+    buffer_id: u64,
+) -> Result<&'a [u8], &'static str> {
+    if buffer_id != 0 || input_len == 0 {
+        Ok(&[])
+    } else if input_ptr.is_null() {
+        Err("input_ptr is null with a nonzero input_len")
+    } else if input_len > crate::pool::MAX_INLINE_INPUT {
+        Err("inline input exceeds the 4096-byte copy limit; use a Buffer")
+    } else {
+        Ok(unsafe { std::slice::from_raw_parts(input_ptr, input_len) })
+    }
+}
+
+#[inline]
+fn submit_required_ptrs_valid(
+    handle: *mut Handle,
+    header: *const CallHeader,
+    out_ticket: *mut u64,
+) -> bool {
+    !handle.is_null() && !header.is_null() && !out_ticket.is_null()
+}
+
 /// 6. Submits work to the handle pool (R16).
 ///
 /// Returns `FFI_BAD_ARG` for a null pointer, an inline input over the
@@ -507,7 +537,7 @@ pub unsafe extern "C" fn gusset_submit(
     out_ticket: *mut u64,
     status: *mut FfiStatus,
 ) -> i32 {
-    if handle.is_null() || header.is_null() || out_ticket.is_null() {
+    if !submit_required_ptrs_valid(handle, header, out_ticket) {
         return unsafe { refuse_arg(status, "null argument passed to submit") };
     }
 
@@ -523,19 +553,9 @@ pub unsafe extern "C" fn gusset_submit(
     // running the engine on bytes the caller never sent. A buffer submission
     // carries its input by id, so any inline bytes alongside it are ignored and
     // never touched.
-    let input_slice: &[u8] = if buffer_id != 0 || input_len == 0 {
-        &[]
-    } else if input_ptr.is_null() {
-        return unsafe { refuse_arg(status, "input_ptr is null with a nonzero input_len") };
-    } else if input_len > crate::pool::MAX_INLINE_INPUT {
-        return unsafe {
-            refuse_arg(
-                status,
-                "inline input exceeds the 4096-byte copy limit; use a Buffer",
-            )
-        };
-    } else {
-        unsafe { std::slice::from_raw_parts(input_ptr, input_len) }
+    let input_slice = match unsafe { validate_submit_input(input_ptr, input_len, buffer_id) } {
+        Ok(s) => s,
+        Err(msg) => return unsafe { refuse_arg(status, msg) },
     };
     let call_header = unsafe { *header };
 
@@ -808,6 +828,47 @@ pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
     }
 }
 
+/// Pure buffer-copy kernel for `gusset_drain_logs`: copies at most `len` bytes
+/// from `log_buf` into `buf` on a line/UTF-8 boundary and drains them.
+///
+/// # Safety
+///
+/// `buf` must point to at least `len` writable bytes.
+#[inline]
+unsafe fn drain_log_vec_into(log_buf: &mut Vec<u8>, buf: *mut u8, len: usize) -> usize {
+    let count = drain_cut(log_buf, len);
+    unsafe {
+        ptr::copy_nonoverlapping(log_buf.as_ptr(), buf, count);
+    }
+    log_buf.drain(..count);
+    count
+}
+
+/// Guard + write-out wrapper for `gusset_drain_logs`.
+///
+/// # Safety
+///
+/// Same as [`gusset_drain_logs`].
+#[inline]
+unsafe fn drain_logs_with<F>(buf: *mut u8, len: usize, out_written: *mut usize, drain: F)
+where
+    F: FnOnce(*mut u8, usize) -> usize,
+{
+    if buf.is_null() || len == 0 || out_written.is_null() {
+        if !out_written.is_null() {
+            unsafe {
+                ptr::write(out_written, 0);
+            }
+        }
+        return;
+    }
+
+    let written = drain(buf, len);
+    unsafe {
+        ptr::write(out_written, written);
+    }
+}
+
 /// 12. Drains pending log messages into a provided buffer.
 ///
 /// Hands over whole lines while they fit; a single line longer than `len` is
@@ -820,37 +881,23 @@ pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
 /// `buf` must point to at least `len` writable bytes. `out_written` must point to valid writable memory.
 #[no_mangle]
 pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written: *mut usize) {
-    if buf.is_null() || len == 0 || out_written.is_null() {
-        if !out_written.is_null() {
-            unsafe {
-                ptr::write(out_written, 0);
-            }
-        }
-        return;
-    }
-
-    let written = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // `None` only when re-entered from a panic hook on the thread
-        // draining: there is nothing to hand over then.
-        let Some(mut ring) = lock_log_ring() else {
-            return 0;
-        };
-        let log_buf = &mut *ring.buf;
-        let count = drain_cut(log_buf, len);
-        unsafe {
-            ptr::copy_nonoverlapping(log_buf.as_ptr(), buf, count);
-        }
-        log_buf.drain(..count);
-        count
-    })) {
-        Ok(count) => count,
-        Err(payload) => {
-            drop_panic_payload(payload);
-            0
-        }
-    };
     unsafe {
-        ptr::write(out_written, written);
+        drain_logs_with(buf, len, out_written, |dst, cap| {
+            guard::catch_unwind_or(
+                || {
+                    // `None` only when re-entered from a panic hook on the thread
+                    // draining: there is nothing to hand over then.
+                    let Some(mut ring) = lock_log_ring() else {
+                        return 0;
+                    };
+                    drain_log_vec_into(&mut ring.buf, dst, cap)
+                },
+                |payload| {
+                    drop_panic_payload(payload);
+                    0
+                },
+            )
+        });
     }
 }
 
@@ -1256,11 +1303,9 @@ mod export_panic_poisons_tests {
     use super::*;
 
     fn open() -> (Arc<Handle>, i32) {
-        let mut fds = [0i32; 2];
-        // SAFETY: `fds` is a valid two-element array for pipe(2) to fill.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
-        match Handle::open(1, fds[1]) {
-            Ok(h) => (h, fds[0]),
+        let (r, w) = crate::pool::sys::test_pipe::make_pipe();
+        match Handle::open(1, w) {
+            Ok(h) => (h, r),
             Err(e) => panic!("open failed: {e}"),
         }
     }
@@ -1314,7 +1359,6 @@ mod export_panic_poisons_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn a_panic_caught_in_any_handle_export_poisons_the_handle() {
         let calls: [(&str, Call); 7] = [
             ("gusset_submit", submit),
@@ -1357,8 +1401,7 @@ mod export_panic_poisons_tests {
             assert_eq!(rc, FFI_POISONED, "{name}: a later buf_alloc must fail fast");
 
             assert!(handle.close().is_ok());
-            // SAFETY: `r` is the read end this test opened.
-            unsafe { libc::close(r) };
+            crate::pool::sys::test_pipe::close(r);
         }
     }
 
@@ -1397,7 +1440,6 @@ mod export_panic_poisons_tests {
     /// of every other validation, so a header that would otherwise be refused
     /// as malformed still reads as poisoned.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn submit_after_a_panic_is_refused_with_handle_is_poisoned() {
         // Poisoned by an FFI_PANIC.
         let (handle, r) = open();
@@ -1415,8 +1457,7 @@ mod export_panic_poisons_tests {
         };
         assert_refused_as_poisoned(raw, &bad_flags, "after FFI_PANIC, unknown flag bits");
         assert!(handle.close().is_ok());
-        // SAFETY: `r` is the read end this test opened.
-        unsafe { libc::close(r) };
+        crate::pool::sys::test_pipe::close(r);
 
         // Poisoned by the engine panicking on a worker (diagnostic mode 1).
         let (handle, r) = open();
@@ -1433,13 +1474,12 @@ mod export_panic_poisons_tests {
         assert_eq!(rc, FFI_OK);
         // The completion record is written after the worker latched the poison.
         let mut rec = [0u8; 8];
-        // SAFETY: reading 8 bytes into a local buffer from the pipe this test owns.
-        let n = unsafe { libc::read(r, rec.as_mut_ptr() as *mut libc::c_void, 8) };
+        let n = crate::pool::sys::test_pipe::read(r, &mut rec)
+            .unwrap_or_else(|e| panic!("pipe read failed: {e}"));
         assert_eq!(n, 8, "no completion record for the panicking job");
         assert_refused_as_poisoned(raw, &ok_header, "after an engine panic on a worker");
         assert!(handle.close().is_ok());
-        // SAFETY: `r` is the read end this test opened.
-        unsafe { libc::close(r) };
+        crate::pool::sys::test_pipe::close(r);
     }
 }
 
@@ -1495,15 +1535,11 @@ mod argument_refusal_tests {
     }
 
     fn pipe() -> (i32, i32) {
-        let mut fds = [0i32; 2];
-        // SAFETY: `fds` is a valid two-element array for pipe(2) to fill.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
-        (fds[0], fds[1])
+        crate::pool::sys::test_pipe::make_pipe()
     }
 
     fn close_fd(fd: i32) {
-        // SAFETY: the test owns `fd`.
-        unsafe { libc::close(fd) };
+        crate::pool::sys::test_pipe::close(fd);
     }
 
     fn assert_bad_arg(got: (i32, i32, String), what: &str, needle: &str) {
@@ -1514,7 +1550,6 @@ mod argument_refusal_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn open_refuses_its_arguments_as_bad_arg() {
         let (r, w) = pipe();
 
@@ -1531,9 +1566,15 @@ mod argument_refusal_tests {
         assert_bad_arg(open_with(1, -1), "negative fd", "non-negative");
 
         // Open, writable, and not a FIFO.
-        // SAFETY: a NUL-terminated path; the descriptor is closed below.
-        let file = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
-        assert!(file >= 0, "cannot open /dev/null");
+        #[cfg(not(miri))]
+        let file = {
+            // SAFETY: a NUL-terminated path; the descriptor is closed below.
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
+            assert!(fd >= 0, "cannot open /dev/null");
+            fd
+        };
+        #[cfg(miri)]
+        let file = crate::pool::sys::mock_pipe::make_non_pipe_fd();
         assert_bad_arg(
             open_with(1, file),
             "a non-FIFO descriptor",
@@ -1565,7 +1606,6 @@ mod argument_refusal_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn submit_refuses_unknown_flag_bits_as_bad_arg() {
         let (r, w) = pipe();
         let handle = match Handle::open(1, w) {
@@ -1598,7 +1638,6 @@ mod argument_refusal_tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn buf_alloc_refuses_a_bad_length_as_bad_arg() {
         let (r, w) = pipe();
         let handle = match Handle::open(1, w) {
@@ -1638,7 +1677,6 @@ mod argument_refusal_tests {
     /// The change is the enumerated refusals and nothing more: a refusal that
     /// is not the caller's argument stays `FFI_ERR`.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn refusals_outside_the_argument_list_stay_ffi_err() {
         let (r, w) = pipe();
         let handle = match Handle::open(1, w) {
@@ -1740,6 +1778,525 @@ mod lifecycle_panic_tests {
         assert!(
             text.lines().any(|l| l.contains("gusset: init panicked: ")),
             "the init panic text never reached the log ring: {text:?}"
+        );
+    }
+}
+
+/// End-to-end Miri-runnable tests covering all 17 `extern "C"` exports,
+/// `FfiStatus::overwrite`, `GlobalAlloc` for `Counting<A>`, and
+/// `allocate_zeroed` / `grow_zeroed` on `BufferAlloc` and `Counting<A>`.
+#[cfg(test)]
+mod miri_e2e_tests {
+    use super::*;
+    use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
+    use crate::pool::TAKE_OWNED_FLAG;
+    use std::alloc::{Allocator, Global, GlobalAlloc, Layout, System};
+
+    fn read_ticket(r: i32) -> u64 {
+        let mut buf = [0u8; 8];
+        let mut got = 0usize;
+        while got < 8 {
+            match crate::pool::sys::test_pipe::read(r, &mut buf[got..]) {
+                Ok(0) => panic!("pipe closed before ticket arrived"),
+                Ok(n) => got += n,
+                Err(e) => panic!("pipe read failed: {e}"),
+            }
+        }
+        u64::from_ne_bytes(buf)
+    }
+
+    #[test]
+    fn all_seventeen_exports_end_to_end() {
+        // 1. gusset_abi_layout
+        let mut layout = AbiLayout {
+            version: 0,
+            sizes: [0; ABI_TYPE_COUNT],
+            aligns: [0; ABI_TYPE_COUNT],
+        };
+        // SAFETY: `layout` is a valid out-pointer.
+        unsafe { gusset_abi_layout(&mut layout) };
+        assert_eq!(layout.version, GUSSET_ABI_VERSION);
+        assert!(layout.sizes.iter().all(|&s| s > 0));
+        assert!(layout.aligns.iter().all(|&a| a > 0));
+
+        // 2. gusset_abi_fields
+        let mut offsets = [0u32; fields::ABI_FIELD_COUNT];
+        let mut sizes = [0u32; fields::ABI_FIELD_COUNT];
+        // SAFETY: both slices have `ABI_FIELD_COUNT` elements.
+        let count = unsafe {
+            gusset_abi_fields(
+                offsets.as_mut_ptr(),
+                sizes.as_mut_ptr(),
+                fields::ABI_FIELD_COUNT as u32,
+            )
+        };
+        assert_eq!(count as usize, fields::ABI_FIELD_COUNT);
+        assert!(sizes.iter().all(|&s| s > 0));
+
+        // 3. gusset_init
+        // SAFETY: no pointer arguments.
+        assert_eq!(unsafe { gusset_init() }, FFI_OK);
+
+        // 4. gusset_shutdown (fault-armed so it exercises the export without
+        // latching process-wide shutdown under parallel tests in this binary)
+        fault::arm();
+        // SAFETY: no pointer arguments.
+        assert_eq!(unsafe { gusset_shutdown(0) }, FFI_PANIC);
+
+        // 5. gusset_handle_open
+        let (r, w) = crate::pool::sys::test_pipe::make_pipe();
+        let mut handle: *mut Handle = ptr::null_mut();
+        let mut st = FfiStatus::ok();
+        // SAFETY: `handle` and `st` are valid locals.
+        assert_eq!(
+            unsafe { gusset_handle_open(1, w, &mut handle, &mut st) },
+            FFI_OK
+        );
+        assert!(!handle.is_null());
+
+        // 6. gusset_buf_alloc + 7. gusset_buf_free
+        let mut buf_id = 0u64;
+        let mut buf_ptr: *mut u8 = ptr::null_mut();
+        // SAFETY: `handle` is live; out-params are valid locals.
+        assert_eq!(
+            unsafe { gusset_buf_alloc(handle, 32, &mut buf_id, &mut buf_ptr, &mut st) },
+            FFI_OK
+        );
+        assert_ne!(buf_id, 0);
+        assert!(!buf_ptr.is_null());
+        // SAFETY: `buf_ptr` points to 32 zeroed writable bytes.
+        unsafe {
+            assert_eq!(*buf_ptr, 0);
+            *buf_ptr = 0;
+            *buf_ptr.add(1) = 42;
+        }
+
+        // 8. gusset_submit + 9. gusset_take (using the buffer)
+        let header = CallHeader {
+            flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+            ..CallHeader::default()
+        };
+        let mut ticket = 0u64;
+        // SAFETY: `handle` is live; pointers are valid.
+        assert_eq!(
+            unsafe {
+                gusset_submit(
+                    handle,
+                    &header,
+                    ptr::null(),
+                    0,
+                    buf_id,
+                    &mut ticket,
+                    &mut st,
+                )
+            },
+            FFI_OK
+        );
+        assert_eq!(read_ticket(r), ticket);
+
+        let (mut out_buf_id, mut out_ptr, mut out_len) = (0u64, ptr::null_mut(), 0usize);
+        // SAFETY: `handle` is live; out-params are valid locals.
+        assert_eq!(
+            unsafe {
+                gusset_take(
+                    handle,
+                    ticket,
+                    &mut out_buf_id,
+                    &mut out_ptr,
+                    &mut out_len,
+                    &mut st,
+                )
+            },
+            FFI_OK
+        );
+        assert_eq!(out_len, 32);
+        assert!(!out_ptr.is_null());
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until freed.
+        let echoed = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(echoed[1], 42);
+        let raw_out_id = out_buf_id & !TAKE_OWNED_FLAG;
+        assert_ne!(raw_out_id, 0);
+        // SAFETY: releasing both the input and output buffers.
+        assert_eq!(
+            unsafe { gusset_buf_free(handle, raw_out_id, &mut st) },
+            FFI_OK
+        );
+        assert_eq!(unsafe { gusset_buf_free(handle, buf_id, &mut st) }, FFI_OK);
+
+        // 10. gusset_cancel + 11. gusset_cancel_all
+        // SAFETY: `handle` is live.
+        assert_eq!(unsafe { gusset_cancel(handle, ticket, &mut st) }, FFI_OK);
+        assert_eq!(unsafe { gusset_cancel_all(handle, &mut st) }, FFI_OK);
+
+        // 12. gusset_handle_ring + 13. gusset_ring_release
+        let mut ring_owner: *const Ring = ptr::null();
+        let mut ring_shared: *const u8 = ptr::null();
+        let mut ring_slots: *const u8 = ptr::null();
+        let mut ring_cap = 0u64;
+        // SAFETY: `handle` is live; out-params are valid locals.
+        assert_eq!(
+            unsafe {
+                gusset_handle_ring(
+                    handle,
+                    &mut ring_owner,
+                    &mut ring_shared,
+                    &mut ring_slots,
+                    &mut ring_cap,
+                    &mut st,
+                )
+            },
+            FFI_OK
+        );
+        assert!(!ring_owner.is_null());
+        assert!(!ring_shared.is_null());
+        assert!(!ring_slots.is_null());
+        assert!(ring_cap >= 2 && ring_cap.is_power_of_two());
+        // SAFETY: `ring_owner` was returned by `gusset_handle_ring`.
+        unsafe { gusset_ring_release(ring_owner) };
+
+        // 14. gusset_status_free (exercise error status allocation + free)
+        let mut err_st = FfiStatus::ok();
+        // SAFETY: invalid ticket produces an allocated error message in `err_st`.
+        let rc = unsafe {
+            gusset_take(
+                handle,
+                u64::MAX,
+                &mut out_buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut err_st,
+            )
+        };
+        assert_eq!(rc, FFI_ERR);
+        assert!(!err_st.msg.is_null());
+        // SAFETY: `err_st` was initialized by `gusset_take`.
+        unsafe { gusset_status_free(&mut err_st) };
+        assert!(err_st.msg.is_null());
+        assert_eq!(err_st.msg_len, 0);
+
+        // 15. gusset_alloc_stats
+        let mut stats = AllocStats::default();
+        // SAFETY: `stats` is a valid out-pointer.
+        unsafe { gusset_alloc_stats(&mut stats) };
+
+        // 16. gusset_drain_logs
+        {
+            let _drain = LOG_RING_DRAIN_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            log_event("gusset: miri e2e log line");
+            let mut log_buf = [0u8; 256];
+            let mut written = 0usize;
+            // SAFETY: `log_buf` and `written` are valid locals.
+            unsafe { gusset_drain_logs(log_buf.as_mut_ptr(), log_buf.len(), &mut written) };
+            assert!(written > 0 && written <= log_buf.len());
+        }
+
+        // 17. gusset_handle_close
+        // SAFETY: `handle` is live and owned by this test.
+        assert_eq!(unsafe { gusset_handle_close(handle, &mut st) }, FFI_OK);
+        crate::pool::sys::test_pipe::close(r);
+    }
+
+    #[test]
+    fn ffi_status_overwrite_frees_and_replaces_safely() {
+        let mut st = FfiStatus::new_err(FFI_ERR, b"first error", ptr::null(), 0, 0);
+        // SAFETY: overwriting a live status and freeing the replacement.
+        unsafe {
+            FfiStatus::overwrite(
+                &mut st,
+                FfiStatus::new_err(FFI_ERR, b"second error", ptr::null(), 0, 0),
+            );
+            assert_eq!(st.code, FFI_ERR);
+            let text = std::slice::from_raw_parts(st.msg, st.msg_len);
+            assert_eq!(text, b"second error");
+            FfiStatus::overwrite(&mut st, FfiStatus::ok());
+            assert_eq!(st.code, FFI_OK);
+            assert!(st.msg.is_null());
+            assert_eq!(st.msg_len, 0);
+            // Null pointer to gusset_status_free is a safe no-op.
+            gusset_status_free(ptr::null_mut());
+            gusset_status_free(&mut st);
+        }
+    }
+
+    #[test]
+    fn global_alloc_and_zeroed_allocator_paths() {
+        let _guard = alloc::ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // GlobalAlloc for Counting<System>: alloc, alloc_zeroed, realloc (grow & shrink), dealloc.
+        let counting = alloc::Counting::new(System);
+        let l1 = Layout::from_size_align(64, 16).unwrap_or_else(|e| panic!("invalid layout: {e}"));
+        // SAFETY: layout is non-zero; every allocation is freed with its matching layout.
+        unsafe {
+            let p = counting.alloc(l1);
+            assert!(!p.is_null());
+            let p_grown = counting.realloc(p, l1, 256);
+            assert!(!p_grown.is_null());
+            let l2 =
+                Layout::from_size_align(256, 16).unwrap_or_else(|e| panic!("invalid layout: {e}"));
+            let p_shrunk = counting.realloc(p_grown, l2, 32);
+            assert!(!p_shrunk.is_null());
+            let l3 =
+                Layout::from_size_align(32, 16).unwrap_or_else(|e| panic!("invalid layout: {e}"));
+            counting.dealloc(p_shrunk, l3);
+
+            let pz = counting.alloc_zeroed(l1);
+            assert!(!pz.is_null());
+            assert!(std::slice::from_raw_parts(pz, l1.size())
+                .iter()
+                .all(|&b| b == 0));
+            counting.dealloc(pz, l1);
+        }
+        alloc::reset_counting_active_for_test();
+
+        // Allocator::allocate_zeroed and grow_zeroed on BufferAlloc and Counting<Global>.
+        let small =
+            Layout::from_size_align(32, 8).unwrap_or_else(|e| panic!("invalid layout: {e}"));
+        let large =
+            Layout::from_size_align(128, 8).unwrap_or_else(|e| panic!("invalid layout: {e}"));
+
+        for_allocator_zeroed_paths(&alloc::BufferAlloc, small, large);
+        for_allocator_zeroed_paths(&alloc::Counting::new(Global), small, large);
+    }
+
+    fn for_allocator_zeroed_paths<A: Allocator>(a: &A, small: Layout, large: Layout) {
+        let block = a
+            .allocate_zeroed(small)
+            .unwrap_or_else(|e| panic!("allocate_zeroed failed: {e}"));
+        // SAFETY: `block` has at least `small.size()` zeroed bytes.
+        unsafe {
+            assert!(
+                std::slice::from_raw_parts(block.as_ptr().cast::<u8>(), small.size())
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            std::ptr::write_bytes(block.as_ptr().cast::<u8>(), 0xAB, small.size());
+        }
+        // SAFETY: `block` was allocated by `a` with `small` and `large.size() > small.size()`.
+        let grown = unsafe {
+            a.grow_zeroed(block.cast(), small, large)
+                .unwrap_or_else(|e| panic!("grow_zeroed failed: {e}"))
+        };
+        // SAFETY: first `small.size()` bytes preserved, tail zeroed.
+        unsafe {
+            let slice = std::slice::from_raw_parts(grown.as_ptr().cast::<u8>(), large.size());
+            assert!(slice[..small.size()].iter().all(|&b| b == 0xAB));
+            assert!(slice[small.size()..].iter().all(|&b| b == 0));
+            a.deallocate(grown.cast(), large);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `gusset_abi_fields` clamps writes to `min(cap, ABI_FIELD_COUNT)`,
+    /// never writes past `cap` or `ABI_FIELD_COUNT`, and respects null out-pointers.
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn abi_fields_cap_clamping_never_writes_oob() {
+        const SENTINEL: u32 = 0xDEAD_BEEF;
+        let mut offsets = [SENTINEL; 25];
+        let mut sizes = [SENTINEL; 25];
+
+        let cap: u32 = kani::any();
+        kani::assume(cap <= 25);
+        let pass_offsets: bool = kani::any();
+        let pass_sizes: bool = kani::any();
+
+        let off_ptr = if pass_offsets {
+            offsets.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
+        let sz_ptr = if pass_sizes {
+            sizes.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
+
+        // SAFETY: non-null pointers address 25 >= cap writable `u32` elements.
+        let count = unsafe { gusset_abi_fields(off_ptr, sz_ptr, cap) };
+        assert_eq!(count, fields::ABI_FIELD_COUNT as u32);
+
+        let written = (cap as usize).min(fields::ABI_FIELD_COUNT);
+        let idx: usize = kani::any();
+        kani::assume(idx < 25);
+        if idx >= written {
+            assert_eq!(offsets[idx], SENTINEL);
+            assert_eq!(sizes[idx], SENTINEL);
+        }
+        if !pass_offsets {
+            assert_eq!(offsets[idx], SENTINEL);
+        }
+        if !pass_sizes {
+            assert_eq!(sizes[idx], SENTINEL);
+        }
+    }
+
+    /// Proves `gusset_abi_fields` with null pointers and arbitrary `cap: u32`
+    /// never overflows or dereferences null.
+    #[kani::proof]
+    #[kani::unwind(25)]
+    fn abi_fields_null_pointers_arbitrary_cap() {
+        let cap: u32 = kani::any();
+        // SAFETY: null pointers are explicitly permitted and never written.
+        let count = unsafe { gusset_abi_fields(ptr::null_mut(), ptr::null_mut(), cap) };
+        assert_eq!(count, fields::ABI_FIELD_COUNT as u32);
+    }
+
+    /// Proves `drain_cut` never indexes out of bounds and always returns a byte
+    /// count within `0..=min(ring.len(), cap)` (and > 0 when both are non-zero).
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn drain_cut_is_always_in_bounds() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let cap: usize = kani::any();
+
+        let cut = drain_cut(&buf[..len], cap);
+        assert!(cut <= len);
+        assert!(cut <= cap);
+        if len > 0 && cap > 0 {
+            assert!(cut > 0);
+        }
+    }
+
+    /// Proves `gusset_drain_logs`'s guard and copy-out kernel (`drain_logs_with` +
+    /// `drain_log_vec_into`) never reads or writes out of bounds for any combination
+    /// of null pointers, zero length, or bounded destination/source buffers.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn drain_logs_guards_and_copy_never_access_oob() {
+        const SENTINEL: u8 = 0xAA;
+        let mut dst = [SENTINEL; 8];
+        let mut written: usize = 99;
+
+        let src_bytes: [u8; 8] = kani::any();
+        let src_len: usize = kani::any();
+        kani::assume(src_len <= 8);
+        let mut log_vec = src_bytes[..src_len].to_vec();
+
+        let buf_null: bool = kani::any();
+        let out_null: bool = kani::any();
+        let req_len: usize = kani::any();
+        if !buf_null && !out_null {
+            kani::assume(req_len <= 8);
+        }
+
+        let buf_ptr = if buf_null {
+            ptr::null_mut()
+        } else {
+            dst.as_mut_ptr()
+        };
+        let out_ptr = if out_null {
+            ptr::null_mut()
+        } else {
+            &mut written
+        };
+
+        // SAFETY: when both pointers are non-null and `req_len > 0`, `req_len <= dst.len()`.
+        unsafe {
+            drain_logs_with(buf_ptr, req_len, out_ptr, |p, cap| {
+                drain_log_vec_into(&mut log_vec, p, cap)
+            });
+        }
+
+        if buf_null || out_null || req_len == 0 {
+            if !out_null {
+                assert_eq!(written, 0);
+            }
+            let idx: usize = kani::any();
+            kani::assume(idx < 8);
+            assert_eq!(dst[idx], SENTINEL);
+            assert_eq!(log_vec.len(), src_len);
+        } else {
+            assert!(written <= req_len);
+            assert!(written <= src_len);
+            assert_eq!(log_vec.len(), src_len - written);
+            let idx: usize = kani::any();
+            kani::assume(idx < 8);
+            if idx >= written {
+                assert_eq!(dst[idx], SENTINEL);
+            } else {
+                assert_eq!(dst[idx], src_bytes[idx]);
+            }
+        }
+    }
+
+    /// Proves `gusset_submit`'s input-length and pointer validation never constructs
+    /// an out-of-bounds or `> isize::MAX` slice for arbitrary `(buffer_id, input_len)`.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn submit_input_validation_never_accesses_oob() {
+        let backing: [u8; 16] = kani::any();
+        let buffer_id: u64 = kani::any();
+        let input_len: usize = kani::any();
+        let ptr_is_null: bool = kani::any();
+
+        // When testing the valid non-null inline path, constrain `input_len` to
+        // either within `backing.len()` or above `MAX_INLINE_INPUT` (the refusal path).
+        if buffer_id == 0 && !ptr_is_null && input_len > 16 {
+            kani::assume(input_len > crate::pool::MAX_INLINE_INPUT);
+        }
+
+        let ptr = if ptr_is_null {
+            ptr::null()
+        } else {
+            backing.as_ptr()
+        };
+
+        // SAFETY: either the input is rejected/ignored or `input_len <= backing.len()`.
+        let res = unsafe { validate_submit_input(ptr, input_len, buffer_id) };
+
+        if buffer_id != 0 || input_len == 0 {
+            let s = res.unwrap_or_else(|_| panic!("expected empty slice"));
+            assert!(s.is_empty());
+        } else if ptr_is_null || input_len > crate::pool::MAX_INLINE_INPUT {
+            assert!(res.is_err());
+        } else {
+            let s = res.unwrap_or_else(|_| panic!("expected valid slice"));
+            assert_eq!(s.len(), input_len);
+            assert_eq!(s[0], backing[0]);
+            assert_eq!(s[input_len - 1], backing[input_len - 1]);
+        }
+    }
+
+    /// Proves `gusset_submit`'s required-pointer guard returns `false` whenever any
+    /// of `handle`, `header`, or `out_ticket` is null.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn submit_null_required_pointers_are_rejected() {
+        let header = CallHeader::default();
+        let mut ticket: u64 = 0;
+        let h_null: bool = kani::any();
+        let hdr_null: bool = kani::any();
+        let tkt_null: bool = kani::any();
+
+        let h_ptr = if h_null {
+            ptr::null_mut()
+        } else {
+            std::ptr::NonNull::<Handle>::dangling().as_ptr()
+        };
+        let hdr_ptr = if hdr_null {
+            ptr::null()
+        } else {
+            &header as *const CallHeader
+        };
+        let tkt_ptr = if tkt_null {
+            ptr::null_mut()
+        } else {
+            &mut ticket as *mut u64
+        };
+
+        assert_eq!(
+            submit_required_ptrs_valid(h_ptr, hdr_ptr, tkt_ptr),
+            !h_null && !hdr_null && !tkt_null
         );
     }
 }

@@ -51,7 +51,6 @@ fn header() -> CallHeader {
 /// released across the wait, the second submit blocked until the first had
 /// removed the failed worker, then respawned it itself.
 #[test]
-#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn concurrent_respawn_does_not_lose_a_failed_worker() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -88,10 +87,7 @@ fn concurrent_respawn_does_not_lose_a_failed_worker() {
         seen.push(read_ticket(r));
     }
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
     assert!(
         seen.contains(&tb) && seen.contains(&tc),
         "accepted work never ran: completions {seen:?}, expected {tb} and {tc}"
@@ -102,7 +98,6 @@ fn concurrent_respawn_does_not_lose_a_failed_worker() {
 /// exit: when a concurrent reap took it first, `await_ready` must not
 /// subtract again (that wraps `exited` to usize::MAX).
 #[test]
-#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn only_the_remover_uncounts_a_failed_worker() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -129,10 +124,7 @@ fn only_the_remover_uncounts_a_failed_worker() {
     assert_eq!(read_ticket(r), tb);
     let exited = handle.exited.load(Ordering::Acquire);
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
     assert_eq!(exited, 0, "a failed worker's exit was uncounted twice");
 }
 
@@ -142,7 +134,6 @@ fn only_the_remover_uncounts_a_failed_worker() {
 /// `await_ready` finds nothing to remove and must leave the worker's exit
 /// counted: uncounting it as well would subtract an exit nobody reaped.
 #[test]
-#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn a_failed_worker_closed_away_is_not_uncounted() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -170,10 +161,7 @@ fn a_failed_worker_closed_away_is_not_uncounted() {
         1,
         "a worker removed by close was uncounted by the respawn too"
     );
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// A worker that has counted its exit but not yet ended must still be
@@ -182,7 +170,6 @@ fn a_failed_worker_closed_away_is_not_uncounted() {
 /// nothing, spawned nothing, and queued its unit with no thread to run it
 /// until some later submit retried.
 #[test]
-#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn a_submit_replaces_a_worker_that_is_still_dying() {
     let _serialise = lock_recover(&INJECT_LOCK);
     let (r, w) = make_pipe();
@@ -233,10 +220,7 @@ fn a_submit_replaces_a_worker_that_is_still_dying() {
         handle.exited.load(Ordering::Acquire),
     );
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
     assert_eq!(
         seen,
         Some(t),

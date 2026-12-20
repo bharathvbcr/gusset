@@ -164,6 +164,7 @@ impl Drop for RawBuffer {
 /// Thread-scoped on purpose: the process-wide disposition belongs to the host
 /// (Go's runtime owns it), and only writes from Gusset's own workers need the
 /// EPIPE-instead-of-signal behaviour.
+#[cfg(not(miri))]
 pub fn block_sigpipe_on_this_thread() -> bool {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -171,6 +172,13 @@ pub fn block_sigpipe_on_this_thread() -> bool {
         libc::sigaddset(&mut set, libc::SIGPIPE);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) == 0
     }
+}
+
+/// Under Miri there is no OS signal delivery; `mock_pipe` returns `EPIPE`
+/// directly on writes to a closed read end.
+#[cfg(miri)]
+pub fn block_sigpipe_on_this_thread() -> bool {
+    true
 }
 
 /// RAII guard that disables sigaltstack and frees the allocated stack memory on thread exit (R8).
@@ -183,6 +191,7 @@ pub struct SigAltStackGuard {
 
 impl Drop for SigAltStackGuard {
     fn drop(&mut self) {
+        #[cfg(not(miri))]
         if !self.map_base.is_null() {
             unsafe {
                 // Read before touching anything: disabling first would clobber
@@ -235,6 +244,7 @@ mod unmapped_record {
         UNMAPPED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg_attr(miri, allow(dead_code))]
     pub(super) fn note(base: usize, len: usize) {
         lock().push((base, len));
     }
@@ -264,6 +274,7 @@ mod unmapped_record {
 /// that fits in 2 MiB therefore passes whether or not Gusset set the size.
 /// Reading the size back off the thread distinguishes the two on every platform,
 /// which is what makes R8 testable without a musl host.
+#[cfg(not(miri))]
 pub fn current_thread_stack_size() -> Option<usize> {
     #[cfg(target_vendor = "apple")]
     unsafe {
@@ -294,6 +305,13 @@ pub fn current_thread_stack_size() -> Option<usize> {
             Some(size)
         }
     }
+}
+
+/// Miri does not implement `pthread_getattr_np`; report the configured worker
+/// stack size directly.
+#[cfg(miri)]
+pub fn current_thread_stack_size() -> Option<usize> {
+    Some(super::WORKER_STACK_SIZE)
 }
 
 /// Floor for the alternate signal stack: twice Go's own 32 KiB gsignal stack.
@@ -333,6 +351,7 @@ pub fn sigaltstack_size() -> usize {
 ///
 /// Go requires SA_ONSTACK handlers to have an alternate stack on threads it did
 /// not create; see [`sigaltstack_size`] for what that does and does not buy.
+#[cfg(not(miri))]
 pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
     unsafe {
         let page = match libc::sysconf(libc::_SC_PAGESIZE) {
@@ -373,6 +392,15 @@ pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
     }
 }
 
+/// Miri does not support `mmap(2)`/`sigaltstack(2)`; return an inert guard.
+#[cfg(miri)]
+pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
+    Some(SigAltStackGuard {
+        map_base: std::ptr::null_mut(),
+        map_len: 0,
+    })
+}
+
 /// How long a stalled completion write waits before `write_completion`
 /// (pool/completion.rs) logs that the reader is stuck.
 ///
@@ -392,6 +420,7 @@ pub(crate) const WRITE_TICKET_MAX_BACKOFF: std::time::Duration =
 /// `PIPE_BUF`, so the kernel writes them whole or not at all, and `open` now
 /// refuses any descriptor that is not a pipe. It stays for a descriptor that
 /// is not (tests hand in a socketpair) so a stuck one cannot hang a worker.
+#[cfg(not(miri))]
 pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One non-blocking attempt to write a whole completion record (a bare ticket,
@@ -404,6 +433,7 @@ pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration:
 /// exclusivity lock. A short write is finished inside this call: releasing the
 /// lock between the two halves would let another record interleave and break
 /// framing for every later completion.
+#[cfg(not(miri))]
 pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
     if fd < 0 {
         return Err(Error::new(
@@ -468,6 +498,12 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// In-memory Miri equivalent of [`write_record_attempt`].
+#[cfg(miri)]
+pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
+    mock_pipe::write_record_attempt(fd, bytes)
+}
+
 /// Makes sure the pipe behind `fd` can hold `bytes` unread bytes.
 ///
 /// Linux only: the capacity is adjustable there and can be as small as one
@@ -479,6 +515,7 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
 /// reader keeps draining during Close. A descriptor that is not a pipe reports EBADF/EINVAL from
 /// F_GETPIPE_SZ and is left alone — tests hand in other descriptor kinds, and
 /// the ownership contract for those is checked elsewhere.
+#[cfg(not(miri))]
 pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -511,6 +548,12 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
     Ok(())
 }
 
+/// In-memory Miri equivalent of [`ensure_pipe_capacity`].
+#[cfg(miri)]
+pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
+    mock_pipe::ensure_pipe_capacity(fd, bytes)
+}
+
 /// Checks that `fd` is the write end of a pipe, without changing anything
 /// about it.
 ///
@@ -522,6 +565,7 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
 /// or socket is not what the reader polls. Sockets are refused as well: the
 /// contract and every caller is `pipe(2)`/`os.Pipe`, and
 /// `ensure_pipe_capacity` sizes it with `F_SETPIPE_SZ`.
+#[cfg(not(miri))]
 pub fn check_pipe_write_end(fd: i32) -> Result<()> {
     if fd < 0 {
         return Err(Error::new(
@@ -555,15 +599,29 @@ pub fn check_pipe_write_end(fd: i32) -> Result<()> {
     Ok(())
 }
 
+/// In-memory Miri equivalent of [`check_pipe_write_end`].
+#[cfg(miri)]
+pub fn check_pipe_write_end(fd: i32) -> Result<()> {
+    mock_pipe::check_pipe_write_end(fd)
+}
+
 /// Sets the given file descriptor to non-blocking mode (`O_NONBLOCK`).
 ///
 /// On Apple it then sets `F_SETNOSIGPIPE`. That second `fcntl` is compiled out
 /// elsewhere. A failure of it restores the status flags captured before this
 /// call, so a refused `open` leaves the caller's descriptor as it was handed in.
+#[cfg(not(miri))]
 pub fn set_nonblocking(fd: i32) -> Result<()> {
     set_nonblocking_with(fd, libc_fcntl)
 }
 
+/// In-memory Miri equivalent of [`set_nonblocking`].
+#[cfg(miri)]
+pub fn set_nonblocking(fd: i32) -> Result<()> {
+    mock_pipe::set_nonblocking(fd)
+}
+
+#[cfg(not(miri))]
 fn libc_fcntl(fd: i32, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int {
     // SAFETY: the caller owns `fd` for this call. `F_GETFL` only reads;
     // `F_SETFL` and `F_SETNOSIGPIPE` only change that descriptor's flags.
@@ -627,12 +685,396 @@ pub(crate) fn set_nonblocking_with(
 /// ownership rules elsewhere exist to prevent. (POSIX leaves the state after
 /// EINTR unspecified; not retrying can at worst leak one descriptor, which is
 /// the safe side.)
+#[cfg(not(miri))]
 pub fn close_fd(fd: i32) {
     close_fd_with(fd, |fd| {
         // SAFETY: closing a descriptor number the caller owns; see above for
         // why the result is not retried.
         unsafe { libc::close(fd) }
     });
+}
+
+/// In-memory Miri equivalent of [`close_fd`].
+#[cfg(miri)]
+pub fn close_fd(fd: i32) {
+    mock_pipe::close_fd(fd);
+}
+
+/// In-memory bounded pipe table used only under `cfg(miri)`.
+///
+/// Miri does not implement POSIX `pipe(2)`, `fcntl(2)`, `poll(2)`, or
+/// `sigaltstack(2)`. Routing the completion-pipe seam here lets the pool and
+/// FFI unit tests exercise the real worker threads, ring buffer, completion
+/// records, and handle lifecycle under Miri with zero extra indirection on
+/// production (`not(miri)`) builds.
+#[cfg(miri)]
+pub(crate) mod mock_pipe {
+    use std::collections::{HashMap, VecDeque};
+    use std::io::{Error, ErrorKind, Result};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Small enough that full-pipe `WouldBlock` tests fill it quickly under Miri.
+    const DEFAULT_CAPACITY: usize = 4096;
+
+    struct PipeChannel {
+        buf: VecDeque<u8>,
+        capacity: usize,
+        readers: usize,
+        writers: usize,
+    }
+
+    #[derive(Clone)]
+    enum FdEntry {
+        PipeRead {
+            ch: Arc<(Mutex<PipeChannel>, Condvar)>,
+            nonblocking: bool,
+        },
+        PipeWrite {
+            ch: Arc<(Mutex<PipeChannel>, Condvar)>,
+            nonblocking: bool,
+        },
+        ErrorWrite {
+            errno: i32,
+        },
+        NonPipe,
+    }
+
+    struct PipeTable {
+        next_fd: i32,
+        entries: HashMap<i32, FdEntry>,
+    }
+
+    static TABLE: OnceLock<Mutex<PipeTable>> = OnceLock::new();
+
+    fn table() -> std::sync::MutexGuard<'static, PipeTable> {
+        TABLE
+            .get_or_init(|| {
+                Mutex::new(PipeTable {
+                    next_fd: 1000,
+                    entries: HashMap::new(),
+                })
+            })
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn make_pipe() -> (i32, i32) {
+        let mut t = table();
+        let r = t.next_fd;
+        let w = t.next_fd + 1;
+        t.next_fd += 2;
+        let ch = Arc::new((
+            Mutex::new(PipeChannel {
+                buf: VecDeque::new(),
+                capacity: DEFAULT_CAPACITY,
+                readers: 1,
+                writers: 1,
+            }),
+            Condvar::new(),
+        ));
+        t.entries.insert(
+            r,
+            FdEntry::PipeRead {
+                ch: Arc::clone(&ch),
+                nonblocking: false,
+            },
+        );
+        t.entries.insert(
+            w,
+            FdEntry::PipeWrite {
+                ch,
+                nonblocking: false,
+            },
+        );
+        (r, w)
+    }
+
+    pub(crate) fn make_error_write_fd(errno: i32) -> i32 {
+        let mut t = table();
+        let fd = t.next_fd;
+        t.next_fd += 1;
+        t.entries.insert(fd, FdEntry::ErrorWrite { errno });
+        fd
+    }
+
+    pub(crate) fn make_non_pipe_fd() -> i32 {
+        let mut t = table();
+        let fd = t.next_fd;
+        t.next_fd += 1;
+        t.entries.insert(fd, FdEntry::NonPipe);
+        fd
+    }
+
+    pub(crate) fn check_pipe_write_end(fd: i32) -> Result<()> {
+        if fd < 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid file descriptor",
+            ));
+        }
+        let t = table();
+        match t.entries.get(&fd) {
+            None => Err(Error::from_raw_os_error(libc::EBADF)),
+            Some(FdEntry::PipeWrite { .. }) => Ok(()),
+            Some(FdEntry::PipeRead { .. }) => Err(Error::new(
+                ErrorKind::InvalidInput,
+                "descriptor is not open for writing",
+            )),
+            Some(FdEntry::NonPipe | FdEntry::ErrorWrite { .. }) => Err(Error::new(
+                ErrorKind::InvalidInput,
+                "descriptor is not a pipe",
+            )),
+        }
+    }
+
+    pub(crate) fn set_nonblocking(fd: i32) -> Result<()> {
+        if fd < 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid file descriptor",
+            ));
+        }
+        let mut t = table();
+        match t.entries.get_mut(&fd) {
+            None => Err(Error::from_raw_os_error(libc::EBADF)),
+            Some(FdEntry::PipeRead { nonblocking, .. })
+            | Some(FdEntry::PipeWrite { nonblocking, .. }) => {
+                *nonblocking = true;
+                Ok(())
+            }
+            Some(FdEntry::NonPipe | FdEntry::ErrorWrite { .. }) => Ok(()),
+        }
+    }
+
+    pub(crate) fn is_nonblocking(fd: i32) -> bool {
+        let t = table();
+        match t.entries.get(&fd) {
+            Some(FdEntry::PipeRead { nonblocking, .. })
+            | Some(FdEntry::PipeWrite { nonblocking, .. }) => *nonblocking,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
+        let entry = { table().entries.get(&fd).cloned() };
+        if let Some(FdEntry::PipeWrite { ch, .. } | FdEntry::PipeRead { ch, .. }) = entry {
+            let mut guard = ch.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.capacity < bytes {
+                guard.capacity = bytes;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
+        if fd < 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid file descriptor",
+            ));
+        }
+        let entry = { table().entries.get(&fd).cloned() };
+        match entry {
+            None => Err(Error::from_raw_os_error(libc::EBADF)),
+            Some(FdEntry::ErrorWrite { errno }) => Err(Error::from_raw_os_error(errno)),
+            Some(FdEntry::PipeRead { .. } | FdEntry::NonPipe) => {
+                Err(Error::from_raw_os_error(libc::EBADF))
+            }
+            Some(FdEntry::PipeWrite { ch, .. }) => {
+                let mut guard = ch.0.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.readers == 0 {
+                    return Err(Error::from_raw_os_error(libc::EPIPE));
+                }
+                if guard.buf.len() + bytes.len() > guard.capacity {
+                    return Err(Error::new(ErrorKind::WouldBlock, "completion pipe full"));
+                }
+                guard.buf.extend(bytes.iter().copied());
+                ch.1.notify_all();
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn read(fd: i32, out: &mut [u8]) -> Result<usize> {
+        if fd < 0 {
+            return Err(Error::from_raw_os_error(libc::EBADF));
+        }
+        let entry = { table().entries.get(&fd).cloned() };
+        let (ch, nonblocking) = match entry {
+            Some(FdEntry::PipeRead { ch, nonblocking }) => (ch, nonblocking),
+            _ => return Err(Error::from_raw_os_error(libc::EBADF)),
+        };
+        let mut guard = ch.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !guard.buf.is_empty() {
+                let n = out.len().min(guard.buf.len());
+                for slot in out.iter_mut().take(n) {
+                    if let Some(b) = guard.buf.pop_front() {
+                        *slot = b;
+                    }
+                }
+                ch.1.notify_all();
+                return Ok(n);
+            }
+            if guard.writers == 0 {
+                return Ok(0);
+            }
+            if nonblocking {
+                return Err(Error::new(ErrorKind::WouldBlock, "pipe empty"));
+            }
+            guard = ch.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(crate) fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
+        let entry = { table().entries.get(&fd).cloned() };
+        let Some(FdEntry::PipeRead { ch, .. }) = entry else {
+            return false;
+        };
+        let deadline = if timeout_ms < 0 {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+        };
+        let mut guard = ch.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !guard.buf.is_empty() || guard.writers == 0 {
+                return true;
+            }
+            match deadline {
+                None => {
+                    guard = ch.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return false;
+                    }
+                    let (g, _) =
+                        ch.1.wait_timeout(guard, dl - now)
+                            .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn close_fd(fd: i32) {
+        if fd < 0 {
+            return;
+        }
+        let removed = { table().entries.remove(&fd) };
+        match removed {
+            Some(FdEntry::PipeRead { ch, .. }) => {
+                let mut guard = ch.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.readers = guard.readers.saturating_sub(1);
+                ch.1.notify_all();
+            }
+            Some(FdEntry::PipeWrite { ch, .. }) => {
+                let mut guard = ch.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.writers = guard.writers.saturating_sub(1);
+                ch.1.notify_all();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Unified pipe operations for unit tests: OS `libc` calls in normal builds,
+/// `mock_pipe` under `cfg(miri)`.
+#[cfg(test)]
+pub(crate) mod test_pipe {
+    #[cfg(not(miri))]
+    pub(crate) fn make_pipe() -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element i32 array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn make_pipe() -> (i32, i32) {
+        super::mock_pipe::make_pipe()
+    }
+
+    #[cfg(not(miri))]
+    pub(crate) fn read(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            // SAFETY: `buf` is valid for `buf.len()` writable bytes.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn read(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
+        super::mock_pipe::read(fd, buf)
+    }
+
+    #[cfg(not(miri))]
+    pub(crate) fn write(fd: i32, buf: &[u8]) -> std::io::Result<usize> {
+        loop {
+            // SAFETY: `buf` is valid for `buf.len()` readable bytes.
+            let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn write(fd: i32, buf: &[u8]) -> std::io::Result<usize> {
+        super::mock_pipe::write_record_attempt(fd, buf).map(|()| buf.len())
+    }
+
+    #[cfg(not(miri))]
+    pub(crate) fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid pollfd.
+        unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 && (pfd.revents & libc::POLLIN) != 0 }
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
+        super::mock_pipe::poll_readable(fd, timeout_ms)
+    }
+
+    #[cfg(not(miri))]
+    pub(crate) fn is_nonblocking(fd: i32) -> bool {
+        // SAFETY: F_GETFL only queries flags on an owned descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        flags >= 0 && (flags & libc::O_NONBLOCK) != 0
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn is_nonblocking(fd: i32) -> bool {
+        super::mock_pipe::is_nonblocking(fd)
+    }
+
+    pub(crate) fn set_nonblocking(fd: i32) -> std::io::Result<()> {
+        super::set_nonblocking(fd)
+    }
+
+    pub(crate) fn close(fd: i32) {
+        super::close_fd(fd);
+    }
 }
 
 /// [`close_fd`] with the close itself supplied, so a test can count the closes

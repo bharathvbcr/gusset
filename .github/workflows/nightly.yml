@@ -63,21 +63,20 @@ jobs:
             exit 1
           fi
 
-      - name: Run Miri on pure modules
+      - name: Run Miri on lib unit tests
         env:
           # Instant::now() is a host clock read, which Miri refuses under isolation.
           MIRIFLAGS: -Zmiri-disable-isolation
         run: |
           set -o pipefail
           cargo miri test -p gusset --lib 2>&1 | tee miri.txt
-          # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
-          # or the worker threads — so "0 passed" is a reachable state if the pure
-          # modules ever lose their tests. Assert on what actually executed, not
-          # just on the exit code.
+          # With the cfg(miri) mock-pipe seam, pool::tests and ffi::* execute
+          # under Miri alongside the pure modules (~92 passing tests). Gate on a
+          # concrete floor so silently re-ignoring the pool or FFI suites fails CI.
           passed=$(grep -oE '[0-9]+ passed' miri.txt | head -1 | grep -oE '[0-9]+')
           echo "miri executed: ${passed:-0} test(s)"
-          if [ "${passed:-0}" -eq 0 ]; then
-            echo "::error::Miri executed zero tests; the job proves nothing"
+          if [ "${passed:-0}" -lt 80 ]; then
+            echo "::error::Miri executed fewer than 80 tests (${passed:-0}); the pool/FFI suite regressed"
             exit 1
           fi
 
@@ -89,6 +88,29 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..32
         run: cargo miri test -p gusset --lib pool::ring
+
+  kani:
+    name: Kani Formal Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Install and set up Kani
+        run: |
+          . tools/ci/versions.env
+          cargo install kani-verifier --locked --version "$KANI_VERIFIER_VERSION"
+          cargo kani setup
+
+      - name: Run Kani proofs
+        run: cargo kani -p gusset
 
   sanitizer:
     name: AddressSanitizer
@@ -496,7 +518,7 @@ jobs:
   # cancelled, this job skipped).
   report:
     name: Open an issue on failure
-    needs: [miri, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
+    needs: [miri, kani, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))

@@ -16,15 +16,18 @@
 //! the version word can be checked.
 
 use crate::header::CallHeader;
+use crate::pool::ring::{RingShared, Slot};
+use crate::pool::INLINE_RECORD_MAX;
 use std::mem::{offset_of, size_of};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use super::alloc::AllocStats;
 use super::status::FfiStatus;
 use super::{AbiLayout, ABI_TYPE_COUNT};
 
-/// Number of named fields across the four crossing structs, in struct order
-/// `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`.
-pub const ABI_FIELD_COUNT: usize = 17;
+/// Number of named fields across all crossing structs, in struct order
+/// `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`, `RingShared`, `Slot`.
+pub const ABI_FIELD_COUNT: usize = 23;
 
 /// `Type.field` in the same order as [`layout`].
 ///
@@ -48,6 +51,12 @@ pub const ABI_FIELD_NAMES: [&str; ABI_FIELD_COUNT] = [
     "AllocStats.live_bytes",
     "AllocStats.peak_bytes",
     "AllocStats.alloc_count",
+    "RingShared.capacity",
+    "RingShared.slot_bytes",
+    "RingShared.waiting",
+    "RingShared.overflow",
+    "Slot.seq",
+    "Slot.words",
 ];
 
 const _: [(); ABI_FIELD_COUNT] = [(); ABI_FIELD_NAMES.len()];
@@ -84,6 +93,12 @@ pub fn layout() -> ([u32; ABI_FIELD_COUNT], [u32; ABI_FIELD_COUNT]) {
         slot!(AllocStats, live_bytes, usize),
         slot!(AllocStats, peak_bytes, usize),
         slot!(AllocStats, alloc_count, usize),
+        slot!(RingShared, capacity, u64),
+        slot!(RingShared, slot_bytes, u64),
+        slot!(RingShared, waiting, AtomicU32),
+        slot!(RingShared, overflow, AtomicU64),
+        slot!(Slot, seq, AtomicU64),
+        slot!(Slot, words, [AtomicU64; INLINE_RECORD_MAX / 8]),
     ];
     let mut offsets = [0u32; ABI_FIELD_COUNT];
     let mut sizes = [0u32; ABI_FIELD_COUNT];
@@ -136,36 +151,36 @@ mod tests {
         }
     }
 
-    /// The completion ring's header and slot are repr(C) to pin their layout,
-    /// but C never declares them: it reads them through the GUSSET_RING_*
-    /// offsets, which tests/rust/constants_match.rs checks. They must still exist,
-    /// so this list cannot outlive them.
-    const OFFSET_VERIFIED: [&str; 2] = ["RingShared", "Slot"];
-
     #[test]
     fn field_table_matches_the_structs_and_the_header() {
         let src = crate_src();
         let mut by_name = std::collections::BTreeMap::<String, Vec<String>>::new();
-        let mut offset_verified = OFFSET_VERIFIED.to_vec();
         for (name, fields) in repr_c_structs(&src) {
-            if let Some(i) = offset_verified.iter().position(|n| *n == name) {
-                offset_verified.remove(i);
-                continue;
-            }
             if by_name.insert(name.clone(), fields).is_some() {
                 panic!("duplicate repr(C) struct {name}");
             }
         }
-        if !offset_verified.is_empty() {
-            panic!("offset-verified repr(C) structs not found: {offset_verified:?}");
-        }
         let names: Vec<&str> = by_name.keys().map(String::as_str).collect();
-        let expected = ["AbiLayout", "AllocStats", "CallHeader", "FfiStatus"];
+        let expected = [
+            "AbiLayout",
+            "AllocStats",
+            "CallHeader",
+            "FfiStatus",
+            "RingShared",
+            "Slot",
+        ];
         if names != expected {
             panic!("repr(C) set is {names:?}, the ABI manifest is {expected:?}");
         }
 
-        let order = ["CallHeader", "FfiStatus", "AbiLayout", "AllocStats"];
+        let order = [
+            "CallHeader",
+            "FfiStatus",
+            "AbiLayout",
+            "AllocStats",
+            "RingShared",
+            "Slot",
+        ];
         let mut qualified = Vec::new();
         for ty in order {
             match by_name.get(ty) {
@@ -188,7 +203,8 @@ mod tests {
             Err(e) => panic!("cannot read {}: {e}", header_path.display()),
         };
         let header = c_structs(&header_src);
-        for ty in order {
+        let c_order = ["CallHeader", "FfiStatus", "AbiLayout", "AllocStats"];
+        for ty in c_order {
             let rust_fields = match by_name.get(ty) {
                 Some(f) => f,
                 None => panic!("{ty} missing from rust scan"),
@@ -202,12 +218,54 @@ mod tests {
             }
         }
 
+        // RingShared and Slot are described in gusset.h by GUSSET_RING_*
+        // offset/stride #defines rather than C struct typedefs. Verify those
+        // #defines agree with the table entries we report at load time.
         let (off, sz) = layout();
+        let defines = c_defines(&header_src);
+        let check_ring_field = |field_name: &str, define_name: &str, expected_size: u32| {
+            let idx = match ABI_FIELD_NAMES.iter().position(|n| *n == field_name) {
+                Some(i) => i,
+                None => panic!("{field_name} missing from ABI_FIELD_NAMES"),
+            };
+            let hdr_off = match defines.get(define_name) {
+                Some(v) => *v,
+                None => panic!("{define_name} missing from gusset.h"),
+            };
+            assert_eq!(
+                off[idx], hdr_off,
+                "{field_name} offset {} disagrees with {define_name} ({hdr_off})",
+                off[idx]
+            );
+            assert_eq!(
+                sz[idx], expected_size,
+                "{field_name} size {} disagrees with expected {expected_size}",
+                sz[idx]
+            );
+        };
+        check_ring_field("RingShared.capacity", "GUSSET_RING_OFF_CAPACITY", 8);
+        check_ring_field("RingShared.slot_bytes", "GUSSET_RING_OFF_SLOT_BYTES", 8);
+        check_ring_field("RingShared.waiting", "GUSSET_RING_OFF_WAITING", 4);
+        check_ring_field("RingShared.overflow", "GUSSET_RING_OFF_OVERFLOW", 8);
+        let record_max = match defines.get("GUSSET_INLINE_RECORD_MAX") {
+            Some(v) => *v,
+            None => panic!("GUSSET_INLINE_RECORD_MAX missing from gusset.h"),
+        };
+        check_ring_field("Slot.words", "GUSSET_RING_SLOT_OFF_RECORD", record_max);
+        let slot_seq_idx = match ABI_FIELD_NAMES.iter().position(|n| *n == "Slot.seq") {
+            Some(i) => i,
+            None => panic!("Slot.seq missing from ABI_FIELD_NAMES"),
+        };
+        assert_eq!(off[slot_seq_idx], 0, "Slot.seq must be at offset 0");
+        assert_eq!(sz[slot_seq_idx], 8, "Slot.seq must be 8 bytes");
+
         let struct_sizes = [
             size_of::<CallHeader>() as u32,
             size_of::<FfiStatus>() as u32,
             size_of::<AbiLayout>() as u32,
             size_of::<AllocStats>() as u32,
+            size_of::<RingShared>() as u32,
+            size_of::<Slot>() as u32,
         ];
         let mut cursor = 0usize;
         for (idx, ty) in order.iter().enumerate() {
@@ -323,12 +381,7 @@ mod tests {
                         if name.is_empty() {
                             panic!("repr(C) attribute not followed by a struct name");
                         }
-                        // Layout pinned, fields private: see OFFSET_VERIFIED.
-                        let fields = if OFFSET_VERIFIED.contains(&name.as_str()) {
-                            Vec::new()
-                        } else {
-                            rust_fields(src, rest)
-                        };
+                        let fields = rust_fields(src, rest);
                         found.push((name, fields));
                     }
                     break;
@@ -379,7 +432,10 @@ mod tests {
             if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
                 continue;
             }
-            let Some(rest) = line.strip_prefix("pub ") else {
+            let Some(rest) = line
+                .strip_prefix("pub ")
+                .or_else(|| line.strip_prefix("pub(crate) "))
+            else {
                 continue;
             };
             let Some((fname, _)) = rest.split_once(':') else {
@@ -448,6 +504,28 @@ mod tests {
         }
         if map.is_empty() {
             panic!("parsed no structs from gusset.h; the scanner would approve anything");
+        }
+        map
+    }
+
+    fn c_defines(src: &str) -> std::collections::BTreeMap<String, u32> {
+        let mut map = std::collections::BTreeMap::new();
+        for line in src.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("#define ") else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            let Some(raw) = parts.next() else {
+                continue;
+            };
+            let digits = raw.trim_end_matches(['u', 'U', 'l', 'L']);
+            if let Ok(val) = digits.parse::<u32>() {
+                map.insert(name.to_string(), val);
+            }
         }
         map
     }

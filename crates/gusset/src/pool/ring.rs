@@ -44,8 +44,8 @@ const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
 /// bare ticket in word 0.
 #[repr(C, align(128))]
 pub struct Slot {
-    seq: AtomicU64,
-    words: [AtomicU64; RECORD_WORDS],
+    pub(crate) seq: AtomicU64,
+    pub(crate) words: [AtomicU64; RECORD_WORDS],
 }
 
 /// The ring's shared header. Each field another thread writes sits on its
@@ -70,6 +70,18 @@ pub struct RingShared {
     tail: AtomicU64,
     _pad3: [u64; 7],
 }
+
+static_assertions::const_assert_eq!(std::mem::size_of::<RingShared>(), 256);
+static_assertions::const_assert_eq!(std::mem::align_of::<RingShared>(), 64);
+static_assertions::const_assert_eq!(std::mem::offset_of!(RingShared, capacity), 0);
+static_assertions::const_assert_eq!(std::mem::offset_of!(RingShared, slot_bytes), 8);
+static_assertions::const_assert_eq!(std::mem::offset_of!(RingShared, waiting), 64);
+static_assertions::const_assert_eq!(std::mem::offset_of!(RingShared, overflow), 128);
+
+static_assertions::const_assert_eq!(std::mem::size_of::<Slot>(), RING_SLOT_BYTES);
+static_assertions::const_assert_eq!(std::mem::align_of::<Slot>(), 128);
+static_assertions::const_assert_eq!(std::mem::offset_of!(Slot, seq), 0);
+static_assertions::const_assert_eq!(std::mem::offset_of!(Slot, words), 8);
 
 /// A completion ring: its shared header and slots.
 pub struct Ring {

@@ -1,7 +1,8 @@
 use super::{make_pipe, read_ticket, Must, REGISTRY_TEST_LOCK};
 use crate::header::CallHeader;
 use crate::pool::{
-    clear_engine_handlers, has_engine_handler, lock_recover, register_engine, Handle, JobResult,
+    clear_engine_handlers, has_engine_handler, lock_recover, register_engine, sys, Handle,
+    JobResult,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,7 +11,6 @@ use std::thread;
 /// Opcode 0 never reaches the registry. Registering it must fail, and the
 /// handler must not become the one opcode 0 actually runs.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn register_engine_rejects_opcode_zero() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     let marker = Arc::new(AtomicBool::new(false));
@@ -44,14 +44,11 @@ fn register_engine_rejects_opcode_zero() {
         "the refused opcode-0 handler ran"
     );
     handle.close().must("close");
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// A second `register_engine` for the same opcode must not replace the first.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn register_engine_does_not_overwrite_an_opcode() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9301;
@@ -79,9 +76,7 @@ fn register_engine_does_not_overwrite_an_opcode() {
         other => panic!("unexpected result: {other:?}"),
     }
     handle.close().must("close");
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
 
 /// Poison is per handle. The engine hook is process-global and stays
@@ -89,7 +84,6 @@ fn register_engine_does_not_overwrite_an_opcode() {
 /// existing API) drops that state, and the next handle does not work
 /// until the adopter registers again. The poisoned handle stays poisoned.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9303;
@@ -165,16 +159,13 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
 
     poisoned.close().must("close poisoned");
     live.close().must("close live");
-    unsafe {
-        libc::close(r1);
-        libc::close(r2);
-    }
+    sys::test_pipe::close(r1);
+    sys::test_pipe::close(r2);
 }
 
 /// `close` must return while a worker is still inside an engine that
 /// ignores cancellation, and must not report that the join succeeded.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn close_returns_while_a_worker_ignores_cancel() {
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
     const OPCODE: u32 = 9302;
@@ -231,7 +222,5 @@ fn close_returns_while_a_worker_ignores_cancel() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
-    unsafe {
-        libc::close(r);
-    }
+    sys::test_pipe::close(r);
 }
