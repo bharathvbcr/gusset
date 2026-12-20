@@ -57,10 +57,10 @@ const workerPool = 2
 // as Rust's abort() raises it. No diagnostic mode reaches either, and none
 // may: the fuzz targets drive every mode.
 const (
-	faultKill      = 0xFE
-	faultAbort     = 0xFD
-	testHoldAlloc  = 0xFC // test-only: allocate a 32 MiB Rust buffer in worker
-	testFreeAlloc  = 0xFB // test-only: free held Rust buffers in worker
+	faultKill     = 0xFE
+	faultAbort    = 0xFD
+	testHoldAlloc = 0xFC // test-only: allocate a 32 MiB Rust buffer in worker
+	testFreeAlloc = 0xFB // test-only: free held Rust buffers in worker
 )
 
 // modeEnv picks a misbehaving worker for the robustness tests; empty is the
