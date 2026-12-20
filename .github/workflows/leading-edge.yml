@@ -77,7 +77,7 @@ jobs:
     name: Go RC (Linux musl)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,7 +158,7 @@ jobs:
       - name: Set up Go bootstrap
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Set up Go Tip
@@ -223,7 +223,7 @@ jobs:
     name: Go Tip (Linux musl)
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -300,7 +300,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build Rust static library and stage archive
@@ -324,7 +324,7 @@ jobs:
     name: Rust ${{ matrix.channel }} (Linux musl)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     strategy:
       fail-fast: false
       matrix:
