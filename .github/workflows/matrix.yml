@@ -42,7 +42,9 @@ env:
 jobs:
   unit:
     name: Unit & Pitfalls (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -156,7 +158,9 @@ jobs:
   # keep it when the floor patch moves.
   go-floor:
     name: Go 1.27 floor
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,7 +202,9 @@ jobs:
   # both suites against it.
   rust-floor:
     name: Rust 1.100 floor
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -238,7 +244,9 @@ jobs:
   # interop stress under the race detector, on Linux and macOS.
   allocator-api:
     name: Allocator API (Rust 1.100, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -296,7 +304,9 @@ jobs:
   # `always()`: a cancelled run should stop, not keep going.)
   lint:
     name: Lint & Boundary Audits
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     # 30, not 20: the check-specs step builds the pinned devcouncil CLI (a
     # release Rust staticlib plus a Go binary) before it validates specs/.
     timeout-minutes: 30
@@ -397,7 +407,9 @@ jobs:
 
   cgocheck2:
     name: cgocheck2 (R6, R16)
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -422,7 +434,9 @@ jobs:
 
   memlimit:
     name: Memory Limit Bridge
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -448,7 +462,9 @@ jobs:
 
   soak:
     name: Thread-Cap Soak (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -492,7 +508,9 @@ jobs:
   # waits on it forever. The arm64 leg is a new, non-required check.
   race:
     name: ${{ matrix.label }}
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -546,7 +564,9 @@ jobs:
   # sealed engine beside libgusset.a, fails here instead of in an adopter.
   r14:
     name: R14 sealed staticlibs (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -791,7 +811,9 @@ jobs:
 
   cross:
     name: Cross-compile (supported platform set)
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -904,7 +926,9 @@ jobs:
 
   bench:
     name: Benchmarks (R15)
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     # The slowest green run took 17 min with ./bench alone. Gating the root and
     # isolate packages adds about 10 min: 20 more runs of the 15-row
     # CompletionTransport table and the two Call benchmarks at 1 s per row,
@@ -1102,7 +1126,9 @@ jobs:
 
   fuzz:
     name: Fuzz the FFI boundary
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     # 13 targets; a per-push smoke. The nightly go-fuzz job runs each longer.
     timeout-minutes: 30
     steps:
