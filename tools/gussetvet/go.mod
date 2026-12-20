@@ -1,6 +1,6 @@
 module github.com/bharathvbcr/gusset/tools/gussetvet
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/golangci/plugin-module-register v0.1.2

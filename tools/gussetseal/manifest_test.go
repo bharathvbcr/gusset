@@ -112,7 +112,7 @@ int eb_run(int x) { return helper_b(x); }
 	}
 	pkgDir := filepath.Join(root, "pkg")
 	if err := os.WriteFile(filepath.Join(pkgDir, "go.mod"), []byte(
-		"module example.com/engines\n\ngo 1.27\n\nrequire github.com/bharathvbcr/gusset v0.0.0\n\nreplace github.com/bharathvbcr/gusset => "+repoRoot+"\n",
+		"module example.com/engines\n\ngo 1.27.5\n\nrequire github.com/bharathvbcr/gusset v0.0.0\n\nreplace github.com/bharathvbcr/gusset => "+repoRoot+"\n",
 	), 0o644); err != nil {
 		t.Fatal(err)
 	}
