@@ -51,15 +51,38 @@ pub struct Usage {
     pub mapped_bytes: usize,
 }
 
+/// Under musl, `mallocng` backs small/medium heap allocations (such as
+/// `/proc/self/maps` reads and `Vec`s in the test harness itself) with
+/// anonymous `rw-p` `mmap` slab groups rather than the `[heap]` brk segment,
+/// and retains a bounded set of cached groups across lifetimes. Allowing a
+/// small bounded slack on musl absorbs `mallocng`'s slab cache (~24–28 KiB
+/// observed, flat across 500–4000 lifetimes) while still failing on a single
+/// leaked `sigaltstack` (>= 68 KiB) or worker stack (8 MiB), or any
+/// per-lifetime leak over hundreds of rounds.
+#[cfg(target_env = "musl")]
+const MUSL_MALLOCNG_MAP_SLACK: usize = 8;
+#[cfg(target_env = "musl")]
+const MUSL_MALLOCNG_BYTES_SLACK: usize = 64 * 1024;
+
 impl Usage {
     /// Descriptors and threads come back exactly. Mappings may end below the
     /// baseline, never above: glibc evicting a cached thread stack shrinks the
     /// address space without anything leaking.
     pub fn leaked_since(self, base: Usage) -> bool {
-        self.fds != base.fds
-            || self.threads != base.threads
-            || self.maps > base.maps
-            || self.mapped_bytes > base.mapped_bytes
+        #[cfg(target_env = "musl")]
+        {
+            self.fds != base.fds
+                || self.threads != base.threads
+                || self.maps > base.maps.saturating_add(MUSL_MALLOCNG_MAP_SLACK)
+                || self.mapped_bytes > base.mapped_bytes.saturating_add(MUSL_MALLOCNG_BYTES_SLACK)
+        }
+        #[cfg(not(target_env = "musl"))]
+        {
+            self.fds != base.fds
+                || self.threads != base.threads
+                || self.maps > base.maps
+                || self.mapped_bytes > base.mapped_bytes
+        }
     }
 }
 

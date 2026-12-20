@@ -228,27 +228,45 @@ impl Drop for SigAltStackGuard {
 mod unmapped_record {
     use std::sync::Mutex;
 
-    static UNMAPPED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    /// Fixed-size ring so recording never allocates on the heap: high-churn
+    /// hygiene tests drop thousands of guards without observing this record,
+    /// and a growing `Vec` became a 68–260 KiB anonymous mapping under musl's
+    /// `mallocng` (on glibc it hid inside `[heap]`). 256 slots comfortably
+    /// outlive any parallel lib-test burst between `drop(guard)` and `take`.
+    const CAP: usize = 256;
 
-    fn lock() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    struct Ring {
+        entries: [(usize, usize); CAP],
+        next: usize,
+    }
+
+    static UNMAPPED: Mutex<Ring> = Mutex::new(Ring {
+        entries: [(0, 0); CAP],
+        next: 0,
+    });
+
+    fn lock() -> std::sync::MutexGuard<'static, Ring> {
         // A panicking test thread poisons the lock; the record stays valid.
         UNMAPPED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn note(base: usize, len: usize) {
-        lock().push((base, len));
+        let mut r = lock();
+        let idx = r.next % CAP;
+        r.entries[idx] = (base, len);
+        r.next = r.next.wrapping_add(1);
     }
 
     /// Removes one matching entry and reports whether there was one.
     pub(super) fn take(base: usize, len: usize) -> bool {
-        let mut v = lock();
-        match v.iter().position(|&e| e == (base, len)) {
-            Some(i) => {
-                v.swap_remove(i);
-                true
+        let mut r = lock();
+        for slot in &mut r.entries {
+            if *slot == (base, len) {
+                *slot = (0, 0);
+                return true;
             }
-            None => false,
         }
+        false
     }
 }
 
