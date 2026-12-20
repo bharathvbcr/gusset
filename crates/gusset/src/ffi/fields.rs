@@ -16,15 +16,18 @@
 //! the version word can be checked.
 
 use crate::header::CallHeader;
+use crate::pool::ring::{RingShared, Slot, RECORD_WORDS};
 use std::mem::{offset_of, size_of};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use super::alloc::AllocStats;
 use super::status::FfiStatus;
 use super::{AbiLayout, ABI_TYPE_COUNT};
 
-/// Number of named fields across the four crossing structs, in struct order
-/// `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`.
-pub const ABI_FIELD_COUNT: usize = 17;
+/// Number of named fields across all `#[repr(C)]` structs crossing the boundary,
+/// in struct order `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`,
+/// `RingShared`, `Slot`.
+pub const ABI_FIELD_COUNT: usize = 23;
 
 /// `Type.field` in the same order as [`layout`].
 ///
@@ -48,6 +51,12 @@ pub const ABI_FIELD_NAMES: [&str; ABI_FIELD_COUNT] = [
     "AllocStats.live_bytes",
     "AllocStats.peak_bytes",
     "AllocStats.alloc_count",
+    "RingShared.capacity",
+    "RingShared.slot_bytes",
+    "RingShared.waiting",
+    "RingShared.overflow",
+    "Slot.seq",
+    "Slot.words",
 ];
 
 const _: [(); ABI_FIELD_COUNT] = [(); ABI_FIELD_NAMES.len()];
@@ -84,6 +93,12 @@ pub fn layout() -> ([u32; ABI_FIELD_COUNT], [u32; ABI_FIELD_COUNT]) {
         slot!(AllocStats, live_bytes, usize),
         slot!(AllocStats, peak_bytes, usize),
         slot!(AllocStats, alloc_count, usize),
+        slot!(RingShared, capacity, u64),
+        slot!(RingShared, slot_bytes, u64),
+        slot!(RingShared, waiting, AtomicU32),
+        slot!(RingShared, overflow, AtomicU64),
+        slot!(Slot, seq, AtomicU64),
+        slot!(Slot, words, [AtomicU64; RECORD_WORDS]),
     ];
     let mut offsets = [0u32; ABI_FIELD_COUNT];
     let mut sizes = [0u32; ABI_FIELD_COUNT];
@@ -136,36 +151,36 @@ mod tests {
         }
     }
 
-    /// The completion ring's header and slot are repr(C) to pin their layout,
-    /// but C never declares them: it reads them through the GUSSET_RING_*
-    /// offsets, which tests/rust/constants_match.rs checks. They must still exist,
-    /// so this list cannot outlive them.
-    const OFFSET_VERIFIED: [&str; 2] = ["RingShared", "Slot"];
-
     #[test]
     fn field_table_matches_the_structs_and_the_header() {
         let src = crate_src();
         let mut by_name = std::collections::BTreeMap::<String, Vec<String>>::new();
-        let mut offset_verified = OFFSET_VERIFIED.to_vec();
         for (name, fields) in repr_c_structs(&src) {
-            if let Some(i) = offset_verified.iter().position(|n| *n == name) {
-                offset_verified.remove(i);
-                continue;
-            }
             if by_name.insert(name.clone(), fields).is_some() {
                 panic!("duplicate repr(C) struct {name}");
             }
         }
-        if !offset_verified.is_empty() {
-            panic!("offset-verified repr(C) structs not found: {offset_verified:?}");
-        }
         let names: Vec<&str> = by_name.keys().map(String::as_str).collect();
-        let expected = ["AbiLayout", "AllocStats", "CallHeader", "FfiStatus"];
+        let expected = [
+            "AbiLayout",
+            "AllocStats",
+            "CallHeader",
+            "FfiStatus",
+            "RingShared",
+            "Slot",
+        ];
         if names != expected {
             panic!("repr(C) set is {names:?}, the ABI manifest is {expected:?}");
         }
 
-        let order = ["CallHeader", "FfiStatus", "AbiLayout", "AllocStats"];
+        let order = [
+            "CallHeader",
+            "FfiStatus",
+            "AbiLayout",
+            "AllocStats",
+            "RingShared",
+            "Slot",
+        ];
         let mut qualified = Vec::new();
         for ty in order {
             match by_name.get(ty) {
@@ -188,7 +203,8 @@ mod tests {
             Err(e) => panic!("cannot read {}: {e}", header_path.display()),
         };
         let header = c_structs(&header_src);
-        for ty in order {
+        let c_declared = ["CallHeader", "FfiStatus", "AbiLayout", "AllocStats"];
+        for ty in c_declared {
             let rust_fields = match by_name.get(ty) {
                 Some(f) => f,
                 None => panic!("{ty} missing from rust scan"),
@@ -208,6 +224,8 @@ mod tests {
             size_of::<FfiStatus>() as u32,
             size_of::<AbiLayout>() as u32,
             size_of::<AllocStats>() as u32,
+            size_of::<RingShared>() as u32,
+            size_of::<Slot>() as u32,
         ];
         let mut cursor = 0usize;
         for (idx, ty) in order.iter().enumerate() {
@@ -323,12 +341,7 @@ mod tests {
                         if name.is_empty() {
                             panic!("repr(C) attribute not followed by a struct name");
                         }
-                        // Layout pinned, fields private: see OFFSET_VERIFIED.
-                        let fields = if OFFSET_VERIFIED.contains(&name.as_str()) {
-                            Vec::new()
-                        } else {
-                            rust_fields(src, rest)
-                        };
+                        let fields = rust_fields(src, rest);
                         found.push((name, fields));
                     }
                     break;

@@ -1743,3 +1743,243 @@ mod lifecycle_panic_tests {
         );
     }
 }
+
+/// Miri-runnable tests over C ABI exports that do not require an OS pipe:
+/// `gusset_abi_layout`, `gusset_alloc_stats`, and null/bad-argument guard paths
+/// for handle-bound and utility exports.
+#[cfg(test)]
+mod miri_export_guard_tests {
+    use super::*;
+
+    fn assert_bad_arg_status(rc: i32, st: &mut FfiStatus, what: &str) {
+        assert_eq!(rc, FFI_BAD_ARG, "{what}: expected FFI_BAD_ARG");
+        assert_eq!(
+            st.code, FFI_BAD_ARG,
+            "{what}: status code must be FFI_BAD_ARG"
+        );
+        assert!(
+            !st.msg.is_null() && st.msg_len > 0,
+            "{what}: status must carry a diagnostic message"
+        );
+        // SAFETY: the export initialized `st`.
+        unsafe { gusset_status_free(st) };
+        assert!(st.msg.is_null() && st.msg_len == 0);
+    }
+
+    #[test]
+    fn gusset_abi_layout_writes_expected_layout_and_ignores_null() {
+        // SAFETY: null out pointer is a documented no-op.
+        unsafe { gusset_abi_layout(ptr::null_mut()) };
+
+        let mut out = AbiLayout {
+            version: 0,
+            sizes: [0; ABI_TYPE_COUNT],
+            aligns: [0; ABI_TYPE_COUNT],
+        };
+        // SAFETY: `out` is valid writable memory for `AbiLayout`.
+        unsafe { gusset_abi_layout(&mut out) };
+
+        assert_eq!(out.version, GUSSET_ABI_VERSION);
+        assert_eq!(
+            out.sizes,
+            [
+                size_of::<CallHeader>() as u32,
+                size_of::<FfiStatus>() as u32,
+                size_of::<AbiLayout>() as u32,
+                size_of::<AllocStats>() as u32,
+            ]
+        );
+        assert_eq!(
+            out.aligns,
+            [
+                align_of::<CallHeader>() as u32,
+                align_of::<FfiStatus>() as u32,
+                align_of::<AbiLayout>() as u32,
+                align_of::<AllocStats>() as u32,
+            ]
+        );
+    }
+
+    #[test]
+    fn gusset_alloc_stats_writes_stats_and_ignores_null() {
+        // SAFETY: null out pointer is a documented no-op.
+        unsafe { gusset_alloc_stats(ptr::null_mut()) };
+
+        let mut before = AllocStats::default();
+        // SAFETY: `before` is valid writable memory for `AllocStats`.
+        unsafe { gusset_alloc_stats(&mut before) };
+
+        alloc::count_buffer_alloc(512);
+        let mut after_alloc = AllocStats::default();
+        // SAFETY: `after_alloc` is valid writable memory for `AllocStats`.
+        unsafe { gusset_alloc_stats(&mut after_alloc) };
+        alloc::count_buffer_dealloc(512);
+
+        assert!(
+            after_alloc.peak_bytes >= before.peak_bytes,
+            "peak_bytes must be monotonic"
+        );
+        assert!(
+            after_alloc.alloc_count > before.alloc_count,
+            "alloc_count must advance on buffer alloc"
+        );
+    }
+
+    #[test]
+    fn null_and_bad_arg_guards_for_exports_without_pipes() {
+        let header = CallHeader::default();
+        let mut ticket = 0u64;
+        let mut buf_id = 0u64;
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len = 0usize;
+        let mut ring: *const Ring = ptr::null();
+        let mut shared: *const u8 = ptr::null();
+        let mut slots: *const u8 = ptr::null();
+        let mut capacity = 0u64;
+        let mut st = FfiStatus::ok();
+
+        // gusset_handle_close
+        // SAFETY: testing documented null-pointer guards with valid local out/status pointers.
+        unsafe {
+            let rc = gusset_handle_close(ptr::null_mut(), &mut st);
+            assert_bad_arg_status(rc, &mut st, "handle_close(null)");
+            assert_eq!(
+                gusset_handle_close(ptr::null_mut(), ptr::null_mut()),
+                FFI_BAD_ARG
+            );
+        }
+
+        // gusset_submit (null handle, null header, null out_ticket, null status)
+        // SAFETY: null handle short-circuits before dereferencing other pointers.
+        unsafe {
+            let rc = gusset_submit(
+                ptr::null_mut(),
+                &header,
+                ptr::null(),
+                0,
+                0,
+                &mut ticket,
+                &mut st,
+            );
+            assert_bad_arg_status(rc, &mut st, "submit(null handle)");
+            let rc = gusset_submit(
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                &mut ticket,
+                &mut st,
+            );
+            assert_bad_arg_status(rc, &mut st, "submit(null header)");
+            let rc = gusset_submit(
+                ptr::null_mut(),
+                &header,
+                ptr::null(),
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(rc, FFI_BAD_ARG);
+        }
+
+        // gusset_take (null handle and null out pointers)
+        // SAFETY: null handle short-circuits before dereferencing other pointers.
+        unsafe {
+            let rc = gusset_take(
+                ptr::null_mut(),
+                1,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            );
+            assert_bad_arg_status(rc, &mut st, "take(null handle)");
+            let rc = gusset_take(
+                ptr::null_mut(),
+                1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(rc, FFI_BAD_ARG);
+        }
+
+        // gusset_cancel & gusset_cancel_all
+        // SAFETY: testing null handle guards.
+        unsafe {
+            let rc = gusset_cancel(ptr::null_mut(), 1, &mut st);
+            assert_bad_arg_status(rc, &mut st, "cancel(null handle)");
+            assert_eq!(
+                gusset_cancel(ptr::null_mut(), 1, ptr::null_mut()),
+                FFI_BAD_ARG
+            );
+
+            let rc = gusset_cancel_all(ptr::null_mut(), &mut st);
+            assert_bad_arg_status(rc, &mut st, "cancel_all(null handle)");
+            assert_eq!(
+                gusset_cancel_all(ptr::null_mut(), ptr::null_mut()),
+                FFI_BAD_ARG
+            );
+        }
+
+        // gusset_handle_ring & gusset_ring_release
+        // SAFETY: testing null handle and null ring guards.
+        unsafe {
+            let rc = gusset_handle_ring(
+                ptr::null_mut(),
+                &mut ring,
+                &mut shared,
+                &mut slots,
+                &mut capacity,
+                &mut st,
+            );
+            assert_bad_arg_status(rc, &mut st, "handle_ring(null handle)");
+            let rc = gusset_handle_ring(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(rc, FFI_BAD_ARG);
+            gusset_ring_release(ptr::null());
+        }
+
+        // gusset_buf_alloc & gusset_buf_free
+        // SAFETY: testing null handle guards.
+        unsafe {
+            let rc = gusset_buf_alloc(ptr::null_mut(), 64, &mut buf_id, &mut out_ptr, &mut st);
+            assert_bad_arg_status(rc, &mut st, "buf_alloc(null handle)");
+            let rc = gusset_buf_alloc(
+                ptr::null_mut(),
+                64,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(rc, FFI_BAD_ARG);
+
+            let rc = gusset_buf_free(ptr::null_mut(), 1, &mut st);
+            assert_bad_arg_status(rc, &mut st, "buf_free(null handle)");
+            assert_eq!(
+                gusset_buf_free(ptr::null_mut(), 1, ptr::null_mut()),
+                FFI_BAD_ARG
+            );
+        }
+
+        // gusset_status_free & gusset_drain_logs null guards
+        // SAFETY: testing documented null/zero guards.
+        unsafe {
+            gusset_status_free(ptr::null_mut());
+            let mut written = 99usize;
+            gusset_drain_logs(ptr::null_mut(), 0, &mut written);
+            assert_eq!(written, 0);
+            let mut buf = [0u8; 8];
+            gusset_drain_logs(buf.as_mut_ptr(), buf.len(), ptr::null_mut());
+        }
+    }
+}

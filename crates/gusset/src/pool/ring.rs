@@ -27,6 +27,7 @@
 //! The layout is part of the C ABI and is spelled out in `gusset.h`
 //! (`GUSSET_RING_*`); `tests/rust/constants_match.rs` checks the offsets.
 
+use static_assertions::{assert_eq_size, const_assert_eq};
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 use super::INLINE_RECORD_MAX;
@@ -37,15 +38,17 @@ use super::INLINE_RECORD_MAX;
 pub const RING_SLOT_BYTES: usize = 128;
 
 /// Record words per slot (the record format of the pipe protocol).
-const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
+pub(crate) const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
 
 /// One slot. `words` holds a completion record exactly as the pipe protocol
 /// would carry it: `[ticket | INLINE_RECORD_FLAG][len][data padded to 8]`, or a
 /// bare ticket in word 0.
 #[repr(C, align(128))]
 pub struct Slot {
-    seq: AtomicU64,
-    words: [AtomicU64; RECORD_WORDS],
+    /// Sequence number synchronizing producer and consumer.
+    pub seq: AtomicU64,
+    /// Completion record words in the pipe protocol format.
+    pub words: [AtomicU64; RECORD_WORDS],
 }
 
 /// The ring's shared header. Each field another thread writes sits on its
@@ -193,8 +196,23 @@ pub const RING_OFF_OVERFLOW: usize = std::mem::offset_of!(RingShared, overflow);
 /// Offset of the record inside a slot (the sequence word comes first).
 pub const RING_SLOT_OFF_RECORD: usize = std::mem::offset_of!(Slot, words);
 
-const _: () = assert!(std::mem::size_of::<Slot>() == RING_SLOT_BYTES);
-const _: () = assert!(RING_SLOT_OFF_RECORD == 8);
+assert_eq_size!(Slot, [u8; RING_SLOT_BYTES]);
+const_assert_eq!(std::mem::align_of::<Slot>(), 128);
+const_assert_eq!(std::mem::offset_of!(Slot, seq), 0);
+const_assert_eq!(std::mem::offset_of!(Slot, words), 8);
+const_assert_eq!(RING_SLOT_OFF_RECORD, 8);
+
+assert_eq_size!(RingShared, [u8; 256]);
+const_assert_eq!(std::mem::align_of::<RingShared>(), 64);
+const_assert_eq!(std::mem::offset_of!(RingShared, capacity), 0);
+const_assert_eq!(std::mem::offset_of!(RingShared, slot_bytes), 8);
+const_assert_eq!(std::mem::offset_of!(RingShared, _pad0), 16);
+const_assert_eq!(std::mem::offset_of!(RingShared, waiting), 64);
+const_assert_eq!(std::mem::offset_of!(RingShared, _pad1), 68);
+const_assert_eq!(std::mem::offset_of!(RingShared, overflow), 128);
+const_assert_eq!(std::mem::offset_of!(RingShared, _pad2), 136);
+const_assert_eq!(std::mem::offset_of!(RingShared, tail), 192);
+const_assert_eq!(std::mem::offset_of!(RingShared, _pad3), 200);
 
 #[cfg(test)]
 mod tests {

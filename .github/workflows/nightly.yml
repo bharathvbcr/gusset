@@ -71,13 +71,14 @@ jobs:
           set -o pipefail
           cargo miri test -p gusset --lib 2>&1 | tee miri.txt
           # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
-          # or the worker threads — so "0 passed" is a reachable state if the pure
-          # modules ever lose their tests. Assert on what actually executed, not
-          # just on the exit code.
+          # or the worker threads — so tests being skipped or dropped could otherwise
+          # leave Miri green. Assert on the exact minimum passed-test floor, not just
+          # on the exit code or > 0.
+          min_passed=58
           passed=$(grep -oE '[0-9]+ passed' miri.txt | head -1 | grep -oE '[0-9]+')
-          echo "miri executed: ${passed:-0} test(s)"
-          if [ "${passed:-0}" -eq 0 ]; then
-            echo "::error::Miri executed zero tests; the job proves nothing"
+          echo "miri executed: ${passed:-0} test(s) (floor: $min_passed)"
+          if [ "${passed:-0}" -lt "$min_passed" ]; then
+            echo "::error::Miri executed ${passed:-0} tests, below the required floor of $min_passed"
             exit 1
           fi
 

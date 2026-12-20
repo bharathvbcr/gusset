@@ -127,3 +127,98 @@ impl FfiStatus {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_msg(st: &FfiStatus) -> &[u8] {
+        if st.msg.is_null() || st.msg_len == 0 {
+            &[]
+        } else {
+            // SAFETY: non-null `msg` with nonzero `msg_len` was allocated by `FfiStatus::new_err`.
+            unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) }
+        }
+    }
+
+    #[test]
+    fn overwrite_replaces_initialized_error_status_without_leaking() {
+        let file = b"engine.rs";
+        let mut st = FfiStatus::new_err(
+            FFI_ERR,
+            b"first error message",
+            file.as_ptr(),
+            file.len(),
+            42,
+        );
+        assert_eq!(st.code, FFI_ERR);
+        assert_eq!(status_msg(&st), b"first error message");
+        assert_eq!(st.line, 42);
+
+        // Overwrite an initialized error status with another allocated message.
+        // SAFETY: `st` is initialized and owns a boxed message from `new_err`.
+        unsafe {
+            FfiStatus::overwrite(&mut st, FfiStatus::poisoned("handle is poisoned"));
+        }
+        assert_eq!(st.code, FFI_POISONED);
+        assert_eq!(status_msg(&st), b"handle is poisoned");
+        assert!(st.file.is_null());
+        assert_eq!(st.file_len, 0);
+        assert_eq!(st.line, 0);
+
+        // Repeated overwrites must free each previous boxed message without leaking.
+        for i in 0..8 {
+            let msg = format!("replacement status #{i}");
+            // SAFETY: `st` is initialized from the previous overwrite.
+            unsafe {
+                FfiStatus::overwrite(&mut st, FfiStatus::bad_arg(&msg));
+            }
+            assert_eq!(st.code, FFI_BAD_ARG);
+            assert_eq!(status_msg(&st), msg.as_bytes());
+        }
+
+        // Overwrite with an empty OK status frees the last boxed message.
+        // SAFETY: `st` is initialized from the loop above.
+        unsafe {
+            FfiStatus::overwrite(&mut st, FfiStatus::ok());
+        }
+        assert_eq!(st.code, FFI_OK);
+        assert!(st.msg.is_null());
+        assert_eq!(st.msg_len, 0);
+    }
+
+    #[test]
+    fn overwrite_on_empty_status_sets_new_status_and_frees_cleanly() {
+        let mut st = FfiStatus::ok();
+        // SAFETY: `st` is initialized with null `msg` and zero `msg_len`.
+        unsafe {
+            FfiStatus::overwrite(&mut st, FfiStatus::bad_arg("bad argument"));
+        }
+        assert_eq!(st.code, FFI_BAD_ARG);
+        assert_eq!(status_msg(&st), b"bad argument");
+
+        // Overwrite with an error status that has an empty message slice.
+        // SAFETY: `st` owns the boxed message from `bad_arg`.
+        unsafe {
+            FfiStatus::overwrite(&mut st, FfiStatus::new_err(FFI_ERR, b"", ptr::null(), 0, 0));
+        }
+        assert_eq!(st.code, FFI_ERR);
+        assert!(st.msg.is_null());
+        assert_eq!(st.msg_len, 0);
+
+        // Overwrite the empty-message error status with a non-empty message, then free.
+        // SAFETY: `st` is initialized with null `msg`.
+        unsafe {
+            FfiStatus::overwrite(&mut st, FfiStatus::poisoned("poisoned after empty"));
+        }
+        assert_eq!(st.code, FFI_POISONED);
+        assert_eq!(status_msg(&st), b"poisoned after empty");
+
+        // SAFETY: `st` owns the boxed message allocated above.
+        unsafe {
+            st.free_msg();
+        }
+        assert!(st.msg.is_null());
+        assert_eq!(st.msg_len, 0);
+    }
+}
