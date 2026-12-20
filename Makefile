@@ -150,7 +150,7 @@ GUSSETGEN_UMBRELLA := examples/gussetgen_math/rust/target/debug/libgusset.a
 
 test-gussetgen-link:
 	go run ./tools/gussetgen -in examples/gussetgen_math/rust/src/lib.rs -out examples/gussetgen_math/math_service_gen.go -pkg gussetgen_math -build-tag gusset_gussetgen_math
-	cargo build --manifest-path examples/gussetgen_math/rust/Cargo.toml --target-dir examples/gussetgen_math/rust/target
+	cargo build --locked --manifest-path examples/gussetgen_math/rust/Cargo.toml --target-dir examples/gussetgen_math/rust/target
 	go run ./tools/gussetvet -tags gusset_gussetgen_math examples/gussetgen_math
 	umbrella_sha=$$( { sha256sum $(GUSSETGEN_UMBRELLA) 2>/dev/null || shasum -a 256 $(GUSSETGEN_UMBRELLA); } | cut -d' ' -f1 ); \
 	test $${#umbrella_sha} -eq 64 || { echo "cannot hash $(GUSSETGEN_UMBRELLA)" >&2; exit 1; }; \
