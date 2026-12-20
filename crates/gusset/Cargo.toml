@@ -50,6 +50,12 @@ path = "../../tests/rust/constants_match.rs"
 name = "rust_runtime"
 path = "../../tests/rust/rust_runtime.rs"
 
+# Separate binary: frees a descriptor number and parks a sentinel on it with
+# dup2, which a parallel test's pipe() in the same binary would race.
+[[test]]
+name = "rust_fd_ownership"
+path = "../../tests/rust/rust_fd_ownership.rs"
+
 # Separate binary: registers engines in the process-global opcode registry,
 # which rust_runtime promises never to touch.
 [[test]]
