@@ -208,7 +208,7 @@ jobs:
             --test rust_c_unwind_boundary \
             --test engine_registry_recovery --test boundary_props \
             --test log_ring_props --test log_ring_contention \
-            --test take_ownership
+            --test take_ownership --test panic_hook_hardening
 
       # These two compare /proc/self/{fd,task} with a baseline and hold under
       # ASan. resource_hygiene is not here: it counts glibc malloc arenas and
