@@ -1175,10 +1175,16 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
 
       - name: Run Loom model checks for pool::ring and pool::queue
         env:
           RUSTFLAGS: '--cfg loom'
           LOOM_MAX_PREEMPTIONS: '2'
-        run: cargo test --locked --release -p gusset --lib pool::
+        run: go run ./tools/ci/cigate test-filtered -- cargo test --locked --release -p gusset --lib pool::
