@@ -11,7 +11,7 @@
 
 ## Validation
 
-The gate is `make check-specs`, which runs `devcouncil spec validate --all --strict` from the repository root and is part of `make ci-local`. It needs the `devcouncil` binary on `PATH` and fails loudly without it; it is not run in GitHub Actions. To validate one spec:
+The gate is `make check-specs`, which runs `devcouncil spec validate --all --strict` from the repository root and is part of `make ci-local`. Locally it needs the `devcouncil` binary on `PATH` and fails loudly without it. In GitHub Actions, the `lint` job in `.github/workflows/matrix.yml` builds the pinned `devcouncil` commit from `tools/ci/versions.env` and runs `make check-specs` on every push and pull request to `main`. To validate one spec:
 
 ```bash
 devcouncil spec validate 001-in-process-runtime-contract --strict --json --project-root "$PWD"
