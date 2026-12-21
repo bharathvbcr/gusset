@@ -110,6 +110,27 @@ jobs:
           go-version: '1.27.5'
           cache: false
 
+      # R2: On Rust 1.102+ nightly, -Zunstable-options -C panic=immediate-abort
+      # sets CARGO_CFG_PANIC to "abort,immediate-abort" and disables unwinding.
+      # When supported by the pinned nightly, assert that gusset refuses it.
+      - name: Refuse panic=immediate-abort on nightly (R2)
+        run: |
+          if rustc -Zunstable-options -C panic=immediate-abort --print cfg >/dev/null 2>&1; then
+            if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset 2>err.txt; then
+              echo "::error::panic=immediate-abort succeeded; R2 requires panic = 'unwind'"
+              exit 1
+            fi
+            if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+              echo "::error::panic=immediate-abort failed, but not with the declared R2 error"
+              cat err.txt
+              exit 1
+            fi
+            rm -f err.txt
+            echo "panic=immediate-abort correctly refused with R2 error"
+          else
+            echo "pinned nightly ($(rustc --version)) does not support -C panic=immediate-abort; skipping"
+          fi
+
       # The previous job built with ASan and stopped there, so nothing was ever
       # executed under the sanitizer. A build is not a check.
       #
