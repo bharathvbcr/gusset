@@ -270,13 +270,13 @@ mod tests {
     fn push_during_a_fast_take_wakes_a_sleeping_worker() {
         use std::sync::mpsc;
         let pause = if cfg!(miri) {
-            Duration::from_millis(100)
+            Duration::from_millis(1500)
         } else {
             Duration::from_millis(600)
         };
         let attempts = if cfg!(miri) { 20 } else { 200 };
-        let wake_timeout = if cfg!(miri) {
-            Duration::from_secs(5)
+        let recv_timeout = if cfg!(miri) {
+            Duration::from_millis(750)
         } else {
             Duration::from_millis(300)
         };
@@ -354,7 +354,7 @@ mod tests {
             if tx.try_send(2).is_err() {
                 panic!("push B refused");
             }
-            let woke = got_rx.recv_timeout(wake_timeout);
+            let woke = got_rx.recv_timeout(recv_timeout);
             drop(tx);
             let _ = poller.join();
             let _ = sleeper.join();
@@ -371,11 +371,15 @@ mod tests {
 
     #[test]
     fn no_unit_is_lost_or_duplicated_across_sleepers_and_spinners() {
-        let (tx, q) = JobQueue::new(if cfg!(miri) { 64 } else { 1024 });
-        let total = if cfg!(miri) { 128u64 } else { 20_000u64 };
-        let worker_count = if cfg!(miri) { 2 } else { 4 };
-        let burst_mod = if cfg!(miri) { 31 } else { 997 };
-        let workers: Vec<_> = (0..worker_count)
+        let (tx, q) = JobQueue::new(1024);
+        let total = if cfg!(miri) { 200u64 } else { 20_000u64 };
+        let gap_every = if cfg!(miri) { 50u64 } else { 997u64 };
+        let gap_sleep = if cfg!(miri) {
+            Duration::from_micros(100)
+        } else {
+            Duration::from_micros(200)
+        };
+        let workers: Vec<_> = (0..4)
             .map(|_| {
                 let q = Arc::clone(&q);
                 std::thread::spawn(move || {
@@ -400,8 +404,8 @@ mod tests {
                 }
             }
             // Bursts and gaps, so workers cross between polling and sleeping.
-            if i % burst_mod == 0 {
-                std::thread::sleep(Duration::from_micros(200));
+            if i % gap_every == 0 {
+                std::thread::sleep(gap_sleep);
             }
         }
         drop(tx);
