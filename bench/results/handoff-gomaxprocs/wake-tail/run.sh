@@ -6,7 +6,8 @@ for ((r=1;r<=n;r++)); do
   echo "round $r loadavg $(cut -d' ' -f1-3 /proc/loadavg)" >> "$out"
   for v in fixed prefix fixed-race prefix-race fixed:GOGC=1 prefix:GOGC=1; do
     b=${v%%:*}; env=""; [[ $v == *:* ]] && env=${v#*:}
-    res=$(env $env /out/$b.test -test.run 'TestSerialCall_LeavesAPForOtherGoroutines$' -test.count=1 -test.v 2>&1)
+    # shellcheck disable=SC2086
+    res=$(env $env "/out/$b.test" -test.run 'TestSerialCall_LeavesAPForOtherGoroutines$' -test.count=1 -test.v 2>&1)
     st=$(echo "$res" | grep -oE -- '--- (PASS|FAIL)' | head -1)
     echo "$v $st | $(echo "$res" | grep -oE 'n=.*' | head -1)" >> "$out"
   done
