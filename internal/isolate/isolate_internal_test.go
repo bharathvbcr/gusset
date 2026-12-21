@@ -2134,3 +2134,44 @@ func assertFollowingFrameRefused(t *testing.T, payload []byte, dead error, got r
 		t.Fatalf("dead = %v; want it to mention %q", dead, want)
 	}
 }
+
+func TestStart_RefusesNilCommand(t *testing.T) {
+	p, err := Start(context.Background(), nil)
+	if p != nil || !errors.Is(err, errNilCommand) {
+		t.Fatalf("Start(ctx, nil) = %v, %v; want nil, %v", p, err, errNilCommand)
+	}
+	//lint:ignore SA1012 intentionally testing nil context guard
+	p, err = Start(nil, nil)
+	if p != nil || !errors.Is(err, gusset.ErrNilContext) {
+		t.Fatalf("Start(nil, nil) = %v, %v; want nil, %v", p, err, gusset.ErrNilContext)
+	}
+}
+
+func TestProc_ZeroValueReturnsErrNilHandle(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		p    *Proc
+	}{
+		{"nil", nil},
+		{"zero", &Proc{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, err := tc.p.Call(ctx, []byte{0}); out != nil || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Call = %v, %v; want nil, ErrNilHandle", out, err)
+			}
+			if id, err := tc.p.Submit(ctx, []byte{0}); id != 0 || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Submit = %d, %v; want 0, ErrNilHandle", id, err)
+			}
+			if out, err := tc.p.Wait(ctx, 1); out != nil || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Wait = %v, %v; want nil, ErrNilHandle", out, err)
+			}
+			if err := tc.p.Discard(1); !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Discard = %v; want ErrNilHandle", err)
+			}
+			if err := tc.p.Close(); !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Close = %v; want ErrNilHandle", err)
+			}
+		})
+	}
+}
