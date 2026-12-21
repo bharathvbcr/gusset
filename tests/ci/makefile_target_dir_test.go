@@ -64,7 +64,7 @@ func TestMakefile_RedirectedTargetDirIsRefused(t *testing.T) {
 					t.Errorf("the refusal does not name %s:\n%s", p, out)
 				}
 			}
-			for _, line := range strings.Split(out, "\n") {
+			for line := range strings.SplitSeq(out, "\n") {
 				if strings.HasPrefix(line, "cargo ") || strings.HasPrefix(line, "go ") {
 					t.Errorf("make printed a command before refusing: %q\n%s", line, out)
 				}

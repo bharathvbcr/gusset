@@ -1021,7 +1021,7 @@ func stepRunBody(step []string) string {
 var goTestCmd = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])go test(?:\s|$)`)
 
 func stepInvokesGoTest(step []string) bool {
-	for _, line := range strings.Split(stepRunBody(step), "\n") {
+	for line := range strings.SplitSeq(stepRunBody(step), "\n") {
 		if goTestCmd.MatchString(stripComment(line)) {
 			return true
 		}
