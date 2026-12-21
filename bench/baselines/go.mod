@@ -1,6 +1,6 @@
 module github.com/bharathvbcr/gusset/bench/baselines
 
-go 1.27
+go 1.27.5
 
 // Isolated benchmark module for ecosystem transport baselines (PureGo, RawCgo,
 // SemCgo, Gusset, IsolateIPC, PuregoFFI, WasmWazero, GrpcSidecar). Third-party
