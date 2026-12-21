@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -233,8 +234,8 @@ func TestStress_MassiveConcurrentChaos(t *testing.T) {
 	// closed rather than hang or copy a megabyte on the cgo thread.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := h.Call(ctx, make([]byte, 4097)); err == nil {
-		t.Fatal("chaos: 4097-byte []byte must be refused (R16)")
+	if _, err := h.Submit(ctx, make([]byte, 4097)); !errors.Is(err, gusset.ErrInputTooLarge) {
+		t.Fatalf("chaos: 4097-byte []byte Submit must be refused with ErrInputTooLarge (R16), got: %v", err)
 	}
 	if _, err := h.Wait(ctx, 1<<40); !errors.Is(err, gusset.ErrUnknownTicket) {
 		t.Fatalf("chaos: Wait on a never-issued ticket must be ErrUnknownTicket, got %v", err)

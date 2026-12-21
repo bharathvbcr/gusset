@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -665,8 +666,15 @@ func TestAdversarial_EmptyAndOversizedInputs(t *testing.T) {
 	for _, n := range []int{4097, 1 << 16, 1 << 20} {
 		in := make([]byte, n)
 		in[0] = 0
-		if _, err := h.Call(ctx, in); err == nil {
-			t.Fatalf("Call with %d-byte []byte must be refused (R16); use NewBuffer", n)
+		if _, err := h.Submit(ctx, in); !errors.Is(err, gusset.ErrInputTooLarge) {
+			t.Fatalf("Submit with %d-byte []byte must be refused with ErrInputTooLarge (R16), got: %v", n, err)
+		}
+		spillOut, err := h.Call(ctx, in)
+		if err != nil {
+			t.Fatalf("Call with %d-byte []byte must auto-spill, got: %v", n, err)
+		}
+		if len(spillOut) != n {
+			t.Fatalf("auto-spill echo of %d-byte slice returned %d", n, len(spillOut))
 		}
 		buf, err := h.NewBuffer(n)
 		if err != nil {

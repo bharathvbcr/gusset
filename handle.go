@@ -94,6 +94,12 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
+	// inFlightIDs and inFlightIDCounts track in-flight jobs for Rust-backed
+	// *Buffers by buffer ID (avoiding both *Buffer escape on Submit and any
+	// lock/allocation in NewBuffer or Free).
+	inFlightIDs      map[uint64]uint64
+	inFlightIDCounts map[uint64]int32
+	hasInFlightIDs   atomic.Bool
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
@@ -348,6 +354,9 @@ func (s *handleState) close() error {
 		delete(s.semTickets, ticket)
 		<-s.sem
 	}
+	clear(s.inFlightIDs)
+	clear(s.inFlightIDCounts)
+	s.hasInFlightIDs.Store(false)
 	s.mu.Unlock()
 
 	return err
@@ -364,6 +373,16 @@ func shutdownCause(ctx context.Context, err error) error {
 		return fmt.Errorf("%w (%v)", ErrShutdown, err)
 	}
 	return err
+}
+
+func (s *handleState) isBufInFlight(id uint64) bool {
+	if !s.hasInFlightIDs.Load() {
+		return false
+	}
+	s.mu.Lock()
+	n := s.inFlightIDCounts[id]
+	s.mu.Unlock()
+	return n > 0
 }
 
 // enterCgo takes cgoMu for reading without ever blocking, and only while the
