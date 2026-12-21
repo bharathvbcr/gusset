@@ -90,6 +90,7 @@ func (f cmdFlag) parseBool() (bool, error) {
 // cliPlan is the validated execution plan produced by preflight.
 type cliPlan struct {
 	help          bool
+	scanModule    bool
 	targetDir     string
 	exportsFile   string
 	tagSets       [][]string // each element is one comma-separated tag configuration (nil = default build)
@@ -177,6 +178,14 @@ func parseCommandLine(args []string) (cliPlan, error) {
 			p.nestedModules = b
 			recordBool("nested-modules", b)
 
+		case "scan-module":
+			b, err := f.parseBool()
+			if err != nil {
+				return cliPlan{}, err
+			}
+			p.scanModule = b
+			recordBool("scan-module", b)
+
 		case "r1":
 			b, err := f.parseBool()
 			if err != nil {
@@ -211,10 +220,16 @@ func parseCommandLine(args []string) (cliPlan, error) {
 	}
 	if len(posArgs) == 1 {
 		p.targetDir = posArgs[0]
+	} else if p.scanModule {
+		p.targetDir = "."
 	}
 
 	if exportsSet && p.exportsFile == "" {
 		return cliPlan{}, errors.New("-exports needs a file")
+	}
+
+	if p.scanModule && exportsSet {
+		return cliPlan{}, errors.New("-scan-module cannot be combined with -exports")
 	}
 
 	if tagsSet && tagMatrixSet {

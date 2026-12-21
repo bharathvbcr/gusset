@@ -25,7 +25,7 @@ func main() {
 	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-const usage = `Usage: gussetvet [-exports file] [-tags list | -tag-matrix sets] [-nested-modules=bool] [-r1=bool] [-r4=bool] [-r5=bool] [dir]
+const usage = `Usage: gussetvet [-exports file] [-tags list | -tag-matrix sets] [-nested-modules=bool] [-scan-module] [-r1=bool] [-r4=bool] [-r5=bool] [dir]
 
 Checks the cgo shim in dir (default internal/ffi) and all packages across its
 Go module and nested modules against the Gusset rules using go/analysis and
@@ -43,6 +43,9 @@ go/packages:
   -tag-matrix sets       semicolon-separated build-tag configurations to verify
                          in one run (e.g. "default;gusset_pkgconfig").
   -nested-modules=bool   scan nested Go modules under the repo root (default true).
+  -scan-module           scan the Go module containing dir for R4 (no C.free)
+                         and R5 (no //export) only, for nested modules without
+                         an exports.txt.
   -r1 / -r4 / -r5        enable/disable individual passes (default true; disabling
                          emits a warning on stderr).
 
@@ -65,7 +68,45 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	for _, w := range p.warnings {
 		fmt.Fprintf(stderr, "gussetvet: WARNING: %s\n", w)
 	}
+	if p.scanModule {
+		return runModuleScan(p.targetDir, stdout, stderr)
+	}
 	return runPlan(p, stdout, stderr)
+}
+
+// runModuleScan checks the Go module containing targetDir for R4 (no C.free)
+// and R5 (no //export) without requiring an exports.txt shim directory.
+func runModuleScan(targetDir string, stdout, stderr io.Writer) int {
+	root, err := moduleRoot(targetDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: %v; R4 and the R5 callback scan were not run\n", err)
+		return exitViolation
+	}
+	var violations []string
+	crossFree, err := checkAllocatorSymmetry(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: R4 scan failed: %v\n", err)
+		return exitViolation
+	}
+	violations = append(violations, crossFree...)
+
+	callbacks, err := checkNoCallbacks(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: R5 callback scan failed: %v\n", err)
+		return exitViolation
+	}
+	violations = append(violations, callbacks...)
+
+	if len(violations) > 0 {
+		fmt.Fprintln(stderr, "gussetvet: violations found:")
+		for _, v := range violations {
+			fmt.Fprintf(stderr, "  - %s\n", v)
+		}
+		return exitViolation
+	}
+	fmt.Fprintf(stdout, "gussetvet: R4 checks passed (no C.free or preamble free() on Rust-owned memory under %s)\n", root)
+	fmt.Fprintf(stdout, "gussetvet: R5 checks passed (no //export callbacks from C into Go under %s)\n", root)
+	return exitClean
 }
 
 // buildContext is go/build's default context (GOOS, GOARCH, cgo, release tags)
