@@ -3,9 +3,6 @@ package pitfalls_test
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
-	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -15,20 +12,8 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/gusset/internal/procstat"
 )
-
-func osThreadCount(t *testing.T) int {
-	pid := os.Getpid()
-	out, err := exec.Command("ps", "-M", fmt.Sprintf("%d", pid)).Output()
-	if err != nil {
-		t.Skipf("cannot query OS thread count via ps: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(lines) <= 1 {
-		return 1
-	}
-	return len(lines) - 1
-}
 
 // settledThreads collects garbage and re-reads the OS thread count until it is
 // at most limit, and returns the last reading. Threads exit and cleanups run
@@ -39,7 +24,7 @@ func settledThreads(t *testing.T, limit int) int {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		runtime.GC()
-		n := osThreadCount(t)
+		n := procstat.RequireOSThreads(t)
 		if n <= limit || time.Now().After(deadline) {
 			return n
 		}
@@ -50,7 +35,7 @@ func settledThreads(t *testing.T, limit int) int {
 // TestBug_HandleCloseLeak proves that Handle.Close() leaked worker threads and memory
 // because worker threads held an Arc<Handle> cycle that kept the SyncSender alive.
 func TestBug_HandleCloseLeak(t *testing.T) {
-	initialThreads := osThreadCount(t)
+	initialThreads := procstat.RequireOSThreads(t)
 	t.Logf("initial OS threads: %d", initialThreads)
 
 	// Rapidly open and close 20 handles with pool size 4
@@ -72,7 +57,7 @@ func TestBug_HandleCloseLeak(t *testing.T) {
 	runtime.GC()
 	time.Sleep(50 * time.Millisecond)
 
-	finalThreads := osThreadCount(t)
+	finalThreads := procstat.RequireOSThreads(t)
 	t.Logf("final OS threads after 20 open/close cycles: %d", finalThreads)
 
 	// If 20 handles with 4 workers leaked threads, thread count grew by ~80 threads!
@@ -455,7 +440,7 @@ func TestStress_AggressiveTimeoutDraining(t *testing.T) {
 // TestStress_RapidHandleLifecycle verifies that 40 rapid Open/Close cycles with 8-worker pools
 // completely join all worker threads without thread accumulation.
 func TestStress_RapidHandleLifecycle(t *testing.T) {
-	initialThreads := osThreadCount(t)
+	initialThreads := procstat.RequireOSThreads(t)
 	t.Logf("initial OS threads: %d", initialThreads)
 
 	for i := 0; i < 40; i++ {
@@ -494,7 +479,7 @@ func TestStress_RapidHandleLifecycle(t *testing.T) {
 // the AddCleanup backstop properly collects unreachable handles, terminates worker threads,
 // and releases OS resources upon garbage collection without leaks.
 func TestStress_UnclosedHandleGCAddCleanup(t *testing.T) {
-	initialThreads := osThreadCount(t)
+	initialThreads := procstat.RequireOSThreads(t)
 	t.Logf("initial OS threads: %d", initialThreads)
 
 	// Allocate 10 handles in a loop without calling Close()
