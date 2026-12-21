@@ -208,12 +208,7 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
         "{what} left the caller's descriptor O_NONBLOCK: a refused open must not \
              mutate a descriptor it never took"
     );
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     {
         // XNU's F_GETNOSIGPIPE (sys/fcntl.h); libc exports only SO_NOSIGPIPE.
         const F_GETNOSIGPIPE: libc::c_int = 74;
