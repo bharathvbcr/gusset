@@ -285,7 +285,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p gusset -Zbuild-std \
             --target ${{ matrix.target }} \
-            --test rust_runtime --test rust_shutdown \
+            --test rust_runtime --test rust_fd_ownership --test rust_shutdown \
             --test ffi_null_status --test engine_error_bounded \
             --test drain_logs_boundaries --test counting_global_buffers \
             --test rust_allocator_api --test rust_allocator_counting \
