@@ -369,10 +369,7 @@ const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
 
 fn truncate_payload(mut s: String) -> String {
     if s.len() > MAX_PANIC_PAYLOAD_BYTES {
-        let mut cutoff = MAX_PANIC_PAYLOAD_BYTES;
-        while cutoff > 0 && !s.is_char_boundary(cutoff) {
-            cutoff -= 1;
-        }
+        let cutoff = s.floor_char_boundary(MAX_PANIC_PAYLOAD_BYTES);
         s.truncate(cutoff);
         s.push_str("... [truncated]");
     }
