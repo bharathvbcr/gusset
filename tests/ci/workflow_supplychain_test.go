@@ -512,7 +512,7 @@ func TestNightlyHammerJobsTakeTheReplaySeed(t *testing.T) {
 	lines := workflows(t)["nightly.yml"]
 	for _, job := range splitJobs(lines) {
 		title := strings.TrimSpace(strings.SplitN(job, "\n", 2)[0])
-		if title != "hammer:" && title != "hammer-heap:" {
+		if title != "hammer:" && title != "hammer-heap:" && title != "hammer-tsan:" {
 			continue
 		}
 		if !strings.Contains(job, "GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}") {

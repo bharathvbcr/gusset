@@ -87,7 +87,7 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: llvm-tools
 
       - name: Set up Go RC
@@ -158,7 +158,7 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: llvm-tools
 
       - name: Build Rust release archive
@@ -173,7 +173,7 @@ jobs:
       - name: Set up Go bootstrap
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build Go Tip from source
@@ -243,7 +243,7 @@ jobs:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: |
           set -euo pipefail
-          go test -v -timeout 20m \
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
 
@@ -283,7 +283,7 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: llvm-tools
 
       - name: Set up Go RC for cgobindings
@@ -362,7 +362,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build and test Rust on beta and stage archive
@@ -437,7 +437,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build and test Rust on floating nightly and stage archive
@@ -509,13 +509,13 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: clippy, llvm-tools
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build and test Rust on ${{ matrix.os }} and stage archive
@@ -570,7 +570,7 @@ jobs:
       - name: Link Gusset sibling
         if: ${{ inputs.gusset_ref != '' }}
         run: |
-          set -eu
+          set -euo pipefail
           src="$GITHUB_WORKSPACE/third_party/gusset"
           dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
           test -f "$src/go.mod"
@@ -584,7 +584,7 @@ jobs:
         env:
           GUSSET_REF: ${{ inputs.gusset_ref }}
         run: |
-          set -eu
+          set -euo pipefail
           if [ -n "${GUSSET_REF:-}" ]; then
             . third_party/gusset/tools/ci/versions.env
           else
@@ -595,7 +595,7 @@ jobs:
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
-          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build Rust release archive and stage on musl
@@ -604,7 +604,7 @@ jobs:
           STAGE_MODE: ${{ inputs.stage_mode }}
           RUN_RUST_TESTS: ${{ inputs.run_rust_tests }}
         run: |
-          set -eu
+          set -euo pipefail
           case "$RUST_MANIFEST_PATH" in
             ''|*[!A-Za-z0-9_./-]*) echo "invalid rust_manifest_path" >&2; exit 1 ;;
           esac
@@ -622,7 +622,7 @@ jobs:
         env:
           GOWORK: 'off'
         run: |
-          set -eu
+          set -euo pipefail
           go vet ./...
           go test -timeout 30m -count=1 ./...
 
@@ -667,13 +667,13 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: llvm-tools
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Build Rust release archive and stage for cgo
@@ -740,7 +740,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Run Go vet and tests with CGO_ENABLED=0
