@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
@@ -548,10 +547,6 @@ func TestVerifyRejectsDisallowedLTOSectionsAndRawBitcode(t *testing.T) {
 
 func TestArchiveHoldsExactlyRejectsNonRegularAndOversized(t *testing.T) {
 	dir := t.TempDir()
-	fifo := filepath.Join(dir, "pipe.o")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
-	}
 	obj := bytes.Repeat([]byte{0xab}, 64)
 	o := filepath.Join(dir, "ok.o")
 	if err := os.WriteFile(o, obj, 0o644); err != nil {
@@ -559,11 +554,20 @@ func TestArchiveHoldsExactlyRejectsNonRegularAndOversized(t *testing.T) {
 	}
 	a := arFile(t, "ok.o/", obj)
 
-	if err := archiveHoldsExactly(a, fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("archiveHoldsExactly with FIFO obj: err = %v, want non-regular refusal", err)
+	if err := archiveHoldsExactly(a, dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("archiveHoldsExactly with directory obj: err = %v, want non-regular refusal", err)
 	}
-	if err := archiveHoldsExactly(fifo, o); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("archiveHoldsExactly with FIFO archive: err = %v, want non-regular refusal", err)
+	if err := archiveHoldsExactly(dir, o); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("archiveHoldsExactly with directory archive: err = %v, want non-regular refusal", err)
+	}
+	fifo := filepath.Join(dir, "pipe.o")
+	if mkfifoTest(t, fifo) {
+		if err := archiveHoldsExactly(a, fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("archiveHoldsExactly with FIFO obj: err = %v, want non-regular refusal", err)
+		}
+		if err := archiveHoldsExactly(fifo, o); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("archiveHoldsExactly with FIFO archive: err = %v, want non-regular refusal", err)
+		}
 	}
 
 	prev := ltostrip.MaxMemberBytes

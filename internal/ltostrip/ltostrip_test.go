@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -361,14 +360,14 @@ func TestOpenArchive_StreamsMembers(t *testing.T) {
 
 func TestOpenArchive_RejectsNonRegularAndOversized(t *testing.T) {
 	dir := t.TempDir()
-	fifo := filepath.Join(dir, "pipe.a")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
-	}
-	for name, p := range map[string]string{
+	nonRegular := map[string]string{
 		"directory": dir,
-		"fifo":      fifo,
-	} {
+	}
+	fifo := filepath.Join(dir, "pipe.a")
+	if mkfifoTest(t, fifo) {
+		nonRegular["fifo"] = fifo
+	}
+	for name, p := range nonRegular {
 		if _, err := OpenArchive(p); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Errorf("OpenArchive(%s): err = %v, want non-regular refusal", name, err)
 		}
