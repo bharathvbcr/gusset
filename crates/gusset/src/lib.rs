@@ -35,6 +35,16 @@ compile_error!(
      see docs/platforms.md."
 );
 
+// R2: Enforce panic = "unwind" at compile time inside the crate root.
+// Cargo omits profile-level panic overrides (e.g. CARGO_PROFILE_RELEASE_PANIC=abort
+// or a downstream `[profile.release] panic = "abort"`) from CARGO_CFG_PANIC in
+// build.rs, making this cfg gate the authoritative R2 check (build.rs remains as
+// defense-in-depth).
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+    "gusset requires panic = 'unwind'; building without stack unwinding disables the Gusset panic firewall (R2)."
+);
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod alloc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -837,6 +837,21 @@ jobs:
       - name: Compile every supported target
         run: make cross
 
+      - name: panic=abort profile override must fail with the R2 error
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile override correctly refused with R2 error"
+
       - name: Windows must fail with a named error, not a symbol cascade
         run: |
           set -euo pipefail

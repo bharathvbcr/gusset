@@ -21,6 +21,7 @@ overflow-checks = true
 
 [profile.release]
 panic = "unwind"
+overflow-checks = true
 codegen-units = 1
 lto = "fat"
 opt-level = 3
@@ -29,3 +30,6 @@ opt-level = 3
 overflow-checks = true
 
 [profile.bench]
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
