@@ -88,7 +88,10 @@ install: $(INSTALL_BUILD)
 	go build -o $(call shq,$(TARGET_DIR))/gussetvet ./tools/gussetvet || exit 1; \
 	install -d $(call shq,$(DESTDIR)$(LIBDIR)) $(call shq,$(DESTDIR)$(INCLUDEDIR)) \
 		$(call shq,$(DESTDIR)$(BINDIR)) $(call shq,$(DESTDIR)$(PKGCONFIGDIR)) || exit 1; \
-	install -m 644 $(call shq,$(ARCHIVE)) $(call shq,$(DESTDIR)$(LIBDIR))/libgusset.a || exit 1; \
+	stage_dir=$$(mktemp -d) || exit 1; \
+	trap 'rm -rf "$$stage_dir"' EXIT; \
+	go run ./tools/gussetseal -stage -o "$$stage_dir/libgusset.a" $(call shq,$(ARCHIVE)) >/dev/null || exit 1; \
+	install -m 644 "$$stage_dir/libgusset.a" $(call shq,$(DESTDIR)$(LIBDIR))/libgusset.a || exit 1; \
 	install -m 644 internal/ffi/gusset.h $(call shq,$(DESTDIR)$(INCLUDEDIR))/gusset.h || exit 1; \
 	install -m 755 $(call shq,$(TARGET_DIR))/gussetvet $(call shq,$(DESTDIR)$(BINDIR))/gussetvet || exit 1; \
 	go run ./tools/ci/cigate install-pc \
@@ -147,13 +150,15 @@ acceptance:
 # (-race, -tags, ...) still applies. Pass extra linker flags through the
 # recipe, not GOFLAGS, if this link needs them.
 UNIFFI_UMBRELLA := examples/uniffi_bindgen_go/rust/target/debug/libgusset.a
+UNIFFI_STAGED_DIR := examples/uniffi_bindgen_go/rust/target/gusset
+UNIFFI_STAGED := $(UNIFFI_STAGED_DIR)/libgusset.a
 
 test-uniffi-link:
 	cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go run ./tools/gussetvet -tags gusset_uniffi_engine examples/uniffi_bindgen_go
-	umbrella_sha=$$( { sha256sum $(UNIFFI_UMBRELLA) 2>/dev/null || shasum -a 256 $(UNIFFI_UMBRELLA); } | cut -d' ' -f1 ); \
-	test $${#umbrella_sha} -eq 64 || { echo "cannot hash $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
-	CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/debug" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
+	umbrella_sha=$$(go run ./tools/gussetseal -stage -o $(UNIFFI_STAGED) $(UNIFFI_UMBRELLA)); \
+	test $${#umbrella_sha} -eq 64 || { echo "cannot stage $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
+	CGO_LDFLAGS="-L$(CURDIR)/$(UNIFFI_STAGED_DIR)" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
 
 # -count=10: benchstat refuses to quote a confidence interval below 6 samples, and
 # the committed data used to have 5 — so every README figure was a point estimate
