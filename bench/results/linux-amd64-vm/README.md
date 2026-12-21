@@ -187,7 +187,7 @@ Medians and 95% confidence intervals from `bench/results/linux-amd64-vm/transpor
 | 124 µs | 136.86 µs ± 3% | 152.74 µs ± 1% | 1.12× | 36.66 µs ± 5% | 54.89 µs ± 3% | 1.50× |
 | 1.2 ms | 1.3 ms ± 1% | 1.5 ms ± 2% | 1.14× | 325.51 µs ± 2% | 360.99 µs ± 1% | 1.11× |
 
-**Where the crossover is.** The ratio is Gusset's median over raw cgo's median on the same work, the ratio column above. A limit holds *from* an arm when that arm and every larger one is within it, so one lucky size does not count as a crossover.
+**Where the crossover is.** The ratio is Gusset's median over raw cgo's median on the same work, the ratio column above. A limit holds *from* an arm when that arm and every larger one is within it, so one lucky size does not count as a crossover; when an arm's 95% confidence interval upper bound (Gusset high ÷ raw cgo low) still crosses the limit, the cell says so.
 
 | | within 2× of raw cgo | within 1.1× of raw cgo | Gusset ahead of raw cgo |
 | --- | --- | --- | --- |
