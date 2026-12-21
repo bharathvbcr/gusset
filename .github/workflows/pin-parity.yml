@@ -20,7 +20,9 @@ env:
 jobs:
   pin-parity:
     name: Pin parity and lag gate
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,5 +37,6 @@ jobs:
 
       - name: Run pin parity and lag gate
         run: |
+          set -euo pipefail
           go run ./tools/pinparity
           go test -v ./tools/pinparity/...
