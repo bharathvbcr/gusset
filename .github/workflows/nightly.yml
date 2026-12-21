@@ -296,7 +296,8 @@ jobs:
             --test log_ring_props --test log_ring_contention \
             --test take_ownership --test hygiene_baseline \
             --test handle_fd_reuse --test rust_status_overwrite \
-            --test rust_worker_containment
+            --test rust_worker_containment \
+            --test rust_c_unwind_boundary --test rust_fd_ownership
 
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found
