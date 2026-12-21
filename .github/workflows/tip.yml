@@ -43,11 +43,11 @@ jobs:
       #   found packages main (build.go) and building_Go_requires_Go_1_26_0_or_later (notgo126.go) in /home/runner/gotip/src/cmd/dist
       # make.bash takes the first `go` on PATH when GOROOT_BOOTSTRAP is unset,
       # and ubuntu-latest still has Go 1.24 in the toolcache. The pin matches
-      # the matrix (1.27.x), which is ahead of that floor.
+      # the matrix (1.27.5), which is ahead of that floor.
       - name: Set up Go bootstrap
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Set up Go Tip
@@ -178,7 +178,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Print toolchain versions
@@ -225,7 +225,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
 
       - name: Print toolchain versions
@@ -263,7 +263,7 @@ jobs:
     name: Rust Nightly (floating, musl)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
