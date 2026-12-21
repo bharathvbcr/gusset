@@ -1484,7 +1484,7 @@ func TestDeadlineHeaderViolation_ExpiryAfterTheHeaderIsBuiltIsNotAViolation(t *t
 // (stampTimeout). The targets above were written against the single
 // function this replaced; they check the composed result.
 func extractCallHeader(ctx context.Context, flags, defaultOpcode uint32) (ffi.CallHeader, error) {
-	h, err := callHeaderIDs(ctx, flags, defaultOpcode)
+	h, err := callHeaderIDs(ctx, flags, defaultOpcode, nil)
 	if err != nil {
 		return h, err
 	}
