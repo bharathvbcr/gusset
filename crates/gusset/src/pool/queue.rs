@@ -485,11 +485,20 @@ mod tests {
     /// A unit pushed while the only polling worker is returning with the
     /// previous unit must wake a sleeping worker (I3, I4).
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn push_during_a_fast_take_wakes_a_sleeping_worker() {
         use std::sync::mpsc;
-        let pause = Duration::from_millis(600);
-        for attempt in 0..200 {
+        let pause = if cfg!(miri) {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(600)
+        };
+        let attempts = if cfg!(miri) { 20 } else { 200 };
+        let recv_timeout = if cfg!(miri) {
+            Duration::from_millis(750)
+        } else {
+            Duration::from_millis(300)
+        };
+        for attempt in 0..attempts {
             let (tx, q) = JobQueue::<u32>::new(8);
             // The sleeper: parks in the slow path and reports what it gets.
             let (got_tx, got_rx) = mpsc::channel();
@@ -563,7 +572,7 @@ mod tests {
             if tx.try_send(2).is_err() {
                 panic!("push B refused");
             }
-            let woke = got_rx.recv_timeout(Duration::from_millis(300));
+            let woke = got_rx.recv_timeout(recv_timeout);
             drop(tx);
             let _ = poller.join();
             let _ = sleeper.join();
@@ -579,10 +588,15 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn no_unit_is_lost_or_duplicated_across_sleepers_and_spinners() {
         let (tx, q) = JobQueue::new(1024);
-        let total = 20_000u64;
+        let total = if cfg!(miri) { 200u64 } else { 20_000u64 };
+        let gap_every = if cfg!(miri) { 50u64 } else { 997u64 };
+        let gap_sleep = if cfg!(miri) {
+            Duration::from_micros(100)
+        } else {
+            Duration::from_micros(200)
+        };
         let workers: Vec<_> = (0..4)
             .map(|_| {
                 let q = Arc::clone(&q);
@@ -608,8 +622,8 @@ mod tests {
                 }
             }
             // Bursts and gaps, so workers cross between polling and sleeping.
-            if i % 997 == 0 {
-                std::thread::sleep(Duration::from_micros(200));
+            if i % gap_every == 0 {
+                std::thread::sleep(gap_sleep);
             }
         }
         drop(tx);
@@ -626,14 +640,15 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn high_concurrency_mpmc_stress_and_close_race() {
-        for round in 0..20 {
+        let rounds = if cfg!(miri) { 2 } else { 20 };
+        let producers_n = if cfg!(miri) { 2u64 } else { 4u64 };
+        let consumers_n = if cfg!(miri) { 2 } else { 4 };
+        let per_producer = if cfg!(miri) { 50u64 } else { 5_000u64 };
+        for round in 0..rounds {
             let (tx, q) = JobQueue::new(16);
             let tx = Arc::new(tx);
-            let producers_n = 4u64;
-            let per_producer = 5_000u64;
-            let consumers: Vec<_> = (0..4)
+            let consumers: Vec<_> = (0..consumers_n)
                 .map(|_| {
                     let q = Arc::clone(&q);
                     std::thread::spawn(move || {
