@@ -16,7 +16,7 @@
 //! panic that poisons it ends that handle's life and the next call opens a
 //! fresh one, so a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
 use gusset::ffi::status::{
     FfiStatus, FFI_BAD_ARG, FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_OK, FFI_PANIC,
