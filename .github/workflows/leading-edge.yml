@@ -37,7 +37,7 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: llvm-tools
 
       - name: Set up Go RC
@@ -59,6 +59,7 @@ jobs:
           GOTOOLCHAIN: local
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: |
+          set -euo pipefail
           go version
           go vet ./...
           go test -v -timeout 20m ./...
@@ -69,6 +70,7 @@ jobs:
           GOTOOLCHAIN: local
           GOEXPERIMENT: cgobindings
         run: |
+          set -euo pipefail
           go version
           go vet ./...
           go test -timeout 20m ./...
@@ -85,13 +87,14 @@ jobs:
 
       - name: Install toolchain and Go RC
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           apk add --no-cache bash build-base musl-dev binutils curl python3
           apk info -v | sort
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
-          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
           eval "$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | python3 -c '
@@ -112,14 +115,16 @@ jobs:
 
       - name: Build Rust release and stage archive
         run: |
+          set -euo pipefail
           cargo build --locked --release
           go generate ./internal/ffi
 
       - name: Run Go test suite on Go RC (musl)
         run: |
+          set -euo pipefail
           go version
           go vet ./...
-          go test -v -timeout 20m \
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
           go test -timeout 20m ./...
@@ -129,6 +134,7 @@ jobs:
         env:
           GOEXPERIMENT: cgobindings
         run: |
+          set -euo pipefail
           go version
           go vet ./...
           go test -timeout 20m ./...
@@ -149,7 +155,7 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: llvm-tools
 
       - name: Build Rust static library
@@ -163,6 +169,7 @@ jobs:
 
       - name: Set up Go Tip
         run: |
+          set -euo pipefail
           gov="$(go env GOVERSION)"
           bootstrap="$(go env GOROOT)"
           echo "bootstrap ${gov} at ${bootstrap}"
@@ -183,6 +190,7 @@ jobs:
 
       - name: Confirm the test steps run on tip
         run: |
+          set -euo pipefail
           go version
           case "$(go version)" in
             *devel*) ;;
@@ -207,7 +215,8 @@ jobs:
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: |
-          go test -v -timeout 20m \
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
 
@@ -216,6 +225,7 @@ jobs:
         env:
           GOEXPERIMENT: cgobindings
         run: |
+          set -euo pipefail
           go vet ./...
           go test -timeout 20m ./...
 
@@ -231,13 +241,14 @@ jobs:
 
       - name: Install toolchain and build Go Tip
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           apk add --no-cache bash git build-base musl-dev binutils
           apk info -v | sort
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
-          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
           bootstrap="$(go env GOROOT)"
@@ -250,6 +261,7 @@ jobs:
 
       - name: Build Rust release and stage archive
         run: |
+          set -euo pipefail
           go version
           case "$(go version)" in
             *devel*) ;;
@@ -263,8 +275,9 @@ jobs:
 
       - name: Run Go test suite on Go Tip (musl)
         run: |
+          set -euo pipefail
           go vet ./...
-          go test -v -timeout 20m \
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
           go test -timeout 20m ./...
@@ -274,6 +287,7 @@ jobs:
         env:
           GOEXPERIMENT: cgobindings
         run: |
+          set -euo pipefail
           go vet ./...
           go test -timeout 20m ./...
 
@@ -305,12 +319,14 @@ jobs:
 
       - name: Build Rust static library and stage archive
         run: |
+          set -euo pipefail
           rustc --version
           cargo build --locked --release
           go generate ./internal/ffi
 
       - name: Run Rust tests
         run: |
+          set -euo pipefail
           cargo test --locked --workspace
           cargo test --locked --workspace --release
 
@@ -338,6 +354,7 @@ jobs:
         env:
           RUST_CHANNEL: ${{ matrix.channel }}
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils
           apk info -v | sort
@@ -349,14 +366,16 @@ jobs:
 
       - name: Build Rust release and stage archive
         run: |
+          set -euo pipefail
           rustc --version
           cargo build --locked --release
           go generate ./internal/ffi
 
       - name: Worker stack sizing and musl deep recursion
         run: |
-          cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
-          go test -v -timeout 20m \
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
           go test -timeout 20m ./...
