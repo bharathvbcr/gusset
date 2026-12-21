@@ -21,7 +21,7 @@ func main() {
 	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-const usage = `Usage: gussetvet [-exports file] [-tags list] [dir]
+const usage = `Usage: gussetvet [-exports file] [-tags list] [-scan-module] [dir]
 
 Checks the cgo shim in dir (default internal/ffi) and all cgo packages in its
 Go module against the Gusset rules:
@@ -34,6 +34,8 @@ and R1 (every export has a Go wrapper in dir).
                   (default dir/exports.txt). An adopter names its own list here.
   -tags list      comma-separated build tags, as for go build -tags. Run once per
                   tag set you build with: -tags gusset_pkgconfig for Option A.
+  -scan-module    scan the Go module containing dir for R4 (no C.free) and R5
+                  (no //export) only, for nested modules without an exports.txt.
 
 An empty or unreadable export list is an error: no export was checked.
 `
@@ -45,6 +47,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	exports := fs.String("exports", "", "")
 	tagList := fs.String("tags", "", "")
+	scanModule := fs.Bool("scan-module", false, "")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
@@ -68,6 +71,17 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gussetvet: -tags: %v\n\n%s", err, usage)
 		return 2
 	}
+	if *scanModule {
+		if exportsSet {
+			fmt.Fprintf(stderr, "gussetvet: -scan-module cannot be combined with -exports\n\n%s", usage)
+			return 2
+		}
+		targetDir := "."
+		if fs.NArg() == 1 {
+			targetDir = fs.Arg(0)
+		}
+		return runModuleScan(targetDir, stdout, stderr)
+	}
 	targetDir := "internal/ffi"
 	if fs.NArg() == 1 {
 		targetDir = fs.Arg(0)
@@ -75,7 +89,43 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	return runWith(targetDir, *exports, tags, stdout, stderr)
 }
 
-// buildContext is go/build's default context with tags added.
+// runModuleScan checks the Go module containing targetDir for R4 (no C.free)
+// and R5 (no //export) without requiring an exports.txt shim directory.
+func runModuleScan(targetDir string, stdout, stderr io.Writer) int {
+	root, err := vetcore.ModuleRoot(targetDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: %v; R4 and the R5 callback scan were not run\n", err)
+		return 1
+	}
+	var violations []string
+	crossFree, err := vetcore.CheckAllocatorSymmetry(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: R4 scan failed: %v\n", err)
+		return 1
+	}
+	violations = append(violations, crossFree...)
+
+	callbacks, err := vetcore.CheckNoCallbacks(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetvet: R5 callback scan failed: %v\n", err)
+		return 1
+	}
+	violations = append(violations, callbacks...)
+
+	if len(violations) > 0 {
+		fmt.Fprintln(stderr, "gussetvet: violations found:")
+		for _, v := range violations {
+			fmt.Fprintf(stderr, "  - %s\n", v)
+		}
+		return 1
+	}
+	fmt.Fprintf(stdout, "gussetvet: R4 checks passed (no C.free or preamble free() on Rust-owned memory under %s)\n", root)
+	fmt.Fprintf(stdout, "gussetvet: R5 checks passed (no //export callbacks from C into Go under %s)\n", root)
+	return 0
+}
+
+// buildContext is go/build's default context (GOOS, GOARCH, cgo, release
+// tags) with tags added: the file set `go build -tags` would compile.
 func buildContext(tags []string) *build.Context {
 	return vetcore.BuildContext(tags)
 }

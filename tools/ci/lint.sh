@@ -31,7 +31,8 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-cd "${LINT_ROOT:-$here/../..}" || exit 1
+repo_root=$(cd "$here/../.." && pwd)
+cd "${LINT_ROOT:-$repo_root}" || exit 1
 # shellcheck source=tools/ci/versions.env
 . "$here/versions.env"
 
@@ -40,8 +41,16 @@ lint_not_verified=
 STEPS="gofmt go-vet gussetvet staticcheck govulncheck forbidden-patterns version-parity cargo-clippy cargo-fmt cargo-deny"
 
 gobin=$(go env GOBIN 2>/dev/null)
-[ -n "$gobin" ] || gobin="$(go env GOPATH 2>/dev/null)/bin"
-PATH="$PATH:$gobin"
+if [ -z "$gobin" ]; then
+	gopath=$(go env GOPATH 2>/dev/null)
+	[ -n "$gopath" ] && gobin="$gopath/bin"
+fi
+[ -n "$gobin" ] && PATH="$gobin:$PATH"
+export PATH
+
+run_cigate() {
+	(cd "$repo_root" && go run ./tools/ci/cigate "$@")
+}
 
 # need <tool> <wanted version substring> <install command>
 need() {
@@ -128,44 +137,19 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() { go vet ./...; }
+step_go_vet() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" go-vet; }
 
-# R1/R4/R5 enforcers: offline gussetvet and -toolexec gusset-gate across all
-# supported build-tag slices.
-step_gussetvet() {
-	go run ./tools/gussetvet || return 1
-	go run ./tools/gussetvet -tags gusset_pkgconfig || return 1
-	go run ./tools/gussetvet -tags gusset_uniffi_engine examples/uniffi_bindgen_go || return 1
-
-	gate_dir=$(mktemp -d) || {
-		echo "gussetvet: cannot create temp dir for gusset-gate" >&2
-		return 1
-	}
-	gate_bin="$gate_dir/gusset-gate"
-	rc=0
-	if ! go build -o "$gate_bin" ./tools/gusset-gate; then
-		rc=1
-	elif ! go build -toolexec="$gate_bin" -a ./internal/ffi ./tools/...; then
-		rc=1
-	elif ! go build -toolexec="$gate_bin" -a -tags gusset_uniffi_engine ./examples/uniffi_bindgen_go; then
-		rc=1
-	elif command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gusset; then
-		go build -toolexec="$gate_bin" -a -tags gusset_pkgconfig ./internal/ffi || rc=1
-	fi
-	rm -rf "$gate_dir"
-	return $rc
-}
+# R1/R4/R5 enforcers (gussetvet + gusset-gate).
+step_gussetvet() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" gussetvet; }
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
-	# The version in the log is what a future "export data" failure is read against.
-	staticcheck -version
-	staticcheck ./...
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" staticcheck
 }
 
 step_govulncheck() {
 	need govulncheck "govulncheck@$GOVULNCHECK_VERSION" "go install golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" -version || return 1
-	govulncheck ./...
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" govulncheck
 }
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
@@ -322,19 +306,15 @@ vp_baked_commit() {
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
 # reach for unwrap.
-step_cargo_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
+step_cargo_clippy() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-clippy; }
 
-step_cargo_fmt() { cargo fmt --all -- --check; }
+step_cargo_fmt() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-fmt; }
 
-# fuzz/ is its own workspace, so the root check never sees its dependencies.
+# All standalone Cargo manifests (root, fuzz, examples, bench) are checked with
+# the root deny.toml config; a failure in one must not hide the others.
 step_cargo_deny() {
 	need cargo-deny "cargo-deny $CARGO_DENY_VERSION" "cargo install cargo-deny --locked --version $CARGO_DENY_VERSION" --version || return 1
-	# Both workspaces always run: a failure in the root must not hide the fuzz
-	# workspace's verdict, which is the point of the second invocation.
-	deny_rc=0
-	cargo deny check || deny_rc=1
-	cargo deny --manifest-path fuzz/Cargo.toml check || deny_rc=1
-	return $deny_rc
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-deny
 }
 
 install_tools() {
