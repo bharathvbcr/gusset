@@ -16,7 +16,7 @@
 //! panic that poisons it ends that handle's life and the next call opens a
 //! fresh one, so a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
 use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 use gusset::ffi::{
@@ -137,7 +137,7 @@ impl Rig {
         }
         let mut handle: *mut Handle = ptr::null_mut();
         let code = with_status(false, |st| unsafe {
-            gusset_handle_open(2, w, &mut handle, st)
+            gusset_handle_open(2, w as usize, &mut handle, st)
         });
         if code != FFI_OK {
             close_fd(r);
@@ -429,7 +429,9 @@ impl Rig {
                     } else {
                         &mut h as *mut _
                     };
-                    let code = with_status(null_status, |st| gusset_handle_open(pool, fd, out, st));
+                    let code = with_status(null_status, |st| {
+                        gusset_handle_open(pool, fd as usize, out, st)
+                    });
                     if code == FFI_OK {
                         // Only the write end is ever accepted, and the handle
                         // owns it from here: closing the handle closes w.
