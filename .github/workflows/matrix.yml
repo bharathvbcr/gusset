@@ -1162,3 +1162,40 @@ jobs:
             tests/pitfalls/testdata/
             testdata/fuzz/
           if-no-files-found: ignore
+
+  # Three jobs shared with the other Rust and Go repositories, called from
+  # bharathvbcr/ojas at a fixed commit. `lint` already runs cargo-deny and
+  # govulncheck under this repository's own policy and stays the stricter gate:
+  # the shared deny baseline allows more licenses than deny.toml. The caller
+  # pins what the shared workflows would otherwise float (Go 1.27.x, Rust
+  # stable). Not pinnable from here: reusable-cargo-deny installs Rust `stable`,
+  # which only runs `cargo metadata`.
+  rustdoc:
+    name: rustdoc (-D warnings)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-rustdoc.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v0 (untagged; ojas main, 2026-12-14)
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 20
+      doc-args-list: '--locked --workspace'
+      rust-toolchain: '1.100.1'
+
+  cargo-deny-shared:
+    name: cargo-deny (shared baseline + overlay)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-cargo-deny.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v0 (untagged; ojas main, 2026-12-14)
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      manifest-paths: |
+        Cargo.toml
+        fuzz/Cargo.toml
+      overlay-path: deny-overlay.toml
+      policy-ref: e764ce10ab6d05ae4248b849904f34489d3fc902
+
+  govulncheck-shared:
+    name: govulncheck (shared workflow)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-govulncheck.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v0 (untagged; ojas main, 2026-12-14)
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      module-dirs: '.'
+      go-version: '1.27.5'
