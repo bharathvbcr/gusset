@@ -83,7 +83,6 @@ type FunctionDef struct {
 }
 
 var (
-	reAttr       = regexp.MustCompile(`^#\[(.*)\]$`)
 	rePubStruct  = regexp.MustCompile(`^pub\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{`)
 	rePubEnum    = regexp.MustCompile(`^pub\s+enum\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{`)
 	rePubTrait   = regexp.MustCompile(`^pub\s+trait\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{`)
