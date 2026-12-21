@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 
 use std::alloc::{AllocError, Allocator, Global, System};
 use std::ptr::NonNull;
@@ -116,6 +116,35 @@ fn stripe_index() -> usize {
 struct Counters {
     stripes: [Padded<Stripe>; STRIPE_COUNT],
     peak: Padded<AtomicUsize>,
+    cache: Padded<SnapshotCache>,
+}
+
+/// Lock-free single-cache-line snapshot cache for [`Counters::snapshot`].
+///
+/// Writers only read `dirty` in the common case (once any write has occurred
+/// since the last snapshot, `dirty` stays `true` in shared L1 with zero cache
+/// invalidations). Readers (`Stats()`) hit this single line when quiescent,
+/// avoiding a 64-stripe (8 KiB) scan on every call.
+struct SnapshotCache {
+    dirty: AtomicBool,
+    /// Seqlock generation: even when quiescent, odd while one reader is
+    /// recomputing and publishing `live_bytes`/`peak_bytes`/`alloc_count`.
+    seq: AtomicUsize,
+    live_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
+    alloc_count: AtomicUsize,
+}
+
+impl SnapshotCache {
+    const fn new() -> Self {
+        Self {
+            dirty: AtomicBool::new(true),
+            seq: AtomicUsize::new(0),
+            live_bytes: AtomicUsize::new(0),
+            peak_bytes: AtomicUsize::new(0),
+            alloc_count: AtomicUsize::new(0),
+        }
+    }
 }
 
 struct Stripe {
@@ -199,7 +228,7 @@ fn reported(stored: usize) -> usize {
 fn add_saturating(cell: &AtomicUsize, n: usize) -> usize {
     let seen = cell.load(Ordering::Relaxed);
     if seen < SATURATED && n <= FAST_ADD_MAX {
-        return cell.fetch_add(n, Ordering::Relaxed).saturating_add(n);
+        return cell.fetch_add(n, Ordering::SeqCst).saturating_add(n);
     }
     let mut current = seen;
     loop {
@@ -207,7 +236,7 @@ fn add_saturating(cell: &AtomicUsize, n: usize) -> usize {
             return current;
         }
         let next = current.saturating_add(n).min(SATURATED);
-        match cell.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+        match cell.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::Relaxed) {
             Ok(_) => return next,
             Err(actual) => current = actual,
         }
@@ -219,12 +248,28 @@ impl Counters {
         Self {
             stripes: [const { Padded::new(Stripe::new()) }; STRIPE_COUNT],
             peak: Padded::new(AtomicUsize::new(0)),
+            cache: Padded::new(SnapshotCache::new()),
         }
     }
 
     #[inline]
     fn stripe(&self) -> &Stripe {
         &self.stripes[stripe_index()]
+    }
+
+    /// Marks the snapshot cache dirty if it is currently clean.
+    ///
+    /// Paired with `SeqCst` updates in [`add_saturating`] and `SeqCst`
+    /// clear+loads in [`Counters::snapshot_slow`]: if this `SeqCst` load sees
+    /// `true` from before a reader cleared `dirty`, the writer's stripe update
+    /// precedes the reader's stripe loads in the `SeqCst` total order, so the
+    /// reader observes it; otherwise this thread sees `false` and sets `dirty`
+    /// back to `true` after the clear.
+    #[inline]
+    fn mark_dirty(&self) {
+        if !self.cache.dirty.load(Ordering::SeqCst) {
+            self.cache.dirty.store(true, Ordering::Release);
+        }
     }
 
     /// Adds `size` to the current thread's stripe, raises `peak` if the
@@ -243,6 +288,7 @@ impl Counters {
             self.raise_peak(local_live);
         }
         add_saturating(&stripe.alloc_count, 1);
+        self.mark_dirty();
     }
 
     /// Adds `size` to the current thread's stripe and raises `peak` if the
@@ -265,6 +311,7 @@ impl Counters {
             alloc.saturating_sub(stripe.free_bytes.load(Ordering::Relaxed))
         };
         self.raise_peak(local_live);
+        self.mark_dirty();
         local_live
     }
 
@@ -272,6 +319,7 @@ impl Counters {
     #[inline]
     fn add_count(&self) {
         add_saturating(&self.stripe().alloc_count, 1);
+        self.mark_dirty();
     }
 
     /// Records `size` released bytes on the current thread's stripe, saturating.
@@ -286,6 +334,7 @@ impl Counters {
             return;
         }
         add_saturating(&self.stripe().free_bytes, size);
+        self.mark_dirty();
     }
 
     /// Raises the peak to `live` if it is higher. Read-only in the common case,
@@ -293,21 +342,84 @@ impl Counters {
     #[inline]
     fn raise_peak(&self, live: usize) {
         if live > self.peak.load(Ordering::Relaxed) {
-            self.peak.fetch_max(live, Ordering::Relaxed);
+            self.peak.fetch_max(live, Ordering::SeqCst);
         }
     }
 
     /// Aggregates all stripes in `u128` (see the type's docs on what that does
     /// and does not promise), saturating at `usize::MAX` once `SATURATED` is
     /// reached and flooring net live bytes at zero.
+    ///
+    /// Uses [`SnapshotCache`] when no counter write has occurred since the
+    /// previous snapshot so repeated `Stats()` calls stay O(1) on one cache line.
+    #[inline]
     fn snapshot(&self) -> AllocStats {
+        let seq1 = self.cache.seq.load(Ordering::Acquire);
+        if (seq1 & 1) == 0 && !self.cache.dirty.load(Ordering::Acquire) {
+            let live_bytes = self.cache.live_bytes.load(Ordering::Relaxed);
+            let peak_bytes = self.cache.peak_bytes.load(Ordering::Relaxed);
+            let alloc_count = self.cache.alloc_count.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if self.cache.seq.load(Ordering::Relaxed) == seq1 {
+                return AllocStats {
+                    live_bytes,
+                    peak_bytes,
+                    alloc_count,
+                };
+            }
+        }
+        self.snapshot_slow(seq1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn snapshot_slow(&self, seq1: usize) -> AllocStats {
+        // Claim the single-publisher slot (even -> odd). If another reader is
+        // already publishing, aggregate directly without blocking or clobbering
+        // the newer cache entry.
+        let claimed = if (seq1 & 1) == 0 {
+            self.cache
+                .seq
+                .compare_exchange(
+                    seq1,
+                    seq1.wrapping_add(1),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        } else {
+            false
+        };
+        if claimed {
+            self.cache.dirty.store(false, Ordering::SeqCst);
+        }
+        let stats = self.aggregate_stripes();
+        if claimed {
+            fence(Ordering::Release);
+            self.cache
+                .live_bytes
+                .store(stats.live_bytes, Ordering::Relaxed);
+            self.cache
+                .peak_bytes
+                .store(stats.peak_bytes, Ordering::Relaxed);
+            self.cache
+                .alloc_count
+                .store(stats.alloc_count, Ordering::Relaxed);
+            self.cache
+                .seq
+                .store(seq1.wrapping_add(2), Ordering::Release);
+        }
+        stats
+    }
+
+    fn aggregate_stripes(&self) -> AllocStats {
         let mut total_alloc: u128 = 0;
         let mut total_free: u128 = 0;
         let mut total_count: u128 = 0;
         for stripe in &self.stripes {
-            total_alloc += stripe.alloc_bytes.load(Ordering::Relaxed) as u128;
-            total_free += stripe.free_bytes.load(Ordering::Relaxed) as u128;
-            total_count += stripe.alloc_count.load(Ordering::Relaxed) as u128;
+            total_alloc += stripe.alloc_bytes.load(Ordering::SeqCst) as u128;
+            total_free += stripe.free_bytes.load(Ordering::SeqCst) as u128;
+            total_count += stripe.alloc_count.load(Ordering::SeqCst) as u128;
         }
         let live_stored = if total_alloc >= SATURATED as u128 {
             SATURATED
@@ -315,7 +427,7 @@ impl Counters {
             total_alloc.saturating_sub(total_free) as usize
         };
         self.raise_peak(live_stored);
-        let peak_stored = self.peak.load(Ordering::Relaxed).max(live_stored);
+        let peak_stored = self.peak.load(Ordering::SeqCst).max(live_stored);
         let count_stored = if total_count >= SATURATED as u128 {
             SATURATED
         } else {
@@ -777,6 +889,7 @@ mod tests {
         count_buffer_dealloc(live_now.saturating_add(1 << 20));
         let over_released = get_alloc_stats().live_bytes;
         stripe.free_bytes.store(saved_free, Ordering::Relaxed);
+        COUNTERS.cache.dirty.store(true, Ordering::Release);
         assert_eq!(
             over_released, 0,
             "over-release must saturate at zero, never wrap around"
@@ -795,6 +908,7 @@ mod tests {
         stripe.alloc_bytes.store(saved_alloc, Ordering::Relaxed);
         COUNTERS.peak.store(saved_peak, Ordering::Relaxed);
         stripe.alloc_count.store(saved_count, Ordering::Relaxed);
+        COUNTERS.cache.dirty.store(true, Ordering::Release);
         assert_eq!(
             saturated,
             usize::MAX,
@@ -859,6 +973,11 @@ mod tests {
                 >= STRIPE_COUNT * 128,
             "peak is read on every allocation and must not share a line with any stripe"
         );
+        assert!(
+            std::mem::offset_of!(Counters, cache) - std::mem::offset_of!(Counters, peak) >= 128,
+            "snapshot cache must sit on its own cache line, separate from peak and stripes"
+        );
+        assert!(size_of::<SnapshotCache>() <= 64);
         // The C ABI struct is untouched by any of this.
         assert_eq!(size_of::<AllocStats>(), 3 * size_of::<usize>());
     }
@@ -1064,9 +1183,60 @@ mod tests {
         assert_eq!(mid.live_bytes, 3_000);
         assert_eq!(mid.peak_bytes, 3_000);
         c2.stripes[2].free_bytes.store(3_000, Ordering::Relaxed);
+        c2.cache.dirty.store(true, Ordering::Release);
         let end = c2.snapshot();
         assert_eq!(end.live_bytes, 0);
         assert_eq!(end.peak_bytes, 3_000);
+    }
+
+    #[test]
+    fn snapshot_cache_serves_clean_reads_and_invalidates_on_writes() {
+        let c = Counters::new();
+        assert!(c.cache.dirty.load(Ordering::Relaxed));
+
+        let s0 = c.snapshot();
+        assert_eq!(s0, AllocStats::default());
+        assert!(!c.cache.dirty.load(Ordering::Relaxed));
+        let seq_after_first = c.cache.seq.load(Ordering::Relaxed);
+        assert_eq!(seq_after_first & 1, 0);
+
+        // Repeated clean snapshots must hit the cache without advancing `seq`.
+        assert_eq!(c.snapshot(), s0);
+        assert_eq!(c.cache.seq.load(Ordering::Relaxed), seq_after_first);
+
+        // Any write must mark the cache dirty and be visible on the next snapshot.
+        c.record_alloc(256);
+        assert!(c.cache.dirty.load(Ordering::Relaxed));
+        let s1 = c.snapshot();
+        assert_eq!(s1.live_bytes, 256);
+        assert_eq!(s1.peak_bytes, 256);
+        assert_eq!(s1.alloc_count, 1);
+        assert!(!c.cache.dirty.load(Ordering::Relaxed));
+
+        c.dec_live(256);
+        assert!(c.cache.dirty.load(Ordering::Relaxed));
+        let s2 = c.snapshot();
+        assert_eq!(s2.live_bytes, 0);
+        assert_eq!(s2.peak_bytes, 256);
+        assert_eq!(s2.alloc_count, 1);
+        assert!(!c.cache.dirty.load(Ordering::Relaxed));
+
+        // Concurrent writers + concurrent readers must never leave a stale cache
+        // once all writers finish.
+        let seen = race(
+            |_| {
+                for _ in 0..ITERS {
+                    c.record_alloc(64);
+                    c.dec_live(64);
+                }
+            },
+            || c.snapshot(),
+        );
+        assert!(!seen.is_empty());
+        let final_stats = c.snapshot();
+        assert_eq!(final_stats.live_bytes, 0);
+        assert_eq!(final_stats.alloc_count, 1 + THREADS * ITERS);
+        assert_eq!(c.snapshot(), final_stats);
     }
 
     #[test]
