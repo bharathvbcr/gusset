@@ -1017,7 +1017,10 @@ jobs:
           go test -c -o "$RUNNER_TEMP/new.test" ./bench
           go test -c -o "$RUNNER_TEMP/new-root.test" .
           go test -c -o "$RUNNER_TEMP/new-isolate.test" ./internal/isolate
-          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          # Forced twice because the self-hosted runner keeps .git between jobs
+          # and empties RUNNER_TEMP: the last job's worktree is gone but still
+          # registered, and also locked if that job was killed mid-add.
+          git worktree add --force --force --detach "$RUNNER_TEMP/base" "$BASE_SHA"
           # The base may predate the staging step (the first run after it landed,
           # and any base cut before it), when its ffi.go still links from cargo's
           # output directories and the go command walks all of them. This
