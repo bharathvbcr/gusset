@@ -1175,8 +1175,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
-
+          toolchain: '1.100.1'
       - name: Run Loom model checks for pool::ring and pool::queue
         env:
           RUSTFLAGS: '--cfg loom'
