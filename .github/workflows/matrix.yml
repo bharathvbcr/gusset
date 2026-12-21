@@ -77,6 +77,23 @@ jobs:
       - name: Clippy on this platform
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # R2: profile-level panic = "abort" bypasses build.rs's CARGO_CFG_PANIC
+      # check, so crates/gusset enforces cfg(panic = "unwind") with compile_error!.
+      - name: Refuse panic = "abort" release profile (R2)
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort build succeeded; R2 requires panic = unwind"
+            exit 1
+          fi
+          if ! grep -q "Requirement R2" err.txt || ! grep -q 'panic = "unwind"' err.txt; then
+            echo "::error::panic = abort build failed, but not with the R2 compile_error!"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic = abort release profile correctly refused with R2 compile_error!"
+
       - name: Build Rust static library
         run: cargo build --locked --release
 

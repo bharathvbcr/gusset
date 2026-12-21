@@ -5,7 +5,7 @@
 //! `libgusset.a` holds Gusset and this engine, and Go registers the engine
 //! through the one C export below, [`init_uniffi_engine`].
 
-use gusset_core::{register_engine, JobContext, JobOutput};
+use gusset_core::{guard_ffi_init, register_engine, JobContext, JobOutput};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -39,17 +39,18 @@ static OPERATIONS_COUNTER: AtomicI64 = AtomicI64::new(0);
 /// at startup before the first submission. A Go handle reaches it with
 /// `gusset.WithOpcode(opcode)`.
 ///
-/// Returns 0 when the engine is registered, and -1 when `register_engine`
-/// refused: `opcode` is 0, or an engine already holds it. A nonzero opcode
-/// rather than `set_engine_handler`'s global slot, so registering this engine
-/// never displaces another one, nor the diagnostic engine Gusset's own tests
-/// use on opcode 0, in the same process.
+/// Returns 0 when the engine is registered, -1 when `register_engine`
+/// refused (`opcode` is 0, or an engine already holds it), and `FFI_PANIC`
+/// if initialization panics. A nonzero opcode rather than
+/// `set_engine_handler`'s global slot, so registering this engine never
+/// displaces another one, nor the diagnostic engine Gusset's own tests use
+/// on opcode 0, in the same process.
 #[no_mangle]
 pub extern "C" fn init_uniffi_engine(opcode: u32) -> i32 {
-    match register_engine(opcode, uniffi_dispatch_handler) {
+    guard_ffi_init(|| match register_engine(opcode, uniffi_dispatch_handler) {
         Ok(()) => 0,
         Err(_) => -1,
-    }
+    })
 }
 
 /// Dispatch handler registered with Gusset's worker pool.
@@ -393,5 +394,28 @@ mod tests {
     fn panic_opcode_panics() {
         let counter = AtomicI64::new(0);
         let _ = dispatch(&ctx(), &[FN_TRIGGER_PANIC], &counter);
+    }
+
+    #[test]
+    fn guard_ffi_init_catches_ordinary_and_drop_bomb_panics() {
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("uniffi init drop bomb destructor panic");
+            }
+        }
+
+        assert_eq!(guard_ffi_init(|| 0), 0);
+        assert_eq!(guard_ffi_init(|| -1), -1);
+
+        let rc = guard_ffi_init(|| -> i32 {
+            panic!("ordinary uniffi init panic");
+        });
+        assert_eq!(rc, gusset_core::FFI_PANIC);
+
+        let rc = guard_ffi_init(|| -> i32 {
+            std::panic::panic_any(DropBomb);
+        });
+        assert_eq!(rc, gusset_core::FFI_PANIC);
     }
 }

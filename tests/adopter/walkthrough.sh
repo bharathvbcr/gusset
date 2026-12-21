@@ -159,6 +159,18 @@ cp "$UMB/Cargo.toml" "$UMB/Cargo.toml.orig"
 [ -f "$UMB/target/release/libgusset.a" ] || fail "umbrella did not produce libgusset.a ([lib] name = \"gusset\")"
 echo "step 5 snippet compiled"
 
+step "R2: umbrella crate refuses CARGO_PROFILE_RELEASE_PANIC=abort at compile time"
+expect_fail "umbrella crate with CARGO_PROFILE_RELEASE_PANIC=abort" \
+	bash -c "cd '$UMB' && CARGO_TARGET_DIR='$UMB/target' CARGO_PROFILE_RELEASE_PANIC=abort cargo check --release"
+grep -F 'Requirement R2' "$W/expect_fail.out" >/dev/null || {
+	cat "$W/expect_fail.out" >&2
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but not with the R2 compile_error!"
+}
+grep -F 'panic = "unwind"' "$W/expect_fail.out" >/dev/null || {
+	cat "$W/expect_fail.out" >&2
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but did not name panic = \"unwind\""
+}
+
 step "step 5: a snippet with a bad type fails to compile"
 BAD="$W/adopter/umbrella-bad"
 mkdir -p "$BAD/src"
