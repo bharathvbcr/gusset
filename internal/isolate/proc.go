@@ -743,15 +743,13 @@ func (p *Proc) writeLocked(ctx context.Context, req *request) error {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	if ctx.Done() != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			select {
 			case <-ctx.Done():
 				_ = p.stdin.SetWriteDeadline(time.Unix(1, 0))
 			case <-stop:
 			}
-		}()
+		})
 	}
 	err := writeFrame(p.stdin, req, maxRequestFrame)
 	close(stop)

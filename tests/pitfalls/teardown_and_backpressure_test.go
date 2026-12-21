@@ -292,9 +292,7 @@ func TestTeardown_ConcurrentSubmitAndCloseTakeBufferReclamation(t *testing.T) {
 
 	churnStop := make(chan struct{})
 	var churnWg sync.WaitGroup
-	churnWg.Add(1)
-	go func() {
-		defer churnWg.Done()
+	churnWg.Go(func() {
 		ticker := time.NewTicker(40 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -315,7 +313,7 @@ func TestTeardown_ConcurrentSubmitAndCloseTakeBufferReclamation(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 
 	time.Sleep(runDuration)
 
@@ -409,9 +407,7 @@ func TestUncollected_MaxUncollectedBackpressureAndLimit(t *testing.T) {
 	var unexpectedSuccessCount atomic.Int64
 
 	for i := 0; i < asyncJobs; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			subCtx, subCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 			defer subCancel()
 
@@ -423,7 +419,7 @@ func TestUncollected_MaxUncollectedBackpressureAndLimit(t *testing.T) {
 			} else {
 				unexpectedSuccessCount.Add(1)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

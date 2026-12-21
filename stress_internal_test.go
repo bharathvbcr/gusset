@@ -712,9 +712,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 			}
 		}(rand.New(rand.NewPCG(seed, uint64(9000+si))))
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		tick := time.NewTicker(2 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -730,7 +728,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 
 	time.Sleep(dur)
 	close(stop)

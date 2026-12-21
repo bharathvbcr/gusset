@@ -85,9 +85,7 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for i := 0; i < readers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				for j := 0; j < spins; j++ {
 					// Length only. Indexing the slice would use Rust memory
@@ -98,14 +96,12 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 					}
 					_ = j
 				}
-			}()
+			})
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			_ = buf.Free()
-		}()
+		})
 		close(start)
 		wg.Wait()
 

@@ -353,12 +353,10 @@ func TestAdversarial_CloseRacesEveryOperation(t *testing.T) {
 			start := make(chan struct{})
 
 			worker := func(fn func()) {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					<-start
 					fn()
-				}()
+				})
 			}
 
 			for i := 0; i < 6; i++ {
@@ -441,9 +439,7 @@ func TestAdversarial_DeadlineStormDoesNotLeakPermits(t *testing.T) {
 		for w := 0; w < waves; w++ {
 			var wg sync.WaitGroup
 			for i := 0; i < poolSize; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					// Job runs 10 x 10ms = 100ms; the deadline lands at 40ms.
 					ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 					defer cancel()
@@ -452,7 +448,7 @@ func TestAdversarial_DeadlineStormDoesNotLeakPermits(t *testing.T) {
 					} else {
 						completed.Add(1)
 					}
-				}()
+				})
 			}
 			wg.Wait()
 		}
@@ -470,15 +466,13 @@ func TestAdversarial_DeadlineStormDoesNotLeakPermits(t *testing.T) {
 	mustReturnWithin(t, 30*time.Second, "post-storm capacity check", func() {
 		var wg sync.WaitGroup
 		for i := 0; i < poolSize; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				if _, err := h.Call(ctx, []byte{0, 1}); err != nil {
 					t.Errorf("handle lost capacity after the deadline storm: %v", err)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 	})
