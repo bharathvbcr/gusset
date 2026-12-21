@@ -55,6 +55,10 @@ type TraceCarrier interface {
 	TraceID() [16]byte
 	SpanID() [8]byte
 }
+type TraceFlagsCarrier interface {
+	TraceCarrier
+	TraceFlags() byte
+}
 var ErrBadArg
 var ErrBufferBudget
 var ErrBufferInFlight

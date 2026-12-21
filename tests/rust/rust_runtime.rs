@@ -65,28 +65,30 @@ fn submit_rejects_unknown_header_flags() {
         Err(e) => panic!("open failed: {}", e),
     };
 
-    // No such bit in this ABI version.
-    let header = CallHeader {
-        flags: 1 << 31,
-        ..Default::default()
-    };
-    match handle.submit(header, &[0u8], 0) {
-        Ok(_) => panic!("an unknown flag bit must be refused, not ignored"),
-        Err(e) => assert!(
-            e.contains("unknown CallHeader flag"),
-            "error should name the offending bits, got: {}",
-            e
-        ),
+    // Bits outside GUSSET_FLAGS_KNOWN (2..=7 and 16..=31) must be refused.
+    for bit in [2u32, 7, 16, 31] {
+        let header = CallHeader {
+            flags: 1 << bit,
+            ..Default::default()
+        };
+        match handle.submit(header, &[0u8], 0) {
+            Ok(_) => panic!("unknown flag bit {bit} must be refused, not ignored"),
+            Err(e) => assert!(
+                e.contains("unknown CallHeader flag"),
+                "error for bit {bit} should name the offending bits, got: {}",
+                e
+            ),
+        }
     }
 
-    // The known bit is accepted, so the check rejects the unknown rather than all.
+    // Known bits (including all 8 W3C trace-flags bits 8..=15) are accepted.
     let known = CallHeader {
-        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | gusset::header::GUSSET_FLAG_TRACE_FLAGS_MASK,
         ..Default::default()
     };
     match handle.submit(known, &[0u8], 0) {
         Ok(_) => {}
-        Err(e) => panic!("known flag bit must be accepted: {}", e),
+        Err(e) => panic!("known flag bits must be accepted: {}", e),
     }
 
     assert!(handle.close().is_ok());

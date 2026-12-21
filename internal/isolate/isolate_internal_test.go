@@ -1311,6 +1311,108 @@ type nilReceiverCarrier struct{ id byte }
 func (c *nilReceiverCarrier) TraceID() [16]byte { return [16]byte{c.id} }
 func (c *nilReceiverCarrier) SpanID() [8]byte   { return [8]byte{c.id} }
 
+type isolateTraceFlagsCarrier struct {
+	tid   [16]byte
+	sid   [8]byte
+	flags byte
+}
+
+func (c isolateTraceFlagsCarrier) TraceID() [16]byte { return c.tid }
+func (c isolateTraceFlagsCarrier) SpanID() [8]byte   { return c.sid }
+func (c isolateTraceFlagsCarrier) TraceFlags() byte  { return c.flags }
+
+type isolateSampledCarrier struct {
+	tid     [16]byte
+	sid     [8]byte
+	sampled bool
+}
+
+func (c isolateSampledCarrier) TraceID() [16]byte { return c.tid }
+func (c isolateSampledCarrier) SpanID() [8]byte   { return c.sid }
+func (c isolateSampledCarrier) IsSampled() bool   { return c.sampled }
+
+type isolatePanicFlagsCarrier struct{}
+
+func (isolatePanicFlagsCarrier) TraceID() [16]byte { return [16]byte{1} }
+func (isolatePanicFlagsCarrier) SpanID() [8]byte   { return [8]byte{2} }
+func (isolatePanicFlagsCarrier) TraceFlags() byte  { panic("boom in isolate TraceFlags") }
+
+func TestIsolate_TraceFlagsRoundTrip(t *testing.T) {
+	tid := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	sid := [8]byte{17, 18, 19, 20, 21, 22, 23, 24}
+
+	cases := []struct {
+		name      string
+		carrier   gusset.TraceCarrier
+		wantFlags byte
+	}{
+		{
+			name:      "TraceFlagsCarrier sampled and extra bits",
+			carrier:   isolateTraceFlagsCarrier{tid: tid, sid: sid, flags: 0x03},
+			wantFlags: 0x03,
+		},
+		{
+			name:      "TraceFlagsCarrier unsampled",
+			carrier:   isolateTraceFlagsCarrier{tid: tid, sid: sid, flags: 0x00},
+			wantFlags: 0x00,
+		},
+		{
+			name:      "IsSampled true fallback",
+			carrier:   isolateSampledCarrier{tid: tid, sid: sid, sampled: true},
+			wantFlags: 0x01,
+		},
+		{
+			name:      "IsSampled false fallback",
+			carrier:   isolateSampledCarrier{tid: tid, sid: sid, sampled: false},
+			wantFlags: 0x00,
+		},
+		{
+			name:      "plain TraceCarrier",
+			carrier:   &nilReceiverCarrier{id: 0x42},
+			wantFlags: 0x00,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.WithValue(context.Background(), gusset.SpanContextKey, tc.carrier)
+			var req request
+			if err := readContext(ctx, &req); err != nil {
+				t.Fatalf("readContext: %v", err)
+			}
+			if req.Trace == nil {
+				t.Fatal("req.Trace is nil")
+			}
+			if req.TraceFlags != tc.wantFlags {
+				t.Fatalf("req.TraceFlags = %#02x, want %#02x", req.TraceFlags, tc.wantFlags)
+			}
+
+			rctx, cancel := requestContext(req)
+			defer cancel()
+			got, ok := rctx.Value(gusset.SpanContextKey).(gusset.TraceFlagsCarrier)
+			if !ok {
+				t.Fatalf("requestContext value %T does not implement gusset.TraceFlagsCarrier", rctx.Value(gusset.SpanContextKey))
+			}
+			if got.TraceID() != tc.carrier.TraceID() || got.SpanID() != tc.carrier.SpanID() {
+				t.Fatalf("rebuilt IDs mismatch: got (%x, %x), want (%x, %x)",
+					got.TraceID(), got.SpanID(), tc.carrier.TraceID(), tc.carrier.SpanID())
+			}
+			if got.TraceFlags() != tc.wantFlags {
+				t.Fatalf("rebuilt TraceFlags() = %#02x, want %#02x", got.TraceFlags(), tc.wantFlags)
+			}
+		})
+	}
+
+	t.Run("panicking TraceFlags is recovered", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), gusset.SpanContextKey, isolatePanicFlagsCarrier{})
+		var req request
+		err := readContext(ctx, &req)
+		if err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Fatalf("readContext with panicking TraceFlags: got %v, want panic error", err)
+		}
+	})
+}
+
 // Close marks the ticket abandoned and closed under one lock, then waits out
 // its budget. A Wait that enters the lookup in that window must match
 // ErrClosed. The already-registered waiter is a different path: it is sent
