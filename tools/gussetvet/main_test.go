@@ -1048,3 +1048,53 @@ func f(ctx context.Context, h *gusset.Handle, in []byte) {
 		t.Fatalf("recall %d/%d below 90%% threshold", caught, len(seeded))
 	}
 }
+
+func TestScanModuleFlag(t *testing.T) {
+	mkMod := func(t *testing.T, src string) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/sub\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// Clean nested module passes with -scan-module, and still fails without it
+	// (no exports.txt).
+	cleanDir := mkMod(t, "package main\n\nfunc main() {}\n")
+	var stdout, stderr strings.Builder
+	if code := realMain([]string{"-scan-module", cleanDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("-scan-module on clean module: exit %d, want 0; stderr: %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{cleanDir}, &stdout, &stderr); code == 0 {
+		t.Fatalf("default mode without exports.txt exited 0; want non-zero")
+	}
+
+	// C.free violation is caught by -scan-module.
+	cfreeDir := mkMod(t, "package main\n\nimport \"C\"\nimport \"unsafe\"\n\nfunc f(p unsafe.Pointer) { C.free(p) }\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{"-scan-module", cfreeDir}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "R4: C.free") {
+		t.Fatalf("-scan-module missed C.free: exit %d, stderr: %s", code, stderr.String())
+	}
+
+	// //export callback violation is caught by -scan-module.
+	exportDir := mkMod(t, "package main\n\nimport \"C\"\n\n//export cb\nfunc cb() {}\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{"-scan-module", exportDir}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "R5: //export") {
+		t.Fatalf("-scan-module missed //export: exit %d, stderr: %s", code, stderr.String())
+	}
+
+	// Combining -scan-module with -exports is a usage error (exit 2).
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{"-scan-module", "-exports", "x", cleanDir}, &stdout, &stderr); code != 2 {
+		t.Fatalf("-scan-module + -exports: exit %d, want 2", code)
+	}
+}
