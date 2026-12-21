@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -206,6 +207,26 @@ func misbehave(mode string, out *os.File) int {
 	}
 	if mode == "no-hello" {
 		// A loader stall or a deadlocked init: alive, and never announces.
+		time.Sleep(time.Minute)
+		return 0
+	}
+	switch mode {
+	case "bad-version":
+		if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion + 1, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
+		time.Sleep(time.Minute)
+		return 0
+	case "zero-version":
+		if err := writeFrame(out, &response{Op: opHello, Version: 0, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
+		time.Sleep(time.Minute)
+		return 0
+	case "bad-op":
+		if err := writeFrame(out, &response{Op: opSubmit, Version: protocolVersion, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
 		time.Sleep(time.Minute)
 		return 0
 	}
@@ -757,6 +778,57 @@ func TestStart_RefusesAWorkerThatNeverAnnounces(t *testing.T) {
 	if cmd.ProcessState == nil {
 		t.Fatal("the silent worker was not reaped")
 	}
+}
+
+func TestStart_RefusesMismatchedHelloVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		version int
+	}{
+		{"higher version", "bad-version", protocolVersion + 1},
+		{"zero version", "zero-version", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "helper.pid")
+			cmd := exec.Command(os.Args[0])
+			cmd.Env = append(os.Environ(), workerEnv+"=1", modeEnv+"="+tc.mode, forkSleepEnv+"="+path)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, err := Start(ctx, cmd)
+			if err == nil {
+				t.Fatalf("Start = nil; want handshake refusal for version %d", tc.version)
+			}
+			wantVersion := fmt.Sprintf("version %d", tc.version)
+			if !strings.Contains(err.Error(), "worker handshake") || !strings.Contains(err.Error(), wantVersion) {
+				t.Fatalf("Start = %v; want error wrapping %q naming %q", err, "worker handshake", wantVersion)
+			}
+			if cmd.ProcessState == nil {
+				t.Fatal("the rejected worker was not reaped")
+			}
+			waitGone(t, helperPID(t, path), "after a mismatched hello version")
+		})
+	}
+}
+
+func TestStart_RefusesNonHelloOp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "helper.pid")
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), workerEnv+"=1", modeEnv+"=bad-op", forkSleepEnv+"="+path)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := Start(ctx, cmd)
+	if err == nil {
+		t.Fatalf("Start = nil; want handshake refusal for op %q", opSubmit)
+	}
+	wantOp := fmt.Sprintf("op %q", opSubmit)
+	if !strings.Contains(err.Error(), "worker handshake") || !strings.Contains(err.Error(), wantOp) {
+		t.Fatalf("Start = %v; want error wrapping %q naming %q", err, "worker handshake", wantOp)
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("the rejected worker was not reaped")
+	}
+	waitGone(t, helperPID(t, path), "after a non-hello handshake frame")
 }
 
 func TestReadFrame_RefusesOversizeBeforeAllocating(t *testing.T) {
