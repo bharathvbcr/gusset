@@ -555,17 +555,20 @@ impl Handle {
         // which closes the queue before `cancel_all`, cancels every unit that
         // made it in. A full queue is a contract break (the Go semaphore is the
         // bound): `try_send` refuses it rather than blocking the cgo thread.
+        #[cfg(test)]
+        tests::pause_before_cancel_flags_lock();
+
         {
             let mut flags = lock_recover(&self.cancel_flags);
-            flags.insert(ticket, Arc::clone(&cancel_flag));
-            // begin_shutdown sets SHUTTING_DOWN and then cancels every
-            // flag under this lock. A submit that passed the check above
-            // before the store, but inserts after that cancel_all, would
-            // run uncancelled and eat the whole drain budget. Under the
-            // lock, the store is visible here if cancel_all already ran.
+            // `begin_shutdown` sets `SHUTTING_DOWN` and then calls `cancel_all`
+            // under this lock before `shutdown` checks `total_in_flight()`. A
+            // submit that passed the entry check before the store, then acquired
+            // this lock after `cancel_all` ran, must refuse here instead of
+            // inserting a flag and enqueueing work after a clean drain.
             if is_shutting_down() {
-                cancel_flag.store(true, Ordering::Release);
+                return Err("gusset runtime is shutting down".to_string().into());
             }
+            flags.insert(ticket, Arc::clone(&cancel_flag));
         }
         if let Err(err) = self.sender.try_send(unit) {
             lock_recover(&self.cancel_flags).remove(&ticket);

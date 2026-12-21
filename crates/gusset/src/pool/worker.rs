@@ -201,10 +201,11 @@ impl Handle {
     /// wait is bounded by one shared deadline for the whole batch, not one per
     /// worker (a pool of 1024 would otherwise serialise 1024 thread start-ups).
     pub(super) fn spawn_workers(&self, count: usize) -> Result<(), String> {
-        let starting = {
+        let mut starting = Vec::with_capacity(count);
+        {
             let mut workers = lock_recover(&self.workers);
-            self.spawn_workers_locked(&mut workers, count)?
-        };
+            self.spawn_workers_locked(&mut workers, count, &mut starting)?;
+        }
         self.await_ready(starting)
     }
 
@@ -266,9 +267,10 @@ impl Handle {
         &self,
         workers: &mut Vec<thread::JoinHandle<()>>,
         count: usize,
-    ) -> Result<Vec<Startup>, String> {
+        starting: &mut Vec<Startup>,
+    ) -> Result<(), String> {
         let weak_handle = lock_recover(&self.self_weak).clone();
-        let mut starting = Vec::with_capacity(count);
+        starting.reserve(count);
 
         for _ in 0..count {
             // Deterministic trigger for the failure path below. The fd-ownership
@@ -487,7 +489,7 @@ impl Handle {
             workers.push(join_handle);
         }
 
-        Ok(starting)
+        Ok(())
     }
 
     /// Verifies worker health and respawns replacement workers if any died (I5).
@@ -545,13 +547,22 @@ impl Handle {
         let dying = self.exited.load(Ordering::Acquire).min(workers.len());
         let running = workers.len() - dying;
         let mut starting = Vec::new();
-        if running < self.pool_size {
+        let spawn_err = if running < self.pool_size {
             let needed = self.pool_size - running;
-            starting = self.spawn_workers_locked(&mut workers, needed)?;
-        }
+            self.spawn_workers_locked(&mut workers, needed, &mut starting)
+                .err()
+        } else {
+            None
+        };
         // Not across the wait: close takes this lock outside its join budget.
+        // Always await startup reports for any already-spawned workers even if a
+        // later spawn failed, so unverified or failed-sigaltstack threads are
+        // never left in `workers`.
         drop(workers);
-        self.await_ready(starting)?;
+        let ready_err = self.await_ready(starting).err();
+        if let Some(err) = spawn_err.or(ready_err) {
+            return Err(err);
+        }
         #[cfg(test)]
         super::tests::injected_delay(&super::tests::DELAY_BEFORE_CLEAR);
         // Whole again only if no exit is left to reap; otherwise it stays
