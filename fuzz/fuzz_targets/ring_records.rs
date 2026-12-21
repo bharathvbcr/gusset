@@ -1,7 +1,7 @@
 //! pool::ring::Ring publish/consume sequences against a FIFO model, reading
 //! slots through raw pointers exactly as the Go reader does (gusset.h).
 #![no_main]
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
 #[path = "../../crates/gusset/tests/props/mod.rs"]
 mod props;
