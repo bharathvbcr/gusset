@@ -146,7 +146,11 @@ func commandImages(lines []string) []imageUse {
 				if ref == "" {
 					ref = strings.Join(c.words, " ")
 				}
-				out = append(out, imageUse{ll.n, unquote(ref), "docker/podman run in a run body"})
+				comment := "docker/podman run in a run body"
+				if ll.n >= 2 && isComment(lines[ll.n-2]) {
+					comment = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[ll.n-2]), "#"))
+				}
+				out = append(out, imageUse{ll.n, unquote(ref), comment})
 			}
 		}
 	}
