@@ -46,7 +46,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -548,7 +548,7 @@ func groupSignatures(f *elf.File) ([]string, error) {
 }
 
 func capped(names []string) string {
-	sort.Strings(names)
+	slices.Sort(names)
 	if len(names) > maxReported {
 		return strings.Join(names[:maxReported], ", ") + fmt.Sprintf(", … (%d more)", len(names)-maxReported)
 	}

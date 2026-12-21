@@ -26,6 +26,7 @@ package gusset
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -36,7 +37,6 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -562,7 +562,7 @@ func FuzzTicketReaderFakeRing(f *testing.F) {
 		if !errors.Is(rerr, io.EOF) {
 			t.Fatalf("reader ended with %v after %d/%d records, want io.EOF", rerr, len(got), len(recs))
 		}
-		sort.Slice(got, func(i, j int) bool { return got[i].ticket < got[j].ticket })
+		slices.SortFunc(got, func(a, b fuzzRecord) int { return cmp.Compare(a.ticket, b.ticket) })
 		if !sameRecords(got, recs) {
 			t.Fatalf("records differ (cap %d, %d producers)\n got %v\nwant %v", capacity, nprod, got, recs)
 		}
