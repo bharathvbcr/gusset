@@ -3,11 +3,7 @@ package pitfalls_test
 import (
 	"context"
 	"errors"
-	"os"
-	"os/exec"
 	"runtime"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,13 +32,17 @@ func mustReturnWithin(t *testing.T, d time.Duration, what string, fn func()) {
 }
 
 // openFDCount reports how many descriptors this process holds.
+// Uses /proc/self/fd on Linux and /dev/fd on Darwin via countFDs rather than
+// shelling out to lsof: Alpine's BusyBox lsof ignores -p <pid> and reports
+// descriptors for every process in the container, which fluctuates whenever
+// other go test packages run in parallel.
 func openFDCount(t *testing.T) int {
 	t.Helper()
-	out, err := exec.Command("lsof", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		t.Skipf("cannot count open fds via lsof: %v", err)
+	n := countFDs()
+	if n < 0 {
+		t.Skip("cannot count open fds via /proc/self/fd or /dev/fd")
 	}
-	return len(strings.Split(strings.TrimSpace(string(out)), "\n")) - 1
+	return n
 }
 
 // TestAdversarial_WaitOnUnknownTicketRespectsContext.
