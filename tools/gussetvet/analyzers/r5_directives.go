@@ -15,18 +15,20 @@ import (
 //   - No Go file defines a `//export` callback callable from C.
 func NewR5Analyzer(cfg Config) *analysis.Analyzer {
 	exportsFlag := cfg.ExportsFile
+	checkDirectives := true
 	a := &analysis.Analyzer{
 		Name: "gussetr5",
 		Doc:  "enforces Gusset R5: every cgo function carries #cgo noescape and #cgo nocallback, and no //export callbacks exist",
 		Run: func(pass *analysis.Pass) (any, error) {
-			return runR5(pass, exportsFlag)
+			return runR5(pass, exportsFlag, checkDirectives)
 		},
 	}
 	a.Flags.StringVar(&exportsFlag, "exports", cfg.ExportsFile, "optional path to exports.txt; when empty, cgo functions are auto-discovered")
+	a.Flags.BoolVar(&checkDirectives, "directives", true, "check #cgo noescape/nocallback directives (false checks //export callbacks only)")
 	return a
 }
 
-func runR5(pass *analysis.Pass, exportsFile string) (any, error) {
+func runR5(pass *analysis.Pass, exportsFile string, checkDirectives bool) (any, error) {
 	files, cgoFuncs, err := originalSourceFiles(pass)
 	if err != nil {
 		return nil, err
@@ -41,6 +43,10 @@ func runR5(pass *analysis.Pass, exportsFile string) (any, error) {
 				}
 			}
 		}
+	}
+
+	if !checkDirectives {
+		return nil, nil
 	}
 
 	// 2. Collect package-wide #cgo directives and preamble-declared functions.

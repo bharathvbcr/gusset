@@ -131,7 +131,7 @@ fi
 if [ -n "${GUSSET_PREFIX:-}" ]; then
 	PREFIX="$GUSSET_PREFIX"
 elif [ -n "${PREFIX:-}" ]; then
-	PREFIX="$PREFIX"
+	:
 elif [ -w "/usr/local" ] || [ "${EUID:-$(id -u)}" -eq 0 ]; then
 	PREFIX="/usr/local"
 else
@@ -169,6 +169,7 @@ printf '%s================================================================%s\n\n
 
 if [[ ":$PATH:" != *":$BINDIR:"* ]]; then
 	warn "$BINDIR is not in your PATH. Add it with:"
+	# shellcheck disable=SC2016
 	printf '    export PATH="%s:$PATH"\n\n' "$BINDIR"
 fi
 
