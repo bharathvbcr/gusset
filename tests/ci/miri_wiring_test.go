@@ -16,9 +16,10 @@ import (
 const minMiriPassedFloor = 40
 
 var (
-	miriLibTestCmd = regexp.MustCompile(`\bcargo\s+miri\s+test\s+-p\s+gusset\s+--lib\b`)
-	miriRingCmd    = regexp.MustCompile(`\bcargo\s+miri\s+test\s+-p\s+gusset\s+--lib\s+pool::ring\b`)
-	miriFloorCmp   = regexp.MustCompile(`(?:\$\{?passed(?::-\d+)?\}?|"[^"]*\$\{?passed(?::-\d+)?\}?[^"]*")\s+(-lt|-le)\s+(\d+)`)
+	miriLibTestCmd   = regexp.MustCompile(`\bcargo\s+miri\s+test\s+-p\s+gusset\s+--lib\b`)
+	miriRingCmd      = regexp.MustCompile(`\bcargo\s+miri\s+test\s+-p\s+gusset\s+--lib\s+pool::ring\b`)
+	miriFloorCmp     = regexp.MustCompile(`(?:\$\{?passed(?::-\d+)?\}?|"[^"]*\$\{?passed(?::-\d+)?\}?[^"]*")\s+(-lt|-le)\s+(\d+)`)
+	miriCigateMinPas = regexp.MustCompile(`\bcigate\s+test-filtered\b[^\n]*\s-min-passed(?:=|\s+)(\d+)\b[^\n]*--\s+cargo\s+miri\s+test\s+-p\s+gusset\s+--lib\b`)
 )
 
 // miriWorkflowViolations reports gaps in a workflow's `miri` job: missing job,
@@ -55,6 +56,11 @@ func miriWorkflowViolations(name string, lines []string, wantMaxTimeout int, wan
 		for _, ll := range logicalLines(strings.Split(body, "\n")) {
 			if miriLibTestCmd.MatchString(ll.text) && !miriRingCmd.MatchString(ll.text) {
 				hasLibRun = true
+				if m := miriCigateMinPas.FindStringSubmatch(ll.text); m != nil {
+					if n, err := strconv.Atoi(m[1]); err == nil && n > maxFloor {
+						maxFloor = n
+					}
+				}
 			}
 			if miriRingCmd.MatchString(ll.text) {
 				hasRingRun = true
@@ -119,17 +125,11 @@ func TestPlantedMiriWorkflowViolationsAreCaught(t *testing.T) {
       - name: Run Miri on pure modules
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
-        run: |
-          set -euo pipefail
-          cargo miri test -p gusset --lib 2>&1 | tee miri.txt
-          passed=$(grep -oE '[0-9]+ passed' miri.txt | awk '{ sum += $1 } END { print sum + 0 }')
-          if [ "${passed}" -lt 40 ]; then
-            exit 1
-          fi
+        run: go run ./tools/ci/cigate test-filtered -min-passed 40 -- cargo miri test -p gusset --lib
       - name: Miri seed sweep over the ring handshake (smoke)
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..4
-        run: cargo miri test -p gusset --lib pool::ring
+        run: go run ./tools/ci/cigate test-filtered -- cargo miri test -p gusset --lib pool::ring
 `
 
 	if got := miriWorkflowViolations("planted.yml", strings.Split(goodMatrix, "\n"), 30, "0..4"); len(got) != 0 {
@@ -147,23 +147,23 @@ func TestPlantedMiriWorkflowViolationsAreCaught(t *testing.T) {
 			want: "no miri job",
 		},
 		{
-			name: "lowers floor to zero (-lt 0)",
-			yaml: strings.Replace(goodMatrix, `if [ "${passed}" -lt 40 ]; then`, `if [ "${passed}" -lt 0 ]; then`, 1),
-			want: "passed-test floor is 0",
-		},
-		{
-			name: "lowers floor to zero (-eq 0)",
-			yaml: strings.Replace(goodMatrix, `if [ "${passed}" -lt 40 ]; then`, `if [ "${passed:-0}" -eq 0 ]; then`, 1),
+			name: "omits -min-passed floor",
+			yaml: strings.Replace(goodMatrix, `-min-passed 40 `, ``, 1),
 			want: "does not enforce a minimum passed-test floor",
 		},
 		{
-			name: "lowers floor below 40",
-			yaml: strings.Replace(goodMatrix, `if [ "${passed}" -lt 40 ]; then`, `if [ "${passed}" -lt 10 ]; then`, 1),
+			name: "lowers floor to zero (-min-passed 0)",
+			yaml: strings.Replace(goodMatrix, `-min-passed 40`, `-min-passed 0`, 1),
+			want: "passed-test floor is 0",
+		},
+		{
+			name: "lowers floor below 40 (-min-passed 10)",
+			yaml: strings.Replace(goodMatrix, `-min-passed 40`, `-min-passed 10`, 1),
 			want: "passed-test floor is 10",
 		},
 		{
 			name: "drops lib miri run",
-			yaml: strings.Replace(goodMatrix, "cargo miri test -p gusset --lib 2>&1 | tee miri.txt", "true", 1),
+			yaml: strings.Replace(goodMatrix, "go run ./tools/ci/cigate test-filtered -min-passed 40 -- cargo miri test -p gusset --lib", "true", 1),
 			want: "does not run `cargo miri test -p gusset --lib`",
 		},
 		{
