@@ -201,8 +201,8 @@ In CI (`.github/workflows/matrix.yml`), the `r14` job runs a parallel
 `(os, linker)` matrix across GNU `ld`, system `ld.lld`, and `rust-lld` on
 Linux x86-64, GNU `ld` and `ld.lld` on Linux arm64, and `ld64` on macOS arm64
 plus x86-64 (Rosetta). The `r14-musl` job runs on Alpine with Go 1.27.4+
-(pinned Go 1.27.5) across parallel legs for `stable` with GNU `ld`, `stable`
-with `ld.lld`, and a dedicated Rust 1.102 musl `static-pie` leg. Every leg
+(pinned Go 1.27.5) across parallel legs for `stable` with GNU `ld` and `stable`
+with `ld.lld` (both running the musl `static-pie` scenario). Every leg
 fails on any skipped `internal/ltostrip`/`tools/gussetseal` test or `SKIPPED`
 harness scenario.
 
