@@ -61,19 +61,22 @@ func platformMatrixProblems(lines []string) []string {
 		problems = append(problems, "cross job targets omit aarch64-unknown-linux-musl")
 	}
 
-	// 3. cgocheck2, memlimit, and race run on [ubuntu-latest, macos-latest]
-	// with llvm-tools installed for Mach-O LTO stripping.
+	// 3. cgocheck2, memlimit, and race run on both ubuntu-latest and macos-latest
+	// (with race also covering ubuntu-24.04-arm via matrix.include) and install
+	// llvm-tools for Mach-O LTO stripping.
 	for _, id := range []string{"cgocheck2", "memlimit", "race"} {
 		body := strings.Join(jobLines(lines, id), "\n")
 		if body == "" {
 			problems = append(problems, "matrix.yml has no "+id+" job")
 			continue
 		}
-		if !strings.Contains(body, "runs-on: ${{ matrix.os }}") {
-			problems = append(problems, id+" job does not use runs-on: ${{ matrix.os }}")
+		if !regexp.MustCompile(`runs-on:[^\n]*matrix\.os`).MatchString(body) {
+			problems = append(problems, id+" job does not route runs-on through matrix.os")
 		}
-		if !regexp.MustCompile(`os:\s*\[[^\]]*ubuntu-latest[^\]]*macos-latest[^\]]*\]`).MatchString(body) {
-			problems = append(problems, id+" job matrix does not cover [ubuntu-latest, macos-latest]")
+		hasListMatrix := regexp.MustCompile(`os:\s*\[[^\]]*ubuntu-latest[^\]]*macos-latest[^\]]*\]`).MatchString(body)
+		hasIncludeMatrix := strings.Contains(body, "os: ubuntu-latest") && strings.Contains(body, "os: macos-latest")
+		if !hasListMatrix && !hasIncludeMatrix {
+			problems = append(problems, id+" job matrix does not cover both ubuntu-latest and macos-latest")
 		}
 		if !regexp.MustCompile(`components:[^\n]*llvm-tools`).MatchString(body) {
 			problems = append(problems, id+" job does not install llvm-tools for Darwin Mach-O LTO stripping")
