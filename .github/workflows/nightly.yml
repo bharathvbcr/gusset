@@ -115,6 +115,7 @@ jobs:
       # When supported by the pinned nightly, assert that gusset refuses it.
       - name: Refuse panic=immediate-abort on nightly (R2)
         run: |
+          set -euo pipefail
           if rustc -Zunstable-options -C panic=immediate-abort --print cfg >/dev/null 2>&1; then
             if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset 2>err.txt; then
               echo "::error::panic=immediate-abort succeeded; R2 requires panic = 'unwind'"
