@@ -11,6 +11,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gusset-uniffi-macros"
+version = "0.0.3"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -27,4 +31,5 @@ name = "uniffi-gusset-example"
 version = "0.1.0"
 dependencies = [
  "gusset",
+ "gusset-uniffi-macros",
 ]

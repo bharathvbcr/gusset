@@ -1,5 +1,6 @@
 //! CallHeader and job context tracking trace context, timeout, and cancellation.
 
+use crate::continuation::ContinuationStore;
 use static_assertions::{assert_eq_align, assert_eq_size};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -98,11 +99,21 @@ pub struct JobContext {
     deadline: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
     dequeued_at: Option<Instant>,
+    continuations: Arc<ContinuationStore>,
 }
 
 impl JobContext {
     /// Creates a new job context with submit instant and cancel flag.
     pub fn new(header: CallHeader, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self::with_continuations(header, cancel_flag, Arc::new(ContinuationStore::default()))
+    }
+
+    /// Creates a new job context bound to a handle-scoped [`ContinuationStore`].
+    pub fn with_continuations(
+        header: CallHeader,
+        cancel_flag: Arc<AtomicBool>,
+        continuations: Arc<ContinuationStore>,
+    ) -> Self {
         let submit_instant = Instant::now();
         let deadline = resolve_deadline(submit_instant, header.timeout_ns);
         Self {
@@ -111,7 +122,13 @@ impl JobContext {
             deadline,
             cancel_flag,
             dequeued_at: None,
+            continuations,
         }
+    }
+
+    /// Returns the handle-scoped continuation store for yield-resume turns.
+    pub fn continuations(&self) -> &ContinuationStore {
+        &self.continuations
     }
 
     /// Returns a reference to the call header.
