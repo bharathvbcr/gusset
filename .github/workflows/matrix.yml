@@ -165,8 +165,15 @@ jobs:
           toolchain: ${{ env.RUST_NIGHTLY }}
           components: miri
 
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
       - name: Confirm the lib actually has tests for Miri to run
         run: |
+          set -euo pipefail
           count=$(cargo test --locked -p gusset --lib -- --list 2>/dev/null | grep -c ': test$' || true)
           echo "lib unit tests: $count"
           if [ "$count" -eq 0 ]; then
@@ -178,21 +185,13 @@ jobs:
         env:
           # Instant::now() is a host clock read, which Miri refuses under isolation.
           MIRIFLAGS: -Zmiri-disable-isolation
-        run: |
-          set -o pipefail
-          cargo miri test --locked -p gusset --lib 2>&1 | tee miri.txt
-          passed=$(grep -oE '[0-9]+ passed' miri.txt | head -1 | grep -oE '[0-9]+')
-          echo "miri executed: ${passed:-0} test(s)"
-          if [ "${passed:-0}" -eq 0 ]; then
-            echo "::error::Miri executed zero tests; the job proves nothing"
-            exit 1
-          fi
+        run: go run ./tools/ci/cigate test-filtered -- cargo miri test --locked -p gusset --lib
 
       # Bounded seed sweep on PRs; nightly.yml keeps the deeper 32-seed sweep.
       - name: Miri seed sweep over the ring handshake
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..8
-        run: cargo miri test --locked -p gusset --lib pool::ring
+        run: go run ./tools/ci/cigate test-filtered -- cargo miri test --locked -p gusset --lib pool::ring
 
   # go.mod declares Go 1.27.5 (DECISIONS, 2026-12-19). Every setup-go step
   # names that exact patch, so this lane and the others run the same release
