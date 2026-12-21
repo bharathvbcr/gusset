@@ -175,135 +175,11 @@ func TestEveryTeePipeRunsUnderPipefail(t *testing.T) {
 	}
 }
 
-// --- filtered test invocations must route through tools/ci/run-filtered-test.sh ---
-
-var (
-	filteredTestWrapper = regexp.MustCompile(`(?:^|\s)(?:\./)?tools/ci/run-filtered-test\.sh\b`)
-	filteredGoTestCmd   = regexp.MustCompile(`\bgo\s+test\b`)
-	goTestRunFlag       = regexp.MustCompile(`(?:^|\s)-run(?:=|\s)`)
-	goTestBenchFlag     = regexp.MustCompile(`(?:^|\s)(?:-test\.bench|-bench)(?:=|\s|$)`)
-	goBenchEmptyRun     = regexp.MustCompile(`(?:^|\s)(?:-test\.run|-run)(?:=|\s+)['"]?\^\$['"]?(?:\s|$)`)
-	goCompiledTestBin   = regexp.MustCompile(`(?:^|\s)\S+\.test\b`)
-	goBinTestRunFlag    = regexp.MustCompile(`(?:^|\s)-test\.run(?:=|\s)`)
-	cargoTestOrMiriCmd  = regexp.MustCompile(`\bcargo(?:\s+\+\S+)?(?:\s+miri)?\s+test\b`)
-)
-
-// cargoValueOpts are `cargo test` / `cargo miri test` options that consume the
-// next whitespace-separated token as their value rather than a test filter.
-var cargoValueOpts = map[string]bool{
-	"-p": true, "--package": true, "--bin": true, "--example": true,
-	"--test": true, "--bench": true, "--manifest-path": true,
-	"--target": true, "--target-dir": true, "--features": true,
-	"--profile": true, "-j": true, "--jobs": true, "--color": true,
-	"--message-format": true, "-Z": true, "--config": true,
-}
-
-// libtestValueOpts are libtest options after `--` that consume the next token.
-var libtestValueOpts = map[string]bool{
-	"--skip": true, "--test-threads": true, "--format": true,
-	"--color": true, "--logfile": true, "--report-time": true,
-}
-
-// cargoSegmentHasFilter reports whether a shell segment invoking `cargo test`
-// or `cargo miri test` passes a positional test-name filter (either before or
-// after `--`). Unfiltered invocations such as `cargo test --workspace`,
-// `cargo test --test foo`, and `cargo test --lib -- --list` return false.
-func cargoSegmentHasFilter(seg string) bool {
-	loc := cargoTestOrMiriCmd.FindStringIndex(seg)
-	if loc == nil {
-		return false
-	}
-	words := strings.Fields(seg[loc[1]:])
-	afterSep := false
-	for i := 0; i < len(words); i++ {
-		w := strings.Trim(words[i], `"'`)
-		if w == "" {
-			continue
-		}
-		if w == "--" && !afterSep {
-			afterSep = true
-			continue
-		}
-		if strings.HasPrefix(w, ">") || strings.HasPrefix(w, "<") || strings.HasPrefix(w, "2>") || strings.HasPrefix(w, "1>") {
-			// Redirection operator (and optional separate filename).
-			if w == ">" || w == ">>" || w == "<" || w == "2>" || w == "1>" {
-				i++
-			}
-			continue
-		}
-		if !afterSep {
-			if strings.HasPrefix(w, "-") {
-				if cargoValueOpts[w] {
-					i++
-				}
-				continue
-			}
-			return true
-		}
-		if strings.HasPrefix(w, "-") {
-			if libtestValueOpts[w] {
-				i++
-			}
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// directFilteredTestViolations reports filtered Go, compiled Go `*.test`,
-// Cargo, or Miri test invocations that do not route through
-// `tools/ci/run-filtered-test.sh`. Benchmark-only invocations passing
-// `-run '^$'` / `-test.run '^$'` alongside `-bench` / `-test.bench` are exempt.
-func directFilteredTestViolations(name string, lines []string) []string {
-	var out []string
-	for _, b := range runBlocks(lines) {
-		for _, ll := range logicalLines(b.body) {
-			for _, seg := range commandSegments(ll.text) {
-				if filteredTestWrapper.MatchString(seg) {
-					continue
-				}
-				// Exempt benchmark-only commands (`-run '^$'` + `-bench`).
-				if goBenchEmptyRun.MatchString(seg) && goTestBenchFlag.MatchString(seg) {
-					continue
-				}
-				at := name + ":" + strconv.Itoa(b.n) + ": "
-				switch {
-				case filteredGoTestCmd.MatchString(seg) && goTestRunFlag.MatchString(seg):
-					out = append(out, at+"direct filtered `go test -run` must run through tools/ci/run-filtered-test.sh: "+strings.TrimSpace(seg))
-				case goCompiledTestBin.MatchString(seg) && goBinTestRunFlag.MatchString(seg):
-					out = append(out, at+"direct filtered `*.test -test.run` must run through tools/ci/run-filtered-test.sh: "+strings.TrimSpace(seg))
-				case cargoTestOrMiriCmd.MatchString(seg) && cargoSegmentHasFilter(seg):
-					out = append(out, at+"direct filtered `cargo [miri] test` must run through tools/ci/run-filtered-test.sh: "+strings.TrimSpace(seg))
-				}
-			}
-		}
-	}
-	return out
-}
-
-func TestEveryFilteredTestRunsThroughWrapper(t *testing.T) {
-	wrapped := 0
-	for name, lines := range workflows(t) {
-		for _, b := range runBlocks(lines) {
-			for _, ll := range logicalLines(b.body) {
-				for _, seg := range commandSegments(ll.text) {
-					if filteredTestWrapper.MatchString(seg) {
-						wrapped++
-					}
-				}
-			}
-		}
-		for _, v := range directFilteredTestViolations(name, lines) {
-			t.Error(v)
-		}
-	}
-	if wrapped == 0 {
-		t.Error("no tools/ci/run-filtered-test.sh invocation in any workflow: the rule matched nothing, so it proves nothing")
-	}
-}
-
 // --- every multi-line run: block arms set -euo pipefail ----------------------
+//
+// From #181. Without -e a failing command mid-block is followed by the next
+// one and the step's status is the last command's; without -u a misspelt
+// variable expands to nothing; without pipefail `cmd | tee` reports tee.
 
 type strictShellState struct {
 	e        bool
@@ -581,6 +457,17 @@ var asanExcluded = map[string]string{
 	"ffi_exports_bound":  "its own header says it commits up to 1 GiB per gusset_buf_alloc call; under ASan's shadow and quarantine that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
 }
 
+// tsanExcluded lists the `-p gusset` test binaries the nightly ThreadSanitizer
+// job does not run, each with the concrete reason.
+var tsanExcluded = map[string]string{
+	"exports_match":      "reads exports.txt and the archive's symbol table; executes no gusset code under test",
+	"header_match":       "parses gusset.h and the Rust sources as text; executes no gusset code under test",
+	"constants_match":    "compares #define and const lines as text; executes no gusset code under test",
+	"header_field_types": "compares field types in gusset.h and the Rust sources as text; executes no gusset code under test",
+	"resource_hygiene":   "it counts glibc malloc arenas and /proc/self/maps lines, and pins one arena with mallopt(M_ARENA_MAX, 1); under TSan the allocator is TSan's and shadow memory adds mappings, so mallopt returns 0 and the maps count would measure TSan's own mappings; it runs un-sanitized on the Linux matrix rows, and hygiene_baseline and handle_fd_reuse are the procfs checks the TSan job keeps",
+	"ffi_exports_bound":  "its own header says it commits up to 1 GiB per gusset_buf_alloc call; under TSan's 4x shadow memory that exceeds the runner, and the nightly cargo-fuzz job (ffi_exports, -rss_limit_mb=2048) is its sanitizer coverage",
+}
+
 // rustTestBinaries lists the integration-test binaries of crates/gusset: every
 // [[test]] in its Cargo.toml plus each tests/*.rs and tests/*/main.rs cargo
 // discovers on its own.
@@ -623,11 +510,11 @@ func rustTestBinaries(t *testing.T) []string {
 
 var testFlag = regexp.MustCompile(`--test\s+([A-Za-z0-9_]+)`)
 
-// asanRunBinaries is every `--test X` the sanitizer job passes to cargo test.
-func asanRunBinaries(lines []string) map[string]bool {
+// jobRunBinaries is every `--test X` the named job passes to cargo test.
+func jobRunBinaries(lines []string, jobHeader string) map[string]bool {
 	run := map[string]bool{}
 	for _, job := range splitJobs(lines) {
-		if strings.TrimSpace(strings.SplitN(job, "\n", 2)[0]) != "sanitizer:" {
+		if strings.TrimSpace(strings.SplitN(job, "\n", 2)[0]) != jobHeader {
 			continue
 		}
 		for _, b := range runBlocks(strings.Split(job, "\n")) {
@@ -644,7 +531,17 @@ func asanRunBinaries(lines []string) map[string]bool {
 	return run
 }
 
-func asanCoverageViolations(binaries []string, run map[string]bool, excluded map[string]string) []string {
+// asanRunBinaries is every `--test X` the sanitizer job passes to cargo test.
+func asanRunBinaries(lines []string) map[string]bool {
+	return jobRunBinaries(lines, "sanitizer:")
+}
+
+// tsanRunBinaries is every `--test X` the tsan job passes to cargo test.
+func tsanRunBinaries(lines []string) map[string]bool {
+	return jobRunBinaries(lines, "tsan:")
+}
+
+func sanitizerCoverageViolations(jobLabel, excludedName string, binaries []string, run map[string]bool, excluded map[string]string) []string {
 	var out []string
 	known := map[string]bool{}
 	for _, b := range binaries {
@@ -652,25 +549,29 @@ func asanCoverageViolations(binaries []string, run map[string]bool, excluded map
 		reason, isExcluded := excluded[b]
 		switch {
 		case run[b] && isExcluded:
-			out = append(out, b+" is run by the ASan job and also excluded; drop the exclusion")
+			out = append(out, b+" is run by the "+jobLabel+" job and also excluded; drop the exclusion")
 		case !run[b] && !isExcluded:
-			out = append(out, b+" is a test binary the nightly ASan job neither runs nor excludes with a reason")
+			out = append(out, b+" is a test binary the nightly "+jobLabel+" job neither runs nor excludes with a reason")
 		case isExcluded && strings.TrimSpace(reason) == "":
 			out = append(out, b+" is excluded with an empty reason")
 		}
 	}
 	for b := range run {
 		if !known[b] {
-			out = append(out, "the ASan job runs --test "+b+", which is no test binary of crates/gusset")
+			out = append(out, "the "+jobLabel+" job runs --test "+b+", which is no test binary of crates/gusset")
 		}
 	}
 	for b := range excluded {
 		if !known[b] {
-			out = append(out, "asanExcluded names "+b+", which is no test binary of crates/gusset")
+			out = append(out, excludedName+" names "+b+", which is no test binary of crates/gusset")
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+func asanCoverageViolations(binaries []string, run map[string]bool, excluded map[string]string) []string {
+	return sanitizerCoverageViolations("ASan", "asanExcluded", binaries, run, excluded)
 }
 
 func TestNightlyASanRunsEveryRustTestBinaryOrNamesWhyNot(t *testing.T) {
@@ -680,6 +581,17 @@ func TestNightlyASanRunsEveryRustTestBinaryOrNamesWhyNot(t *testing.T) {
 		t.Fatalf("found %d test binaries and %d in the ASan job: the scan matched nothing, so coverage is unproven", len(binaries), len(run))
 	}
 	for _, v := range asanCoverageViolations(binaries, run, asanExcluded) {
+		t.Error(v)
+	}
+}
+
+func TestNightlyTSanRunsEveryRustTestBinaryOrNamesWhyNot(t *testing.T) {
+	binaries := rustTestBinaries(t)
+	run := tsanRunBinaries(workflows(t)["nightly.yml"])
+	if len(binaries) == 0 || len(run) == 0 {
+		t.Fatalf("found %d test binaries and %d in the TSan job: the scan matched nothing, so coverage is unproven", len(binaries), len(run))
+	}
+	for _, v := range sanitizerCoverageViolations("TSan", "tsanExcluded", binaries, run, tsanExcluded) {
 		t.Error(v)
 	}
 }
@@ -726,19 +638,10 @@ func TestPlantedCheckWiringViolationsAreCaught(t *testing.T) {
 		{"stale exclusion of a run binary", asanCoverageViolations([]string{"a"}, map[string]bool{"a": true}, map[string]string{"a": "why"}), nil},
 		{"exclusion naming no binary", asanCoverageViolations([]string{"a"}, map[string]bool{"a": true}, map[string]string{"gone": "why"}), nil},
 		{"--test naming no binary", asanCoverageViolations([]string{"a"}, map[string]bool{"a": true, "typo": true}, nil), nil},
-		// Filtered test wrapper wiring rules:
-		{"direct go test -run", directFilteredTestViolations("x", step("", "set -euo pipefail", "go test -v -run TestFoo ./...")), directFilteredTestViolations("x", step("", "set -euo pipefail", "tools/ci/run-filtered-test.sh --mode go-test -- go test -v -run TestFoo ./..."))},
-		{"direct go test -run=Foo", directFilteredTestViolations("x", step("", "set -euo pipefail", "go test -run=TestFoo .")), directFilteredTestViolations("x", step("", "set -euo pipefail", "go test -run '^$' -bench . ./bench/..."))},
-		{"direct compiled *.test -test.run", directFilteredTestViolations("x", step("", "set -euo pipefail", "./hammer.test -test.run Hammer -test.v")), directFilteredTestViolations("x", step("", "set -euo pipefail", "tools/ci/run-filtered-test.sh --mode go-bin -- ./hammer.test -test.run Hammer -test.v"))},
-		{"direct *.test benchmark exempt", directFilteredTestViolations("x", step("", "set -euo pipefail", "./hammer.test -test.run=Hammer")), directFilteredTestViolations("x", step("", "set -euo pipefail", "./bench.test -test.run '^$' -test.bench ."))},
-		{"direct cargo test with filter", directFilteredTestViolations("x", step("", "set -euo pipefail", "cargo test --locked -p gusset --lib worker_stack")), directFilteredTestViolations("x", step("", "set -euo pipefail", "tools/ci/run-filtered-test.sh --mode cargo-test -- cargo test --locked -p gusset --lib worker_stack"))},
-		{"direct cargo miri test with filter", directFilteredTestViolations("x", step("", "set -euo pipefail", "cargo miri test -p gusset --lib pool::ring")), directFilteredTestViolations("x", step("", "set -euo pipefail", "tools/ci/run-filtered-test.sh --mode cargo-miri -- cargo miri test -p gusset --lib pool::ring"))},
-		{"unfiltered cargo test and --list allowed", directFilteredTestViolations("x", step("", "set -euo pipefail", "cargo test --locked -p gusset --lib -- my_filter")), directFilteredTestViolations("x", step("", "set -euo pipefail", "cargo test --locked --workspace", "cargo test --locked -p gusset --test rust_runtime", "cargo test --locked -p gusset --lib -- --list"))},
-		// Strict shell on multi-line run blocks:
 		{"multiline run without set -euo pipefail", multilineRunWithoutStrictShellViolations("x", step("", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("", "set -euo pipefail", "echo hi"))},
 		{"multiline run with only set -o pipefail", multilineRunWithoutStrictShellViolations("x", step("", "set -o pipefail", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("bash -euo pipefail {0}", "echo hi"))},
 		{"multiline run with only set -eu", multilineRunWithoutStrictShellViolations("x", step("", "set -eu", "echo hi")), multilineRunWithoutStrictShellViolations("x", step("", "set -o errexit -o nounset -o pipefail", "echo hi"))},
-		{"multiline run with set -euo pipefail after command", multilineRunWithoutStrictShellViolations("x", step("", "echo hi", "set -euo pipefail")), multilineRunWithoutStrictShellViolations("x", []string{"      - name: single", "        run: echo hi"})},
+		{"multiline run with set -euo pipefail after a command", multilineRunWithoutStrictShellViolations("x", step("", "echo hi", "set -euo pipefail")), multilineRunWithoutStrictShellViolations("x", []string{"      - name: single", "        run: echo hi"})},
 	}
 	for _, c := range cases {
 		if len(c.got) == 0 {

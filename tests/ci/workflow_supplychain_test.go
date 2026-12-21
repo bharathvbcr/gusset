@@ -25,7 +25,7 @@ var scriptExempt = map[string]string{
 	"tests/adopter/walkthrough.sh": "builds a generated adopter crate with no lockfile",
 	"bench/record_test.sh":         "runs bench/record.sh against stub go and cargo; its cargo lines are fake ps output and a logging stub, never a build",
 }
-var buildFiles = []string{"../../Makefile", "../../tools/ci/lint.sh", "../../tools/ci/run-filtered-test.sh", "../../bench/r14/run.sh", "../../bench/record.sh"}
+var buildFiles = []string{"../../Makefile", "../../tools/ci/lint.sh", "../../bench/r14/run.sh", "../../bench/record.sh"}
 
 func readLines(t *testing.T, path string) []string {
 	t.Helper()
@@ -481,7 +481,7 @@ func TestNightlyHammerJobsTakeTheReplaySeed(t *testing.T) {
 	lines := workflows(t)["nightly.yml"]
 	for _, job := range splitJobs(lines) {
 		title := strings.TrimSpace(strings.SplitN(job, "\n", 2)[0])
-		if title != "hammer:" && title != "hammer-heap:" {
+		if title != "hammer:" && title != "hammer-heap:" && title != "hammer-tsan:" {
 			continue
 		}
 		if !strings.Contains(job, "GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}") {
