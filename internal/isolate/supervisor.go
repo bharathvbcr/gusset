@@ -265,21 +265,24 @@ func (s *Supervisor) Submit(ctx context.Context, in any) (uint64, error) {
 	if ctx == nil {
 		return 0, gusset.ErrNilContext
 	}
-	if err := validateInput(in); err != nil {
+	payload, err := decodeInput(in)
+	if err != nil {
 		return 0, err
+	}
+	if len(payload) > maxInlineInput {
+		return 0, gusset.ErrInputTooLarge
 	}
 	g, err := s.ensure(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return s.submitVia(ctx, in, g)
+	return s.submitVia(ctx, payload, g)
 }
 
-// submitVia sends in to g and registers the ticket. A generation that refuses
-// the job unsent because it is dying is replaced by one more ensure and one
-// more attempt; there is no second retry.
-func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation) (uint64, error) {
-	payload, _ := in.([]byte)
+// submitVia sends payload to g and registers the ticket. A generation that
+// refuses the job unsent because it is dying is replaced by one more ensure and
+// one more attempt; there is no second retry.
+func (s *Supervisor) submitVia(ctx context.Context, payload []byte, g *generation) (uint64, error) {
 	child, unsent, err := g.proc.submitCounted(ctx, payload)
 	if err != nil && unsent && errors.Is(err, gusset.ErrPoisoned) && ctx.Err() == nil {
 		var gerr error
@@ -307,25 +310,6 @@ func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation) (uint
 	g.refs++
 	s.mu.Unlock()
 	return id, nil
-}
-
-func validateInput(in any) error {
-	switch v := in.(type) {
-	case []byte:
-		if len(v) > maxInlineInput {
-			return gusset.ErrInputTooLarge
-		}
-		return nil
-	case nil:
-		return nil
-	case *gusset.Buffer:
-		if v == nil {
-			return gusset.ErrNilBuffer
-		}
-		return ErrBufferUnsupported
-	default:
-		return errors.New("gusset: input must be []byte or *Buffer")
-	}
 }
 
 // Wait waits for the supervisor ticket. A result stored on a retired

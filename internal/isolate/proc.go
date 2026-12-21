@@ -577,18 +577,26 @@ func (p *Proc) Submit(ctx context.Context, in any) (uint64, error) {
 	if ctx == nil {
 		return 0, gusset.ErrNilContext
 	}
+	payload, err := decodeInput(in)
+	if err != nil {
+		return 0, err
+	}
+	return p.submit(ctx, payload)
+}
+
+func decodeInput(in any) ([]byte, error) {
 	switch v := in.(type) {
 	case []byte:
-		return p.submit(ctx, v)
+		return v, nil
 	case nil:
-		return p.submit(ctx, nil)
+		return nil, nil
 	case *gusset.Buffer:
 		if v == nil {
-			return 0, gusset.ErrNilBuffer
+			return nil, gusset.ErrNilBuffer
 		}
-		return 0, ErrBufferUnsupported
+		return nil, ErrBufferUnsupported
 	default:
-		return 0, errors.New("gusset: input must be []byte or *Buffer")
+		return nil, errors.New("gusset: input must be []byte or *Buffer")
 	}
 }
 
