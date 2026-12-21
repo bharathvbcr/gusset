@@ -154,7 +154,7 @@ step_govulncheck() {
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
 #
-# Scoped to tracked Go and Rust sources: grepping the whole tree matched the
+# Scoped to tracked *.go, *.rs, and go.mod files: grepping the whole tree matched the
 # rules as written in AGENTS.md and docs/PLAN.md, and failed on every commit. A
 # gate that can never pass trains people to ignore a red job.
 #
@@ -177,7 +177,7 @@ step_forbidden_patterns() {
 	# looked like a clean tree. Anything above 1 is now a FAIL.
 	check() {
 		rc=0
-		hits=$(git grep -nF -e "$1" -- '*.go' '*.rs') || rc=$?
+		hits=$(git grep -nF -e "$1" -- '*.go' '*.rs' ':(glob)**/go.mod') || rc=$?
 		if [ "$rc" -gt 1 ]; then
 			echo "::error::the forbidden-pattern audit could not search for '$1' (git grep exit $rc); it did not run"
 			fail=1
@@ -194,6 +194,7 @@ step_forbidden_patterns() {
 	}
 	check '//go:linkname' 'linkname forbidden (R13)'
 	check 'asmcgocall' 'asmcgocall forbidden (R13)' code-only
+	check 'purego' 'purego forbidden (R13)' code-only
 	check 'cgocheck=0' 'GODEBUG cgocheck=0 forbidden'
 	check 'invalidptr=0' 'GODEBUG invalidptr=0 forbidden'
 	# //nolint is golangci-lint syntax; staticcheck ignores it, so the
