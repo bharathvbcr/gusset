@@ -19,7 +19,7 @@ use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
 // outside this crate's `src`.
 #[path = "../../../../../tests/rust/common/mod.rs"]
 mod common;
-use common::{make_pipe, read_ticket, Must};
+use common::{make_pipe, read_ticket, still_the_same_pipe, Must};
 
 /// Number of further worker spawns to allow before failing, or -1 to disable.
 ///
@@ -70,25 +70,6 @@ pub(super) fn spawn_should_fail() -> bool {
     }
     SPAWN_FAIL_COUNTDOWN.store(remaining - 1, Ordering::Release);
     false
-}
-
-/// True when `fd` is open *and still refers to the same pipe as `read_fd`*.
-///
-/// `fcntl(F_GETFD)` alone is not enough: a descriptor number that Gusset closed
-/// can be handed straight back out by a later `open` in another thread, and the
-/// check would then pass against exactly the bug it exists to catch. Writing a
-/// sentinel and reading it off the far end tests identity, not just liveness.
-fn still_the_same_pipe(write_fd: i32, read_fd: i32) -> bool {
-    let out: [u8; 1] = [0xA5];
-    // SAFETY: writing one byte from a valid stack buffer to a candidate fd.
-    let n = unsafe { libc::write(write_fd, out.as_ptr() as *const libc::c_void, 1) };
-    if n != 1 {
-        return false;
-    }
-    let mut back = [0u8; 1];
-    // SAFETY: reading one byte into a valid stack buffer.
-    let n = unsafe { libc::read(read_fd, back.as_mut_ptr() as *mut libc::c_void, 1) };
-    n == 1 && back[0] == 0xA5
 }
 
 /// An `open` that fails after the `Arc` exists must not close the caller's fd.
