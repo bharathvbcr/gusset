@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
-	"weak"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -93,15 +92,21 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
-	// inputBufs tracks Rust-owned input *Buffers (id != 0) per active ticket so
-	// deliver and close can decrement Buffer.inFlight when the worker finishes.
+	// inputBufIDs maps active ticket -> Rust input buffer id (id != 0) so
+	// deliver and close can decrement inFlightBufs when the worker finishes.
+	// Tracking by uint64 id avoids storing *Buffer in handleState (which would
+	// make Handle.Submit(ctx, any) heap-box []byte inputs) and avoids registering
+	// every Buffer in a handle-wide map on NewBuffer/Free.
 	// Allocated lazily on the first Rust-owned buffer submission so []byte-only
 	// handles and calls pay zero allocations.
-	inputBufs map[uint64]*Buffer
-	// liveBufs maps Rust buffer id to a weak reference to its *Buffer so
-	// submitInput can populate inputBufs without letting its buf parameter
-	// escape (which would force Handle.Submit(ctx, []byte) to heap-box []byte).
-	liveBufs map[uint64]weak.Pointer[Buffer]
+	inputBufIDs map[uint64]uint64
+	// inFlightBufs counts active Rust jobs per Rust buffer id (guarded by s.mu).
+	// Allocated lazily on the first Rust-owned buffer submission.
+	inFlightBufs map[uint64]int32
+	// inFlightBufTotal is the sum of counts in inFlightBufs, providing a
+	// lock-free fast path for Buffer.InFlight and Buffer.Write when no buffer
+	// is currently in flight.
+	inFlightBufTotal atomic.Int32
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
@@ -338,11 +343,9 @@ func (s *handleState) close() error {
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
-	for ticket, buf := range s.inputBufs {
-		delete(s.inputBufs, ticket)
-		buf.inFlight.Add(-1)
-	}
-	s.liveBufs = nil
+	clear(s.inputBufIDs)
+	clear(s.inFlightBufs)
+	s.inFlightBufTotal.Store(0)
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem

@@ -265,12 +265,16 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	}
 	trackBuf := buf != nil && bufferID != 0
 	if trackBuf {
-		buf.inFlight.Add(1)
+		s.mu.Lock()
+		s.incInFlightBufLocked(bufferID)
+		s.mu.Unlock()
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
 		if trackBuf {
-			buf.inFlight.Add(-1)
+			s.mu.Lock()
+			s.decInFlightBufLocked(bufferID)
+			s.mu.Unlock()
 		}
 		s.cgoMu.RUnlock()
 		<-s.sem
@@ -286,24 +290,20 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	// between gusset_submit returning and this insert. deliver stored the
 	// result and left the permit, because the ticket was not in semTickets
 	// yet. Give the permit back now so a fire-and-forget Submit does not hold
-	// it for the life of the handle, and decrement inFlight since deliver
-	// already ran before inputBufs held this ticket.
+	// it for the life of the handle, and decrement inFlightBufs since deliver
+	// already ran before inputBufIDs held this ticket.
 	releaseNow := false
 	if _, done := s.completed[ticket]; done {
 		delete(s.semTickets, ticket)
 		releaseNow = true
 		if trackBuf {
-			buf.inFlight.Add(-1)
+			s.decInFlightBufLocked(bufferID)
 		}
 	} else if trackBuf {
-		if tracked := s.liveBufs[bufferID].Value(); tracked != nil {
-			if s.inputBufs == nil {
-				s.inputBufs = make(map[uint64]*Buffer)
-			}
-			s.inputBufs[ticket] = tracked
-		} else {
-			buf.inFlight.Add(-1)
+		if s.inputBufIDs == nil {
+			s.inputBufIDs = make(map[uint64]uint64)
 		}
+		s.inputBufIDs[ticket] = bufferID
 	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()

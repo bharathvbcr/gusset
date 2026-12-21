@@ -96,24 +96,45 @@ func (s *handleState) releaseSemLocked(ticket uint64) {
 	}
 }
 
-// releaseInputBufLocked clears the Rust-owned input Buffer tracked for ticket
-// and decrements its inFlight counter. Fast-paths when inputBufs is empty so
-// []byte calls do not touch the map.
-func (s *handleState) releaseInputBufLocked(ticket uint64) {
-	if len(s.inputBufs) == 0 {
-		return
+func (s *handleState) incInFlightBufLocked(id uint64) {
+	if s.inFlightBufs == nil {
+		s.inFlightBufs = make(map[uint64]int32)
 	}
-	if buf, ok := s.inputBufs[ticket]; ok {
-		delete(s.inputBufs, ticket)
-		buf.inFlight.Add(-1)
+	s.inFlightBufs[id]++
+	s.inFlightBufTotal.Add(1)
+}
+
+func (s *handleState) decInFlightBufLocked(id uint64) {
+	n := s.inFlightBufs[id]
+	if n <= 1 {
+		delete(s.inFlightBufs, id)
+	} else {
+		s.inFlightBufs[id] = n - 1
+	}
+	if n > 0 {
+		s.inFlightBufTotal.Add(-1)
 	}
 }
 
-func (s *handleState) unregisterLiveBuf(id uint64) {
-	if id == 0 {
-		return
+func (s *handleState) isBufferInFlight(id uint64) bool {
+	if s.inFlightBufTotal.Load() == 0 {
+		return false
 	}
 	s.mu.Lock()
-	delete(s.liveBufs, id)
+	inFlight := s.inFlightBufs[id] > 0
 	s.mu.Unlock()
+	return inFlight
+}
+
+// releaseInputBufLocked clears the Rust-owned input buffer id tracked for
+// ticket and decrements its in-flight count. Fast-paths when inputBufIDs is
+// empty so []byte calls do not touch the map.
+func (s *handleState) releaseInputBufLocked(ticket uint64) {
+	if len(s.inputBufIDs) == 0 {
+		return
+	}
+	if id, ok := s.inputBufIDs[ticket]; ok {
+		delete(s.inputBufIDs, ticket)
+		s.decInFlightBufLocked(id)
+	}
 }
