@@ -68,6 +68,12 @@ path = "../../tests/rust/rust_deadline.rs"
 name = "rust_worker_containment"
 path = "../../tests/rust/rust_worker_containment.rs"
 
+# Separate binary: registers a process-global engine handler that unwinds a
+# Rust panic across an internal `extern "C-unwind"` boundary inside a worker.
+[[test]]
+name = "rust_c_unwind_boundary"
+path = "../../tests/rust/rust_c_unwind_boundary.rs"
+
 # Separate binary: installs the counting global allocator.
 [[test]]
 name = "rust_status_overwrite"

@@ -337,6 +337,42 @@ Four things about the reset:
 shows the case above end to end: the recovered handle runs the torn engine until
 the registry is cleared and reinstalled.
 
+### Foreign exceptions, `C-unwind`, and Go-facing exports
+
+Gusset's panic firewall wraps engine execution in `std::panic::catch_unwind`.
+Under [RFC 2945](https://rust-lang.github.io/rfcs/2945-c-unwind-abi.html),
+`catch_unwind` catches unwinding Rust panics — including Rust panics that unwind
+across internal `extern "C-unwind"` frames inside a worker (verified by
+`tests/rust/rust_c_unwind_boundary.rs`) — but leaves **foreign exceptions**
+(such as uncaught C++ exceptions) unwinding into `catch_unwind` as **undefined
+behavior**.
+
+Adopters linking C++ or `extern "C-unwind"` code into an engine must follow two
+rules:
+
+- **Catch C++ exceptions on the C++ side.** Wrap every C++ entry point called
+  from Rust in `try { ... } catch (...)` and translate failures into error codes
+  or status structs before returning into Rust. Never rely on Gusset's worker
+  `catch_unwind` to catch a C++ exception.
+- **Keep `extern "C"` on Go-facing symbols.** Every Go-facing export in your
+  umbrella crate (such as `myservice_engine_init` and `myservice_reset_engines`,
+  alongside Gusset's 17 `extern "C"` exports) must stay `extern "C"`, never
+  `extern "C-unwind"`. Go and cgo cannot unwind Rust frames; since Rust 1.81,
+  any uncaught Rust panic that reaches `extern "C"` aborts cleanly rather than
+  corrupting the Go stack.
+
+Toolchain notes relevant to adopters on recent Rust releases:
+
+- **[Rust 1.99.0](https://blog.rust-lang.org/2026/10/01/Rust-1.99.0/)**
+  stabilized defining C-variadic `extern "C-unwind"` functions. Those remain
+  internal to Rust/C interoperability inside workers and must not be used for
+  Go-facing cgo exports.
+- **[Rust 1.102.0](https://releases.rs/docs/1.102.0/)** lowered `#[no_mangle]`
+  to `#[symbol_name]` and `#[link_name]`. `tests/rust/exports_match.rs` guards
+  Gusset's 17 `extern "C"` symbols against any symbol-lowering regression;
+  adopters checking their own umbrella archive should inspect it with the
+  toolchain's `llvm-nm` as noted in step 1.
+
 ## 3. Link the archive
 
 The default `#cgo LDFLAGS` point into `target/gusset` **inside a Gusset source
