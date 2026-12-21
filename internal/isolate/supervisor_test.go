@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1195,14 +1196,45 @@ func helperPID(t *testing.T, path string) int {
 	}
 }
 
-// waitGone polls kill(pid, 0) for ESRCH. A grandchild whose parent died is
-// reparented and reaped by init, so it is not gone the instant the signal is
-// sent; the deadline bounds the wait.
+// procIsDead reports whether pid has already terminated on Linux (/proc/<pid>/stat
+// in state Z or X, or /proc/<pid>/stat absent). In a container whose PID 1 does
+// not reap orphans (such as GitHub Actions container jobs running tail -f /dev/null),
+// a reparented grandchild killed by SIGKILL stays a zombie forever and kill(pid, 0)
+// keeps succeeding even though the process is dead.
+func procIsDead(pid int) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	return procStatIsDead(data)
+}
+
+func procStatIsDead(data []byte) bool {
+	// /proc/<pid>/stat format: "<pid> (<comm>) <state> ..."; comm may contain spaces or ')'.
+	idx := bytes.LastIndexByte(data, ')')
+	if idx < 0 {
+		return false
+	}
+	fields := bytes.Fields(data[idx+1:])
+	if len(fields) == 0 || len(fields[0]) == 0 {
+		return false
+	}
+	state := fields[0][0]
+	return state == 'Z' || state == 'X'
+}
+
+// waitGone polls kill(pid, 0) for ESRCH (or a dead/zombie /proc/<pid>/stat on
+// Linux when PID 1 does not reap orphans). A grandchild whose parent died is
+// reparented and reaped by init on a full host, so it is not gone the instant
+// the signal is sent; the deadline bounds the wait.
 func waitGone(t *testing.T, pid int, what string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) || procIsDead(pid) {
 			return
 		}
 		if time.Now().After(deadline) {

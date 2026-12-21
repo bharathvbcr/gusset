@@ -778,6 +778,12 @@ jobs:
     timeout-minutes: 20
     container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
+      # Install git before actions/checkout so checkout creates a real .git
+      # repository (and configures safe.directory) instead of falling back to a
+      # REST tarball download, which leaves git ls-files failing in tools/ci/cigate.
+      - name: Install git for checkout
+        run: apk add --no-cache git
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -795,7 +801,7 @@ jobs:
         run: |
           set -euo pipefail
           . tools/ci/versions.env
-          apk add --no-cache build-base musl-dev git bash
+          apk add --no-cache build-base musl-dev bash
           apk info -v | sort
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
