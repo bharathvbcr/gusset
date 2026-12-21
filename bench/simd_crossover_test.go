@@ -134,9 +134,13 @@ func rustSumSquares(tb testing.TB, h *gusset.Handle, in []byte) uint64 {
 			tb.Fatal(e)
 		}
 		defer buf.Free()
-		b := buf.Bytes()
-		b[0] = 10
-		copy(b[1:], in)
+		if e := buf.Write(func(b []byte) error {
+			b[0] = 10
+			copy(b[1:], in)
+			return nil
+		}); e != nil {
+			tb.Fatal(e)
+		}
 		var t uint64
 		t, err = h.Submit(ctx, buf)
 		if err == nil {
@@ -197,9 +201,13 @@ func BenchmarkSumSquares(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer buf.Free()
-			bb := buf.Bytes()
-			bb[0] = 10
-			copy(bb[1:], in)
+			if err := buf.Write(func(bb []byte) error {
+				bb[0] = 10
+				copy(bb[1:], in)
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				t, err := h.Submit(ctx, buf)

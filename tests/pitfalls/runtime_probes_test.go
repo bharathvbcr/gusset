@@ -158,7 +158,12 @@ func TestPitfall_AddCleanupProgressUnderLoweredGOMAXPROCS(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewBuffer #%d failed: %v", i, err)
 			}
-			b.Bytes()[0] = byte(i)
+			if err := b.Write(func(p []byte) error {
+				p[0] = byte(i)
+				return nil
+			}); err != nil {
+				t.Fatalf("Buffer.Write #%d failed: %v", i, err)
+			}
 			// Deliberately drop b without calling Free().
 		}
 	}()
@@ -266,9 +271,13 @@ func TestPitfall_ProcmemProfileCorrelatesRustMemory(t *testing.T) {
 	defer func() { _ = buf.Free() }()
 
 	// Fault every page so the OS accounts for the Rust buffer in process RSS.
-	data := buf.Bytes()
-	for i := 0; i < len(data); i += 4096 {
-		data[i] = byte(i >> 12)
+	if err := buf.Write(func(data []byte) error {
+		for i := 0; i < len(data); i += 4096 {
+			data[i] = byte(i >> 12)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Buffer.Write failed: %v", err)
 	}
 
 	// Keep a Go heap slice live alongside the Rust buffer.
