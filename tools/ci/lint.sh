@@ -31,7 +31,8 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-cd "${LINT_ROOT:-$here/../..}" || exit 1
+repo_root=$(cd "$here/../.." && pwd)
+cd "${LINT_ROOT:-$repo_root}" || exit 1
 # shellcheck source=tools/ci/versions.env
 . "$here/versions.env"
 
@@ -39,21 +40,17 @@ lint_not_verified=
 
 STEPS="gofmt go-vet gussetvet staticcheck govulncheck forbidden-patterns version-parity cargo-clippy cargo-fmt cargo-deny"
 
-# Explicit Go modules verified by go-vet, staticcheck, and govulncheck.
-# tests/ci/ fails if any non-testdata go.mod in the repository is unlisted.
-GO_MODS="go.mod bench/r14/host/go.mod bench/seed/go/go.mod bench/seed/esc/go.mod"
-
-# Explicit standalone Cargo workspaces outside the root Cargo.toml workspace
-# (root Cargo.toml itself is always verified). tests/ci/ fails if any
-# non-testdata Cargo.toml is neither a root workspace member nor listed here.
-STANDALONE_CARGO_MANIFESTS="bench/r14/engine_a/Cargo.toml bench/r14/engine_b/Cargo.toml examples/uniffi_bindgen_go/rust/Cargo.toml fuzz/Cargo.toml"
-
 gobin=$(go env GOBIN 2>/dev/null)
 if [ -z "$gobin" ]; then
 	gopath=$(go env GOPATH 2>/dev/null)
 	[ -n "$gopath" ] && gobin="$gopath/bin"
 fi
 [ -n "$gobin" ] && PATH="$gobin:$PATH"
+export PATH
+
+run_cigate() {
+	(cd "$repo_root" && go run ./tools/ci/cigate "$@")
+}
 
 # need <tool> <wanted version substring> <install command>
 need() {
@@ -140,41 +137,19 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() {
-	rc=0
-	for mod in $GO_MODS; do
-		dir=$(dirname "$mod")
-		echo "  go vet ($mod)"
-		(cd "$dir" && go vet ./...) || rc=1
-	done
-	return $rc
-}
+step_go_vet() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" go-vet; }
 
-# R5 enforcer (scoped to root internal/ffi).
-step_gussetvet() { go run ./tools/gussetvet; }
+# R5 enforcer.
+step_gussetvet() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" gussetvet; }
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
-	# The version in the log is what a future "export data" failure is read against.
-	staticcheck -version
-	rc=0
-	for mod in $GO_MODS; do
-		dir=$(dirname "$mod")
-		echo "  staticcheck ($mod)"
-		(cd "$dir" && staticcheck ./...) || rc=1
-	done
-	return $rc
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" staticcheck
 }
 
 step_govulncheck() {
 	need govulncheck "govulncheck@$GOVULNCHECK_VERSION" "go install golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" -version || return 1
-	rc=0
-	for mod in $GO_MODS; do
-		dir=$(dirname "$mod")
-		echo "  govulncheck ($mod)"
-		(cd "$dir" && govulncheck ./...) || rc=1
-	done
-	return $rc
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" govulncheck
 }
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
@@ -330,46 +305,16 @@ vp_baked_commit() {
 
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
-# reach for unwrap. Every workspace always runs so a failure in one does not
-# hide another's verdict.
-step_cargo_clippy() {
-	rc=0
-	echo "  cargo clippy (Cargo.toml)"
-	cargo clippy --locked --workspace --all-targets -- -D warnings || rc=1
-	for m in $STANDALONE_CARGO_MANIFESTS; do
-		echo "  cargo clippy ($m)"
-		if [ "$m" = "examples/uniffi_bindgen_go/rust/Cargo.toml" ]; then
-			cargo clippy --locked --manifest-path "$m" --target-dir examples/uniffi_bindgen_go/rust/target --workspace --all-targets -- -D warnings || rc=1
-		else
-			cargo clippy --locked --manifest-path "$m" --workspace --all-targets -- -D warnings || rc=1
-		fi
-	done
-	return $rc
-}
+# reach for unwrap.
+step_cargo_clippy() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-clippy; }
 
-step_cargo_fmt() {
-	rc=0
-	echo "  cargo fmt (Cargo.toml)"
-	cargo fmt --all -- --check || rc=1
-	for m in $STANDALONE_CARGO_MANIFESTS; do
-		echo "  cargo fmt ($m)"
-		cargo fmt --manifest-path "$m" --all -- --check || rc=1
-	done
-	return $rc
-}
+step_cargo_fmt() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-fmt; }
 
-# Standalone workspaces have their own Cargo.lock and dependencies, so the root
-# check never sees them; every workspace always runs.
+# All standalone Cargo manifests (root, fuzz, examples, bench) are checked with
+# the root deny.toml config; a failure in one must not hide the others.
 step_cargo_deny() {
 	need cargo-deny "cargo-deny $CARGO_DENY_VERSION" "cargo install cargo-deny --locked --version $CARGO_DENY_VERSION" --version || return 1
-	deny_rc=0
-	echo "  cargo deny (Cargo.toml)"
-	cargo deny check || deny_rc=1
-	for m in $STANDALONE_CARGO_MANIFESTS; do
-		echo "  cargo deny ($m)"
-		cargo deny --manifest-path "$m" check || deny_rc=1
-	done
-	return $deny_rc
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-deny
 }
 
 install_tools() {
@@ -407,7 +352,8 @@ esac
 
 [ $# -gt 0 ] || set -- $STEPS
 
-# setup-go's '1.27.x' floats, so the compiler a run used is part of its result.
+# A local run may use any Go at or above go.mod's line, so the compiler a run
+# used is part of its result.
 echo "toolchain: $(go version)"
 
 summary=""

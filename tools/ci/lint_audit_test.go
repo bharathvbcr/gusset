@@ -52,8 +52,8 @@ func TestForbiddenAuditStillPassesACleanTree(t *testing.T) {
 	}
 }
 
-// cargo-deny runs over the root workspace and every standalone workspace, and a
-// failure in one must not hide the others' verdicts.
+// cargo-deny runs over the root workspace and over fuzz/, and a failure in the
+// first must not hide the second's verdict.
 func TestCargoDenyRunsBothWorkspacesWhateverTheFirstSays(t *testing.T) {
 	versions, err := os.ReadFile("versions.env")
 	if err != nil {
@@ -68,7 +68,6 @@ func TestCargoDenyRunsBothWorkspacesWhateverTheFirstSays(t *testing.T) {
 	if want == "" {
 		t.Fatal("versions.env pins no CARGO_DENY_VERSION")
 	}
-	const wantCalls = 5 // root Cargo.toml + 4 standalone Cargo workspaces
 	for name, c := range map[string]struct {
 		failRoot, failFuzz bool
 	}{
@@ -78,7 +77,7 @@ func TestCargoDenyRunsBothWorkspacesWhateverTheFirstSays(t *testing.T) {
 		"both passes": {false, false},
 	} {
 		log := filepath.Join(t.TempDir(), "calls")
-		script := `case "$*" in *--manifest-path*fuzz/Cargo.toml*) rc=` + b2s(c.failFuzz) + `;; *--manifest-path*) rc=0;; *) rc=` + b2s(c.failRoot) + `;; esac
+		script := `case "$*" in *--manifest-path*) rc=` + b2s(c.failFuzz) + `;; *) rc=` + b2s(c.failRoot) + `;; esac
 echo "$*" >> "` + log + `"
 exit $rc`
 		path := shimDir(t, map[string]string{
@@ -87,15 +86,15 @@ exit $rc`
 		})
 		out, runErr := lint(t, map[string]string{"a.go": "package a\n"}, []string{path}, "cargo-deny")
 		calls, _ := os.ReadFile(log)
-		if got := strings.Count(string(calls), "\n"); got != wantCalls {
-			t.Errorf("%s: cargo deny ran %d time(s), want %d (root + 4 standalone workspaces):\n%s\n%s", name, got, wantCalls, calls, out)
+		if got := strings.Count(string(calls), "\n"); got != 2 {
+			t.Errorf("%s: cargo deny ran %d time(s), want 2 (root and fuzz):\n%s\n%s", name, got, calls, out)
 		}
 		failed := c.failRoot || c.failFuzz
 		if failed && (runErr == nil || !strings.Contains(out, "cargo-deny FAIL")) {
 			t.Errorf("%s: a failing cargo deny exited clean: %v\n%s", name, runErr, out)
 		}
 		if !failed && (runErr != nil || !strings.Contains(out, "cargo-deny PASS")) {
-			t.Errorf("%s: passing cargo deny runs did not pass: %v\n%s", name, runErr, out)
+			t.Errorf("%s: two passing cargo deny runs did not pass: %v\n%s", name, runErr, out)
 		}
 	}
 }

@@ -1,9 +1,8 @@
 //! truncate_payload through extract_panic_payload: valid UTF-8, the longest
 //! char-boundary prefix within the cap plus the marker, a prefix of the input.
 #![no_main]
-#![allow(unsafe_code)]
 // libfuzzer_sys::fuzz_target! expands to Result::expect, which root clippy.toml forbids in FFI code.
-#![allow(clippy::disallowed_methods)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
 #[path = "../../crates/gusset/tests/props/mod.rs"]
 mod props;

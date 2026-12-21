@@ -2,12 +2,11 @@ package ci_test
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -63,82 +62,6 @@ func parseWorkspaceMembers(cargoToml string) ([]string, error) {
 	return members, nil
 }
 
-// parseLintShList extracts whitespace-separated tokens from a top-level
-// VAR="..." assignment in tools/ci/lint.sh.
-func parseLintShList(lintSh, varName string) ([]string, error) {
-	re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(varName) + `="([^"]*)"`)
-	m := re.FindStringSubmatch(lintSh)
-	if m == nil {
-		return nil, fmt.Errorf("tools/ci/lint.sh does not define %s=\"...\"", varName)
-	}
-	return strings.Fields(m[1]), nil
-}
-
-// manifestCoverageViolations checks that every non-testdata go.mod is listed in
-// lintGoMods, every non-testdata Cargo.toml is either root Cargo.toml, a root
-// workspace member, or listed in lintCargoManifests, and that neither list
-// contains stale or duplicate entries.
-func manifestCoverageViolations(
-	goModsOnDisk, cargoTomlsOnDisk, workspaceMembers, lintGoMods, lintCargoManifests []string,
-) []string {
-	var probs []string
-
-	goDiskSet := make(map[string]bool, len(goModsOnDisk))
-	for _, p := range goModsOnDisk {
-		goDiskSet[p] = true
-	}
-	lintGoSet := make(map[string]bool, len(lintGoMods))
-	for _, p := range lintGoMods {
-		if lintGoSet[p] {
-			probs = append(probs, fmt.Sprintf("tools/ci/lint.sh GO_MODS lists %s more than once", p))
-		}
-		lintGoSet[p] = true
-		if !goDiskSet[p] {
-			probs = append(probs, fmt.Sprintf("tools/ci/lint.sh GO_MODS lists %s, which does not exist on disk", p))
-		}
-	}
-	for _, p := range goModsOnDisk {
-		if !lintGoSet[p] {
-			probs = append(probs, fmt.Sprintf("unlisted Go module %s: register it in GO_MODS in tools/ci/lint.sh", p))
-		}
-	}
-
-	wsMemberManifests := make(map[string]bool, len(workspaceMembers))
-	for _, m := range workspaceMembers {
-		wsMemberManifests[filepath.ToSlash(filepath.Join(m, "Cargo.toml"))] = true
-	}
-
-	cargoDiskSet := make(map[string]bool, len(cargoTomlsOnDisk))
-	for _, p := range cargoTomlsOnDisk {
-		cargoDiskSet[p] = true
-	}
-	lintCargoSet := make(map[string]bool, len(lintCargoManifests))
-	for _, p := range lintCargoManifests {
-		if lintCargoSet[p] {
-			probs = append(probs, fmt.Sprintf("tools/ci/lint.sh STANDALONE_CARGO_MANIFESTS lists %s more than once", p))
-		}
-		lintCargoSet[p] = true
-		if p == "Cargo.toml" {
-			probs = append(probs, "tools/ci/lint.sh STANDALONE_CARGO_MANIFESTS should not list root Cargo.toml")
-		}
-		if wsMemberManifests[p] {
-			probs = append(probs, fmt.Sprintf("tools/ci/lint.sh STANDALONE_CARGO_MANIFESTS lists %s, which is already a root Cargo workspace member", p))
-		}
-		if !cargoDiskSet[p] {
-			probs = append(probs, fmt.Sprintf("tools/ci/lint.sh STANDALONE_CARGO_MANIFESTS lists %s, which does not exist on disk", p))
-		}
-	}
-	for _, p := range cargoTomlsOnDisk {
-		if p == "Cargo.toml" || wsMemberManifests[p] || lintCargoSet[p] {
-			continue
-		}
-		probs = append(probs, fmt.Sprintf("unlisted Cargo manifest %s: add it to root Cargo.toml [workspace].members or register it in STANDALONE_CARGO_MANIFESTS in tools/ci/lint.sh", p))
-	}
-
-	sort.Strings(probs)
-	return probs
-}
-
 // gobinPathPrecedenceViolations checks that tools/ci/lint.sh prepends $gobin
 // ahead of $PATH rather than appending it.
 func gobinPathPrecedenceViolations(lintSh string) []string {
@@ -154,181 +77,37 @@ func gobinPathPrecedenceViolations(lintSh string) []string {
 	return probs
 }
 
-func scanRepoManifests(t *testing.T, repoRoot string) (goMods, cargoTomls []string) {
-	t.Helper()
-	err := filepath.WalkDir(repoRoot, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "target" || name == "testdata" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		switch d.Name() {
-		case "go.mod":
-			rel, err := filepath.Rel(repoRoot, p)
-			if err != nil {
-				return err
-			}
-			goMods = append(goMods, filepath.ToSlash(rel))
-		case "Cargo.toml":
-			rel, err := filepath.Rel(repoRoot, p)
-			if err != nil {
-				return err
-			}
-			cargoTomls = append(cargoTomls, filepath.ToSlash(rel))
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walking %s: %v", repoRoot, err)
-	}
-	sort.Strings(goMods)
-	sort.Strings(cargoTomls)
-	return goMods, cargoTomls
-}
-
-func TestAllManifestsCoveredByWorkspaceOrLintSh(t *testing.T) {
+func TestBenchSeedRsConsolidatedIntoRootWorkspace(t *testing.T) {
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	goModsOnDisk, cargoTomlsOnDisk := scanRepoManifests(t, repoRoot)
 
 	cargoBytes, err := os.ReadFile(filepath.Join(repoRoot, "Cargo.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspaceMembers, err := parseWorkspaceMembers(string(cargoBytes))
+	members, err := parseWorkspaceMembers(string(cargoBytes))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !slices.Contains(members, "bench/seed/rs") {
+		t.Errorf("root Cargo.toml [workspace].members = %v, missing bench/seed/rs", members)
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, "bench/seed/rs/Cargo.lock")); !os.IsNotExist(err) {
+		t.Errorf("bench/seed/rs/Cargo.lock should not exist once consolidated into the root workspace")
+	}
 
+	// Verify lint.sh delegates multi-manifest Go/Cargo linting to cigate.
 	lintBytes, err := os.ReadFile(filepath.Join(repoRoot, "tools/ci/lint.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	lintSh := string(lintBytes)
-
-	lintGoMods, err := parseLintShList(lintSh, "GO_MODS")
-	if err != nil {
-		t.Fatal(err)
-	}
-	lintCargoManifests, err := parseLintShList(lintSh, "STANDALONE_CARGO_MANIFESTS")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, prob := range manifestCoverageViolations(
-		goModsOnDisk, cargoTomlsOnDisk, workspaceMembers, lintGoMods, lintCargoManifests,
-	) {
-		t.Error(prob)
-	}
-
-	// Verify lint.sh pins --target-dir for the uniffi umbrella crate and keeps
-	// gussetvet scoped to the root module.
-	if !strings.Contains(lintSh, uniffiTargetDir) {
-		t.Errorf("tools/ci/lint.sh does not pass %q when linting %s", uniffiTargetDir, uniffiManifest)
-	}
-	if !strings.Contains(lintSh, "step_gussetvet() { go run ./tools/gussetvet; }") {
-		t.Error("tools/ci/lint.sh step_gussetvet must remain scoped to root internal/ffi (go run ./tools/gussetvet)")
-	}
-}
-
-func TestPlantedManifestDriftIsCaught(t *testing.T) {
-	baseGo := []string{"go.mod", "bench/r14/host/go.mod", "bench/seed/go/go.mod", "bench/seed/esc/go.mod"}
-	baseCargo := []string{
-		"Cargo.toml",
-		"crates/gusset/Cargo.toml",
-		"crates/gusset-example/Cargo.toml",
-		"bench/seed/rs/Cargo.toml",
-		"bench/r14/engine_a/Cargo.toml",
-		"bench/r14/engine_b/Cargo.toml",
-		"examples/uniffi_bindgen_go/rust/Cargo.toml",
-		"fuzz/Cargo.toml",
-	}
-	baseWS := []string{"crates/gusset", "crates/gusset-example", "bench/seed/rs"}
-	baseStandalone := []string{
-		"bench/r14/engine_a/Cargo.toml",
-		"bench/r14/engine_b/Cargo.toml",
-		"examples/uniffi_bindgen_go/rust/Cargo.toml",
-		"fuzz/Cargo.toml",
-	}
-
-	if probs := manifestCoverageViolations(baseGo, baseCargo, baseWS, baseGo, baseStandalone); len(probs) != 0 {
-		t.Fatalf("clean baseline flagged: %v", probs)
-	}
-
-	cases := []struct {
-		name       string
-		goDisk     []string
-		cargoDisk  []string
-		ws         []string
-		lintGo     []string
-		lintCargo  []string
-		wantSubstr string
-	}{
-		{
-			name:       "unlisted go.mod",
-			goDisk:     append(append([]string(nil), baseGo...), "bench/newmod/go.mod"),
-			cargoDisk:  baseCargo,
-			ws:         baseWS,
-			lintGo:     baseGo,
-			lintCargo:  baseStandalone,
-			wantSubstr: "bench/newmod/go.mod",
-		},
-		{
-			name:       "unlisted Cargo.toml",
-			goDisk:     baseGo,
-			cargoDisk:  append(append([]string(nil), baseCargo...), "bench/newcrate/Cargo.toml"),
-			ws:         baseWS,
-			lintGo:     baseGo,
-			lintCargo:  baseStandalone,
-			wantSubstr: "bench/newcrate/Cargo.toml",
-		},
-		{
-			name:       "stale GO_MODS entry",
-			goDisk:     baseGo,
-			cargoDisk:  baseCargo,
-			ws:         baseWS,
-			lintGo:     append(append([]string(nil), baseGo...), "bench/deleted/go.mod"),
-			lintCargo:  baseStandalone,
-			wantSubstr: "bench/deleted/go.mod",
-		},
-		{
-			name:       "stale STANDALONE_CARGO_MANIFESTS entry",
-			goDisk:     baseGo,
-			cargoDisk:  baseCargo,
-			ws:         baseWS,
-			lintGo:     baseGo,
-			lintCargo:  append(append([]string(nil), baseStandalone...), "bench/deleted/Cargo.toml"),
-			wantSubstr: "bench/deleted/Cargo.toml",
-		},
-		{
-			name:       "workspace member duplicated in standalone list",
-			goDisk:     baseGo,
-			cargoDisk:  baseCargo,
-			ws:         baseWS,
-			lintGo:     baseGo,
-			lintCargo:  append(append([]string(nil), baseStandalone...), "bench/seed/rs/Cargo.toml"),
-			wantSubstr: "already a root Cargo workspace member",
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			probs := manifestCoverageViolations(c.goDisk, c.cargoDisk, c.ws, c.lintGo, c.lintCargo)
-			if len(probs) == 0 {
-				t.Fatalf("planted drift %q was not caught", c.name)
-			}
-			joined := strings.Join(probs, "\n")
-			if !strings.Contains(joined, c.wantSubstr) {
-				t.Errorf("problems %q do not mention %q", joined, c.wantSubstr)
-			}
-		})
+	for _, step := range []string{"go-vet", "gussetvet", "staticcheck", "govulncheck", "cargo-clippy", "cargo-fmt", "cargo-deny"} {
+		if !strings.Contains(lintSh, "run_cigate lint") || !strings.Contains(lintSh, step) {
+			t.Errorf("tools/ci/lint.sh does not delegate %s to cigate", step)
+		}
 	}
 }
 
@@ -350,7 +129,7 @@ func TestLintShPrependsGobinToPath(t *testing.T) {
 	}
 
 	// Behavioral verification: a pinned binary in $gobin must win over a stale
-	// binary earlier in the caller's PATH.
+	// binary earlier in the caller's PATH across all 4 Go modules.
 	versionsBytes, err := os.ReadFile("../../tools/ci/versions.env")
 	if err != nil {
 		t.Fatal(err)
@@ -375,16 +154,23 @@ func TestLintShPrependsGobinToPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create a minimal throwaway repo containing the 4 Go module dirs so
-	// step_staticcheck can cd into each one and invoke our stub.
+	// Create a minimal git-tracked throwaway repo containing all 4 Go module
+	// dirs so cigate discovers each one and invokes our stub.
 	tmpRepo := t.TempDir()
 	for _, mod := range []string{"go.mod", "bench/r14/host/go.mod", "bench/seed/go/go.mod", "bench/seed/esc/go.mod"} {
 		p := filepath.Join(tmpRepo, mod)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p, []byte("module example\ngo 1.27\n"), 0o644); err != nil {
+		if err := os.WriteFile(p, []byte("module example\n\ngo 1.27\n"), 0o644); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = tmpRepo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
 

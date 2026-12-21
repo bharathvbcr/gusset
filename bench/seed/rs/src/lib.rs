@@ -55,9 +55,9 @@ pub struct FfiStatus {
 /// benchmark crate deliberately reproduces that bug for `TestGuardedNUL`.
 ///
 /// # Safety
-/// `out_status` must be a valid, non-null pointer to an `FfiStatus`.
-#[allow(clippy::disallowed_methods)]
+/// `out_status` must be a valid, aligned, non-null pointer to an `FfiStatus`.
 #[no_mangle]
+#[allow(clippy::disallowed_methods)]
 pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -> u64 {
     let mut out: u64 = 0;
     match catch_unwind(AssertUnwindSafe(|| {
@@ -89,10 +89,10 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
     out
 }
 
-/// Frees a string previously returned by `rs_guarded_doc`.
+/// Frees a C string allocated by `rs_guarded_doc`.
 ///
 /// # Safety
-/// `p` must be null or a pointer returned by `CString::into_raw` in this crate.
+/// `p` must be null or a pointer previously returned via `CString::into_raw` in this crate.
 #[no_mangle]
 pub unsafe extern "C" fn rs_free_string(p: *mut c_char) {
     if !p.is_null() {

@@ -16,9 +16,8 @@
 //! panic that poisons it ends that handle's life and the next call opens a
 //! fresh one, so a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
-#![allow(unsafe_code)]
 // libfuzzer_sys::fuzz_target! expands to Result::expect, which root clippy.toml forbids in FFI code.
-#![allow(clippy::disallowed_methods)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
 use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 use gusset::ffi::{
