@@ -304,3 +304,137 @@ func TestGofmtStillExcludesBenchSeed(t *testing.T) {
 		t.Fatalf("exclusion or the real file is wrong: %v\n%s", err, out)
 	}
 }
+
+// $gobin must be prepended to PATH so pinned tools in GOBIN shadow older
+// system binaries already on PATH.
+func TestLintPrependsGoBinAheadOfSystemPath(t *testing.T) {
+	versions, err := os.ReadFile("versions.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantSC string
+	for _, l := range strings.Split(string(versions), "\n") {
+		if v, ok := strings.CutPrefix(l, "STATICCHECK_VERSION="); ok {
+			wantSC = strings.TrimPrefix(strings.TrimSpace(v), "v")
+		}
+	}
+	if wantSC == "" {
+		t.Fatal("versions.env pins no STATICCHECK_VERSION")
+	}
+
+	sysBin := t.TempDir()
+	goBin := t.TempDir()
+	// System staticcheck reports a stale version; GOBIN staticcheck reports the pinned version.
+	if err := os.WriteFile(filepath.Join(sysBin, "staticcheck"), []byte("#!/bin/sh\necho 'staticcheck 2020.1 (0.0.1)'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goBin, "staticcheck"), []byte("#!/bin/sh\necho 'staticcheck 2026.1 ("+wantSC+")'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"GOBIN=" + goBin,
+		"PATH=" + sysBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+	}
+	out, runErr := lint(t, map[string]string{
+		"go.mod": "module example.com/root\n\ngo 1.27\n",
+		"a.go":   "package root\n\nfunc F() {}\n",
+	}, env, "staticcheck")
+	if runErr != nil || !strings.Contains(out, "staticcheck PASS") {
+		t.Fatalf("lint.sh did not prefer GOBIN over system PATH: %v\n%s", runErr, out)
+	}
+}
+
+// Nested Go modules and nested standalone Cargo manifests must be discovered
+// and checked automatically without manual lists.
+func TestLintDiscoversNestedGoModulesAndCargoManifests(t *testing.T) {
+	// A vet bug planted inside a nested Go module must fail `lint.sh go-vet`.
+	out, err := lint(t, map[string]string{
+		"go.mod":         "module example.com/root\n\ngo 1.27\n",
+		"root.go":        "package root\n\nfunc Ok() {}\n",
+		"sub/go.mod":     "module example.com/sub\n\ngo 1.27\n",
+		"sub/bad_vet.go": "package sub\n\nimport \"fmt\"\n\nfunc Bad() { _ = fmt.Sprintf(\"%d\", \"not-an-int\") }\n",
+	}, nil, "go-vet")
+	if err == nil || !strings.Contains(out, "go-vet FAIL") {
+		t.Fatalf("vet bug in nested Go module sub/ was not caught:\n%s", out)
+	}
+	if !strings.Contains(out, "go vet [sub]") {
+		t.Errorf("expected nested module sub in output:\n%s", out)
+	}
+
+	// A nested standalone Cargo manifest must be checked by cargo-deny with --config deny.toml.
+	versions, err := os.ReadFile("versions.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantDeny string
+	for _, l := range strings.Split(string(versions), "\n") {
+		if v, ok := strings.CutPrefix(l, "CARGO_DENY_VERSION="); ok {
+			wantDeny = strings.TrimSpace(v)
+		}
+	}
+	logPath := filepath.Join(t.TempDir(), "cargo.log")
+	pathEnv := shimDir(t, map[string]string{
+		"cargo-deny": `echo "cargo-deny ` + wantDeny + `"`,
+		"cargo":      `echo "$*" >> "` + logPath + `"`,
+	})
+	out, err = lint(t, map[string]string{
+		"deny.toml":             "[advisories]\nversion = 2\n",
+		"Cargo.toml":            "[workspace]\nmembers = [\"crates/a\"]\n",
+		"crates/a/Cargo.toml":   "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+		"nested/Cargo.toml":     "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n\n[workspace]\n",
+		"other/deep/Cargo.toml": "[package]\nname = \"deep\"\nversion = \"0.1.0\"\n\n[workspace]\n",
+	}, []string{pathEnv}, "cargo-deny")
+	if err != nil || !strings.Contains(out, "cargo-deny PASS") {
+		t.Fatalf("cargo-deny failed on standalone manifests: %v\n%s", err, out)
+	}
+	calls, _ := os.ReadFile(logPath)
+	callsStr := string(calls)
+	if !strings.Contains(callsStr, "--manifest-path nested/Cargo.toml --config deny.toml check") {
+		t.Errorf("nested/Cargo.toml not checked with --config deny.toml:\n%s", callsStr)
+	}
+	if !strings.Contains(callsStr, "--manifest-path other/deep/Cargo.toml --config deny.toml check") {
+		t.Errorf("other/deep/Cargo.toml not checked with --config deny.toml:\n%s", callsStr)
+	}
+	if strings.Contains(callsStr, "crates/a/Cargo.toml") {
+		t.Errorf("workspace member crates/a/Cargo.toml should not be checked separately:\n%s", callsStr)
+	}
+}
+
+// A step whose pinned tool is absent could not run, so it must never be
+// summarised the way a step that ran and passed is. The PATH here keeps a
+// working `go` (the delegating cigate steps need it) but GOBIN is empty, so
+// staticcheck, govulncheck and cargo-deny are all missing.
+func TestMissingPinnedToolIsNeverReportedAsPass(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go is not on PATH")
+	}
+	onlyGo := t.TempDir()
+	if err := os.Symlink(goBin, filepath.Join(onlyGo, "go")); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"GOBIN=" + t.TempDir(),
+		"PATH=" + onlyGo + string(os.PathListSeparator) + "/usr/bin:/bin",
+	}
+	steps := []string{"staticcheck", "govulncheck", "cargo-deny"}
+	out, runErr := lint(t, map[string]string{"go.mod": "module a\n\ngo 1.27\n", "a.go": "package a\n"}, env, steps...)
+	if runErr == nil {
+		t.Fatalf("lint.sh exited 0 with every pinned tool missing:\n%s", out)
+	}
+	if strings.Contains(out, "lint: every step passed") {
+		t.Errorf("lint.sh claimed every step passed with tools missing:\n%s", out)
+	}
+	for _, s := range steps {
+		if strings.Contains(out, s+" PASS") {
+			t.Errorf("%s reported PASS although its tool is missing:\n%s", s, out)
+		}
+		if !strings.Contains(out, s+" FAIL") {
+			t.Errorf("summary lacks %q:\n%s", s+" FAIL", out)
+		}
+		if !strings.Contains(out, s+" is not installed") {
+			t.Errorf("no install hint for missing %s:\n%s", s, out)
+		}
+	}
+}
