@@ -18,6 +18,8 @@ fn main() {
         }
     }
 
+    println!("cargo::rustc-check-cfg=cfg(loom)");
+
     // `std::alloc::Allocator` is always available under `rust-version = "1.100"`.
     // Keep publishing `DEP_GUSSET_ALLOCATOR_API=1` (via `links = "gusset"`) so
     // downstream crates that still check it keep building with it enabled.

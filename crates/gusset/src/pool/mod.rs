@@ -15,6 +15,7 @@ mod engine;
 mod lifecycle;
 pub mod queue;
 pub mod ring;
+mod sync;
 pub mod sys;
 mod worker;
 
@@ -233,7 +234,7 @@ pub struct Handle {
     buffers: Mutex<IdMap<u64, BufferSlot>>,
     next_worker_id: AtomicU64,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
-    receiver: Arc<JobQueue<WorkUnit>>,
+    receiver: sync::Arc<JobQueue<WorkUnit>>,
     self_weak: Mutex<Weak<Handle>>,
     /// Workers that have exited since the last reap. Bumped by a drop guard
     /// in each worker (normal exit or unwind), read by `ensure_workers` so the
@@ -641,4 +642,5 @@ impl Handle {
 // scoped to the test module: `pool` itself stays under the crate-wide
 // `deny(unsafe_code)`, with `pool::sys` the only module permitted unsafe.
 #[allow(unsafe_code)]
+#[cfg_attr(loom, allow(dead_code, unused_imports))]
 mod tests;
