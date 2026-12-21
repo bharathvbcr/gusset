@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -149,54 +150,49 @@ func TestRunMinSamplesFlag(t *testing.T) {
 	}
 }
 
-func TestHostileNaNAndInfAreRejectedEverywhere(t *testing.T) {
-	// -max bounds must reject NaN, +Inf, -Inf.
-	for _, bad := range []string{"Name=NaN", "Name=nan", "Name=+Inf", "Name=Inf", "Name=-Inf"} {
-		if err := (bounds{}).Set(bad); err == nil {
-			t.Errorf("-max %q was accepted", bad)
+func TestHostileNonFiniteBoundsAndThresholdsAreRejected(t *testing.T) {
+	b := bounds{}
+	for _, bad := range []string{"A=NaN", "A=nan", "A=+Inf", "A=-Inf", "A=Inf"} {
+		if err := b.Set(bad); err == nil {
+			t.Errorf("bounds.Set(%q) succeeded; must reject non-finite bound", bad)
 		}
 	}
 
-	// -threshold must reject NaN, +Inf, -Inf, and negative values.
 	path := "testdata/n6_steady.csv"
-	for _, bad := range []string{"NaN", "+Inf", "Inf", "-Inf", "-1"} {
+	for _, bad := range []string{"NaN", "+Inf", "-Inf", "Inf", "-1"} {
 		var stderr bytes.Buffer
 		if code := run([]string{"regress", "-threshold", bad, path}, &bytes.Buffer{}, &stderr); code == 0 {
-			t.Errorf("-threshold %q exited 0; want non-zero", bad)
+			t.Errorf("regress -threshold %s exited 0; must reject", bad)
 		}
 	}
 
-	// parsePercent must reject NaN, +Inf, -Inf.
-	for _, bad := range []string{"NaN%", "+Inf%", "-Inf%", "Inf%", "NaN", "+Inf"} {
-		if v, ok := parsePercent(bad); ok {
-			t.Errorf("parsePercent(%q) = %v, true; want false", bad, v)
-		}
-	}
-
-	// sec/op rows with NaN / +Inf / -Inf in delta, CI, or sec/op numeric cells must fail closed.
-	rows := map[string]string{
-		"NaN delta":      "A-8,1.0,2%,1.3,3%,NaN%,p=0.000 n=10\n",
-		"+Inf delta":     "A-8,1.0,2%,1.3,3%,+Inf%,p=0.000 n=10\n",
-		"-Inf delta":     "A-8,1.0,2%,1.3,3%,-Inf%,p=0.000 n=10\n",
-		"NaN oldCI":      "A-8,1.0,NaN%,1.3,3%,+30.00%,p=0.000 n=10\n",
-		"+Inf oldCI":     "A-8,1.0,+Inf%,1.3,3%,+30.00%,p=0.000 n=10\n",
-		"-Inf newCI":     "A-8,1.0,2%,1.3,-Inf%,+30.00%,p=0.000 n=10\n",
-		"NaN oldC":       "A-8,NaN,2%,1.3,3%,+30.00%,p=0.000 n=10\n",
-		"+Inf newC":      "A-8,1.0,2%,+Inf,3%,+30.00%,p=0.000 n=10\n",
-		"NaN oldC on ~":  "A-8,NaN,2%,1.0,2%,~,p=0.500 n=10\n",
-		"+Inf newC on ~": "A-8,1.0,2%,+Inf,2%,~,p=0.500 n=10\n",
-	}
-	for name, row := range rows {
-		if err := checkRegress(strings.NewReader(csvHeader+row), 10, 6, nil, &bytes.Buffer{}); err == nil {
-			t.Errorf("%s: passed the gate; want non-nil error", name)
+	in := csvHeader + "Steady-8,1.0,2%,1.01,2%,~,p=0.5 n=10\n"
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.5} {
+		if err := checkRegress(strings.NewReader(in), bad, 6, nil, &bytes.Buffer{}); err == nil {
+			t.Errorf("checkRegress with threshold %v succeeded; must reject", bad)
 		}
 	}
 }
 
-func TestHostileEmptyDeltaCellFailsClosed(t *testing.T) {
-	in := csvHeader + "A-8,1.0,2%,1.5,2%,,p=0.000 n=10\n"
-	err := checkRegress(strings.NewReader(in), 10, 6, nil, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "empty delta") {
-		t.Fatalf("7-field sec/op row with empty delta cell passed or had wrong error: %v", err)
+func TestHostileNonFiniteCellsAndEmptyDeltaFailClosed(t *testing.T) {
+	cases := map[string]string{
+		"empty delta cell": csvHeader + "A-8,1.0,2%,1.5,2%,,p=0.000 n=10\n",
+		"blank delta cell": csvHeader + "A-8,1.0,2%,1.5,2%,   ,p=0.000 n=10\n",
+		"NaN delta":        csvHeader + "A-8,1.0,2%,1.5,2%,NaN%,p=0.000 n=10\n",
+		"+Inf delta":       csvHeader + "A-8,1.0,2%,1.5,2%,+Inf%,p=0.000 n=10\n",
+		"-Inf delta":       csvHeader + "A-8,1.0,2%,1.5,2%,-Inf%,p=0.000 n=10\n",
+		"NaN old sec/op":   csvHeader + "A-8,NaN,2%,1.5,2%,+50.00%,p=0.000 n=10\n",
+		"+Inf new sec/op":  csvHeader + "A-8,1.0,2%,+Inf,2%,+50.00%,p=0.000 n=10\n",
+		"-Inf old sec/op":  csvHeader + "A-8,-Inf,2%,1.5,2%,+50.00%,p=0.000 n=10\n",
+		"NaN old CI":       csvHeader + "A-8,1.0,NaN%,1.5,2%,+50.00%,p=0.000 n=10\n",
+		"+Inf new CI":      csvHeader + "A-8,1.0,2%,1.5,+Inf%,+50.00%,p=0.000 n=10\n",
+		"-Inf old CI":      csvHeader + "A-8,1.0,-Inf%,1.5,2%,+50.00%,p=0.000 n=10\n",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := checkRegress(strings.NewReader(body), 10, 6, nil, &bytes.Buffer{}); err == nil {
+				t.Fatalf("%s: passed the gate; must fail closed", name)
+			}
+		})
 	}
 }

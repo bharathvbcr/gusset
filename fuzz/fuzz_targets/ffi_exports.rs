@@ -16,7 +16,7 @@
 //! panic that poisons it ends that handle's life and the next call opens a
 //! fresh one, so a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
 use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 use gusset::ffi::{
@@ -491,23 +491,18 @@ impl Rig {
     }
 }
 
-#[allow(clippy::disallowed_methods)] // libfuzzer_sys::fuzz_target! expands with Result::expect
-mod fuzz_entry {
-    use super::*;
-
-    fuzz_target!(|data: &[u8]| {
-        let mut c = Cursor { data, at: 0 };
-        // Buffer memory is counted by Gusset itself, so a sequence that leaves any
-        // behind after every handle it opened is closed is a leak in the exports.
-        let live_before = gusset::get_alloc_stats().live_bytes;
-        run(&mut c, data, live_before);
-        let live_after = gusset::get_alloc_stats().live_bytes;
-        assert_eq!(
-            live_after, live_before,
-            "buffer bytes outlived every handle: {live_before} before, {live_after} after"
-        );
-    });
-}
+fuzz_target!(|data: &[u8]| {
+    let mut c = Cursor { data, at: 0 };
+    // Buffer memory is counted by Gusset itself, so a sequence that leaves any
+    // behind after every handle it opened is closed is a leak in the exports.
+    let live_before = gusset::get_alloc_stats().live_bytes;
+    run(&mut c, data, live_before);
+    let live_after = gusset::get_alloc_stats().live_bytes;
+    assert_eq!(
+        live_after, live_before,
+        "buffer bytes outlived every handle: {live_before} before, {live_after} after"
+    );
+});
 
 fn run(c: &mut Cursor, data: &[u8], live_before: usize) {
     let Some(mut rig) = Rig::open() else {

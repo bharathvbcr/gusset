@@ -1,18 +1,13 @@
 //! pool::ring::Ring publish/consume sequences against a FIFO model, reading
 //! slots through raw pointers exactly as the Go reader does (gusset.h).
 #![no_main]
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
 #[path = "../../crates/gusset/tests/props/mod.rs"]
 mod props;
 
-#[allow(clippy::disallowed_methods)] // libfuzzer_sys::fuzz_target! expands with Result::expect
-mod fuzz_entry {
-    use super::props;
-
-    libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-        if let Some((&slots, ops)) = data.split_first() {
-            props::check_ring(slots, ops);
-        }
-    });
-}
+libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    if let Some((&slots, ops)) = data.split_first() {
+        props::check_ring(slots, ops);
+    }
+});

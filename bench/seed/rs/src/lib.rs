@@ -28,7 +28,7 @@ pub extern "C" fn rs_spin(iters: u64) -> u64 {
     std::hint::black_box(acc)
 }
 
-/// Batched: sum-and-square each element in place, returning the accumulated sum.
+/// Batched: sum-and-square each element in place, returns count.
 ///
 /// # Safety
 /// `ptr` must be valid for reads and writes of `len` contiguous `u64` values.
@@ -49,13 +49,12 @@ pub struct FfiStatus {
     pub error_msg: *mut c_char,
 }
 
-/// The document's guard, verbatim in spirit (`unwrap` on `CString::new`),
-/// kept as the deliberate seed reproduction of the NUL-byte abort pitfall.
+/// The document's guard, verbatim in spirit (`unwrap` on `CString::new`).
 ///
 /// # Safety
 /// `out_status` must be a valid, aligned pointer to an `FfiStatus`.
-#[allow(clippy::disallowed_methods)]
 #[no_mangle]
+#[allow(clippy::disallowed_methods)]
 pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -> u64 {
     let mut out: u64 = 0;
     match catch_unwind(AssertUnwindSafe(|| {
@@ -87,10 +86,10 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
     out
 }
 
-/// Frees a C string previously allocated by `rs_guarded_doc`.
+/// Frees a C string allocated by `rs_guarded_doc`.
 ///
 /// # Safety
-/// `p` must be null or a pointer returned by `CString::into_raw`.
+/// `p` must be null or a pointer previously returned via `CString::into_raw`.
 #[no_mangle]
 pub unsafe extern "C" fn rs_free_string(p: *mut c_char) {
     if !p.is_null() {
