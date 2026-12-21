@@ -236,11 +236,13 @@ mod tests {
     }
 
     /// The park handshake is a Dekker pair: never may the reader decide to
-    /// park (it stored `waiting = 1`, then found the slot unpublished) while
+    /// park (it swapped `waiting = 1`, then found the slot unpublished) while
     /// the publisher skips the wake token (it published, then found
-    /// `waiting == 0`). The reader side is written as Go's `sync/atomic`
-    /// behaves: sequentially consistent store and load. Small enough for
-    /// Miri, whose weak-memory emulation is what can expose a missing fence:
+    /// `waiting == 0`). The reader side is written as Go's `waitRing`
+    /// behaves: `atomic.SwapUint32(waiting, 1)` (sequentially consistent swap,
+    /// `SWPALW` on ARM64) followed by an atomic load of the slot sequence.
+    /// Small enough for Miri, whose weak-memory emulation is what can expose
+    /// a missing fence:
     /// `cargo +nightly miri test -p gusset --lib ring -- -Zmiri-many-seeds`.
     #[test]
     fn park_handshake_never_loses_a_wake() {
@@ -259,8 +261,8 @@ mod tests {
                     }
                 })
             };
-            // Reader (Go's waitRing): announce, then re-check the ring.
-            r.shared().waiting.store(1, Ordering::SeqCst);
+            // Reader (Go's waitRing): announce with atomic swap, then re-check the ring.
+            r.shared().waiting.swap(1, Ordering::SeqCst);
             let parks = r.slots[0].seq.load(Ordering::SeqCst) != 1;
             if producer.join().is_err() {
                 panic!("producer panicked");
@@ -273,10 +275,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn concurrent_producers_lose_and_duplicate_nothing() {
         let r = Arc::new(Ring::new(8));
-        let per = 20_000u64;
+        let per = if cfg!(miri) { 128u64 } else { 20_000u64 };
         let producers: Vec<_> = (0..4u64)
             .map(|p| {
                 let r = Arc::clone(&r);
