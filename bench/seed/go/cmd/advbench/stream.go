@@ -198,7 +198,7 @@ func streamSingleShot(h *gusset.Handle, transport string, size int) error {
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
 			_ = in.Free()
-			return fmt.Errorf("Submit: %w", err)
+			return fmt.Errorf("submit: %w", err)
 		}
 		out, err := h.WaitBuffer(ctx, tk)
 		_ = in.Free()
@@ -223,15 +223,15 @@ func streamSingleShot(h *gusset.Handle, transport string, size int) error {
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
 			_ = in.Free()
-			return fmt.Errorf("Submit: %w", err)
+			return fmt.Errorf("submit: %w", err)
 		}
 		out, err := h.Wait(ctx, tk)
 		_ = in.Free()
 		if err != nil {
-			return fmt.Errorf("Wait: %w", err)
+			return fmt.Errorf("wait: %w", err)
 		}
 		if len(out) != size || out[len(out)-1] != 0x5a {
-			return fmt.Errorf("Wait length/byte mismatch: got %d", len(out))
+			return fmt.Errorf("wait length/byte mismatch: got %d", len(out))
 		}
 		return nil
 
@@ -311,10 +311,10 @@ func streamChunked(h *gusset.Handle, transport string, totalSize, chunkSize, inf
 		out, err := h.Wait(ctx, item.ticket)
 		_ = item.in.Free()
 		if err != nil {
-			return fmt.Errorf("Wait chunk: %w", err)
+			return fmt.Errorf("wait chunk: %w", err)
 		}
 		if len(out) != item.size || out[len(out)-1] != 0x5a {
-			return fmt.Errorf("Wait chunk mismatch: got %d want %d", len(out), item.size)
+			return fmt.Errorf("wait chunk mismatch: got %d want %d", len(out), item.size)
 		}
 		return nil
 	}
@@ -334,7 +334,7 @@ func streamChunked(h *gusset.Handle, transport string, totalSize, chunkSize, inf
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
 			_ = in.Free()
-			return fmt.Errorf("Submit chunk: %w", err)
+			return fmt.Errorf("submit chunk: %w", err)
 		}
 		queue = append(queue, inflightItem{in: in, ticket: tk, size: sz})
 		if len(queue) >= inflight {

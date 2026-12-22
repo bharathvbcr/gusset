@@ -308,7 +308,7 @@ func runSoak(args []string) error {
 			return fmt.Errorf("RSS drift %.2f MiB exceeded threshold %.2f MiB", rssDriftMiB, *maxRSSDriftMiB)
 		}
 		if baseSet && *maxLiveDriftMiB > 0 && liveDriftMiB > *maxLiveDriftMiB {
-			return fmt.Errorf("Rust live-byte drift %.2f MiB exceeded threshold %.2f MiB", liveDriftMiB, *maxLiveDriftMiB)
+			return fmt.Errorf("rust live-byte drift %.2f MiB exceeded threshold %.2f MiB", liveDriftMiB, *maxLiveDriftMiB)
 		}
 		if baseSet && *maxP99DriftRatio > 0 && p99DriftRatio > *maxP99DriftRatio {
 			return fmt.Errorf("p99 latency drift ratio %.2fx exceeded threshold %.2fx", p99DriftRatio, *maxP99DriftRatio)
