@@ -384,8 +384,10 @@ jobs:
         run: tools/ci/lint.sh cargo-deny
 
       # DevCouncil 7-layer specification schema and strictness gate. Builds the
-      # pinned devcouncil CLI from bharathvbcr/DevCouncil against this checkout
-      # and runs `make check-specs`; fails loudly if install or validation fails.
+      # pinned devcouncil CLI from bharathvbcr/DevCouncil against its pinned
+      # compatible gusset commit (so breaking Go API PRs do not deadlock the
+      # spec validator) and runs `make check-specs` on this checkout; fails
+      # loudly if install or validation fails.
       - name: Check specs (devcouncil)
         if: success() || failure()
         run: |
@@ -393,8 +395,10 @@ jobs:
           . tools/ci/versions.env
           work="$RUNNER_TEMP/devcouncil-build"
           rm -rf "$work"
-          mkdir -p "$work/DevCouncil" "$work/bin"
-          ln -s "$GITHUB_WORKSPACE" "$work/gusset"
+          mkdir -p "$work/DevCouncil" "$work/gusset" "$work/bin"
+          git -C "$work/gusset" init -q
+          git -C "$work/gusset" fetch -q --depth 1 https://github.com/bharathvbcr/gusset.git "$DEVCOUNCIL_GUSSET_COMMIT"
+          git -C "$work/gusset" checkout -q FETCH_HEAD
           git -C "$work/DevCouncil" init -q
           git -C "$work/DevCouncil" fetch -q --depth 1 https://github.com/bharathvbcr/DevCouncil.git "$DEVCOUNCIL_COMMIT"
           git -C "$work/DevCouncil" checkout -q FETCH_HEAD

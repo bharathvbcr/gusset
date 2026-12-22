@@ -160,6 +160,9 @@ func TestDevCouncilSpecGateIsPinnedAndWired(t *testing.T) {
 	if v := vars["DEVCOUNCIL_COMMIT"]; !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(v) {
 		t.Errorf("tools/ci/versions.env DEVCOUNCIL_COMMIT=%q, want a 40-char lowercase hex commit SHA", v)
 	}
+	if v := vars["DEVCOUNCIL_GUSSET_COMMIT"]; !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(v) {
+		t.Errorf("tools/ci/versions.env DEVCOUNCIL_GUSSET_COMMIT=%q, want a 40-char lowercase hex commit SHA", v)
+	}
 
 	found := false
 	for _, job := range splitJobs(workflows(t)["matrix.yml"]) {
@@ -174,6 +177,9 @@ func TestDevCouncilSpecGateIsPinnedAndWired(t *testing.T) {
 			found = true
 			if !strings.Contains(body, "DEVCOUNCIL_COMMIT") {
 				t.Error("matrix.yml check-specs step does not reference pinned DEVCOUNCIL_COMMIT from tools/ci/versions.env")
+			}
+			if !strings.Contains(body, "DEVCOUNCIL_GUSSET_COMMIT") {
+				t.Error("matrix.yml check-specs step does not reference pinned DEVCOUNCIL_GUSSET_COMMIT from tools/ci/versions.env")
 			}
 			if guard, ok := stepIfGuard(st); !ok || guard != "success() || failure()" {
 				t.Errorf("matrix.yml check-specs step lacks `if: success() || failure()` (got %q, present=%v)", guard, ok)
