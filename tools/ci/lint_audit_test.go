@@ -122,24 +122,26 @@ func TestShellcheckStepEnforcesVersionAndFailures(t *testing.T) {
 	}
 	files := map[string]string{"ok.sh": "#!/bin/sh\necho ok\n"}
 
+	emptyGoBin := "GOBIN=" + t.TempDir()
+
 	wrongVer := shimDir(t, map[string]string{
 		"shellcheck": `if [ "$1" = "--version" ]; then echo "version: 0.0.1"; exit 0; fi; exit 0`,
 	})
-	if out, err := lint(t, files, []string{wrongVer}, "shellcheck"); err == nil || !strings.Contains(out, "shellcheck FAIL") {
+	if out, err := lint(t, files, []string{emptyGoBin, wrongVer}, "shellcheck"); err == nil || !strings.Contains(out, "shellcheck FAIL") {
 		t.Fatalf("wrong shellcheck version passed: %v\n%s", err, out)
 	}
 
 	failing := shimDir(t, map[string]string{
 		"shellcheck": `if [ "$1" = "--version" ]; then echo "version: ` + want + `"; exit 0; fi; echo "SC2086" >&2; exit 1`,
 	})
-	if out, err := lint(t, files, []string{failing}, "shellcheck"); err == nil || !strings.Contains(out, "shellcheck FAIL") {
+	if out, err := lint(t, files, []string{emptyGoBin, failing}, "shellcheck"); err == nil || !strings.Contains(out, "shellcheck FAIL") {
 		t.Fatalf("failing shellcheck run passed: %v\n%s", err, out)
 	}
 
 	passing := shimDir(t, map[string]string{
 		"shellcheck": `if [ "$1" = "--version" ]; then echo "version: ` + want + `"; exit 0; fi; exit 0`,
 	})
-	if out, err := lint(t, files, []string{passing}, "shellcheck"); err != nil || !strings.Contains(out, "shellcheck PASS") {
+	if out, err := lint(t, files, []string{emptyGoBin, passing}, "shellcheck"); err != nil || !strings.Contains(out, "shellcheck PASS") {
 		t.Fatalf("passing shellcheck run failed: %v\n%s", err, out)
 	}
 }
