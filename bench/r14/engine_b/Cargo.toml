@@ -2,8 +2,8 @@
 name = "engine_b"
 version = "0.1.0"
 edition = "2021"
-publish = false
 license = "MIT OR Apache-2.0"
+publish = false
 
 # A standalone staticlib, deliberately not part of Gusset's workspace or of any
 # umbrella: the point of the R14 spike is two archives built independently.

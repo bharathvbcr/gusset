@@ -28,10 +28,10 @@ pub extern "C" fn rs_spin(iters: u64) -> u64 {
     std::hint::black_box(acc)
 }
 
-/// Batched: sum-and-square each element in place, returns sum.
+/// Batched: sum-and-square each element in place, returns count.
 ///
 /// # Safety
-/// `ptr` must be valid for reads and writes of `len` contiguous `u64` elements.
+/// `ptr` must be valid for reads and writes of `len` contiguous `u64` values.
 #[no_mangle]
 pub unsafe extern "C" fn rs_batch(ptr: *mut u64, len: usize) -> u64 {
     let s = std::slice::from_raw_parts_mut(ptr, len);
@@ -49,11 +49,12 @@ pub struct FfiStatus {
     pub error_msg: *mut c_char,
 }
 
-/// The document's guard, verbatim in spirit (unwrap on CString::new).
+/// The document's guard, verbatim in spirit (`unwrap` on `CString::new`).
 ///
 /// # Safety
-/// `out_status` must be a valid, non-null pointer to an `FfiStatus` struct.
+/// `out_status` must be a valid, aligned pointer to an `FfiStatus`.
 #[no_mangle]
+#[allow(clippy::disallowed_methods)]
 pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -> u64 {
     let mut out: u64 = 0;
     match catch_unwind(AssertUnwindSafe(|| {
@@ -79,11 +80,7 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
             } else {
                 "Unknown Rust panic"
             };
-            // Intentionally reproduces the seed doc's NUL-byte abort bug for TestGuardedNUL.
-            #[allow(clippy::disallowed_methods)]
-            {
-                (*out_status).error_msg = CString::new(msg).unwrap().into_raw();
-            }
+            (*out_status).error_msg = CString::new(msg).unwrap().into_raw(); // <- doc's bug
         }
     }
     out
@@ -92,7 +89,7 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
 /// Frees a C string allocated by `rs_guarded_doc`.
 ///
 /// # Safety
-/// `p` must be null or a pointer previously returned by `CString::into_raw`.
+/// `p` must be null or a pointer previously returned via `CString::into_raw`.
 #[no_mangle]
 pub unsafe extern "C" fn rs_free_string(p: *mut c_char) {
     if !p.is_null() {

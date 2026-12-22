@@ -3,9 +3,7 @@
 //! completes exactly once with the exact record inline_record builds, through
 //! the pipe or the completion ring.
 #![no_main]
-#![allow(unsafe_code)]
-// libfuzzer_sys::fuzz_target! expands to Result::expect, which trips root clippy.toml's R3 rule.
-#![allow(clippy::disallowed_methods)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
 #[path = "../../crates/gusset/tests/props/mod.rs"]
 mod props;

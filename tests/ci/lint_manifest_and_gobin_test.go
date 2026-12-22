@@ -180,18 +180,25 @@ func TestLintPrependsGobinAheadOfSystemPATH(t *testing.T) {
 		binDir := t.TempDir()
 		logPath := filepath.Join(t.TempDir(), "invoked.log")
 
-		// Stub `go` returning empty GOBIN and GOPATH.
+		// Stub `go` returning empty GOBIN and GOPATH, while delegating `go run`
+		// so lint.sh can launch cigate.
 		writeExec(t, filepath.Join(binDir, "go"), "#!/bin/sh\n"+
 			"if [ \"${1:-}\" = \"env\" ]; then echo ''; exit 0; fi\n"+
 			"if [ \"${1:-}\" = \"version\" ]; then echo 'go version go1.27.5 linux/amd64'; exit 0; fi\n"+
+			"if [ \"${1:-}\" = \"run\" ]; then exec \""+realGo+"\" \"$@\"; fi\n"+
 			"exit 0\n")
 		makeStaticcheckStub(t, binDir, scVer, "from-path", logPath)
 		// Poisoned binary in CWD (repo root); must never be executed if PATH is not prefixed with ":".
 		makeStaticcheckStub(t, repo, scVer, "poisoned-cwd", logPath)
 
+		goCache, _ := exec.Command(realGo, "env", "GOCACHE").Output()
+		goModCache, _ := exec.Command(realGo, "env", "GOMODCACHE").Output()
 		cmd := exec.Command("sh", script, "staticcheck")
 		cmd.Env = cleanEnv(
-			[]string{"PATH", "GOBIN", "GOPATH", "LINT_ROOT"},
+			[]string{"PATH", "GOBIN", "GOPATH", "LINT_ROOT", "HOME"},
+			"HOME="+t.TempDir(),
+			"GOCACHE="+strings.TrimSpace(string(goCache)),
+			"GOMODCACHE="+strings.TrimSpace(string(goModCache)),
 			"LINT_ROOT="+repo,
 			"PATH="+binDir+":/usr/bin:/bin",
 		)
@@ -303,6 +310,10 @@ func repoManifests(t *testing.T, repoRoot string) (goMods, cargoRoots, cargoMemb
 // in the recorded line, the stub exits 1 after logging.
 func installRecordingStubs(t *testing.T, binDir, repoRoot, logPath, failMatch string) {
 	t.Helper()
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("go not found on PATH: %v", err)
+	}
 	versions := readVersionsEnv(t)
 	scVer := strings.TrimPrefix(versions["STATICCHECK_VERSION"], "v")
 	gvVer := versions["GOVULNCHECK_VERSION"]
@@ -341,6 +352,9 @@ env)
 version)
   echo "go version go1.27.5 linux/amd64"
   exit 0
+  ;;
+run)
+  exec "`+realGo+`" "$@"
   ;;
 vet)
   record_and_check "go-vet" "$*"
@@ -428,6 +442,7 @@ func TestLintCoversEveryStandaloneManifest(t *testing.T) {
 		cmd.Env = cleanEnv(
 			[]string{"PATH", "GOBIN", "GOPATH", "LINT_ROOT"},
 			"LINT_ROOT="+repoRoot,
+			"GOBIN="+binDir,
 			"PATH="+binDir+":/usr/bin:/bin",
 		)
 		out, err := cmd.CombinedOutput()
@@ -525,6 +540,7 @@ func TestLintCoversEveryStandaloneManifest(t *testing.T) {
 		cmd.Env = cleanEnv(
 			[]string{"PATH", "GOBIN", "GOPATH", "LINT_ROOT"},
 			"LINT_ROOT="+repo,
+			"GOBIN="+binDir,
 			"PATH="+binDir+":/usr/bin:/bin",
 		)
 		out, err := cmd.CombinedOutput()
@@ -621,6 +637,7 @@ func TestLintCoversEveryStandaloneManifest(t *testing.T) {
 		cmd.Env = cleanEnv(
 			[]string{"PATH", "GOBIN", "GOPATH", "LINT_ROOT"},
 			"LINT_ROOT="+repo,
+			"GOBIN="+binDir,
 			"PATH="+binDir+":/usr/bin:/bin",
 		)
 		out, err := cmd.CombinedOutput()
