@@ -155,7 +155,7 @@ func calibrate(iters uint32) time.Duration {
 	}
 	burnIn()
 	best := time.Duration(1<<63 - 1)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		reps := 1
 		var elapsed time.Duration
 		for {
@@ -243,13 +243,7 @@ func labelsFor(sizes []uint32) []string {
 }
 
 func poolSize() int {
-	n := runtime.GOMAXPROCS(0)
-	if n < 1 {
-		n = 1
-	}
-	if n > gusset.MaxPoolSize {
-		n = gusset.MaxPoolSize
-	}
+	n := min(max(runtime.GOMAXPROCS(0), 1), gusset.MaxPoolSize)
 	return n
 }
 
@@ -531,7 +525,7 @@ func threadPressure(b *testing.B, iters uint32) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			var wg sync.WaitGroup
-			for j := 0; j < threadPressureConcurrency; j++ {
+			for range threadPressureConcurrency {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -568,7 +562,7 @@ func threadPressure(b *testing.B, iters uint32) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			var wg sync.WaitGroup
-			for j := 0; j < threadPressureConcurrency; j++ {
+			for range threadPressureConcurrency {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -623,7 +617,7 @@ func BenchmarkThreadScaling(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				var wg sync.WaitGroup
-				for j := 0; j < conc; j++ {
+				for range conc {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
@@ -665,7 +659,7 @@ func BenchmarkThreadScaling(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				var wg sync.WaitGroup
-				for j := 0; j < conc; j++ {
+				for range conc {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
