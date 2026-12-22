@@ -437,6 +437,7 @@ cpu_idle() {
 # benchmark competes for the same cores as effectively as our own, and a cargo
 # arm of this very script is one of them whenever two recordings overlap.
 foreign_benchmarks() {
+	# shellcheck disable=SC2009
 	ps -Ao pid,command |
 		grep -E -e '\.test( |$).*-test\.bench' \
 			-e '/(deps|out)/[^ /]+-[0-9a-f]{8,}( |$).*--bench( |$)' \
@@ -550,7 +551,7 @@ publish_lock() {
 	fi
 	base=${stage##*/}
 	if [ -n "$base" ] && [ -d "$LOCK/$base" ]; then
-		rm -rf "$LOCK/$base"
+		rm -rf "${LOCK:?}/$base"
 	fi
 	rm -rf "$stage" 2>/dev/null || true
 	return 1
