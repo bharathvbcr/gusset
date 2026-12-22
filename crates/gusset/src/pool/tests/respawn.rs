@@ -257,6 +257,7 @@ fn a_submit_replaces_a_worker_that_is_still_dying() {
 /// on the second worker's spawn error and `ensure_workers` propagated that
 /// error without calling `await_ready`. If the first worker failed to install
 /// its `sigaltstack`, its thread stayed in `workers` unverified and unremoved.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn partial_respawn_awaits_and_removes_failed_workers_before_returning_spawn_error() {

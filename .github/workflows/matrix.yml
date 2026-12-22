@@ -1255,7 +1255,9 @@ jobs:
         env:
           RUSTFLAGS: '--cfg loom'
           LOOM_MAX_PREEMPTIONS: '2'
-        run: go run ./tools/ci/cigate test-filtered -- cargo test --locked --release -p gusset --lib pool::
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- cargo test --locked --release -p gusset --lib pool::
 
   # Three jobs shared with the other Rust and Go repositories, called from
   # bharathvbcr/ojas at a fixed commit. `lint` already runs cargo-deny and
