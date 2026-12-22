@@ -1254,7 +1254,7 @@ mod fault {
 /// `gusset_buf_alloc` entered Rust again. A C host (and Go's `NewBuffer`,
 /// `Cancel` and `BufFree`, which do not latch on `ErrPanic`) had nothing
 /// else telling it to stop.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod export_panic_poisons_tests {
     use super::*;
 
@@ -1455,7 +1455,7 @@ mod export_panic_poisons_tests {
 /// directly.
 ///
 /// Every refusal outside that list keeps `FFI_ERR`, and the last test says so.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod argument_refusal_tests {
     use super::*;
     use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;

@@ -12,6 +12,7 @@
 //! Separate binary: the diagnostic engine is used, which requires that no
 //! process-global engine handler is registered.
 
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};

@@ -16,6 +16,8 @@
 //! owns one opcode and one counter, so the tests in this binary do not observe
 //! each other.
 
+#![cfg(unix)]
+
 use gusset::header::{CallHeader, CancelReason};
 use gusset::pool::{Handle, JobResult};
 use gusset::register_engine;

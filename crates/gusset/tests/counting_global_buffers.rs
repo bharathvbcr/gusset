@@ -10,6 +10,7 @@
 //!
 //! Separate binary because it installs the global allocator.
 
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 use gusset::ffi::status::FFI_OK;

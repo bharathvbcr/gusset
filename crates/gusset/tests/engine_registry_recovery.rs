@@ -6,6 +6,7 @@
 //! diagnostic engine if they shared a process. The tests here share the registry
 //! with each other, so `REGISTRY` serialises them.
 
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 use gusset::header::{CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};

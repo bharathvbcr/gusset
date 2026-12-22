@@ -39,270 +39,288 @@
 //! Record it through `bench/record.sh` (`make bench-dispatch`), not by hand:
 //! the recorder refuses a loaded or shared machine and stamps the file.
 
+#[cfg(unix)]
 mod common;
 
-use common::parse_args;
-use gusset::header::{
-    CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION,
-};
-use gusset::pool::{Handle, INLINE_RECORD_FLAG};
-use gusset::{clear_engine_handlers, register_engine, set_engine_handler};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+mod imp {
+    use super::common::{self, parse_args};
+    use gusset::header::{
+        CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION,
+    };
+    use gusset::pool::{Handle, INLINE_RECORD_FLAG};
+    use gusset::{clear_engine_handlers, register_engine, set_engine_handler};
+    use std::time::{Duration, Instant};
 
-/// Round-trips timed per sample, unless `--iters` overrides it.
-const DEFAULT_ITERS: u32 = 5000;
+    /// Round-trips timed per sample, unless `--iters` overrides it.
+    const DEFAULT_ITERS: u32 = 5000;
 
-/// The nonzero opcode the registry arms install.
-const NONZERO_OPCODE: u32 = 7;
+    /// The nonzero opcode the registry arms install.
+    const NONZERO_OPCODE: u32 = 7;
 
-fn fail(msg: &str) -> ! {
-    common::fail("dispatch", msg)
-}
-
-fn open_pipe() -> (i32, i32) {
-    let mut fds = [0i32; 2];
-    // SAFETY: pipe(2) writes two open descriptors into this array.
-    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    if rc != 0 {
-        fail("pipe failed");
+    fn fail(msg: &str) -> ! {
+        common::fail("dispatch", msg)
     }
-    // SAFETY: fds[0] is a read end this process just created.
-    let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
-    if flags < 0 {
-        fail("fcntl F_GETFL failed");
-    }
-    // SAFETY: same descriptor; only O_NONBLOCK is added.
-    let set = unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    if set < 0 {
-        fail("fcntl O_NONBLOCK failed");
-    }
-    (fds[0], fds[1])
-}
 
-fn read_full(fd: i32, buf: &mut [u8]) -> bool {
-    let mut got = 0usize;
-    let mut spins = 0u32;
-    while got < buf.len() {
-        // SAFETY: `buf[got..]` is a valid writable slice and `fd` is the pipe read end.
-        let n = unsafe {
-            libc::read(
-                fd,
-                buf[got..].as_mut_ptr().cast::<libc::c_void>(),
-                buf.len() - got,
-            )
-        };
-        if n > 0 {
-            got += n as usize;
-            spins = 0;
-            continue;
+    fn open_pipe() -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe(2) writes two open descriptors into this array.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if rc != 0 {
+            fail("pipe failed");
         }
-        if n == 0 {
-            return false;
+        // SAFETY: fds[0] is a read end this process just created.
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+        if flags < 0 {
+            fail("fcntl F_GETFL failed");
         }
-        let err = std::io::Error::last_os_error().raw_os_error();
-        if err == Some(libc::EINTR) || err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK) {
-            spins = spins.saturating_add(1);
-            if spins > 100_000_000 {
+        // SAFETY: same descriptor; only O_NONBLOCK is added.
+        let set = unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        if set < 0 {
+            fail("fcntl O_NONBLOCK failed");
+        }
+        (fds[0], fds[1])
+    }
+
+    fn read_full(fd: i32, buf: &mut [u8]) -> bool {
+        let mut got = 0usize;
+        let mut spins = 0u32;
+        while got < buf.len() {
+            // SAFETY: `buf[got..]` is a valid writable slice and `fd` is the pipe read end.
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf[got..].as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len() - got,
+                )
+            };
+            if n > 0 {
+                got += n as usize;
+                spins = 0;
+                continue;
+            }
+            if n == 0 {
                 return false;
             }
-            std::hint::spin_loop();
-            continue;
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EINTR)
+                || err == Some(libc::EAGAIN)
+                || err == Some(libc::EWOULDBLOCK)
+            {
+                spins = spins.saturating_add(1);
+                if spins > 100_000_000 {
+                    return false;
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+            return false;
         }
-        return false;
+        true
     }
-    true
-}
 
-fn drain_one(h: &Handle, fd: i32, ticket: u64) {
-    let mut word = [0u8; 8];
-    if !read_full(fd, &mut word) {
-        fail("completion read failed");
-    }
-    let first = u64::from_ne_bytes(word);
-    if first & INLINE_RECORD_FLAG == 0 {
-        if first != ticket {
-            fail("bare ticket mismatch");
+    fn drain_one(h: &Handle, fd: i32, ticket: u64) {
+        let mut word = [0u8; 8];
+        if !read_full(fd, &mut word) {
+            fail("completion read failed");
         }
-        if let Err(err) = h.take(ticket) {
-            fail(&err);
+        let first = u64::from_ne_bytes(word);
+        if first & INLINE_RECORD_FLAG == 0 {
+            if first != ticket {
+                fail("bare ticket mismatch");
+            }
+            if let Err(err) = h.take(ticket) {
+                fail(&err);
+            }
+            return;
         }
-        return;
-    }
-    if first & !INLINE_RECORD_FLAG != ticket {
-        fail("inline ticket mismatch");
-    }
-    if !read_full(fd, &mut word) {
-        fail("inline length read failed");
-    }
-    let len = u64::from_ne_bytes(word) as usize;
-    if len != 1 {
-        fail("expected a 1-byte echo");
-    }
-    let mut body = [0u8; 8];
-    if !read_full(fd, &mut body) {
-        fail("inline body read failed");
-    }
-    if body[0] != 0 {
-        fail("echo mismatch");
-    }
-}
-
-fn echo(_ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(input.to_vec())
-}
-
-fn time_roundtrips(h: &Handle, fd: i32, header: CallHeader, iters: u32) -> Duration {
-    let payload = [0u8];
-    for _ in 0..32 {
-        let ticket = match h.submit(header, &payload, 0) {
-            Ok(ticket) => ticket,
-            Err(err) => fail(&err),
-        };
-        drain_one(h, fd, ticket);
-    }
-    let started = Instant::now();
-    for _ in 0..iters {
-        let ticket = match h.submit(header, &payload, 0) {
-            Ok(ticket) => ticket,
-            Err(err) => fail(&err),
-        };
-        drain_one(h, fd, ticket);
-    }
-    started.elapsed()
-}
-
-/// One measured configuration. Each arm installs the engine state it needs from
-/// scratch (the registries are process-global and dispatch prefers a registered
-/// engine to the diagnostic flag), so an arm cannot inherit what the arm before
-/// it left behind.
-#[derive(Clone, Copy)]
-enum Arm {
-    DiagnosticOpcode0,
-    RegisteredOpcode0,
-    DiagnosticOpcode0RegistryLoaded,
-    RegisteredNonzero,
-}
-
-const ARMS: [Arm; 4] = [
-    Arm::DiagnosticOpcode0,
-    Arm::RegisteredOpcode0,
-    Arm::DiagnosticOpcode0RegistryLoaded,
-    Arm::RegisteredNonzero,
-];
-
-impl Arm {
-    fn name(self) -> &'static str {
-        match self {
-            Arm::DiagnosticOpcode0 => "diagnostic_opcode0",
-            Arm::RegisteredOpcode0 => "registered_opcode0",
-            Arm::DiagnosticOpcode0RegistryLoaded => "diagnostic_opcode0_registry_loaded",
-            Arm::RegisteredNonzero => "registered_nonzero",
+        if first & !INLINE_RECORD_FLAG != ticket {
+            fail("inline ticket mismatch");
+        }
+        if !read_full(fd, &mut word) {
+            fail("inline length read failed");
+        }
+        let len = u64::from_ne_bytes(word) as usize;
+        if len != 1 {
+            fail("expected a 1-byte echo");
+        }
+        let mut body = [0u8; 8];
+        if !read_full(fd, &mut body) {
+            fail("inline body read failed");
+        }
+        if body[0] != 0 {
+            fail("echo mismatch");
         }
     }
 
-    /// Leaves exactly this arm's engines installed.
-    fn install(self) {
-        clear_engine_handlers();
-        match self {
-            Arm::DiagnosticOpcode0 => {}
-            Arm::RegisteredOpcode0 => set_engine_handler(echo),
-            Arm::DiagnosticOpcode0RegistryLoaded | Arm::RegisteredNonzero => {
-                if let Err(err) = register_engine(NONZERO_OPCODE, echo) {
-                    fail(&err);
+    fn echo(_ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(input.to_vec())
+    }
+
+    fn time_roundtrips(h: &Handle, fd: i32, header: CallHeader, iters: u32) -> Duration {
+        let payload = [0u8];
+        for _ in 0..32 {
+            let ticket = match h.submit(header, &payload, 0) {
+                Ok(ticket) => ticket,
+                Err(err) => fail(&err),
+            };
+            drain_one(h, fd, ticket);
+        }
+        let started = Instant::now();
+        for _ in 0..iters {
+            let ticket = match h.submit(header, &payload, 0) {
+                Ok(ticket) => ticket,
+                Err(err) => fail(&err),
+            };
+            drain_one(h, fd, ticket);
+        }
+        started.elapsed()
+    }
+
+    /// One measured configuration. Each arm installs the engine state it needs from
+    /// scratch (the registries are process-global and dispatch prefers a registered
+    /// engine to the diagnostic flag), so an arm cannot inherit what the arm before
+    /// it left behind.
+    #[derive(Clone, Copy)]
+    enum Arm {
+        DiagnosticOpcode0,
+        RegisteredOpcode0,
+        DiagnosticOpcode0RegistryLoaded,
+        RegisteredNonzero,
+    }
+
+    const ARMS: [Arm; 4] = [
+        Arm::DiagnosticOpcode0,
+        Arm::RegisteredOpcode0,
+        Arm::DiagnosticOpcode0RegistryLoaded,
+        Arm::RegisteredNonzero,
+    ];
+
+    impl Arm {
+        fn name(self) -> &'static str {
+            match self {
+                Arm::DiagnosticOpcode0 => "diagnostic_opcode0",
+                Arm::RegisteredOpcode0 => "registered_opcode0",
+                Arm::DiagnosticOpcode0RegistryLoaded => "diagnostic_opcode0_registry_loaded",
+                Arm::RegisteredNonzero => "registered_nonzero",
+            }
+        }
+
+        /// Leaves exactly this arm's engines installed.
+        fn install(self) {
+            clear_engine_handlers();
+            match self {
+                Arm::DiagnosticOpcode0 => {}
+                Arm::RegisteredOpcode0 => set_engine_handler(echo),
+                Arm::DiagnosticOpcode0RegistryLoaded | Arm::RegisteredNonzero => {
+                    if let Err(err) = register_engine(NONZERO_OPCODE, echo) {
+                        fail(&err);
+                    }
                 }
             }
         }
-    }
 
-    fn header(self) -> CallHeader {
-        let inline = GUSSET_FLAG_INLINE_COMPLETION;
-        match self {
-            // The diagnostic flag is what routes opcode 0 to the built-in engine;
-            // a registered global handler would win over it, which is why
-            // `install` clears the registries first.
-            Arm::DiagnosticOpcode0 | Arm::DiagnosticOpcode0RegistryLoaded => CallHeader {
-                flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | inline,
-                ..CallHeader::default()
-            },
-            Arm::RegisteredOpcode0 => CallHeader {
-                flags: inline,
-                ..CallHeader::default()
-            },
-            Arm::RegisteredNonzero => CallHeader {
-                flags: inline,
-                reserved: NONZERO_OPCODE,
-                ..CallHeader::default()
-            },
+        fn header(self) -> CallHeader {
+            let inline = GUSSET_FLAG_INLINE_COMPLETION;
+            match self {
+                // The diagnostic flag is what routes opcode 0 to the built-in engine;
+                // a registered global handler would win over it, which is why
+                // `install` clears the registries first.
+                Arm::DiagnosticOpcode0 | Arm::DiagnosticOpcode0RegistryLoaded => CallHeader {
+                    flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | inline,
+                    ..CallHeader::default()
+                },
+                Arm::RegisteredOpcode0 => CallHeader {
+                    flags: inline,
+                    ..CallHeader::default()
+                },
+                Arm::RegisteredNonzero => CallHeader {
+                    flags: inline,
+                    reserved: NONZERO_OPCODE,
+                    ..CallHeader::default()
+                },
+            }
         }
     }
-}
 
-/// The arms in the order round `round` (1-based) runs them: as listed on odd
-/// rounds, reversed on even ones.
-fn round_order(round: u32) -> Vec<Arm> {
-    let mut order = ARMS.to_vec();
-    if round.is_multiple_of(2) {
-        order.reverse();
-    }
-    order
-}
-
-fn main() {
-    let cfg = parse_args("dispatch", DEFAULT_ITERS);
-    let (read_fd, write_fd) = open_pipe();
-    let handle = match Handle::open(1, write_fd as isize) {
-        Ok(handle) => handle,
-        Err(err) => fail(&err),
-    };
-
-    // Round 0: every arm once, discarded. An idle machine is not yet at a steady
-    // clock, and the first arm to run would otherwise pay for the ramp.
-    for arm in ARMS {
-        arm.install();
-        let _ = time_roundtrips(&handle, read_fd, arm.header(), cfg.iters);
+    /// The arms in the order round `round` (1-based) runs them: as listed on odd
+    /// rounds, reversed on even ones.
+    fn round_order(round: u32) -> Vec<Arm> {
+        let mut order = ARMS.to_vec();
+        if round.is_multiple_of(2) {
+            order.reverse();
+        }
+        order
     }
 
-    let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); ARMS.len()];
-    let mut orders: Vec<String> = Vec::new();
-    for round in 1..=cfg.rounds {
-        let order = round_order(round);
-        let names: Vec<&str> = order.iter().map(|arm| arm.name()).collect();
-        orders.push(format!(
-            "# gusset-bench-rust-round-{round}: {}",
-            names.join(" ")
-        ));
-        for arm in order {
+    pub fn run() {
+        let cfg = parse_args("dispatch", DEFAULT_ITERS);
+        let (read_fd, write_fd) = open_pipe();
+        let handle = match Handle::open(1, write_fd as isize) {
+            Ok(handle) => handle,
+            Err(err) => fail(&err),
+        };
+
+        // Round 0: every arm once, discarded. An idle machine is not yet at a steady
+        // clock, and the first arm to run would otherwise pay for the ramp.
+        for arm in ARMS {
             arm.install();
-            let elapsed = time_roundtrips(&handle, read_fd, arm.header(), cfg.iters);
-            samples[arm as usize].push(elapsed);
+            let _ = time_roundtrips(&handle, read_fd, arm.header(), cfg.iters);
         }
-    }
-    clear_engine_handlers();
 
-    if let Err(err) = handle.close() {
-        fail(&err);
-    }
-    // SAFETY: read_fd is the pipe read end from open_pipe, still open.
-    unsafe {
-        libc::close(read_fd);
-    }
+        let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); ARMS.len()];
+        let mut orders: Vec<String> = Vec::new();
+        for round in 1..=cfg.rounds {
+            let order = round_order(round);
+            let names: Vec<&str> = order.iter().map(|arm| arm.name()).collect();
+            orders.push(format!(
+                "# gusset-bench-rust-round-{round}: {}",
+                names.join(" ")
+            ));
+            for arm in order {
+                arm.install();
+                let elapsed = time_roundtrips(&handle, read_fd, arm.header(), cfg.iters);
+                samples[arm as usize].push(elapsed);
+            }
+        }
+        clear_engine_handlers();
 
-    println!(
-        "# gusset-bench-rust-order: {} rounds after a discarded round 0; each round ran every \
+        if let Err(err) = handle.close() {
+            fail(&err);
+        }
+        // SAFETY: read_fd is the pipe read end from open_pipe, still open.
+        unsafe {
+            libc::close(read_fd);
+        }
+
+        println!(
+            "# gusset-bench-rust-order: {} rounds after a discarded round 0; each round ran every \
          arm once; order alternates (odd rounds as listed, even rounds reversed)",
-        cfg.rounds
-    );
-    for line in &orders {
-        println!("{line}");
-    }
-    for (arm, runs) in ARMS.iter().zip(&samples) {
-        for elapsed in runs {
-            let ns = elapsed.as_secs_f64() * 1e9 / f64::from(cfg.iters);
-            println!(
-                "BenchmarkDispatch/{}\t{}\t{ns:.1} ns/op",
-                arm.name(),
-                cfg.iters
-            );
+            cfg.rounds
+        );
+        for line in &orders {
+            println!("{line}");
+        }
+        for (arm, runs) in ARMS.iter().zip(&samples) {
+            for elapsed in runs {
+                let ns = elapsed.as_secs_f64() * 1e9 / f64::from(cfg.iters);
+                println!(
+                    "BenchmarkDispatch/{}\t{}\t{ns:.1} ns/op",
+                    arm.name(),
+                    cfg.iters
+                );
+            }
         }
     }
+}
+
+#[cfg(unix)]
+fn main() {
+    imp::run();
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("dispatch benchmark is Unix-only");
+    std::process::exit(1);
 }

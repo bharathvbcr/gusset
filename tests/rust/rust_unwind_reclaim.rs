@@ -18,6 +18,7 @@
 //! is installed, so the live counter moves only with Gusset's own buffers. A
 //! plain `Vec<u8>` is not counted here and is not asserted on.
 
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 use std::ptr;

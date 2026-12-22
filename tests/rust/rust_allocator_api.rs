@@ -7,6 +7,7 @@
 //! deltas off the process-global counters, so the checks run in sequence inside
 //! a single test.
 //!
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 mod common;

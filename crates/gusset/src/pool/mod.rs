@@ -648,10 +648,41 @@ impl Handle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 // These tests drive pipe(2)/read(2)/write(2) directly, because the descriptor
 // ownership they check is only observable at the syscall level. The allow is
 // scoped to the test module: `pool` itself stays under the crate-wide
 // `deny(unsafe_code)`, with `pool::sys` the only module permitted unsafe.
 #[allow(unsafe_code)]
 mod tests;
+
+#[cfg(all(test, not(unix)))]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    pub(super) const KILL_TRACE: [u8; 16] = *b"gusset:kill-unit";
+    pub(super) const POST_ENGINE_PANIC_TRACE: [u8; 16] = *b"gusset:post-pnic";
+    pub(super) const DELIVER_PANIC_TRACE: [u8; 16] = *b"gusset:deliv-pnc";
+    pub(super) static DELAY_BEFORE_REMOVE: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DELAY_AFTER_EXIT: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DELAY_BEFORE_CLEAR: AtomicU64 = AtomicU64::new(0);
+    pub(super) static FAILING_WORKER_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn spawn_should_fail() -> bool {
+        false
+    }
+
+    pub(super) fn sigaltstack_should_fail() -> bool {
+        false
+    }
+
+    pub(super) fn force_ticket_only() -> bool {
+        false
+    }
+
+    pub(super) fn injected_delay(_slot: &AtomicU64) {}
+
+    pub(super) fn injected_delay_ms(_slot: &AtomicU64) -> u64 {
+        0
+    }
+}
