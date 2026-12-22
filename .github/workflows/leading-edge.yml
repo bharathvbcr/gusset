@@ -14,10 +14,13 @@ permissions:
 # Set here once and nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
 env:
   GUSSET_REQUIRE_PROBES: '1'
+  # Pinned by date per AGENTS.md; bump together with RUST_NIGHTLY in matrix.yml
+  # and nightly.yml (used only by rust-beta's R14 asan-rust scenario).
+  RUST_NIGHTLY: nightly-2026-12-18
 
 jobs:
   go-rc:
-    name: Go Release Candidate (Rust stable)
+    name: Go Release Candidate (Rust 1.100.1)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -25,10 +28,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Rust Stable
+      - name: Set up Rust 1.100.1
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: llvm-tools
 
       - name: Set up Go baseline
@@ -111,7 +114,7 @@ jobs:
       - name: Run Soak Tests
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
-        run: go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
+        run: go run ./tools/ci/cigate test-filtered -- go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
 
   rust-beta:
     name: Rust Beta (${{ matrix.os }})
@@ -139,17 +142,11 @@ jobs:
           toolchain: beta
           components: clippy, llvm-tools
 
-      # asan-rust in bench/r14/run.sh reads RUST_NIGHTLY from matrix.yml;
-      # installing it here keeps the pin in one place and leaves beta default.
+      # asan-rust in bench/r14/run.sh uses the dated RUST_NIGHTLY pin;
+      # `toolchain install` leaves beta as the default.
       - name: Install pinned nightly for R14 asan-rust scenario
         if: runner.os == 'Linux'
-        run: |
-          nightly="$(sed -n 's/^  RUST_NIGHTLY: *//p' .github/workflows/matrix.yml)"
-          if [ -z "$nightly" ]; then
-            echo "::error::could not read RUST_NIGHTLY from .github/workflows/matrix.yml"
-            exit 1
-          fi
-          rustup toolchain install "$nightly" --profile minimal
+        run: rustup toolchain install "$RUST_NIGHTLY" --profile minimal
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -159,6 +156,7 @@ jobs:
 
       - name: Print toolchain versions
         run: |
+          set -euo pipefail
           rustc --version
           cargo --version
           go version
@@ -180,7 +178,7 @@ jobs:
 
       - name: R14 harness
         run: |
-          set -o pipefail
+          set -euo pipefail
           bench/r14/run.sh | tee r14.txt
           if grep -q '^SKIPPED' r14.txt; then
             echo "::error::an R14 scenario skipped"; exit 1
@@ -217,6 +215,7 @@ jobs:
 
       - name: Print toolchain versions
         run: |
+          set -euo pipefail
           rustc --version
           cargo --version
           go version
@@ -245,6 +244,7 @@ jobs:
 
       - name: Install toolchain
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev
           apk info -v | sort
@@ -256,6 +256,7 @@ jobs:
 
       - name: Print toolchain versions
         run: |
+          set -euo pipefail
           rustc --version
           cargo --version
           go version
@@ -268,12 +269,13 @@ jobs:
 
       - name: Deep recursion and worker stack sizing
         run: |
-          go test -v -timeout 20m \
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
 
       - name: Worker stack is explicitly sized
-        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+        run: go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
 
   report:
     name: Open a toolchain issue on failure
