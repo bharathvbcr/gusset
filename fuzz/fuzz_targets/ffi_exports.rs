@@ -16,18 +16,18 @@
 //! panic that poisons it ends that handle's life and the next call opens a
 //! fresh one, so a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::disallowed_methods)]
 
-use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+use gusset::ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
 use gusset::ffi::{
-    gusset_abi_fields, gusset_abi_layout, gusset_alloc_stats, gusset_buf_alloc, gusset_buf_free,
-    gusset_cancel, gusset_cancel_all, gusset_drain_logs, gusset_handle_close, gusset_handle_open,
-    gusset_handle_ring, gusset_ring_release, gusset_status_free, gusset_submit, gusset_take,
-    AbiLayout,
+    AbiLayout, gusset_abi_fields, gusset_abi_layout, gusset_alloc_stats, gusset_buf_alloc,
+    gusset_buf_free, gusset_cancel, gusset_cancel_all, gusset_drain_logs, gusset_handle_close,
+    gusset_handle_open, gusset_handle_ring, gusset_ring_release, gusset_status_free, gusset_submit,
+    gusset_take,
 };
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
-use gusset::pool::ring::Ring;
 use gusset::pool::MAX_POOL_SIZE;
+use gusset::pool::ring::Ring;
 use gusset::{AllocStats, Handle};
 use libfuzzer_sys::fuzz_target;
 use std::ptr;
@@ -40,7 +40,7 @@ use std::ptr;
 /// gusset crate's tests.
 #[path = "../../crates/gusset/tests/ffi_exports_bound.rs"]
 mod bound;
-use bound::{buf_alloc_len, MAX_JOB_OUTPUT, MAX_LIVE_BYTES, MAX_OPS, MAX_REAL_BUFFER};
+use bound::{MAX_JOB_OUTPUT, MAX_LIVE_BYTES, MAX_OPS, MAX_REAL_BUFFER, buf_alloc_len};
 
 const TAKE_OWNED_FLAG: u64 = 1 << 63;
 
@@ -455,10 +455,10 @@ impl Rig {
                         close_fd(w);
                     }
                     close_fd(r);
-                    if let Some(f) = extra {
-                        if f >= 0 {
-                            close_fd(f);
-                        }
+                    if let Some(f) = extra
+                        && f >= 0
+                    {
+                        close_fd(f);
                     }
                 }
                 11 => {

@@ -5,7 +5,7 @@
 //! `libgusset.a` holds Gusset and this engine, and Go registers the engine
 //! through the one C export below, [`init_uniffi_engine`].
 
-use gusset_core::{register_engine, JobContext, JobOutput};
+use gusset_core::{JobContext, JobOutput, register_engine};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -256,9 +256,9 @@ fn write_string(out: &mut Vec<u8>, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gusset_core::{clear_engine_handlers, CallHeader};
-    use std::sync::atomic::AtomicBool;
+    use gusset_core::{CallHeader, clear_engine_handlers};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     const GOLDEN: &str = include_str!("../../testdata/golden.txt");
 
@@ -363,7 +363,9 @@ mod tests {
         let counter = AtomicI64::new(0);
         let out = run(&[FN_EXECUTE_SLOW_JOB, 0, 0, 0, 0], &counter);
         assert_eq!(out[0], STATUS_SUCCESS);
-        assert!(out.ends_with(&[0, 0, 0, 9, b'c', b'o', b'm', b'p', b'l', b'e', b't', b'e', b'd']));
+        assert!(out.ends_with(&[
+            0, 0, 0, 9, b'c', b'o', b'm', b'p', b'l', b'e', b't', b'e', b'd'
+        ]));
 
         let flag = Arc::new(AtomicBool::new(true));
         let cancelled = JobContext::new(CallHeader::default(), flag);
