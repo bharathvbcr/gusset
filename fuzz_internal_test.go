@@ -49,12 +49,16 @@ import (
 
 // fuzzRecord is one completion as the reader should report it.
 type fuzzRecord struct {
-	ticket uint64
-	data   []byte
-	inline bool
+	ticket    uint64
+	data      []byte
+	inline    bool
+	cancelTag uint64
 }
 
 func (r fuzzRecord) String() string {
+	if r.cancelTag != 0 {
+		return fmt.Sprintf("{t=%#x inline=%v cancelTag=%#x}", r.ticket, r.inline, r.cancelTag)
+	}
 	return fmt.Sprintf("{t=%#x inline=%v data=%x}", r.ticket, r.inline, r.data)
 }
 
@@ -88,6 +92,18 @@ func oracleParse(b []byte) ([]fuzzRecord, oracleEnd) {
 			return out, endEOF
 		}
 		n := binary.NativeEndian.Uint64(b[8:])
+		if isInlineCancelTag(n) {
+			if w&^ffi.InlineRecordFlag == 0 {
+				return out, endCorrupt
+			}
+			out = append(out, fuzzRecord{
+				ticket:    w &^ ffi.InlineRecordFlag,
+				inline:    true,
+				cancelTag: n,
+			})
+			b = b[16:]
+			continue
+		}
 		if n > uint64(ffi.InlineResultMax) {
 			return out, endCorrupt
 		}
@@ -114,6 +130,9 @@ func encodeRecord(r fuzzRecord) []byte {
 		return binary.NativeEndian.AppendUint64(nil, r.ticket)
 	}
 	out := binary.NativeEndian.AppendUint64(nil, r.ticket|ffi.InlineRecordFlag)
+	if r.cancelTag != 0 {
+		return binary.NativeEndian.AppendUint64(out, r.cancelTag)
+	}
 	out = binary.NativeEndian.AppendUint64(out, uint64(len(r.data)))
 	out = append(out, r.data...)
 	for len(out)%8 != 0 {
@@ -249,7 +268,7 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 	defer close(stop)
 	go func() {
 		for i := 0; ; i++ {
-			tk, d, in, _, err := tr.next()
+			tk, d, in, tag, err := tr.next()
 			if err != nil {
 				steps <- step{err: err}
 				return
@@ -262,12 +281,16 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 				steps <- step{err: fmt.Errorf("bare ticket %#x carried %d bytes", tk, len(d))}
 				return
 			}
+			if tag != 0 && (!in || len(d) != 0 || !isInlineCancelTag(tag)) {
+				steps <- step{err: fmt.Errorf("ticket %#x invalid cancelTag %#x (inline=%v len=%d)", tk, tag, in, len(d))}
+				return
+			}
 			if tr.start < 0 || tr.start > tr.end || tr.end > len(tr.buf) {
 				steps <- step{err: fmt.Errorf("reader cursor out of range: start %d end %d", tr.start, tr.end)}
 				return
 			}
-			rec := fuzzRecord{ticket: tk, inline: in}
-			if in {
+			rec := fuzzRecord{ticket: tk, inline: in, cancelTag: tag}
+			if in && tag == 0 {
 				rec.data = append([]byte{}, d...)
 			}
 			select {
@@ -301,7 +324,7 @@ func sameRecords(a, b []fuzzRecord) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].ticket != b[i].ticket || a[i].inline != b[i].inline || !bytes.Equal(a[i].data, b[i].data) {
+		if a[i].ticket != b[i].ticket || a[i].inline != b[i].inline || a[i].cancelTag != b[i].cancelTag || !bytes.Equal(a[i].data, b[i].data) {
 			return false
 		}
 	}
@@ -347,9 +370,13 @@ func FuzzTicketReaderPipeSplitReads(f *testing.F) {
 	full := encodeRecord(fuzzRecord{ticket: 1 << 40, data: bytes.Repeat([]byte{0xAB}, ffi.InlineResultMax), inline: true})
 	bad := binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, 3|ffi.InlineRecordFlag), uint64(ffi.InlineResultMax+1))
 	huge := binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, 3|ffi.InlineRecordFlag), ^uint64(0))
+	cancel := encodeRecord(fuzzRecord{ticket: 11, inline: true, cancelTag: ffi.InlineCancelShutdown})
+	badCancel := binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, ffi.InlineRecordFlag), ffi.InlineCancelExplicit)
 	f.Add([]byte{}, []byte{}, true)
 	f.Add(bare, []byte{1}, true)
 	f.Add(append(append([]byte{}, bare...), inl...), []byte{3, 5, 0x81}, false)
+	f.Add(append(append([]byte{}, bare...), cancel...), []byte{3, 7}, true)
+	f.Add(badCancel, []byte{5}, false)
 	f.Add(bytes.Repeat(full, 12), []byte{0x3F, 0x07, 0xC1}, true) // > 512 B buffer, reads end mid-record
 	f.Add(append(append([]byte{}, inl...), bad...), []byte{16}, true)
 	f.Add(huge, []byte{9}, false)
@@ -364,9 +391,11 @@ func FuzzTicketReaderPipeSplitReads(f *testing.F) {
 }
 
 // recordsFromFuzz decodes fuzz bytes into well-formed records: per record a
-// kind byte (bit 0: inline), a 7-byte ticket, and for inline a length byte
-// (mod InlineResultMax+1) followed by that many payload bytes.
+// kind byte (low 2 bits: 1=inline data, 2=inline cancel tag, else bare), a
+// 7-byte ticket, and for inline data a length byte (mod InlineResultMax+1)
+// followed by that many payload bytes.
 func recordsFromFuzz(b []byte) []fuzzRecord {
+	cancelTags := [3]uint64{ffi.InlineCancelExplicit, ffi.InlineCancelDeadline, ffi.InlineCancelShutdown}
 	var out []fuzzRecord
 	for len(b) >= 8 {
 		kind := b[0]
@@ -375,7 +404,8 @@ func recordsFromFuzz(b []byte) []fuzzRecord {
 		b = b[8:]
 		// A ticket is never 0: tickets start at 1 and the reader refuses 0.
 		rec := fuzzRecord{ticket: max(1, binary.LittleEndian.Uint64(tb[:])&^ffi.InlineRecordFlag)}
-		if kind&1 == 1 {
+		switch kind & 3 {
+		case 1:
 			rec.inline = true
 			n := 0
 			if len(b) > 0 {
@@ -385,6 +415,9 @@ func recordsFromFuzz(b []byte) []fuzzRecord {
 			n = min(n, len(b))
 			rec.data = append([]byte{}, b[:n]...)
 			b = b[n:]
+		case 2:
+			rec.inline = true
+			rec.cancelTag = cancelTags[int(kind>>2)%len(cancelTags)]
 		}
 		out = append(out, rec)
 	}
