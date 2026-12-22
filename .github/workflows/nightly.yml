@@ -115,6 +115,7 @@ jobs:
       # When supported by the pinned nightly, assert that gusset refuses it.
       - name: Refuse panic=immediate-abort on nightly (R2)
         run: |
+          set -euo pipefail
           if rustc -Zunstable-options -C panic=immediate-abort --print cfg >/dev/null 2>&1; then
             if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset 2>err.txt; then
               echo "::error::panic=immediate-abort succeeded; R2 requires panic = 'unwind'"
@@ -233,6 +234,7 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
         run: |
+          set -euo pipefail
           cargo test --locked -p gusset --features tracing --target x86_64-unknown-linux-gnu \
             --test rust_tracing
 
@@ -323,7 +325,16 @@ jobs:
             --test take_ownership --test hygiene_baseline \
             --test handle_fd_reuse --test rust_status_overwrite \
             --test rust_worker_containment \
-            --test rust_c_unwind_boundary --test rust_fd_ownership
+            --test rust_c_unwind_boundary --test panic_hook_hardening
+
+      - name: Run the opt-in tracing suite under TSan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std --features tracing \
+            --target ${{ matrix.target }} --test rust_tracing
 
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found

@@ -1,3 +1,5 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
+
 package ipc
 
 import (
@@ -348,10 +350,11 @@ func TestParity_InProcessProcSupervisor(t *testing.T) {
 				t.Fatalf("Wait after Discard err = %v, want ErrUnknownTicket", err)
 			}
 
-			// 5. Inline > 4 KiB refused with ErrInputTooLarge
+			// 5. Inline > 4 KiB refused with ErrInputTooLarge. Submit, not Call:
+			// Handle.Call spills a large input to a Rust buffer instead.
 			big := make([]byte, maxInlineInput+1)
-			if _, err := c.Call(ctx, big); !errors.Is(err, gusset.ErrInputTooLarge) {
-				t.Fatalf("oversized inline Call err = %v, want ErrInputTooLarge", err)
+			if _, err := c.Submit(ctx, big); !errors.Is(err, gusset.ErrInputTooLarge) {
+				t.Fatalf("oversized inline Submit err = %v, want ErrInputTooLarge", err)
 			}
 
 			// 6. Close and verify ErrClosed

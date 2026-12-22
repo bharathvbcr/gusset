@@ -168,7 +168,13 @@ func (g *GussetTransport) callTurnBuffer(ctx context.Context, req []byte) (*guss
 		if err != nil {
 			return nil, mapGussetError(err)
 		}
-		copy(inBuf.Bytes(), req)
+		if err := inBuf.Write(func(dst []byte) error {
+			copy(dst, req)
+			return nil
+		}); err != nil {
+			_ = inBuf.Free()
+			return nil, mapGussetError(err)
+		}
 		outBuf, err := g.handle.CallBuffer(ctx, inBuf)
 		_ = inBuf.Free()
 		if err != nil {
@@ -234,6 +240,7 @@ func (g *GussetTransport) CallFramed(ctx context.Context, fnID uint8, args []byt
 			return nil, err
 		}
 
+		//lint:ignore SA1019 onChunk receives this view; Buffer.Read would run it under the buffer locks and deadlock a callback that frees or closes.
 		raw := outBuf.Bytes()
 		if len(raw) < 1 {
 			_ = outBuf.Free()

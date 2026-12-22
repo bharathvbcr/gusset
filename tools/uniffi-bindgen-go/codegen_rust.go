@@ -120,18 +120,27 @@ pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutp
 	b.WriteString("}\n\n")
 
 	// Framed yield-resume start dispatcher
-	b.WriteString("fn dispatch_framed_start(ctx: &JobContext, fn_id: u8, mut payload: &[u8]) -> Result<TurnOutput, String> {\n")
+	b.WriteString("fn dispatch_framed_start(\n    ctx: &JobContext,\n    fn_id: u8,\n    mut payload: &[u8],\n) -> Result<TurnOutput, String> {\n")
 	b.WriteString("    let _ = (ctx, &mut payload);\n")
 	b.WriteString("    match fn_id {\n")
 	for _, fn := range meta.Functions {
 		if fn.Mode == "direct" {
 			continue
 		}
+		var arm bytes.Buffer
+		writeRustFramedArm(&arm, meta, fn)
+		body := strings.TrimSpace(arm.String())
+		inline := fmt.Sprintf("        FN_%s => %s,\n", strings.ToUpper(fn.Name), body)
+		if !strings.ContainsAny(body, "\n;") && len(inline) <= 101 {
+			// rustfmt drops the braces around a lone expression that fits.
+			b.WriteString(inline)
+			continue
+		}
 		fmt.Fprintf(&b, "        FN_%s => {\n", strings.ToUpper(fn.Name))
-		writeRustFramedArm(&b, meta, fn)
+		b.Write(arm.Bytes())
 		b.WriteString("        }\n")
 	}
-	b.WriteString("        unknown => Err(format!(\"uniffi: unknown framed function opcode {}\", unknown)),\n")
+	b.WriteString("        unknown => Err(format!(\n            \"uniffi: unknown framed function opcode {}\",\n            unknown\n        )),\n")
 	b.WriteString("    }\n")
 	b.WriteString("}\n\n")
 

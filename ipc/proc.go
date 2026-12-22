@@ -646,23 +646,34 @@ func (p *Proc) submitAnyCounted(ctx context.Context, in any) (id uint64, unsent 
 		if v == nil {
 			return 0, true, gusset.ErrNilBuffer
 		}
-		data := v.Bytes()
-		if data == nil {
-			return 0, true, gusset.ErrNilBuffer
-		}
-		if len(data) <= maxInlineInput {
-			inline = append([]byte(nil), data...)
-		} else if p.shm != nil {
+		seen := false
+		rerr := v.Read(func(data []byte) error {
+			if data == nil {
+				return nil
+			}
+			seen = true
+			if len(data) <= maxInlineInput {
+				inline = append([]byte(nil), data...)
+				return nil
+			}
+			if p.shm == nil {
+				return gusset.ErrInputTooLarge
+			}
 			tb, aerr := p.shm.adoptBytes(data)
 			if aerr != nil {
-				return 0, true, aerr
+				return aerr
 			}
 			tempBuf = tb
 			ref = &shmRef{File: tb.file, Len: len(data)}
-		} else {
-			return 0, true, gusset.ErrInputTooLarge
+			return nil
+		})
+		if !seen {
+			// Freed, closed or empty: refused as before.
+			return 0, true, gusset.ErrNilBuffer
 		}
-		runtime.KeepAlive(v)
+		if rerr != nil {
+			return 0, true, rerr
+		}
 	default:
 		return 0, true, errors.New("gusset: input must be []byte or *Buffer")
 	}

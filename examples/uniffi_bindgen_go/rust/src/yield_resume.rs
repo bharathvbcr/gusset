@@ -148,7 +148,11 @@ impl CallbackLoopCont {
 }
 
 impl Continuation for CallbackLoopCont {
-    fn resume(mut self: Box<Self>, ctx: &JobContext, mut input: &[u8]) -> Result<TurnOutput, String> {
+    fn resume(
+        mut self: Box<Self>,
+        ctx: &JobContext,
+        mut input: &[u8],
+    ) -> Result<TurnOutput, String> {
         ctx.check()?;
         self.last_reply = read_string(&mut input)?;
         self.remaining -= 1;

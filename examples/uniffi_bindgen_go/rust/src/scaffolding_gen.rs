@@ -147,7 +147,11 @@ pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Stri
     }
 }
 
-fn dispatch_framed_start(ctx: &JobContext, fn_id: u8, mut payload: &[u8]) -> Result<TurnOutput, String> {
+fn dispatch_framed_start(
+    ctx: &JobContext,
+    fn_id: u8,
+    mut payload: &[u8],
+) -> Result<TurnOutput, String> {
     let _ = (ctx, &mut payload);
     match fn_id {
         FN_STREAM_BYTES => {
@@ -170,10 +174,11 @@ fn dispatch_framed_start(ctx: &JobContext, fn_id: u8, mut payload: &[u8]) -> Res
             let count = read_i32(&mut payload)?;
             crate::invoke_host_callbacks(key, count)
         }
-        FN_PANIC_ON_RESUME => {
-            crate::panic_on_resume()
-        }
-        unknown => Err(format!("uniffi: unknown framed function opcode {}", unknown)),
+        FN_PANIC_ON_RESUME => crate::panic_on_resume(),
+        unknown => Err(format!(
+            "uniffi: unknown framed function opcode {}",
+            unknown
+        )),
     }
 }
 

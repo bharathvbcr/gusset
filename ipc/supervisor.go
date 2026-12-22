@@ -465,7 +465,11 @@ func validateInput(in any) error {
 		}
 		return nil
 	case *gusset.Buffer:
-		if v == nil || v.Bytes() == nil {
+		live := false
+		if err := v.Read(func(data []byte) error {
+			live = data != nil
+			return nil
+		}); err != nil || !live {
 			return gusset.ErrNilBuffer
 		}
 		return nil

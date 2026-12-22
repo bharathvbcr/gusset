@@ -306,11 +306,15 @@ func runRequest(ctx context.Context, h Caller, shmDir string, req *request) ([]b
 				return nil, err
 			}
 			defer func() { _ = buf.Free() }()
-			dst := buf.Bytes()
-			if len(dst) < len(payload) {
-				return nil, errors.New("ipc: worker buffer view is short")
+			if err := buf.Write(func(dst []byte) error {
+				if len(dst) < len(payload) {
+					return errors.New("ipc: worker buffer view is short")
+				}
+				copy(dst, payload)
+				return nil
+			}); err != nil {
+				return nil, err
 			}
-			copy(dst, payload)
 			ticket, err := h.Submit(ctx, buf)
 			if err != nil {
 				return nil, err
@@ -321,10 +325,14 @@ func runRequest(ctx context.Context, h Caller, shmDir string, req *request) ([]b
 				return nil, err
 			}
 			defer func() { _ = outBuf.Free() }()
-			view := outBuf.Bytes()
-			out := make([]byte, len(view))
-			copy(out, view)
-			runtime.KeepAlive(outBuf)
+			var out []byte
+			if err := outBuf.Read(func(view []byte) error {
+				out = make([]byte, len(view))
+				copy(out, view)
+				return nil
+			}); err != nil {
+				return nil, err
+			}
 			return out, nil
 		}
 	}

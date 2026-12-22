@@ -100,6 +100,7 @@ jobs:
       # in lib.rs must reject them before producing libgusset.a.
       - name: Refuse panic=abort profile override (R2)
         run: |
+          set -euo pipefail
           if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
             echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
             exit 1
