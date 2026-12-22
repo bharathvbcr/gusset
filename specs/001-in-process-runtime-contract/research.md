@@ -17,7 +17,7 @@
 
 ## 3. Navigation Evidence
 
-- Waylode Insights (`waylode_insights`, `waylode_collision_risk` on `Makefile`) answered `ok: true` for one worktree with no collisions. Its `changes` facet counted 17 dirty files, which includes this spec's own new files plus the three pre-existing dirty files (`CONTRIBUTING.md`, `DCO.txt`, `NOTICE`).
+- Waylode Insights (`waylode_insights`, `waylode_collision_risk` on `Makefile`) answered `ok: true` for one worktree with no collisions.
 - DevMap: `devmap status` reports a built index (generation 1056, 3120 symbols, 298 files) but `source_freshness: false` ("source tree differs from the indexed generation"), and the exported artifacts lag one generation. Paths and symbols cited here were therefore confirmed with `rg` and direct reads, not with the graph. That is a recorded gap, not a graph confirmation.
 
 ## 4. Unverified
