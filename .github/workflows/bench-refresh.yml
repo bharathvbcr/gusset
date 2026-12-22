@@ -45,7 +45,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_NIGHTLY: nightly-2026-10-05
+  RUST_NIGHTLY: nightly-2026-12-18
 
 jobs:
   bench-baseline:
@@ -83,7 +83,7 @@ jobs:
 
       - name: Verify bare-metal host readiness
         run: |
-          set -eu
+          set -euo pipefail
           go version
           rustc --version
           if [ "$(uname -s)" = "Linux" ] && [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
@@ -97,14 +97,14 @@ jobs:
 
       - name: Install pinned benchstat
         run: |
-          set -eu
+          set -euo pipefail
           . tools/ci/versions.env
           go install "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Build Rust release archive
         run: |
-          set -eu
+          set -euo pipefail
           cargo build --locked --release
           go generate ./internal/ffi
 
@@ -112,7 +112,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
-          set -eu
+          set -euo pipefail
           make bench
           make bench-crossover THREAD_PRESSURE_COUNT=6
           make bench-scaling
@@ -123,7 +123,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
-          set -eu
+          set -euo pipefail
           mkdir -p bench/results/targeted
           COUNT=6 BENCHTIME=1s ./bench/record.sh \
             "bench/results/targeted/${PLATFORM}-completion-transport.txt" \
@@ -143,7 +143,7 @@ jobs:
 
       - name: Validate strict toolchain floors and sample counts
         run: |
-          set -eu
+          set -euo pipefail
           go run ./tools/benchdoc -strict-floors
           go run ./tools/benchplot -strict-floors -strict-samples
           make docs-check
@@ -202,14 +202,14 @@ jobs:
 
       - name: Install pinned benchstat
         run: |
-          set -eu
+          set -euo pipefail
           . tools/ci/versions.env
           go install "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Build Go 1.28/tip from Go 1.27.5 bootstrap
         run: |
-          set -eu
+          set -euo pipefail
           bootstrap="$(go env GOROOT)"
           echo "GO_BASE_BIN=$(command -v go)" >> "$GITHUB_ENV"
           rm -rf "$HOME/gotip"
@@ -221,7 +221,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
-          set -eu
+          set -euo pipefail
           mkdir -p bench/results/toolchains
           cargo +1.100 build --locked --release
           go generate ./internal/ffi
@@ -236,7 +236,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
-          set -eu
+          set -euo pipefail
           mkdir -p bench/results/toolchains
           COUNT=6 BENCHTIME=1s \
             RECORD_VARIANTS="rust1.100=. rust-beta=." \
@@ -249,7 +249,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
-          set -eu
+          set -euo pipefail
           mkdir -p bench/results/toolchains
           COUNT=6 BENCHTIME=1s \
             RECORD_VARIANTS="rust1.100=. rust-nightly=." \
@@ -260,7 +260,7 @@ jobs:
 
       - name: Render cross-toolchain benchstat tables and gate >10% regressions
         run: |
-          set -eu
+          set -euo pipefail
           go run ./tools/benchdoc -toolchains bench/results/toolchains -regress-threshold 10
 
       - name: Upload certified cross-toolchain artifacts
