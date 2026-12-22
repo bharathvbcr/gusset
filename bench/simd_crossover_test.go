@@ -1,5 +1,7 @@
 //go:build goexperiment.simd
 
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
+
 package bench_test
 
 // Go 1.27's portable SIMD (GOEXPERIMENT=simd) versus a Gusset round trip, on

@@ -1,5 +1,7 @@
 //go:build gusset_uniffi_engine
 
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
+
 package uniffi_bindgen_go_test
 
 import (
