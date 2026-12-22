@@ -33,7 +33,7 @@ concurrency:
 
 # Pinned by date per AGENTS.md; bump together with RUST_NIGHTLY in nightly.yml.
 env:
-  RUST_NIGHTLY: nightly-2026-10-05
+  RUST_NIGHTLY: nightly-2026-12-18
   # Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
   # skipping, so a probe that did not run cannot read as a pass. Set here and
   # nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
@@ -42,7 +42,9 @@ env:
 jobs:
   unit:
     name: Unit & Pitfalls (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -60,7 +62,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: clippy, rustfmt, llvm-tools
 
       - name: Set up Go
@@ -101,6 +103,7 @@ jobs:
       - name: Build and test the uniffi example engine
         if: success() || failure()
         run: |
+          set -euo pipefail
           cargo clippy --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets -- -D warnings
           cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 
@@ -131,9 +134,10 @@ jobs:
         env:
           GOEXPERIMENT: simd
         run: |
+          set -euo pipefail
           go vet ./...
           go test -timeout 10m ./...
-          go test -run SIMD -count=1 ./bench
+          go run ./tools/ci/cigate test-filtered -- go test -run SIMD -count=1 ./bench
 
       # bench/record.sh is the one way a benchmark figure is recorded, and its
       # guards (the lock and its takeover, signal cleanup, the zero-row and COUNT
@@ -154,7 +158,9 @@ jobs:
   # keep it when the floor patch moves.
   go-floor:
     name: Go 1.27 floor
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -164,7 +170,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -182,6 +188,7 @@ jobs:
         env:
           GOTOOLCHAIN: local
         run: |
+          set -euo pipefail
           go vet ./...
           go test -timeout 10m ./...
 
@@ -195,7 +202,9 @@ jobs:
   # both suites against it.
   rust-floor:
     name: Rust 1.100 floor
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -225,6 +234,7 @@ jobs:
 
       - name: Rust and Go tests on the floor
         run: |
+          set -euo pipefail
           cargo test --locked --workspace
           go test -timeout 10m ./...
 
@@ -234,7 +244,9 @@ jobs:
   # interop stress under the race detector, on Linux and macOS.
   allocator-api:
     name: Allocator API (Rust 1.100, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -281,7 +293,7 @@ jobs:
 
       - name: Go interop stress under the race detector
         if: success() || failure()
-        run: go test -race -run 'TestInterop' -count=3 -timeout 15m ./tests/pitfalls/
+        run: go run ./tools/ci/cigate test-filtered -- go test -race -run 'TestInterop' -count=3 -timeout 15m ./tests/pitfalls/
 
   # Every step is one `tools/ci/lint.sh <step>`, the same pipeline `make lint`
   # runs, with the tool versions pinned in tools/ci/versions.env. Each step is
@@ -292,8 +304,12 @@ jobs:
   # `always()`: a cancelled run should stop, not keep going.)
   lint:
     name: Lint & Boundary Audits
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
+    # 30, not 20: the check-specs step builds the pinned devcouncil CLI (a
+    # release Rust staticlib plus a Go binary) before it validates specs/.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -302,7 +318,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: clippy, rustfmt, llvm-tools
 
       # The exact Go patch go.mod declares, so govulncheck scans that
@@ -367,9 +383,33 @@ jobs:
         if: success() || failure()
         run: tools/ci/lint.sh cargo-deny
 
+      # DevCouncil 7-layer specification schema and strictness gate. Builds the
+      # pinned devcouncil CLI from bharathvbcr/DevCouncil against this checkout
+      # and runs `make check-specs`; fails loudly if install or validation fails.
+      - name: Check specs (devcouncil)
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          . tools/ci/versions.env
+          work="$RUNNER_TEMP/devcouncil-build"
+          rm -rf "$work"
+          mkdir -p "$work/DevCouncil" "$work/bin"
+          ln -s "$GITHUB_WORKSPACE" "$work/gusset"
+          git -C "$work/DevCouncil" init -q
+          git -C "$work/DevCouncil" fetch -q --depth 1 https://github.com/bharathvbcr/DevCouncil.git "$DEVCOUNCIL_COMMIT"
+          git -C "$work/DevCouncil" checkout -q FETCH_HEAD
+          RUSTUP_TOOLCHAIN=1.100.1 cargo build --release --locked \
+            --manifest-path "$work/DevCouncil/rust/gusset-engine/Cargo.toml" \
+            --target-dir "$work/DevCouncil/rust/gusset-engine/target"
+          eval "$("$work/DevCouncil/rust/gusset-engine/cgo-env.sh" --no-build --export)"
+          (cd "$work/DevCouncil/backend/go_orchestrator" && go build -o "$work/bin/devcouncil" ./cmd/devcouncil)
+          PATH="$work/bin:$PATH" make check-specs
+
   cgocheck2:
     name: cgocheck2 (R6, R16)
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -377,7 +417,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.5'
@@ -394,7 +434,9 @@ jobs:
 
   memlimit:
     name: Memory Limit Bridge
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -402,7 +444,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.5'
@@ -413,13 +455,16 @@ jobs:
         run: go generate ./internal/ffi
       - name: Allocator stats and AdviseMemoryLimit under a Go heap cap
         run: |
-          GOMEMLIMIT=256MiB go test -v -count=1 \
+          set -euo pipefail
+          GOMEMLIMIT=256MiB go run ./tools/ci/cigate test-filtered -- go test -v -count=1 \
             -run 'TestPitfall_AllocatorStatsAndLimit|TestMemLimit' \
             -timeout 10m ./tests/pitfalls/
 
   soak:
     name: Thread-Cap Soak (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -433,7 +478,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           # llvm-tools: the staging step removes the archive's LTO sections with
           # its llvm-objcopy, and darwin has no other objcopy.
           components: llvm-tools
@@ -456,12 +501,25 @@ jobs:
       - name: Run Soak Tests
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
-        run: go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
+        run: go run ./tools/ci/cigate test-filtered -- go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
 
+  # The x86-64 leg keeps the exact name "Race & Aggressive GC": it is a
+  # required status check on main, and a renamed check never reports, so a PR
+  # waits on it forever. The arm64 leg is a new, non-required check.
   race:
-    name: Race & Aggressive GC
-    runs-on: ubuntu-latest
+    name: ${{ matrix.label }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Race & Aggressive GC
+          - os: ubuntu-24.04-arm
+            label: Race & Aggressive GC (ubuntu-24.04-arm)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -470,7 +528,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -483,6 +541,11 @@ jobs:
 
       - name: Stage the archive cgo links
         run: go generate ./internal/ffi
+
+      # Fail-closed tiered E2E acceptance gate: verifies every tier 1-5 runs at
+      # least one top-level test and emits structured JSON.
+      - name: Tiered E2E Acceptance Gate
+        run: go run ./tools/ci/acceptance -tier all -json
 
       # The root package is included: the chaos hammer and the waiter-handoff
       # and drain-exit tests live there, and race plus GOGC=1 is what found the
@@ -501,7 +564,9 @@ jobs:
   # sealed engine beside libgusset.a, fails here instead of in an adopter.
   r14:
     name: R14 sealed staticlibs (${{ matrix.os }}, ${{ matrix.linker }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -527,6 +592,7 @@ jobs:
       - name: Install system LLD
         if: matrix.linker == 'lld'
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends lld
 
@@ -545,7 +611,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           # llvm-tools: the gussetseal tests below include -strip-lto and -stage,
           # which need an objcopy; darwin has none but this component's.
           components: llvm-tools
@@ -563,6 +629,7 @@ jobs:
       - name: Add x86_64-apple-darwin (Rosetta leg)
         if: runner.os == 'macOS'
         run: |
+          set -euo pipefail
           arch -x86_64 /usr/bin/true || { echo "::error::Rosetta is not available"; exit 1; }
           rustup target add x86_64-apple-darwin
           rustup target add --toolchain 1.97 x86_64-apple-darwin
@@ -579,7 +646,7 @@ jobs:
       # tee would hide a failure.
       - name: ltostrip and gussetseal tests
         run: |
-          set -o pipefail
+          set -euo pipefail
           go test -count=1 -v ./internal/ltostrip ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
             echo "::error::an ltostrip or gussetseal test skipped"; exit 1
@@ -593,7 +660,7 @@ jobs:
         env:
           R14_LINKER: ${{ matrix.linker }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           bench/r14/run.sh | tee r14.txt
           if grep -q '^SKIPPED' r14.txt; then
             echo "::error::an R14 scenario skipped"; exit 1
@@ -606,7 +673,7 @@ jobs:
           R14_LINKER: ${{ matrix.linker }}
           GOARCH: amd64
         run: |
-          set -o pipefail
+          set -euo pipefail
           bench/r14/run.sh | tee r14-x86.txt
           if grep -q '^SKIPPED' r14-x86.txt; then
             echo "::error::an R14 scenario skipped"; exit 1
@@ -657,10 +724,8 @@ jobs:
       matrix:
         include:
           - name: stable-gnu
-            rust: stable
             linker: gnu
           - name: stable-lld
-            rust: stable
             linker: lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -671,9 +736,9 @@ jobs:
       # against its published sha256, not Alpine's `rustup` package.
       - name: Install toolchain
         env:
-          RUST_TOOLCHAIN: ${{ matrix.rust }}
           R14_LINKER: ${{ matrix.linker }}
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils
           if [ "$R14_LINKER" = "lld" ]; then
@@ -683,7 +748,7 @@ jobs:
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
-          /tmp/rustup-init -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal
+          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal
           for attempt in 1 2 3; do
             if "$HOME/.cargo/bin/rustup" toolchain install 1.97 --profile minimal; then
               break
@@ -697,7 +762,7 @@ jobs:
 
       - name: ltostrip and gussetseal tests
         run: |
-          set -o pipefail
+          set -euo pipefail
           go test -count=1 -v ./internal/ltostrip ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
             echo "::error::an ltostrip or gussetseal test skipped"; exit 1
@@ -707,7 +772,7 @@ jobs:
         env:
           R14_LINKER: ${{ matrix.linker }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           bench/r14/run.sh | tee r14.txt
           if grep -q '^SKIPPED' r14.txt; then
             echo "::error::an R14 scenario skipped"; exit 1
@@ -744,13 +809,14 @@ jobs:
       # pinned, checksummed rustup-init are explained at the r14-musl job.
       - name: Install toolchain
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev
           apk info -v | sort
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
-          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build Rust release
@@ -764,7 +830,8 @@ jobs:
 
       - name: Deep recursion and worker stack sizing
         run: |
-          go test -v -timeout 20m \
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
 
@@ -772,11 +839,13 @@ jobs:
       # fails loudly if the explicit 8 MiB request were ever dropped, instead of
       # waiting for a deep engine to overflow 128 KiB in production.
       - name: Worker stack is explicitly sized
-        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+        run: go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
 
   cross:
     name: Cross-compile (supported platform set)
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -784,7 +853,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           targets: >-
             x86_64-unknown-linux-gnu,
             aarch64-unknown-linux-gnu,
@@ -802,6 +871,7 @@ jobs:
 
       - name: Windows must fail with a named error, not a symbol cascade
         run: |
+          set -euo pipefail
           rustup target add x86_64-pc-windows-msvc
           if cargo check --locked -p gusset --target x86_64-pc-windows-msvc 2>err.txt; then
             echo "::error::a Windows build succeeded; docs/platforms.md says it cannot"
@@ -819,6 +889,7 @@ jobs:
       # that did not see the named refusal is that hole again.
       - name: FreeBSD must fail with a named error, not a symbol cascade
         run: |
+          set -euo pipefail
           rustup target add x86_64-unknown-freebsd
           if cargo check --locked -p gusset --target x86_64-unknown-freebsd 2>err.txt; then
             echo "::error::a FreeBSD build succeeded; docs/platforms.md says it cannot"
@@ -838,6 +909,7 @@ jobs:
 
       - name: illumos must fail with a named error, not a symbol cascade
         run: |
+          set -euo pipefail
           rustup target add x86_64-unknown-illumos
           if cargo check --locked -p gusset --target x86_64-unknown-illumos 2>err.txt; then
             echo "::error::an illumos build succeeded; docs/platforms.md says it cannot"
@@ -863,6 +935,7 @@ jobs:
 
       - name: Non-cgo and Windows Go builds must fail with a named error
         run: |
+          set -euo pipefail
           if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then
             echo "::error::a CGO_ENABLED=0 build succeeded; docs/platforms.md says it cannot"
             exit 1
@@ -885,7 +958,9 @@ jobs:
 
   bench:
     name: Benchmarks (R15)
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     # The slowest green run took 17 min with ./bench alone. Gating the root and
     # isolate packages adds about 10 min: 20 more runs of the 15-row
     # CompletionTransport table and the two Call benchmarks at 1 s per row,
@@ -908,7 +983,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.5'
@@ -916,6 +991,7 @@ jobs:
 
       - name: Install benchstat
         run: |
+          set -euo pipefail
           . tools/ci/versions.env
           go install "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION"
 
@@ -1076,12 +1152,15 @@ jobs:
       - name: Fail when nothing was compared
         if: (success() || failure()) && env.BENCH_NOT_COMPARED == '1'
         run: |
+          set -euo pipefail
           echo "::error title=Benchmark regression gate did not run::NOT COMPARED, failing the job; set allow_no_base on a manual run to accept this."
           exit 1
 
   fuzz:
     name: Fuzz the FFI boundary
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     # 13 targets; a per-push smoke. The nightly go-fuzz job runs each longer.
     timeout-minutes: 30
     steps:
@@ -1090,7 +1169,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.5'
