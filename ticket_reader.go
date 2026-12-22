@@ -42,19 +42,6 @@ const ticketReaderSpin = 50 * time.Microsecond
 // It is the ceiling, not a fixed window: see ticketReader.gapEWMA.
 const ticketReaderSpinBusy = 200 * time.Microsecond
 
-// ticketReaderSpinHot is the initial hot burst of a quiet poll during which
-// the reader does not call runtime.Gosched(). Measured from lastTicket (which
-// includes delivery and next-call submit overhead), 15 us keeps fast noop and
-// sub-10 us calls completely off the Gosched/wakep path on both Apple Silicon
-// and slower cloud VMs, while longer jobs fall back to yielding every
-// ticketReaderYieldStride polls instead of burning a full core or triggering
-// per-poll runtime.wakep storms.
-const ticketReaderSpinHot = 15 * time.Microsecond
-
-// ticketReaderYieldStride is the poll cadence at which a quiet reader yields
-// after ticketReaderSpinHot elapses (must be a power of two).
-const ticketReaderYieldStride = 8
-
 // ticketReader reads completion records, several per system call.
 //
 // It used to be one io.ReadFull of 8 bytes per ticket, which under parallel
@@ -223,19 +210,14 @@ func (tr *ticketReader) overflowPending() bool {
 func (tr *ticketReader) waitRing() error {
 	if !tr.lastTicket.IsZero() {
 		budget := tr.spinBudget()
-		hot := true
 		for i := 0; ; i++ {
 			if tr.ringReady() || tr.overflowPending() {
 				return nil
 			}
-			if i&7 == 7 {
-				spent := time.Since(tr.lastTicket)
-				if spent >= budget {
-					break
-				}
-				hot = spent < ticketReaderSpinHot
+			if i&7 == 7 && time.Since(tr.lastTicket) >= budget {
+				break
 			}
-			tr.pollPause(hot, i)
+			tr.pollPause()
 		}
 	}
 	waiting := (*uint32)(unsafe.Add(tr.ring.Shared, ffi.RingOffWaiting))
@@ -355,18 +337,12 @@ func (tr *ticketReader) fill(p []byte) (int, error) {
 // reader's own yields.
 //
 // So for low-concurrency calls with spare Ps (maxQuietCallers) the reader
-// polls quietly for a short hot burst (ticketReaderSpinHot), then falls back
-// to yielding every ticketReaderYieldStride polls instead of every single
-// poll; drainPipe also yields once after a delivery that readied a parked
-// waiter (handOff). With one or two Ps quiet polling stays disabled, and under
-// higher parallel load (> maxQuietCallers) the reader yields every poll as
-// before.
-func (tr *ticketReader) pollPause(hot bool, poll int) {
+// polls quietly without yielding during its spin budget, and drainPipe yields
+// once after a delivery that readied a parked waiter (handOff). With one or
+// two Ps quiet polling stays disabled, and under higher parallel load
+// (> maxQuietCallers) the reader yields every poll as before.
+func (tr *ticketReader) pollPause() {
 	if tr.yieldsEachPoll() {
-		runtime.Gosched()
-		return
-	}
-	if !hot && poll&(ticketReaderYieldStride-1) == ticketReaderYieldStride-1 {
 		runtime.Gosched()
 	}
 }
@@ -398,7 +374,7 @@ func (tr *ticketReader) completed() {
 
 // readOnce is the RawConn.Read callback: true when done, false to park.
 func (tr *ticketReader) readOnce(fd uintptr) bool {
-	for i := 0; ; i++ {
+	for {
 		m, e := syscall.Read(int(fd), tr.dst)
 		switch {
 		case m > 0:
@@ -416,12 +392,9 @@ func (tr *ticketReader) readOnce(fd uintptr) bool {
 			case readPark:
 				return false
 			}
-			if !tr.lastTicket.IsZero() {
-				spent := time.Since(tr.lastTicket)
-				if spent < tr.spinBudget() {
-					tr.pollPause(spent < ticketReaderSpinHot, i)
-					continue
-				}
+			if !tr.lastTicket.IsZero() && time.Since(tr.lastTicket) < tr.spinBudget() {
+				tr.pollPause()
+				continue
 			}
 			return false // park until readable
 		default:

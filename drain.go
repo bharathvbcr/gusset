@@ -27,9 +27,9 @@ func drainPipe(s *handleState) {
 		return n == 1 || (n > 1 && n <= maxQuietCallers(int(s.cachedProcs.Load())))
 	}
 	// While spare Ps exist (procs >= quietMinProcs and len(s.sem) <= maxQuietCallers),
-	// the reader uses a two-stage poll (short hot burst, then yield every N polls)
-	// instead of yielding on every single poll. Otherwise (GOMAXPROCS <= 2 or
-	// higher concurrency) the reader yields on every poll.
+	// the reader polls quietly during its spin budget instead of yielding on
+	// every poll. Otherwise (GOMAXPROCS <= 2 or higher concurrency) the reader
+	// yields on every poll.
 	tr.yieldEachPoll = func() bool {
 		procs := int(s.cachedProcs.Load())
 		return !quietAt(procs) || len(s.sem) > maxQuietCallers(procs)
@@ -177,8 +177,8 @@ const quietMinProcs = 3
 func quietAt(procs int) bool { return procs >= quietMinProcs }
 
 // maxQuietCallers returns the maximum number of concurrent in-flight callers
-// for which the reader uses two-stage quiet polling instead of yielding on
-// every poll. At procs < quietMinProcs (<= 2) it returns 0 (always yield);
+// for which the reader polls quietly during its spin budget instead of
+// yielding on every poll. At procs < quietMinProcs (<= 2) it returns 0 (always yield);
 // at procs == 3 it returns 1 (leaving 1 P for the reader and 1 spare P);
 // at procs >= 4 it returns 2 (leaving 1 P for the reader and at least 1 spare P).
 func maxQuietCallers(procs int) int {
