@@ -28,7 +28,9 @@ env:
 jobs:
   walkthrough:
     name: Adopter walkthrough (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Owner-branch PRs run x86 Linux legs on the owner's forge runner; everything else stays on
+    # GitHub-hosted. The forge job-started guard enforces the same rule on the box.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/')) && matrix.os == 'ubuntu-latest') && fromJSON('["self-hosted","forge"]') || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -46,7 +48,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
           components: llvm-tools
 
       - name: Set up Go
@@ -57,6 +59,7 @@ jobs:
 
       - name: Verify crates.io packaging (dry-run)
         run: |
+          set -euo pipefail
           cargo publish --dry-run --locked -p gusset
           cargo publish --dry-run --locked -p gusset-build
 
@@ -64,6 +67,7 @@ jobs:
       # -tags gusset_pkgconfig leg, so a runner image that loses it fails loudly.
       - name: Install pkg-config
         run: |
+          set -euo pipefail
           if command -v pkg-config >/dev/null 2>&1; then
             exit 0
           fi
@@ -77,5 +81,6 @@ jobs:
         env:
           WORKDIR: ${{ runner.temp }}/adopter
         run: |
+          set -euo pipefail
           mkdir -p "$WORKDIR"
           tests/adopter/walkthrough.sh

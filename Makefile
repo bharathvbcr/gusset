@@ -1,6 +1,10 @@
-.PHONY: all linked-target-dir build test test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
 
-export PATH := $(PATH):$(shell go env GOPATH)/bin
+GOBIN := $(shell go env GOBIN)
+ifeq ($(GOBIN),)
+GOBIN := $(shell go env GOPATH)/bin
+endif
+export PATH := $(GOBIN):$(PATH)
 
 PREFIX ?= $(shell if [ -w /usr/local ]; then echo /usr/local; else echo $(HOME)/.local; fi)
 LIBDIR ?= $(PREFIX)/lib
@@ -68,10 +72,11 @@ install-build:
 # Shell-quote a make value: 'it'\''s'.
 shq = '$(subst ','\'',$(1))'
 
-# gusset.pc is filled by awk reading the values from the environment, so a path
-# holding `|`, `&` or `\` is copied byte for byte. pkg-config splits Libs and
-# Cflags on whitespace, so a directory with whitespace in it is refused rather
-# than installed as a file that cannot be used.
+# gusset.pc is rendered and installed atomically by tools/ci/cigate install-pc
+# (temp file in $(DESTDIR)$(PKGCONFIGDIR), literal substitution so `|`, `&`,
+# and `\` are preserved byte for byte, checked chmod 0644, fsync, and rename).
+# pkg-config splits Libs and Cflags on whitespace, so a directory with
+# whitespace in it is refused rather than installed as a file that cannot be used.
 install: $(INSTALL_BUILD)
 	@version=$(call shq,$(GUSSET_VERSION)); \
 	case "$$version" in [0-9]*.[0-9]*.[0-9]*) ;; \
@@ -86,12 +91,12 @@ install: $(INSTALL_BUILD)
 	go run ./tools/gussetseal -strip-lto -o $(call shq,$(DESTDIR)$(LIBDIR)/libgusset.a) $(call shq,$(ARCHIVE)) || exit 1; \
 	install -m 644 internal/ffi/gusset.h $(call shq,$(DESTDIR)$(INCLUDEDIR))/gusset.h || exit 1; \
 	install -m 755 $(call shq,$(TARGET_DIR))/gussetvet $(call shq,$(DESTDIR)$(BINDIR))/gussetvet || exit 1; \
-	GUSSET_PC_LIBDIR=$(call shq,$(LIBDIR)) GUSSET_PC_INCLUDEDIR=$(call shq,$(INCLUDEDIR)) GUSSET_PC_VERSION="$$version" \
-	awk 'function repl(s, from, to,   out, i) { out = ""; while ((i = index(s, from)) > 0) { out = out substr(s, 1, i - 1) to; s = substr(s, i + length(from)) } return out s } \
-		{ $$0 = repl($$0, "@LIBDIR@", ENVIRON["GUSSET_PC_LIBDIR"]); $$0 = repl($$0, "@INCLUDEDIR@", ENVIRON["GUSSET_PC_INCLUDEDIR"]); \
-		  $$0 = repl($$0, "@VERSION@", ENVIRON["GUSSET_PC_VERSION"]); print }' gusset.pc.in \
-		> $(call shq,$(DESTDIR)$(PKGCONFIGDIR))/gusset.pc || exit 1; \
-	chmod 644 $(call shq,$(DESTDIR)$(PKGCONFIGDIR))/gusset.pc; \
+	go run ./tools/ci/cigate install-pc \
+		-in gusset.pc.in \
+		-out $(call shq,$(DESTDIR)$(PKGCONFIGDIR))/gusset.pc \
+		-libdir $(call shq,$(LIBDIR)) \
+		-includedir $(call shq,$(INCLUDEDIR)) \
+		-version "$$version" || exit 1; \
 	echo "Gusset $$version installed to" $(call shq,$(DESTDIR)$(PREFIX))
 
 uninstall:
@@ -106,6 +111,10 @@ test: linked-target-dir
 	cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go generate ./internal/ffi
 	go test -v ./...
+
+# Fail-closed tiered E2E acceptance suite (tests/e2e, tiers 1-5).
+acceptance:
+	go run ./tools/ci/acceptance -tier all
 
 # The typed Go client of examples/uniffi_bindgen_go against its compiled Rust
 # engine, through a real handle. The example crate is the umbrella of
