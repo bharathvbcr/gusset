@@ -340,6 +340,16 @@ pub fn install_panic_hook() {
         // non-worker threads. libtest prints assertion failures through its hook;
         // skipping it inside active FFI guard frames avoids stderr writes on Go
         // cgo threads (including closed-fd-2 EBADF hazards in Rust 1.102+).
+        //
+        // macOS's std Mutex allocates its pthread mutex on the first lock. Take
+        // each lock the hook uses once here, so the first panic does not.
+        drop(FILE_INTERN_TABLE.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(
+            ACTIVE_GUARD_FRAMES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         let previous = take_hook();
         set_hook(Box::new(move |info| {
             let id = thread::current().id();
