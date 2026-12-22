@@ -2,6 +2,8 @@
 
 package bench_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backwards-compatibility coverage
+
 // Go 1.27's portable SIMD (GOEXPERIMENT=simd) versus a Gusset round trip, on
 // byte-identical work.
 //
