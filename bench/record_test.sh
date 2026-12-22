@@ -13,7 +13,7 @@
 # the cases to run (see run_case at the bottom).
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 SCRIPT=$ROOT/bench/record.sh
 # The recorder the cases run. signal_case is also run against a copy with its
 # group kill mutated, to show the case can tell a group kill from a pid kill.
@@ -397,6 +397,7 @@ install_stubs() {
 	fake_uname=${3:-}
 	mkdir -p "$dest"
 	if [ -n "$fake_uname" ]; then
+		# shellcheck disable=SC2016
 		printf '%s\n' '#!/bin/sh' \
 			'case "$1" in' \
 			"-s) echo $fake_uname ;;" \
@@ -408,12 +409,14 @@ install_stubs() {
 	fi
 	printf '%s\n' '#!/bin/sh' \
 		'echo "CPU usage: 1.23% user, 2.34% sys, 90.00% idle"' >"$dest/top"
+	# shellcheck disable=SC2016
 	printf '%s\n' '#!/bin/sh' \
 		'case "$1" in -o|-p) exec /bin/ps "$@" ;; esac' \
 		'if [ -n "${FAKE_PS_LINES:-}" ]; then printf "%s\n" "$FAKE_PS_LINES"; fi' \
 		'exit 0' >"$dest/ps"
 	case $kind in
 	slow)
+		# shellcheck disable=SC2016
 		printf '%s\n' '#!/bin/sh' \
 			'sleep 120 &' \
 			'gc=$!' \
@@ -427,6 +430,7 @@ install_stubs() {
 		printf '%s\n' '#!/bin/sh' 'echo PASS' 'exit 0' >"$dest/go"
 		;;
 	*)
+		# shellcheck disable=SC2016
 		printf '%s\n' '#!/bin/sh' \
 			'prev=' \
 			'dir=' \
@@ -441,6 +445,7 @@ install_stubs() {
 			'exit 0' >"$dest/go"
 		;;
 	esac
+	# shellcheck disable=SC2016
 	printf '%s\n' '#!/bin/sh' \
 		'echo "$*" >> "$CARGO_LOG"' \
 		'echo "   Compiling noise-that-must-not-be-recorded" >&2' \
@@ -466,6 +471,7 @@ new_case() {
 }
 
 # The environment every recorder under test gets.
+# shellcheck disable=SC2016
 STUB_ENV='export PATH="$1:$PATH"
 export GO_PIDFILE="$2/go.pid"
 export GO_GC_PIDFILE="$2/gc.pid"
@@ -483,7 +489,7 @@ rec() {
 	(
 		cd "$d/run"
 		while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-			export "$1"
+			export "${1?}"
 			shift
 		done
 		shift
@@ -1042,6 +1048,7 @@ stage_case() {
 	# A mkdir that, for the staging directory only, signals the recorder as soon
 	# as the directory exists: the recorder is then between creating it and
 	# renaming it onto the lock.
+	# shellcheck disable=SC2016
 	printf '%s\n' '#!/bin/sh' \
 		'/bin/mkdir "$@" || exit 1' \
 		'case "$*" in' \
@@ -1130,17 +1137,20 @@ arm_failure_case() {
 	new_case armfail fast
 	marker=ARMFAIL-MARKER-7f3a
 	# A cargo whose build step fails, and one whose run step fails.
+	# shellcheck disable=SC2016
 	printf '%s\n' '#!/bin/sh' \
 		'for a in "$@"; do' \
 		'	if [ "$a" = "--no-run" ]; then echo "error: $ARMFAIL_MARKER could not compile" >&2; exit 1; fi' \
 		'done' \
 		'exit 0' >"$D/bin/cargo"
+	# shellcheck disable=SC2016
 	printf '%s\n' '#!/bin/sh' \
 		'for a in "$@"; do' \
 		'	if [ "$a" = "--no-run" ]; then exit 0; fi' \
 		'done' \
 		'echo "error: $ARMFAIL_MARKER panicked in the bench" >&2' \
 		'exit 1' >"$D/bin/cargo-run-fails"
+	# shellcheck disable=SC2016
 	printf '%s\n' '#!/bin/sh' \
 		'echo "FAIL $ARMFAIL_MARKER build failed"' \
 		'echo "$ARMFAIL_MARKER on stderr" >&2' \
@@ -1222,6 +1232,7 @@ foreign_case() {
 # an empty or borrowed value when it cannot answer.
 commit_case() {
 	new_case commit fast
+	# shellcheck disable=SC2016
 	printf '%s\n' '#!/bin/sh' \
 		'echo "$*" >> "$VCS_LOG"' \
 		'if [ "$1" = "-C" ]; then shift 2; fi' \
@@ -1307,6 +1318,7 @@ linux_branch_case() {
 # --- recorder_stage_mutation: the suite's own checks have to be able to fail ---
 mutant_case() {
 	mutant=$WORK/record-mutant.sh
+	# shellcheck disable=SC2016
 	sed -e 's|kill -TERM "-\$pgid"|kill -TERM "$pid"|' -e 's|kill -KILL "-\$pgid"|kill -KILL "$pid"|' "$SCRIPT" >"$mutant"
 	if cmp -s "$SCRIPT" "$mutant"; then
 		fail "mutation did not apply: record.sh no longer kills the child's group with a negative pgid"
@@ -1324,11 +1336,11 @@ mutant_case() {
 
 # --- the scratch tree is removed on a failing run ---
 cleanup_case() {
-	before=$(ls "$PROBE" | wc -l | tr -d ' ')
+	before=$(find "$PROBE" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
 	status=0
 	RECORD_TEST_FAULT=1 /bin/sh "$0" >/dev/null 2>&1 || status=$?
 	[ "$status" != 0 ] || fail "the injected failure did not fail the run"
-	after=$(ls "$PROBE" | wc -l | tr -d ' ')
+	after=$(find "$PROBE" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
 	if [ "$before" != "$after" ]; then
 		ls -a "$PROBE" >&2
 		fail "a failing run left $((after - before)) directory(ies) under bench/.probe"
@@ -1345,7 +1357,7 @@ SELF=$ROOT/bench/$(basename "$0")
 
 # probe_count: the scratch trees under bench/.probe, this run's own among them.
 probe_count() {
-	ls "$PROBE" | wc -l | tr -d ' '
+	find "$PROBE" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' '
 }
 
 # start_inner MODE [NAME=VALUE ...]: the inner run, in the background. Sets INNER
