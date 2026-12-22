@@ -854,7 +854,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 
 	t.Run("plain TraceCarrier leaves trace flags zero", func(t *testing.T) {
 		ctx := context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: tid})
-		hdr, err := callHeaderIDs(ctx, baseFlags, 0)
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
 		if err != nil {
 			t.Fatalf("callHeaderIDs: %v", err)
 		}
@@ -870,7 +870,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 				span:  sid,
 				flags: want,
 			})
-			hdr, err := callHeaderIDs(ctx, baseFlags, 0)
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
 			if err != nil {
 				t.Fatalf("flags %#02x: callHeaderIDs: %v", want, err)
 			}
@@ -892,7 +892,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 				span:    sid,
 				sampled: sampled,
 			})
-			hdr, err := callHeaderIDs(ctx, baseFlags, 0)
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
 			if err != nil {
 				t.Fatalf("sampled=%v: callHeaderIDs: %v", sampled, err)
 			}
@@ -912,7 +912,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 			testTraceFlagsCarrier: testTraceFlagsCarrier{trace: tid, span: sid, flags: 0x02},
 			sampled:               true,
 		})
-		hdr, err := callHeaderIDs(ctx, baseFlags, 0)
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
 		if err != nil {
 			t.Fatalf("callHeaderIDs: %v", err)
 		}

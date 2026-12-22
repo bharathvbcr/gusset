@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -283,6 +283,19 @@ bench-scaling: linked-target-dir
 		'ThreadScaling/RawCgo'
 	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
+
+# Raw blocking cgo, native Gusset, and pure-Go Wasm (wazero) on byte-identical
+# rs_spin work. Lives in its own module (bench/wasm/go.mod) so wazero never
+# enters the main module's build graph, and writes into bench/results/wasm/ so
+# tools/benchdoc still sees a single top-level results file in bench/results/.
+bench-wasm: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	rustup target add wasm32-unknown-unknown
+	cargo build --locked --release --target wasm32-unknown-unknown --manifest-path bench/wasm/rs/Cargo.toml
+	go generate ./internal/ffi
+	RECORD_DIR=bench/wasm RECORD_PKG=. bench/record.sh bench/results/wasm/spin-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
+		WasmSpin/RawCgo WasmSpin/Gusset WasmSpin/Wazero
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo

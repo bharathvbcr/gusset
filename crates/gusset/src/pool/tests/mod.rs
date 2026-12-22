@@ -3,9 +3,12 @@
 //! here; `respawn_and_failed_open_release_threads_and_mappings` re-executes
 //! itself as `pool::tests::...`, so it stays at this level too.
 
+#[cfg(not(loom))]
 mod completion;
+#[cfg(not(loom))]
 mod engine;
 mod respawn;
+#[cfg(not(loom))]
 mod submit;
 pub(super) use respawn::{
     injected_delay, injected_delay_ms, DELAY_AFTER_EXIT, DELAY_BEFORE_CLEAR, DELAY_BEFORE_REMOVE,
@@ -81,6 +84,7 @@ pub(super) fn spawn_should_fail() -> bool {
 ///
 /// Miri cannot run pipe(2) or the worker threads, so this is skipped there; the
 /// fd-ownership logic it covers is not the kind Miri checks for.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failed_open_leaves_the_completion_fd_with_the_caller() {
@@ -122,6 +126,7 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
 /// than observed: a second close of one number is invisible (EBADF), or closes
 /// another thread's file once the number is reused, which no deterministic
 /// test can arrange.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn the_completion_descriptor_is_closed_by_exactly_one_close() {
@@ -167,6 +172,7 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
 /// the `dup2` would close that thread's file. A second `libc::close` inside
 /// `close_fd` itself is out of scope here, as in the count test: it is accepted
 /// by design (see `sys::close_fd`).
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
@@ -228,6 +234,7 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
 /// the pool size, so a refused open still changed the blocking mode of a
 /// descriptor whose ownership never transferred, and the caller went on
 /// writing to it with EAGAIN it had not asked for.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn refused_open_does_not_mutate_the_callers_descriptor() {
@@ -256,6 +263,7 @@ fn refused_open_does_not_mutate_the_callers_descriptor() {
 /// Read back from the thread that actually ran the job, through the real pool.
 /// A deep-recursion probe cannot distinguish this from the platform default on
 /// glibc or darwin, which is why R8 previously had no gate outside a musl host.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn worker_stack_is_explicitly_sized_not_inherited() {
@@ -410,6 +418,7 @@ fn kill_workers(handle: &Handle, read_fd: i32, n: usize) {
 /// worker left a submission was accepted, queued, and never run. Covers a
 /// total failure (pool of 1) and a partial one (pool of 3, one of two
 /// replacements spawned before the failure).
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failed_respawn_is_retried_by_the_next_submit() {
@@ -483,6 +492,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
 /// but the counts are process-wide (`/proc/self`) and every other unit
 /// test runs in parallel. It therefore re-executes this test binary for
 /// itself alone and measures there.
+#[cfg(not(loom))]
 #[test]
 #[cfg(target_os = "linux")]
 #[cfg_attr(miri, ignore)]
@@ -636,6 +646,7 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 /// Miri does not support ("unsupported operation"), and the fd checks it covers
 /// are not the kind Miri checks for. No nightly Miri run reached it before
 /// 2026-10-23, because every run since 10-20 was cancelled earlier.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
@@ -684,6 +695,7 @@ pub(super) const DELIVER_PANIC_TRACE: [u8; 16] = *b"gusset:deliv-pnc";
 /// outer guard, which poisons the handle and still takes the unit out of
 /// flight. Before, the payload was dropped silently: the handle stayed
 /// healthy and the cancel flag stayed registered, so a drain never finished.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
@@ -777,6 +789,7 @@ pub(super) fn pause_before_cancel_flags_lock() {
 /// unwinds here, the ticket still gets a completion") but the result path ran
 /// outside both guards: the worker died between dequeue and write, and its Go
 /// waiter parked forever on a permit that never came back.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_panic_after_the_engine_still_completes_the_ticket() {
@@ -815,6 +828,7 @@ fn a_panic_after_the_engine_still_completes_the_ticket() {
 /// I5/R8: a worker that cannot install its sigaltstack is a refused open and
 /// a refused respawn, not a running pool that logs once and then aborts the
 /// process on a stack-pressure signal.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_worker_without_sigaltstack_is_refused() {

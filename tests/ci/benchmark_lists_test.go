@@ -84,6 +84,7 @@ var manualOnlyBenchmarks = map[string]string{
 	"examples/uniffi_bindgen_go:BenchmarkYieldResumeStream":     "requires the gusset_uniffi_engine build tag and the compiled umbrella archive in examples/uniffi_bindgen_go/rust/target/release; run via make test-uniffi-link or go test -tags gusset_uniffi_engine.",
 	"examples/uniffi_bindgen_go:BenchmarkSingleShotCallBuffer":  "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
 	"examples/uniffi_bindgen_go:BenchmarkHostCallbackRoundTrip": "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"bench/wasm:BenchmarkWasmSpin":                              "wazero Wasm sandbox comparison in its own module (bench/wasm/go.mod); recorded by `make bench-wasm`, not part of the product's CI regression gate.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a

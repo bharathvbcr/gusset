@@ -324,7 +324,7 @@ impl Handle {
 
             let weak_clone = weak_handle.clone();
             let exited = Arc::clone(&self.exited);
-            let receiver_clone = Arc::clone(&self.receiver);
+            let receiver_clone = super::sync::Arc::clone(&self.receiver);
             // Monotonic, so a respawned worker never reuses a retired worker's name
             // in a thread dump (workers.len() shrinks when dead entries are reaped).
             let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);

@@ -50,6 +50,7 @@ fn header() -> CallHeader {
 /// awaiting thread found that worker failed and raised it. Before the lock was
 /// released across the wait, the second submit blocked until the first had
 /// removed the failed worker, then respawned it itself.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn concurrent_respawn_does_not_lose_a_failed_worker() {
@@ -101,6 +102,7 @@ fn concurrent_respawn_does_not_lose_a_failed_worker() {
 /// Only the one that removes a failed worker from `workers` uncounts its
 /// exit: when a concurrent reap took it first, `await_ready` must not
 /// subtract again (that wraps `exited` to usize::MAX).
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn only_the_remover_uncounts_a_failed_worker() {
@@ -141,6 +143,7 @@ fn only_the_remover_uncounts_a_failed_worker() {
 /// which drains `workers` and joins everything in it. When it got there first,
 /// `await_ready` finds nothing to remove and must leave the worker's exit
 /// counted: uncounting it as well would subtract an exit nobody reaped.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn a_failed_worker_closed_away_is_not_uncounted() {
@@ -181,6 +184,7 @@ fn a_failed_worker_closed_away_is_not_uncounted() {
 /// `is_finished`, which flips after `ExitMark` ran: that submit reaped
 /// nothing, spawned nothing, and queued its unit with no thread to run it
 /// until some later submit retried.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn a_submit_replaces_a_worker_that_is_still_dying() {

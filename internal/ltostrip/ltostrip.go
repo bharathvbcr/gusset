@@ -398,7 +398,7 @@ func StripObject(ctx context.Context, in, out string) (Result, error) {
 	for s := range removed {
 		res.Removed = append(res.Removed, s)
 	}
-	sort.Strings(res.Removed)
+	slices.Sort(res.Removed)
 
 	tmp, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".*.tmp")
 	if err != nil {
