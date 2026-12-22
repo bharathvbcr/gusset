@@ -146,7 +146,10 @@ typedef struct GussetHandle GussetHandle;
  *   otherwise the ring is empty.
  * Before blocking on the pipe the reader must set `waiting` (u32 at
  * shared + GUSSET_RING_OFF_WAITING) to 1 with a sequentially consistent
- * store, re-check the ring, and only then block. The first worker to publish
+ * atomic swap (e.g. Go's `atomic.SwapUint32`, which lowers to `SWPALW` on
+ * ARM64 so the store cannot reorder past the ring re-check; a plain
+ * store-release such as `STLRW` is insufficient), re-check the ring, and only
+ * then block. The first worker to publish
  * after that swaps it back to 0 and writes one wake token: 8 zero bytes
  * ("ticket 0", never a real ticket), which the reader discards. If the reader
  * clears `waiting` itself with an atomic swap that returns 0, a token for it
