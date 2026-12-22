@@ -20,9 +20,13 @@ env:
 
 jobs:
   gotip:
-    name: Go Tip Compatibility
-    runs-on: ubuntu-latest
+    name: Go Tip Compatibility (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,7 +35,7 @@ jobs:
       - name: Set up Rust Stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: stable
+          toolchain: '1.100.1'
 
       - name: Build Rust static library
         run: cargo build --locked --release
@@ -52,6 +56,7 @@ jobs:
 
       - name: Set up Go Tip
         run: |
+          set -euo pipefail
           gov="$(go env GOVERSION)"
           bootstrap="$(go env GOROOT)"
           echo "bootstrap ${gov} at ${bootstrap}"
@@ -74,6 +79,7 @@ jobs:
 
       - name: Confirm the test steps run on tip
         run: |
+          set -euo pipefail
           go version
           case "$(go version)" in
             *devel*) ;;
@@ -106,7 +112,8 @@ jobs:
         env:
           GUSSET_REQUIRE_LEAK_PROFILE: '1'
         run: |
-          go test -v -timeout 20m \
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
             ./tests/pitfalls/
 
@@ -117,6 +124,7 @@ jobs:
         env:
           GOEXPERIMENT: cgobindings
         run: |
+          set -euo pipefail
           go vet ./...
           go run ./tools/gussetvet
           go test -v -timeout 20m . ./internal/ffi ./tests/e2e/... ./tests/panic_zoo/...
