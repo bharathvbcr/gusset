@@ -618,12 +618,7 @@ pub(crate) fn set_nonblocking_with(
     if fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
         return Err(Error::last_os_error());
     }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     {
         // Blocking SIGPIPE in each worker's mask is not enough on Darwin:
         // the macOS "Unit & Pitfalls" job died of SIGPIPE in rust_sigpipe
@@ -880,21 +875,11 @@ mod tests {
     /// `F_SETNOSIGPIPE`, after `O_NONBLOCK` is already set. Elsewhere the
     /// Apple call is compiled out, so the flag-changing fcntl is `F_SETFL`.
     fn is_failing_second_call(cmd: libc::c_int) -> bool {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         {
             cmd == libc::F_SETNOSIGPIPE
         }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        )))]
+        #[cfg(not(target_os = "macos"))]
         {
             cmd == libc::F_SETFL
         }
@@ -917,12 +902,7 @@ mod tests {
             libc::O_NONBLOCK,
             "O_NONBLOCK must be set: before {before:#x}, after {after:#x}"
         );
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         {
             // SAFETY: F_GETNOSIGPIPE reads one flag on a descriptor this test owns.
             let nosig = unsafe { libc::fcntl(w, libc::F_GETNOSIGPIPE) };
@@ -961,12 +941,7 @@ mod tests {
         if let Ok(()) = result {
             panic!("a failed second fcntl was reported as success");
         }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         {
             assert!(
                 applied_nonblock,
@@ -977,12 +952,7 @@ mod tests {
             let nosig = unsafe { libc::fcntl(w, libc::F_GETNOSIGPIPE) };
             assert_eq!(nosig, 0, "a failed F_SETNOSIGPIPE left NOSIGPIPE set");
         }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        )))]
+        #[cfg(not(target_os = "macos"))]
         {
             assert!(
                 !applied_nonblock,
@@ -999,12 +969,7 @@ mod tests {
 
     fn write_errno(value: i32) {
         // SAFETY: `__error` returns a valid pointer to this thread's `errno`.
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         unsafe {
             *libc::__error() = value;
         }
@@ -1012,16 +977,6 @@ mod tests {
         #[cfg(target_os = "linux")]
         unsafe {
             *libc::__errno_location() = value;
-        }
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        )))]
-        {
-            let _ = value;
         }
     }
 
@@ -1031,12 +986,7 @@ mod tests {
         assert_eq!(rc, 0, "F_SETFL: {}", Error::last_os_error());
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     fn nosigpipe(fd: i32) -> i32 {
         // SAFETY: F_GETNOSIGPIPE reads one flag on a descriptor this test owns.
         unsafe { libc::fcntl(fd, libc::F_GETNOSIGPIPE) }
@@ -1047,12 +997,7 @@ mod tests {
     /// NOSIGPIPE, and the function must not report success.
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     fn set_nonblocking_restores_preexisting_nonblock_and_append() {
         let (r, w) = pipe_ends();
         let base = status_flags(w);
@@ -1163,12 +1108,7 @@ mod tests {
             Ok(()) => panic!("a failed F_SETFL was reported as success"),
         }
         assert_eq!(status_flags(w), before, "a failed F_SETFL changed flags");
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         assert_eq!(nosigpipe(w), 0, "NOSIGPIPE was set without F_SETNOSIGPIPE");
         close_pair(r, w);
     }
@@ -1177,12 +1117,7 @@ mod tests {
     /// and `O_NONBLOCK` is allowed to remain because the restore did not land.
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     fn set_nonblocking_reports_both_failures_when_restore_fails() {
         let (r, w) = pipe_ends();
         let before = status_flags(w);
@@ -1243,12 +1178,7 @@ mod tests {
     /// teach the production path to invent one.
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     fn set_nonblocking_still_errs_when_injected_failures_leave_errno_at_zero() {
         let (r, w) = pipe_ends();
         write_errno(0);
@@ -1309,12 +1239,7 @@ mod tests {
         let before = status_flags(w);
         assert_ne!(before & libc::O_APPEND, 0, "O_APPEND did not stick");
         assert_eq!(before & libc::O_NONBLOCK, 0, "O_NONBLOCK was already set");
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         assert_eq!(nosigpipe(w), 0, "NOSIGPIPE was already set");
         match set_nonblocking(w) {
             Ok(()) => {}
@@ -1331,12 +1256,7 @@ mod tests {
             before & !libc::O_NONBLOCK,
             "success cleared a status bit other than adding O_NONBLOCK: before {before:#x}, after {after:#x}"
         );
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         assert_eq!(nosigpipe(w), 1, "NOSIGPIPE must be set");
         close_pair(r, w);
     }

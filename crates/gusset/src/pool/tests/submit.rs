@@ -541,3 +541,118 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
         libc::close(r);
     }
 }
+
+/// A submit that passed the pre-lock `is_shutting_down()` check and was
+/// preempted before locking `cancel_flags` must be refused once `shutdown` has
+/// begun, without inserting a cancel flag or enqueueing work after a clean
+/// drain (I4).
+///
+/// Runs in an isolated child process so the process-global `SHUTTING_DOWN`
+/// latch cannot disturb parallel unit tests in the same binary.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn shutdown_raced_submit_is_refused_and_enqueues_no_work() {
+    const CHILD: &str = "GUSSET_SHUTDOWN_RACE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => panic!("current_exe: {e}"),
+        };
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "pool::tests::submit::shutdown_raced_submit_is_refused_and_enqueues_no_work",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => panic!("re-exec failed: {e}"),
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        eprintln!("{text}");
+        assert!(out.status.success(), "isolated run failed");
+        assert!(
+            text.contains("1 passed"),
+            "isolated run did not run the test"
+        );
+        return;
+    }
+
+    const OPCODE_COUNT_RUNS: u32 = 9203;
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runs_for_engine = std::sync::Arc::clone(&runs);
+    register_engine(OPCODE_COUNT_RUNS, move |_ctx, input: &[u8]| {
+        runs_for_engine.fetch_add(1, Ordering::AcqRel);
+        Ok::<_, String>(JobOutput::Bytes(input.to_vec()))
+    })
+    .must("register opcode");
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let h_submit = std::sync::Arc::clone(&handle);
+    let submitter = std::thread::spawn(move || {
+        super::arm_before_cancel_flags_hook(reached_tx, release_rx);
+        let header = CallHeader {
+            reserved: OPCODE_COUNT_RUNS,
+            ..Default::default()
+        };
+        h_submit.submit(header, &[1, 2, 3], 0)
+    });
+
+    // Wait until the submitter has passed the entry `is_shutting_down()` check
+    // and is paused right before acquiring `cancel_flags`.
+    if let Err(e) = reached_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        panic!("submitter never reached the pre-cancel_flags hook: {e}");
+    }
+
+    // Drain completes cleanly with zero in-flight work.
+    let remaining = crate::pool::shutdown(std::time::Duration::from_secs(5));
+    assert_eq!(remaining, 0, "shutdown must report a clean drain");
+    assert!(crate::pool::is_shutting_down());
+
+    // Resume the preempted submitter after shutdown returned clean.
+    let _ = release_tx.send(());
+    let submit_res = submitter.join().must("submitter thread");
+
+    let completion_written = super::completion_ready_within(r, 150);
+    let in_flight = handle.in_flight();
+    let executed = runs.load(Ordering::Acquire);
+
+    crate::pool::rearm();
+    handle.close().must("close");
+    // SAFETY: the read end is still this test's; close() took the write end.
+    unsafe {
+        libc::close(r);
+    }
+
+    match submit_res {
+        Ok(ticket) => panic!(
+            "submit racing shutdown was accepted with ticket {ticket} after a clean drain \
+             (in_flight={in_flight}, completion_written={completion_written}, executed={executed})"
+        ),
+        Err(e) => assert!(
+            e.contains("shutting down"),
+            "expected shutdown refusal, got: {e}"
+        ),
+    }
+    assert_eq!(
+        in_flight, 0,
+        "refused submit must not leave a cancel flag behind"
+    );
+    assert!(
+        !completion_written,
+        "refused submit must not enqueue work or produce a completion"
+    );
+    assert_eq!(
+        executed, 0,
+        "refused submit must not execute any engine work"
+    );
+}

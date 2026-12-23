@@ -3,10 +3,11 @@
 
 use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
 use crate::pool::PoolError;
+use std::cell::UnsafeCell;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
-
 use std::sync::{Mutex, Once};
+use std::thread::{self, ThreadId};
 
 /// Panic location with static lifetime guarantees (R3).
 #[derive(Debug, Clone, Copy)]
@@ -18,31 +19,110 @@ pub struct PanicLocation {
 }
 
 const MAX_INTERNED_FILES: usize = 1024;
-static FILE_STRING_CACHE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+const FILE_ARENA_BYTES: usize = 64 * 1024;
 
-/// Interns a file path string into a process-lifetime static string.
+/// Append-only static byte arena for interned panic file paths.
 ///
-/// `Location::file()` borrows from the hook's argument, so the string is copied and
-/// leaked once per distinct panic site. The cache is bounded by the number of source
-/// files that ever panic, and poisoning is recovered from rather than falling through
-/// to an uncached `Box::leak` — that fallback leaked a fresh copy on *every* panic
-/// once the lock was poisoned, turning a panic storm into unbounded memory growth.
-pub fn intern_file_string(file: &str) -> &'static str {
-    let mut cache = FILE_STRING_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    for &s in cache.iter() {
-        if s == file {
-            return s;
-        }
-    }
-    if cache.len() >= MAX_INTERNED_FILES {
-        return "unknown_file";
-    }
-    let leaked: &'static str = Box::leak(file.to_string().into_boxed_str());
-    cache.push(leaked);
-    leaked
+/// Bytes in `0..used` are written once under `FILE_INTERN_TABLE`'s lock and
+/// never mutated again. Access goes exclusively through `UnsafeCell::get()`
+/// without ever forming `&mut [u8; N]`, so previously returned `&'static str`
+/// slices remain valid under Stacked Borrows / Miri while later paths append
+/// into disjoint tail bytes.
+struct FileStringArena<const N: usize> {
+    bytes: UnsafeCell<[u8; N]>,
 }
 
-use std::thread::{self, ThreadId};
+// SAFETY: Writes to unwritten tail bytes are serialized by the companion
+// `FileInternTable` mutex; once published in `0..used`, bytes are immutable
+// for the rest of the process lifetime.
+unsafe impl<const N: usize> Sync for FileStringArena<N> {}
+
+impl<const N: usize> FileStringArena<N> {
+    const fn new() -> Self {
+        Self {
+            bytes: UnsafeCell::new([0u8; N]),
+        }
+    }
+}
+
+struct FileInternTable<const MAX_FILES: usize> {
+    entries: [(usize, usize); MAX_FILES],
+    count: usize,
+    used: usize,
+}
+
+impl<const MAX_FILES: usize> FileInternTable<MAX_FILES> {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0); MAX_FILES],
+            count: 0,
+            used: 0,
+        }
+    }
+
+    fn intern<const ARENA_BYTES: usize>(
+        &mut self,
+        arena: &'static FileStringArena<ARENA_BYTES>,
+        file: &str,
+    ) -> &'static str {
+        if file.is_empty() {
+            return "";
+        }
+        let base = arena.bytes.get() as *const u8;
+        for &(start, len) in &self.entries[..self.count] {
+            // SAFETY: `start..start+len` lies within `ARENA_BYTES`, is immutable after
+            // publication, and `arena` is `'static`.
+            let slice = unsafe { std::slice::from_raw_parts(base.add(start), len) };
+            // SAFETY: `slice` was copied verbatim from a valid `&str` in `intern` and never mutated.
+            let existing = unsafe { std::str::from_utf8_unchecked(slice) };
+            if existing == file {
+                return existing;
+            }
+        }
+        let len = file.len();
+        let Some(end) = self.used.checked_add(len) else {
+            return "unknown_file";
+        };
+        if self.count >= MAX_FILES || end > ARENA_BYTES {
+            return "unknown_file";
+        }
+        let start = self.used;
+        // SAFETY: `start <= ARENA_BYTES`, so offsetting `arena.bytes` by `start` stays in-bounds.
+        let dst = unsafe { (arena.bytes.get() as *mut u8).add(start) };
+        // SAFETY: `start..end` is within `ARENA_BYTES`, disjoint from all previously handed-out
+        // `0..start` slices and from `file`, and serialized by `FILE_INTERN_TABLE`'s mutex.
+        unsafe {
+            ptr::copy_nonoverlapping(file.as_ptr(), dst, len);
+        }
+        self.entries[self.count] = (start, len);
+        self.count += 1;
+        self.used = end;
+        // SAFETY: `dst..dst+len` lies within the `'static` arena, was just initialized with `len`
+        // bytes, and will never be mutated again.
+        let slice = unsafe { std::slice::from_raw_parts(dst as *const u8, len) };
+        // SAFETY: `slice` holds an exact copy of valid UTF-8 `file`.
+        unsafe { std::str::from_utf8_unchecked(slice) }
+    }
+}
+
+static FILE_STRING_ARENA: FileStringArena<FILE_ARENA_BYTES> = FileStringArena::new();
+static FILE_INTERN_TABLE: Mutex<FileInternTable<MAX_INTERNED_FILES>> =
+    Mutex::new(FileInternTable::new());
+
+/// Interns a file path string into a process-lifetime static string without
+/// allocating on the heap.
+///
+/// `Location::file()` borrows from the hook's argument, so the string is copied
+/// once per distinct panic site into a fixed-capacity static byte arena. When
+/// either the entry table or byte arena is full, this degrades gracefully to
+/// `"unknown_file"` without allocating or panicking.
+pub fn intern_file_string(file: &str) -> &'static str {
+    if file.is_empty() {
+        return "";
+    }
+    let mut table = FILE_INTERN_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    table.intern(&FILE_STRING_ARENA, file)
+}
 
 /// Upper bound on remembered panic locations.
 ///
@@ -57,19 +137,79 @@ use std::thread::{self, ThreadId};
 /// evicted entry can only ever be missing, not mismatched.
 const MAX_PANIC_LOCATIONS: usize = 256;
 
-static PANIC_LOCATIONS: Mutex<Vec<(ThreadId, PanicLocation)>> = Mutex::new(Vec::new());
+struct PanicLocationTable<const MAX_ENTRIES: usize> {
+    entries: [Option<(ThreadId, PanicLocation)>; MAX_ENTRIES],
+    len: usize,
+}
+
+impl<const MAX_ENTRIES: usize> PanicLocationTable<MAX_ENTRIES> {
+    const fn new() -> Self {
+        Self {
+            entries: [None; MAX_ENTRIES],
+            len: 0,
+        }
+    }
+
+    fn record(&mut self, id: ThreadId, loc: PanicLocation) {
+        for (t, existing) in self.entries[..self.len].iter_mut().flatten() {
+            if *t == id {
+                *existing = loc;
+                return;
+            }
+        }
+        if MAX_ENTRIES == 0 {
+            return;
+        }
+        if self.len >= MAX_ENTRIES {
+            self.entries.copy_within(1..MAX_ENTRIES, 0);
+            self.entries[MAX_ENTRIES - 1] = Some((id, loc));
+        } else {
+            self.entries[self.len] = Some((id, loc));
+            self.len += 1;
+        }
+    }
+
+    fn take(&mut self, id: ThreadId) -> Option<PanicLocation> {
+        let mut found = None;
+        for (idx, slot) in self.entries[..self.len].iter().enumerate() {
+            if let Some((t, loc)) = slot {
+                if *t == id {
+                    found = Some((idx, *loc));
+                    break;
+                }
+            }
+        }
+        let (pos, loc) = found?;
+        self.entries.copy_within(pos + 1..self.len, pos);
+        self.len -= 1;
+        self.entries[self.len] = None;
+        Some(loc)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+static PANIC_LOCATIONS: Mutex<PanicLocationTable<MAX_PANIC_LOCATIONS>> =
+    Mutex::new(PanicLocationTable::new());
+
+fn record_panic_location(id: ThreadId, loc: PanicLocation) {
+    let mut table = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    table.record(id, loc);
+}
 
 /// Takes the last recorded panic location on the current thread.
 pub fn take_panic_location() -> Option<PanicLocation> {
-    let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
     let id = thread::current().id();
-    let pos = list.iter().position(|(t, _)| *t == id)?;
-    Some(list.swap_remove(pos).1)
+    let mut table = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    table.take(id)
 }
 
 /// Installs the Gusset global panic hook once (R2).
 ///
-/// Records source location keyed by thread id for the firewall to read.
+/// Records source location keyed by thread id in fixed-capacity static memory
+/// with zero heap allocations, and skips chained hooks on `"gusset-w"` workers.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
     // second caller (another handle opening, gusset_init) returned while the
@@ -79,26 +219,22 @@ pub fn install_panic_hook() {
     // poisoning every later call.
     static INSTALL: Once = Once::new();
     INSTALL.call_once_force(|_| {
-        // Record the location, then call the hook we replaced. libtest prints
-        // assertion failures through its hook; replacing it outright made every
-        // Rust test that opened a handle fail with no message.
+        // Record the location, then call the hook we replaced on every thread
+        // but a worker. libtest prints assertion failures through its hook.
+        //
+        // macOS's std Mutex allocates its pthread mutex on the first lock. Take
+        // each lock the hook uses once here, so the first panic does not.
+        drop(FILE_INTERN_TABLE.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner()));
         let previous = take_hook();
         set_hook(Box::new(move |info| {
+            let id = thread::current().id();
             if let Some(l) = info.location() {
                 let loc = PanicLocation {
                     file: intern_file_string(l.file()),
                     line: l.line(),
                 };
-                let id = thread::current().id();
-                let mut list = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = list.iter().position(|(t, _)| *t == id) {
-                    list[pos].1 = loc;
-                } else {
-                    if list.len() >= MAX_PANIC_LOCATIONS {
-                        list.remove(0);
-                    }
-                    list.push((id, loc));
-                }
+                record_panic_location(id, loc);
             }
             if !thread::current()
                 .name()
@@ -122,10 +258,7 @@ const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
 
 fn truncate_payload(mut s: String) -> String {
     if s.len() > MAX_PANIC_PAYLOAD_BYTES {
-        let mut cutoff = MAX_PANIC_PAYLOAD_BYTES;
-        while cutoff > 0 && !s.is_char_boundary(cutoff) {
-            cutoff -= 1;
-        }
+        let cutoff = s.floor_char_boundary(MAX_PANIC_PAYLOAD_BYTES);
         s.truncate(cutoff);
         s.push_str("... [truncated]");
     }
@@ -560,5 +693,107 @@ mod tests {
         assert_eq!(st.code, FFI_PANIC);
         // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
+    }
+
+    #[test]
+    fn static_file_interner_deduplicates_and_handles_overflow_gracefully() {
+        static SMALL_ARENA_COUNT: FileStringArena<64> = FileStringArena::new();
+        let mut by_count = FileInternTable::<2>::new();
+        assert_eq!(by_count.intern(&SMALL_ARENA_COUNT, ""), "");
+        let a1 = by_count.intern(&SMALL_ARENA_COUNT, "src/a.rs");
+        let a2 = by_count.intern(&SMALL_ARENA_COUNT, "src/a.rs");
+        assert_eq!(a1, "src/a.rs");
+        assert_eq!(a1.as_ptr(), a2.as_ptr());
+        let b = by_count.intern(&SMALL_ARENA_COUNT, "src/b.rs");
+        assert_eq!(b, "src/b.rs");
+        // Entry table full: degrades gracefully to "unknown_file".
+        assert_eq!(
+            by_count.intern(&SMALL_ARENA_COUNT, "src/c.rs"),
+            "unknown_file"
+        );
+        // Already-interned entries remain valid and deduplicated.
+        assert_eq!(
+            by_count.intern(&SMALL_ARENA_COUNT, "src/a.rs").as_ptr(),
+            a1.as_ptr()
+        );
+
+        static SMALL_ARENA_BYTES: FileStringArena<10> = FileStringArena::new();
+        let mut by_bytes = FileInternTable::<8>::new();
+        let first = by_bytes.intern(&SMALL_ARENA_BYTES, "123456");
+        assert_eq!(first, "123456");
+        // Exceeds remaining 4 bytes in static arena: degrades gracefully.
+        assert_eq!(by_bytes.intern(&SMALL_ARENA_BYTES, "78901"), "unknown_file");
+        // Fits in remaining 4 bytes.
+        assert_eq!(by_bytes.intern(&SMALL_ARENA_BYTES, "7890"), "7890");
+    }
+
+    #[test]
+    fn static_panic_location_table_evicts_oldest_on_overflow() {
+        let mut table = PanicLocationTable::<2>::new();
+        let id = thread::current().id();
+        let loc1 = PanicLocation {
+            file: "a.rs",
+            line: 1,
+        };
+        let loc2 = PanicLocation {
+            file: "b.rs",
+            line: 2,
+        };
+        table.record(id, loc1);
+        assert_eq!(table.len(), 1);
+        // Same thread updates in place without consuming a second slot.
+        table.record(id, loc2);
+        assert_eq!(table.len(), 1);
+        let taken = table.take(id);
+        assert!(taken.is_some());
+        if let Some(l) = taken {
+            assert_eq!(l.file, "b.rs");
+            assert_eq!(l.line, 2);
+        }
+        assert_eq!(table.len(), 0);
+        assert!(table.take(id).is_none());
+
+        // Overflow across distinct thread ids (skipped under Miri to stay fast/pure).
+        #[cfg(not(miri))]
+        {
+            let t1 = match thread::spawn(|| thread::current().id()).join() {
+                Ok(t) => t,
+                Err(_) => panic!("helper thread panicked"),
+            };
+            let t2 = match thread::spawn(|| thread::current().id()).join() {
+                Ok(t) => t,
+                Err(_) => panic!("helper thread panicked"),
+            };
+            let t3 = match thread::spawn(|| thread::current().id()).join() {
+                Ok(t) => t,
+                Err(_) => panic!("helper thread panicked"),
+            };
+            table.record(
+                t1,
+                PanicLocation {
+                    file: "t1.rs",
+                    line: 10,
+                },
+            );
+            table.record(
+                t2,
+                PanicLocation {
+                    file: "t2.rs",
+                    line: 20,
+                },
+            );
+            table.record(
+                t3,
+                PanicLocation {
+                    file: "t3.rs",
+                    line: 30,
+                },
+            );
+            assert_eq!(table.len(), 2);
+            assert!(table.take(t1).is_none(), "oldest entry must be evicted");
+            assert_eq!(table.take(t2).map(|l| l.line), Some(20));
+            assert_eq!(table.take(t3).map(|l| l.line), Some(30));
+            assert_eq!(table.len(), 0);
+        }
     }
 }
