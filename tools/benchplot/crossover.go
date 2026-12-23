@@ -43,9 +43,10 @@ func parallelGoroutines(f *benchfile.File) (string, error) {
 }
 
 // renderCostTable is the cost-per-call table: every work size, serial and
-// parallel, with the ratio of Gusset to RawCgo. parallel names the parallel
-// columns' goroutine count. When PureGo, SemCgo, or IsolateIPC arms are present
-// in tm, their columns are included alongside RawCgo and Gusset.
+// parallel, with 95% confidence intervals and the ratio of Gusset to RawCgo.
+// parallel names the parallel columns' goroutine count. When PureGo, SemCgo,
+// or IsolateIPC arms are present in tm, their columns are included alongside
+// RawCgo and Gusset.
 func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parallel string) string {
 	hasPure := hasTransport(tm, "BenchmarkCrossoverSerial/PureGo/", works) &&
 		hasTransport(tm, "BenchmarkCrossoverParallel/PureGo/", works)
@@ -60,13 +61,18 @@ func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parall
 			parallel, parallel))
 		b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 		for _, w := range works {
-			sr := medianByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
-			sg := medianByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
-			pr := medianByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
-			pg := medianByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
+			sr := summarizeByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
+			sg := summarizeByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
+			pr := summarizeByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
+			pg := summarizeByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
 			b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s |\n",
-				w.label, fmtDur(sr), fmtDur(sg), tableRatio(sg/sr),
-				fmtDur(pr), fmtDur(pg), tableRatio(pg/pr)))
+				w.label,
+				fmtWithCI(fmtDur(sr.median), sr),
+				fmtWithCI(fmtDur(sg.median), sg),
+				tableRatio(sg.median/sr.median),
+				fmtWithCI(fmtDur(pr.median), pr),
+				fmtWithCI(fmtDur(pg.median), pg),
+				tableRatio(pg.median/pr.median)))
 		}
 		return b.String()
 	}
@@ -111,29 +117,42 @@ func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parall
 	b.WriteString(" ---: |\n")
 
 	for _, w := range works {
-		sr := medianByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
-		sg := medianByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
-		pr := medianByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
-		pg := medianByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
+		sr := summarizeByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
+		sg := summarizeByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
+		pr := summarizeByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
+		pg := summarizeByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
 
 		b.WriteString("| " + w.label + " |")
 		for _, c := range serialCols {
-			b.WriteString(" " + fmtDur(medianByIters(tm, c.prefix, w.iters, "ns/op")) + " |")
+			s := summarizeByIters(tm, c.prefix, w.iters, "ns/op")
+			b.WriteString(" " + fmtWithCI(fmtDur(s.median), s) + " |")
 		}
-		b.WriteString(" " + tableRatio(sg/sr) + " |")
+		b.WriteString(" " + tableRatio(sg.median/sr.median) + " |")
 		for _, c := range parallelCols {
-			b.WriteString(" " + fmtDur(medianByIters(tm, c.prefix, w.iters, "ns/op")) + " |")
+			s := summarizeByIters(tm, c.prefix, w.iters, "ns/op")
+			b.WriteString(" " + fmtWithCI(fmtDur(s.median), s) + " |")
 		}
-		b.WriteString(" " + tableRatio(pg/pr) + " |\n")
+		b.WriteString(" " + tableRatio(pg.median/pr.median) + " |\n")
 	}
 	return b.String()
 }
 
-// crossoverArm is one work size's Gusset ÷ raw-cgo ratio, serial and parallel.
+// crossoverArm is one work size's Gusset ÷ raw-cgo ratio, serial and parallel,
+// along with conservative upper 95% confidence bounds (Gusset_hi ÷ RawCgo_lo)
+// when both sides have finite 95% confidence intervals (0 otherwise).
 type crossoverArm struct {
-	label    string
-	serial   float64
-	parallel float64
+	label      string
+	serial     float64
+	serialHi   float64
+	parallel   float64
+	parallelHi float64
+}
+
+func ratioUpperBound(g, r statSummary) float64 {
+	if !g.hasCI() || !r.hasCI() || r.lo <= 0 {
+		return 0
+	}
+	return g.hi / r.lo
 }
 
 // crossoverArms reads the ratios out of the committed transport recording, in
@@ -141,11 +160,17 @@ type crossoverArm struct {
 func crossoverArms(tm map[string][]benchfile.Sample, works []workPoint) []crossoverArm {
 	arms := make([]crossoverArm, 0, len(works))
 	for _, w := range works {
-		sr := medianByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
-		sg := medianByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
-		pr := medianByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
-		pg := medianByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
-		arms = append(arms, crossoverArm{label: w.label, serial: sg / sr, parallel: pg / pr})
+		sr := summarizeByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
+		sg := summarizeByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
+		pr := summarizeByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
+		pg := summarizeByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
+		arms = append(arms, crossoverArm{
+			label:      w.label,
+			serial:     sg.median / sr.median,
+			serialHi:   ratioUpperBound(sg, sr),
+			parallel:   pg.median / pr.median,
+			parallelHi: ratioUpperBound(pg, pr),
+		})
 	}
 	return arms
 }
@@ -196,18 +221,37 @@ func holdsFrom(arms []crossoverArm, limit float64, ratio func(crossoverArm) floa
 	return from
 }
 
-// withinCell renders one cell of the crossover table.
+// withinCell renders one cell of the crossover table without interval overlap
+// qualification.
 func withinCell(arms []crossoverArm, limit float64, ratio func(crossoverArm) float64) string {
+	return withinCellWithCI(arms, limit, ratio, nil)
+}
+
+// withinCellWithCI renders one cell of the crossover table, noting when the
+// crossover arm's (or a larger arm's) upper 95% confidence bound exceeds limit.
+func withinCellWithCI(arms []crossoverArm, limit float64, ratio, ratioHi func(crossoverArm) float64) string {
 	from := holdsFrom(arms, limit, ratio)
-	switch {
-	case from == len(arms):
+	if from == len(arms) {
 		last := arms[len(arms)-1]
 		return fmt.Sprintf("no arm; the largest, %s, is %s", last.label, tableRatio(ratio(last)))
-	case from == 0:
-		return fmt.Sprintf("every arm, down to %s (%s)", arms[0].label, tableRatio(ratio(arms[0])))
 	}
-	return fmt.Sprintf("from %s (%s); not at %s (%s)",
-		arms[from].label, tableRatio(ratio(arms[from])),
+	overlapNote := ""
+	if ratioHi != nil {
+		worstHi := 0.0
+		for i := from; i < len(arms); i++ {
+			if hi := ratioHi(arms[i]); hi > worstHi {
+				worstHi = hi
+			}
+		}
+		if worstHi > limit {
+			overlapNote = fmt.Sprintf("; 95%% CI up to %s crosses %g×", tableRatio(worstHi), limit)
+		}
+	}
+	if from == 0 {
+		return fmt.Sprintf("every arm, down to %s (%s%s)", arms[0].label, tableRatio(ratio(arms[0])), overlapNote)
+	}
+	return fmt.Sprintf("from %s (%s%s); not at %s (%s)",
+		arms[from].label, tableRatio(ratio(arms[from])), overlapNote,
 		arms[from-1].label, tableRatio(ratio(arms[from-1])))
 }
 
@@ -230,7 +274,9 @@ func aheadCell(arms []crossoverArm, ratio func(crossoverArm) float64) string {
 // row ("18 goroutines"), which parallelGoroutines reads off the recording.
 func renderCrossover(arms []crossoverArm, repsLo, repsHi int, parallel string) string {
 	serialRatio := func(a crossoverArm) float64 { return a.serial }
+	serialHi := func(a crossoverArm) float64 { return a.serialHi }
 	parallelRatio := func(a crossoverArm) float64 { return a.parallel }
+	parallelHi := func(a crossoverArm) float64 { return a.parallelHi }
 
 	labels := make([]string, len(arms))
 	for i, a := range arms {
@@ -244,17 +290,22 @@ func renderCrossover(arms []crossoverArm, repsLo, repsHi int, parallel string) s
 	var b strings.Builder
 	b.WriteString("\n**Where the crossover is.** The ratio is Gusset's median over raw cgo's median on the same work, " +
 		"the ratio column above. A limit holds *from* an arm when that arm and every larger one is within it, " +
-		"so one lucky size does not count as a crossover.\n\n")
+		"so one lucky size does not count as a crossover; when an arm's 95% confidence interval upper bound " +
+		"(Gusset high ÷ raw cgo low) still crosses the limit, the cell says so.\n\n")
 	b.WriteString(fmt.Sprintf("| | within %g× of raw cgo | within %g× of raw cgo | Gusset ahead of raw cgo |\n",
 		crossoverLoose, crossoverTight))
 	b.WriteString("| --- | --- | --- | --- |\n")
 	for _, row := range []struct {
-		name  string
-		ratio func(crossoverArm) float64
-	}{{"serial", serialRatio}, {parallel, parallelRatio}} {
+		name    string
+		ratio   func(crossoverArm) float64
+		ratioHi func(crossoverArm) float64
+	}{
+		{"serial", serialRatio, serialHi},
+		{parallel, parallelRatio, parallelHi},
+	} {
 		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s |\n", row.name,
-			withinCell(arms, crossoverLoose, row.ratio),
-			withinCell(arms, crossoverTight, row.ratio),
+			withinCellWithCI(arms, crossoverLoose, row.ratio, row.ratioHi),
+			withinCellWithCI(arms, crossoverTight, row.ratio, row.ratioHi),
 			aheadCell(arms, row.ratio)))
 	}
 	b.WriteString(fmt.Sprintf("\nThe arms recorded are %s, %s repetitions each. "+

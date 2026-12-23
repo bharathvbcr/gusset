@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -55,6 +56,10 @@ type barSeries struct {
 // span 56 ns to 45 µs on one chart; linear is for counts, where a log axis
 // would make 255 threads against 21 look like a modest gap.
 func barChart(title, sub, yLabel string, groups []string, ss []barSeries, logY bool, vf func(float64) string) string {
+	return barChartLabeled(title, sub, yLabel, groups, ss, nil, logY, vf)
+}
+
+func barChartLabeled(title, sub, yLabel string, groups []string, ss []barSeries, labels [][]string, logY bool, vf func(float64) string) string {
 	var lo, hi float64
 	maxV, minV := 0.0, math.Inf(1)
 	for _, s := range ss {
@@ -121,8 +126,12 @@ func barChart(title, sub, yLabel string, groups []string, ss []barSeries, logY b
 			_, y := c.xy(0, frac(v))
 			fmt.Fprintf(&c.b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="%s" rx="2"/>`,
 				x+1, y, bw-2, yAxis-y, s.col)
+			lbl := vf(v)
+			if i < len(labels) && g < len(labels[i]) && labels[i][g] != "" {
+				lbl = labels[i][g]
+			}
 			fmt.Fprintf(&c.b, `<text x="%.1f" y="%.1f" font-size="10.5" text-anchor="middle" fill="%s">%s</text>`,
-				x+bw/2, y-5, colText, esc(vf(v)))
+				x+bw/2, y-5, colText, esc(lbl))
 		}
 	}
 	return c.done()
@@ -256,43 +265,102 @@ func scalingThreadsChart(raw, before, after map[string][]benchfile.Sample, concs
 
 // pressureChart compares peak OS threads at 512 in-flight calls, one group per
 // recorded platform. Linear, because the point is bounded vs unbounded threads.
-func pressureChart(primaryLabel string, primaryRaw, primarySem, primaryGus, vmRaw, vmBefore, vmAfter map[string][]benchfile.Sample) string {
-	peak := func(m map[string][]benchfile.Sample, transport string) float64 {
-		name, ok := pressureName(m, transport)
-		if !ok {
+//
+// Existing single-run recordings (n=1) remain readable with an explicit "(n=1)"
+// label; multi-process recordings (n>=6) display their 95% confidence interval.
+func pressureChart(darwinRaw, darwinGus, vmRaw, vmBefore, vmAfter map[string][]benchfile.Sample) string {
+	return pressureChartWithBaselines("darwin arm64, 18 cores", darwinRaw, nil, darwinGus, vmRaw, vmBefore, vmAfter)
+}
+
+func pressureChartWithBaselines(primaryLabel string, primaryRaw, primarySem, primaryGus, vmRaw, vmBefore, vmAfter map[string][]benchfile.Sample) string {
+	summarizePressure := func(m map[string][]benchfile.Sample, transport string) statSummary {
+		samples := pressureSamples(m, transport)
+		if len(samples) == 0 {
 			fatal(fmt.Errorf("no ThreadPressure/%s benchmark in the committed results; run `make bench-crossover`", transport))
 		}
-		return mustMedian(m, name, "peakThreads")
+		sum := summarize(samples, "peakThreads")
+		if !sum.ok {
+			fatal(fmt.Errorf("ThreadPressure/%s has no %q metric", transport, "peakThreads"))
+		}
+		return sum
 	}
+	fmtBar := func(s statSummary) string {
+		base := fmt.Sprintf("%.0f", s.median)
+		if s.hasCI() {
+			return fmtWithCI(base, s)
+		}
+		return fmt.Sprintf("%s (n=%d)", base, s.n)
+	}
+
+	dr := summarizePressure(primaryRaw, "RawCgo")
+	dg := summarizePressure(primaryGus, "Gusset")
+	vr := summarizePressure(vmRaw, "RawCgo")
+	vb := summarizePressure(vmBefore, "Gusset")
+	va := summarizePressure(vmAfter, "Gusset")
+
+	summaries := []statSummary{dr, dg, vr, vb, va}
 	series := []barSeries{
-		{"blocking cgo", colRaw, []float64{peak(primaryRaw, "RawCgo"), peak(vmRaw, "RawCgo")}},
+		{"blocking cgo", colRaw, []float64{dr.median, vr.median}},
+	}
+	labels := [][]string{
+		{fmtBar(dr), fmtBar(vr)},
 	}
 	if primarySem != nil {
-		series = append(series, barSeries{"SemCgo", colSem, []float64{peak(primarySem, "SemCgo"), nan()}})
+		ds := summarizePressure(primarySem, "SemCgo")
+		summaries = append(summaries, ds)
+		series = append(series, barSeries{"SemCgo", colSem, []float64{ds.median, nan()}})
+		labels = append(labels, []string{fmtBar(ds), ""})
 	}
 	series = append(series,
-		barSeries{"Gusset, before", colBefore, []float64{nan(), peak(vmBefore, "Gusset")}},
-		barSeries{"Gusset", colGus, []float64{peak(primaryGus, "Gusset"), peak(vmAfter, "Gusset")}},
+		barSeries{"Gusset, before", colBefore, []float64{nan(), vb.median}},
+		barSeries{"Gusset", colGus, []float64{dg.median, va.median}},
 	)
-	return barChart(
+	labels = append(labels,
+		[]string{"", fmtBar(vb)},
+		[]string{fmtBar(dg), fmtBar(va)},
+	)
+
+	hasSingle := false
+	for _, s := range summaries {
+		if s.n == 1 {
+			hasSingle = true
+			break
+		}
+	}
+	sub := "ThreadPressure: 512 concurrent calls, 10M-iter Rust loop. Medians ± 95% CI across isolated processes."
+	if hasSingle {
+		sub = "ThreadPressure: 512 concurrent calls, 10M-iter Rust loop. Medians ± 95% CI where n≥6; n=1 marks single-run recordings."
+	}
+
+	return barChartLabeled(
 		"Peak OS threads with 512 calls in flight",
-		"ThreadPressure: 512 concurrent calls, one 10M-iteration Rust loop each. A single run per bar, so a gap of a few threads is not resolved.",
+		sub,
 		"peak OS threads",
 		[]string{primaryLabel, "linux amd64 VM, 4 vCPU"},
 		series,
+		labels,
 		false, func(v float64) string { return fmt.Sprintf("%.0f", v) })
 }
 
-// pressureName finds the ThreadPressure benchmark for a transport. The name
-// carries a calibrated duration ("10000000it-7180us") that differs per host,
-// so it is discovered rather than spelled out.
-func pressureName(m map[string][]benchfile.Sample, transport string) (string, bool) {
+// pressureSamples collects every ThreadPressure sample for transport across all
+// calibrated duration labels ("10000000it-7105us", "10000000it-7112us", ...).
+// Isolated single-count processes calibrate independently, so samples from one
+// recording may sit under slightly different calibrated names.
+func pressureSamples(m map[string][]benchfile.Sample, transport string) []benchfile.Sample {
+	var names []string
 	for name := range m {
-		if strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it-") && strings.Contains(name, "/"+transport+"/") {
-			return name, true
+		if (strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it-") ||
+			strings.HasPrefix(name, "BenchmarkThreadPressure/10000000it/")) &&
+			strings.Contains(name, "/"+transport+"/") {
+			names = append(names, name)
 		}
 	}
-	return "", false
+	sort.Strings(names)
+	var out []benchfile.Sample
+	for _, name := range names {
+		out = append(out, m[name]...)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +393,6 @@ func galleryCharts() map[string]string {
 		"vm-memory.svg": memChart(scRaw, nil, scAfter, concs,
 			"Peak resident memory under the same load (4 vCPU Linux VM)",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
-		"thread-pressure.svg": pressureChart(primaryLabel, dRaw, dSem, dGus, thRaw, thBefore, thAfter),
+		"thread-pressure.svg": pressureChartWithBaselines(primaryLabel, dRaw, dSem, dGus, thRaw, thBefore, thAfter),
 	}
 }
