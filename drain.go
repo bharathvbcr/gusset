@@ -16,10 +16,10 @@ func drainPipe(s *handleState) {
 		close(s.drainDone)
 	}()
 	tr := newTicketReader(s.pipe)
-	if s.ring.Owner != nil {
+	if s.ring.Attached() {
 		// Runs before drainDone closes: close waits on drainDone, so by the
 		// time it returns nothing reads the ring any more.
-		defer ffi.RingRelease(s.ring.Owner)
+		defer s.ring.Release()
 		if err := tr.attachRing(s.ring); err != nil {
 			s.exitDrain(err)
 			return
