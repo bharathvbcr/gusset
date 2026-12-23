@@ -1,0 +1,236 @@
+name: Release
+
+# Tag-triggered release workflow. Keeps tags, GitHub Releases (from CHANGELOG),
+# install.sh commit pinning, and post-release -dev manifest versions in lockstep.
+#
+# Supply-chain separation (enforced by tests/ci/):
+#   * `verify` checks out code with read-only permissions and validates version
+#     parity + extracts CHANGELOG notes and release metadata as an artifact.
+#   * `publish` and `advance-dev` hold `contents: write`, perform no checkout,
+#     and run no shell steps — only pinned GitHub Actions / github-script.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate release parity and notes only (do not publish)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify tag, parity, and CHANGELOG notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.100.1'
+      - name: Verify Cargo.toml version matches v* tag and extract CHANGELOG notes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)"
+          if [[ -z "$VERSION" ]]; then
+            echo "error: could not parse [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "push" || "$DRY_RUN" == "false" ]]; then
+            if [[ "$VERSION" == *-dev ]]; then
+              echo "error: refusing to publish pre-release dev version '$VERSION'" >&2
+              exit 1
+            fi
+            if [[ "$GITHUB_REF_TYPE" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+              echo "error: publishing requires a v* tag ref, got $GITHUB_REF_TYPE '$GITHUB_REF_NAME'" >&2
+              exit 1
+            fi
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG_VER" != "$VERSION" ]]; then
+              echo "error: tag v$TAG_VER does not match Cargo.toml $VERSION" >&2
+              exit 1
+            fi
+            GUSSET_RELEASE_TAG=1 tools/ci/lint.sh version-parity
+          else
+            tools/ci/lint.sh version-parity
+          fi
+          mkdir -p "$RUNNER_TEMP/release-bundle"
+          VERSION="$VERSION" python3 - <<'PY'
+          import json, os, pathlib, re, sys
+          version = os.environ["VERSION"]
+          out_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-bundle"
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          lookup = version[:-4] if version.endswith("-dev") else version
+          pat = rf"^## \[{re.escape(lookup)}\][^\n]*\n(.*?)(?=\n## \[|\Z)"
+          m = re.search(pat, text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"CHANGELOG section for {lookup} not found or empty")
+          (out_dir / "release-notes.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
+          (out_dir / "release-meta.json").write_text(
+              json.dumps({"version": version, "tag": f"v{version}"}) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Verify locked workspace metadata
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/release-bundle
+          if-no-files-found: error
+
+  publish:
+    name: Create GitHub Release from CHANGELOG
+    needs: [verify]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-bundle
+
+      - name: Create GitHub Release
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const meta = JSON.parse(fs.readFileSync('release-meta.json', 'utf8'));
+            const { version, tag } = meta;
+            const body = fs.readFileSync('release-notes.md', 'utf8').trim();
+            const { owner, repo } = context.repo;
+            try {
+              await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+              core.info(`GitHub Release ${tag} already exists; leaving it`);
+            } catch (err) {
+              if (err.status !== 404) throw err;
+              await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: tag,
+                target_commitish: context.sha,
+                name: `gusset ${version}`,
+                body,
+              });
+              core.info(`Created GitHub Release ${tag}`);
+            }
+
+  advance-dev:
+    name: Bake install.sh commit pin and advance main to -dev
+    needs: [verify, publish]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-bundle
+
+      - name: Advance main to next -dev version and bake GUSSET_DEFAULT_COMMIT
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const meta = JSON.parse(fs.readFileSync('release-meta.json', 'utf8'));
+            const version = meta.version;
+            const tagSha = context.sha;
+            const parts = version.split('.').map(Number);
+            if (parts.length !== 3 || parts.some(Number.isNaN)) {
+              throw new Error(`Invalid release version: ${version}`);
+            }
+            const nextDev = `${parts[0]}.${parts[1]}.${parts[2] + 1}-dev`;
+            const { owner, repo } = context.repo;
+
+            const refData = await github.rest.git.getRef({ owner, repo, ref: 'heads/main' });
+            const baseCommitSha = refData.data.object.sha;
+            const baseCommit = await github.rest.git.getCommit({ owner, repo, commit_sha: baseCommitSha });
+
+            async function getFile(path) {
+              const res = await github.rest.repos.getContent({ owner, repo, path, ref: 'main' });
+              return Buffer.from(res.data.content, 'base64').toString('utf8');
+            }
+
+            const cargoToml = await getFile('Cargo.toml');
+            const m = cargoToml.match(/^version = "([^"]+)"/m);
+            if (!m || m[1] !== version) {
+              core.info(`main Cargo.toml is at '${m ? m[1] : '<missing>'}' (expected '${version}'); skipping -dev advance`);
+              return;
+            }
+
+            const updatedCargoToml = cargoToml.replace(`version = "${version}"`, `version = "${nextDev}"`);
+            const installSh = await getFile('install.sh');
+            const updatedInstallSh = installSh.replace(
+              /^GUSSET_DEFAULT_COMMIT="[0-9a-f]{40}"$/m,
+              `GUSSET_DEFAULT_COMMIT="${tagSha}"`
+            );
+
+            const lockPaths = [
+              'Cargo.lock',
+              'examples/uniffi_bindgen_go/rust/Cargo.lock',
+              'fuzz/Cargo.lock',
+            ];
+            const updates = [
+              { path: 'Cargo.toml', content: updatedCargoToml, mode: '100644' },
+              { path: 'install.sh', content: updatedInstallSh, mode: '100755' },
+            ];
+            const escapedVer = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const lockRe = new RegExp(`(name = "gusset(?:-example)?"\\nversion = ")${escapedVer}"`, 'g');
+            for (const p of lockPaths) {
+              const lockText = await getFile(p);
+              const nextLock = lockText.replace(lockRe, `$1${nextDev}"`);
+              if (nextLock !== lockText) {
+                updates.push({ path: p, content: nextLock, mode: '100644' });
+              }
+            }
+
+            const treeItems = [];
+            for (const u of updates) {
+              const blob = await github.rest.git.createBlob({
+                owner,
+                repo,
+                content: u.content,
+                encoding: 'utf-8',
+              });
+              treeItems.push({ path: u.path, mode: u.mode, type: 'blob', sha: blob.data.sha });
+            }
+
+            const tree = await github.rest.git.createTree({
+              owner,
+              repo,
+              base_tree: baseCommit.data.tree.sha,
+              tree: treeItems,
+            });
+            const commit = await github.rest.git.createCommit({
+              owner,
+              repo,
+              message: `chore(release): bake v${version} install pin and advance main to ${nextDev}`,
+              tree: tree.data.sha,
+              parents: [baseCommitSha],
+            });
+            await github.rest.git.updateRef({
+              owner,
+              repo,
+              ref: 'heads/main',
+              sha: commit.data.sha,
+            });
+            core.info(`Advanced main to ${nextDev} and baked GUSSET_DEFAULT_COMMIT=${tagSha}`);

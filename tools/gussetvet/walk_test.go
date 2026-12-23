@@ -6,7 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -40,7 +40,7 @@ func reported(t *testing.T, root string) []string {
 	for _, line := range v {
 		files = append(files, filepath.ToSlash(line[:strings.Index(line, ":")]))
 	}
-	sort.Strings(files)
+	slices.Sort(files)
 	return files
 }
 
@@ -142,7 +142,7 @@ func TestWalkMatchesGoList(t *testing.T) {
 		t.Fatalf("go list: %v", err)
 	}
 	want := map[string]bool{}
-	for _, d := range strings.Fields(string(out)) {
+	for d := range strings.FieldsSeq(string(out)) {
 		rel, err := filepath.Rel(root, d)
 		if err != nil {
 			t.Fatal(err)

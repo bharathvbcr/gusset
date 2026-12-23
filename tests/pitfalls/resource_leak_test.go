@@ -1,9 +1,9 @@
 //go:build !windows
 
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -21,47 +21,9 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/procstat"
 	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
 )
-
-// countDir counts entries in a directory, or returns -1 on error.
-func countDir(dir string) int {
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return -1
-	}
-	return len(ents)
-}
-
-// countFDs counts the open file descriptors for the current process:
-// /proc/self/fd on Linux, /dev/fd on Darwin.
-func countFDs() int {
-	if n := countDir("/proc/self/fd"); n >= 0 {
-		return n
-	}
-	return countDir("/dev/fd")
-}
-
-// countOSThreads counts the process's total OS threads:
-// /proc/self/task on Linux, "ps -M -p <pid>" on Darwin.
-func countOSThreads() int {
-	if n := countDir("/proc/self/task"); n >= 0 {
-		return n
-	}
-	if runtime.GOOS != "darwin" {
-		return -1
-	}
-	out, err := exec.Command("ps", "-M", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		return -1
-	}
-	// Subtract 1 for the column header line
-	cnt := bytes.Count(out, []byte("\n")) - 1
-	if cnt < 0 {
-		return -1
-	}
-	return cnt
-}
 
 type resourceSample struct {
 	goroutines  int
@@ -74,10 +36,7 @@ type resourceSample struct {
 
 // rustThreads computes the native OS threads that are not Go scheduler Ms.
 func (s resourceSample) rustThreads() int64 {
-	if s.totalTasks < 0 {
-		return -1
-	}
-	return int64(s.totalTasks) - s.goThreads
+	return procstat.NonGoThreads(s.totalTasks, s.goThreads)
 }
 
 func takeResourceSample() resourceSample {
@@ -90,8 +49,8 @@ func takeResourceSample() resourceSample {
 	return resourceSample{
 		goroutines:  runtime.NumGoroutine(),
 		goThreads:   gusset.Threads(),
-		totalTasks:  countOSThreads(),
-		fds:         countFDs(),
+		totalTasks:  procstat.OSThreads(),
+		fds:         procstat.OpenFDs(),
 		rustLive:    gusset.Stats().LiveBytes,
 		leakProfCnt: leakCount,
 	}
@@ -137,7 +96,7 @@ func fdLeaked(base, final int) bool { return final != base }
 // straggler closing two fds turns into -1 is caught by != and missed by >.
 func takeResourceBaseline(t *testing.T) resourceSample {
 	t.Helper()
-	return takeResourceBaselineWith(t, countFDs)
+	return takeResourceBaselineWith(t, procstat.OpenFDs)
 }
 
 // takeResourceBaselineWith is takeResourceBaseline with the fd count read by
@@ -152,7 +111,7 @@ func takeResourceBaselineWith(t *testing.T, readFDs func() int) resourceSample {
 
 // quiescedFDs returns the open-fd count once it has stopped moving (an
 // *os.File dropped without Close is closed later by a GC finalizer), or -1
-// when the platform has no fd directory to count, as countFDs does.
+// when the platform has no fd directory to count, as procstat.OpenFDs does.
 func quiescedFDs(t *testing.T, readFDs func() int) int {
 	t.Helper()
 	if readFDs() < 0 {

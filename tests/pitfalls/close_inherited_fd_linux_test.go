@@ -35,7 +35,7 @@ func writePipeFDs(t *testing.T) map[int]bool {
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(string(info), "\n") {
+		for line := range strings.SplitSeq(string(info), "\n") {
 			if f, ok := strings.CutPrefix(line, "flags:"); ok {
 				flags, err := strconv.ParseInt(strings.TrimSpace(f), 8, 64)
 				if err == nil && flags&syscall.O_ACCMODE == syscall.O_WRONLY {
