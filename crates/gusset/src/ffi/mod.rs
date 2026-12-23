@@ -151,15 +151,8 @@ fn append_line(buf: &mut Vec<u8>, line: &str) {
     // Reserve one byte for the newline. Truncate on a char boundary so the ring
     // never hands Go a partial UTF-8 sequence.
     let max_payload = LOG_RING_CAPACITY - 1;
-    let bytes = if line.len() > max_payload {
-        let mut end = max_payload;
-        while end > 0 && !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        &line.as_bytes()[..end]
-    } else {
-        line.as_bytes()
-    };
+    let end = line.floor_char_boundary(max_payload);
+    let bytes = &line.as_bytes()[..end];
     let cut = evict_cut(buf, bytes.len() + 1);
     buf.drain(..cut);
     buf.extend_from_slice(bytes);

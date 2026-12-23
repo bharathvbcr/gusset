@@ -61,6 +61,9 @@ type request struct {
 	// Trace is the context's TraceCarrier, trace id then span id, so R9
 	// correlation survives the hop.
 	Trace *[24]byte `json:"trace,omitempty"`
+	// TraceFlags is the W3C trace-flags byte from TraceFlagsCarrier (or the
+	// IsSampled() fallback), carried alongside Trace.
+	TraceFlags uint8 `json:"trace_flags,omitempty"`
 }
 
 type response struct {
