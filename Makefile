@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -195,7 +195,7 @@ BENCH_RESULTS ?= bench/results/$(shell go env GOOS)-$(shell go env GOARCH)-go$(s
 bench: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
-	RECORD_DIR=. RECORD_PKG=./bench/... bench/record.sh $(BENCH_RESULTS) 1s $(BENCH_COUNT) .
+	RECORD_DIR=. RECORD_PKG=./bench bench/record.sh $(BENCH_RESULTS) 1s $(BENCH_COUNT) .
 
 # Raw blocking cgo versus Gusset on byte-identical work.
 #
@@ -320,6 +320,58 @@ bench-alloc-counters:
 	RECORD_DIR=. bench/record.sh bench/results/alloc-counters/$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		cargo:gusset/alloc_counters
 
+# Tier 1 adversarial benchmarks: oversubscribed tail latency, concurrent
+# deadline storms, panic-firewall overhead under contention, 1-64 MiB payload
+# transfers, and GOMEMLIMIT/GC pacing. Each arm runs in its own process via
+# bench/record.sh and writes into bench/results/adversarial/ so tools/benchdoc
+# never sees extra top-level .txt files. ADVERSARIAL_COUNT defaults to 6 so
+# benchstat quotes confidence intervals.
+ADVERSARIAL_COUNT ?= 6
+ADVERSARIAL_BENCHTIME ?= 500ms
+bench-adversarial: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	RECORD_DIR=. RECORD_PKG=./bench/adversarial bench/record.sh \
+		bench/results/adversarial/adversarial-$(CROSS_SUFFIX) \
+		$(ADVERSARIAL_BENCHTIME) $(ADVERSARIAL_COUNT) \
+		BenchmarkAdversarialTailLatency \
+		BenchmarkAdversarialDeadlineStorm \
+		BenchmarkAdversarialPanicFirewall \
+		BenchmarkAdversarialLargePayload \
+		BenchmarkAdversarialMemLimitGC
+
+# Tier 2 standalone soak harness: sustained mixed-workload traffic checking RSS
+# growth, open FD leaks, Rust LiveBytes growth, ring stalls, and rolling p99
+# latency drift.
+SOAK_DURATION ?= 30s
+soak: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	go run ./tools/soak -duration $(SOAK_DURATION)
+
+# Open-loop adversarial stress and soak harness (tools/loadgen).
+# Writes JSON time-series reports into target/loadgen/ so bench/results/*.txt
+# and tools/benchdoc / tools/benchplot stay untouched.
+LOADGEN_DIR ?= target/loadgen
+LOADGEN_STRESS_DURATION ?= 5s
+
+loadgen-stress: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	@mkdir -p $(LOADGEN_DIR)
+	@for s in oversubscribed deadline-storm panic-storm large-transfer memlimit; do \
+		echo "== loadgen stress: $$s ($(LOADGEN_STRESS_DURATION))"; \
+		go run ./tools/loadgen run --scenario=$$s --duration=$(LOADGEN_STRESS_DURATION) --out=$(LOADGEN_DIR)/$$s.json || exit 1; \
+		go run ./tools/loadgen compare --max-rss-slope-mib-per-min=0 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/$$s.json || exit 1; \
+	done
+
+loadgen-soak: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	@mkdir -p $(LOADGEN_DIR)
+	go run ./tools/loadgen run --scenario=soak-mixed --duration=$(SOAK_DURATION) --out=$(LOADGEN_DIR)/soak.json
+	go run ./tools/loadgen compare --max-rss-slope-mib-per-min=32 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/soak.json
+
 # Supported platform set, compile-verified. Gusset is unix-only by construction
 # (POSIX pipe, sigaltstack, pthread stack accounting); lib.rs fails the build on a
 # non-unix target rather than letting it fail deep inside pool::sys.
@@ -388,7 +440,7 @@ check-specs:
 	devcouncil spec validate --all --strict
 
 ci-local: build test test-uniffi-link lint docs-check check-specs
-	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench/... > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
+	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	go test -run '^$$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$$' -benchtime=100ms -benchmem . >> $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	@cat $(ALLOC_FILE)
 	$(MAKE) alloc-gate

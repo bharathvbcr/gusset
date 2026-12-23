@@ -25,6 +25,7 @@ import (
 	"debug/macho"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -41,6 +42,16 @@ import (
 const (
 	toolTimeout  = 10 * time.Minute
 	probeTimeout = 30 * time.Second
+
+	defaultMaxArchiveBytes = 512 << 20 // 512 MiB
+	defaultMaxMembers      = 65536
+)
+
+// maxArchiveBytes and maxMembers bound archive reading and parsing; overridden
+// only in tests.
+var (
+	maxArchiveBytes int64 = defaultMaxArchiveBytes
+	maxMembers            = defaultMaxMembers
 )
 
 // shtLLVMLTO is SHT_LLVM_LTO, which debug/elf has no name for.
@@ -176,9 +187,33 @@ type Member struct {
 	BSD  bool
 }
 
+func readFileBounded(path string) ([]byte, fs.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	limit := maxArchiveBytes
+	if info.Size() > limit {
+		return nil, nil, fmt.Errorf("%s: size %d exceeds maximum archive size %d", path, info.Size(), limit)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, nil, fmt.Errorf("%s: size exceeds maximum archive size %d", path, limit)
+	}
+	return data, info, nil
+}
+
 // ReadArchive returns every member of an ar archive (GNU/SysV and BSD formats).
 func ReadArchive(path string) ([]Member, error) {
-	data, err := os.ReadFile(path)
+	data, _, err := readFileBounded(path)
 	if err != nil {
 		return nil, err
 	}
@@ -192,13 +227,18 @@ func parseArchive(path string, data []byte) ([]Member, error) {
 	}
 	var members []Member
 	var longNames []byte // the GNU "//" table, which precedes the members that name into it
+	entries := 0
 	for off := len(magic); off < len(data); {
-		if off+header > len(data) || string(data[off+58:off+60]) != "`\n" {
+		entries++
+		if entries > maxMembers+64 {
+			return nil, fmt.Errorf("%s: archive entry count exceeds maximum %d", path, maxMembers)
+		}
+		if off > len(data)-header || string(data[off+58:off+60]) != "`\n" {
 			return nil, fmt.Errorf("%s: malformed member header at offset %d", path, off)
 		}
 		name := strings.TrimSpace(string(data[off : off+16]))
 		size, err := strconv.Atoi(strings.TrimSpace(string(data[off+48 : off+58])))
-		if err != nil || size < 0 || off+header+size > len(data) {
+		if err != nil || size < 0 || size > len(data)-off-header {
 			return nil, fmt.Errorf("%s: bad member size at offset %d", path, off)
 		}
 		body := data[off+header : off+header+size]
@@ -215,6 +255,9 @@ func parseArchive(path string, data []byte) ([]Member, error) {
 			longNames = body
 		case "/", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED":
 		default:
+			if len(members) >= maxMembers {
+				return nil, fmt.Errorf("%s: member count exceeds maximum %d", path, maxMembers)
+			}
 			if !bsd {
 				if name, err = gnuName(name, longNames); err != nil {
 					return nil, fmt.Errorf("%s: member at offset %d: %w", path, off, err)
@@ -222,7 +265,10 @@ func parseArchive(path string, data []byte) ([]Member, error) {
 			}
 			members = append(members, Member{Name: name, Data: body, BSD: bsd})
 		}
-		off += header + size + size%2
+		off += header + size
+		if size%2 == 1 && off < len(data) {
+			off++
+		}
 	}
 	return members, nil
 }
@@ -249,7 +295,7 @@ func gnuName(field string, table []byte) (string, error) {
 // Scan returns every disallowed section in an archive or a single object file.
 // A member it cannot read is an error.
 func Scan(path string) ([]Finding, error) {
-	data, err := os.ReadFile(path)
+	data, _, err := readFileBounded(path)
 	if err != nil {
 		return nil, err
 	}
@@ -294,9 +340,10 @@ type Result struct {
 // Strip writes out as in without its LTO IR sections. out may equal in. It
 // writes out only when the stripped archive re-reads clean with every defined
 // global symbol intact, and on any error leaves out as it was. An archive with
-// nothing to remove is copied unchanged and needs no objcopy.
+// nothing to remove needs no objcopy; when out is the same file as in it is
+// left untouched, otherwise it is copied unchanged.
 func Strip(ctx context.Context, in, out string) (Result, error) {
-	data, err := os.ReadFile(in)
+	data, srcInfo, err := readFileBounded(in)
 	if err != nil {
 		return Result{}, err
 	}
@@ -327,17 +374,28 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 	}
 	slices.Sort(res.Removed)
 
+	if len(removed) == 0 {
+		if outInfo, err := os.Stat(out); err == nil && os.SameFile(srcInfo, outInfo) {
+			return res, nil
+		}
+	}
+
 	tmp, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".*.tmp")
 	if err != nil {
 		return res, fmt.Errorf("cannot create a temporary file next to %s: %w", out, err)
 	}
-	defer os.Remove(tmp.Name())
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return res, fmt.Errorf("cannot write %s: %w", tmp.Name(), err)
+		return res, fmt.Errorf("cannot write %s: %w", tmpName, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return res, fmt.Errorf("cannot sync %s: %w", tmpName, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return res, fmt.Errorf("cannot close %s: %w", tmp.Name(), err)
+		return res, fmt.Errorf("cannot close %s: %w", tmpName, err)
 	}
 
 	if len(removed) > 0 {
@@ -346,24 +404,27 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 			return res, err
 		}
 		res.Tool = tool
-		args := make([]string, 0, len(res.Removed)+1)
+		args := make([]string, 0, len(res.Removed)+2)
 		for _, s := range res.Removed {
 			args = append(args, "--remove-section="+s)
 		}
-		args = append(args, tmp.Name())
+		args = append(args, "--", tmpName)
 		rctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
 		if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
 			return res, fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
 		}
-		if err := verifyStripped(tmp.Name(), members, before); err != nil {
+		if err := verifyStripped(tmpName, members, before); err != nil {
 			return res, fmt.Errorf("%s did not produce a clean archive, %s not written: %w", filepath.Base(tool), out, err)
 		}
+		if err := syncFile(tmpName); err != nil {
+			return res, fmt.Errorf("cannot sync %s: %w", tmpName, err)
+		}
 	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
-		return res, fmt.Errorf("cannot chmod %s: %w", tmp.Name(), err)
+	if err := os.Chmod(tmpName, srcInfo.Mode().Perm()); err != nil {
+		return res, fmt.Errorf("cannot chmod %s: %w", tmpName, err)
 	}
-	if err := os.Rename(tmp.Name(), out); err != nil {
+	if err := os.Rename(tmpName, out); err != nil {
 		return res, fmt.Errorf("cannot replace %s: %w", out, err)
 	}
 	return res, nil
@@ -375,7 +436,7 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 // and on any error leaves out as it was. An object with nothing to remove is
 // copied unchanged and needs no objcopy.
 func StripObject(ctx context.Context, in, out string) (Result, error) {
-	data, err := os.ReadFile(in)
+	data, _, err := readFileBounded(in)
 	if err != nil {
 		return Result{}, err
 	}
@@ -419,11 +480,11 @@ func StripObject(ctx context.Context, in, out string) (Result, error) {
 			return res, err
 		}
 		res.Tool = tool
-		args := make([]string, 0, len(res.Removed)+1)
+		args := make([]string, 0, len(res.Removed)+2)
 		for _, s := range res.Removed {
 			args = append(args, "--remove-section="+s)
 		}
-		args = append(args, tmp.Name())
+		args = append(args, "--", tmp.Name())
 		rctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
 		if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
@@ -464,6 +525,18 @@ func verifyStrippedObject(path string, globals []string) error {
 		return fmt.Errorf("object changed the globals it defines (%d before, %d after)", len(globals), len(got))
 	}
 	return nil
+}
+
+func syncFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // verifyStripped re-reads the archive objcopy wrote: the same members in the
