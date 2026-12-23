@@ -109,3 +109,56 @@ func TestStall_ProgressEveryWindowIsNotRetired(t *testing.T) {
 		t.Fatal("a generation answering inside every window was retired")
 	}
 }
+
+func TestStall_CloseStopsArmedTimerImmediately(t *testing.T) {
+	p := stallProc(time.Hour)
+	p.readerDone = make(chan struct{})
+	close(p.readerDone)
+	p.closeDone = make(chan struct{})
+
+	p.strand(1)
+	p.strand(2)
+
+	p.mu.Lock()
+	timerBefore := p.stallTimer
+	armedBefore := p.stallArmed
+	p.mu.Unlock()
+	if timerBefore == nil || !armedBefore {
+		t.Fatalf("expected armed stallTimer before Close; timer=%v armed=%v", timerBefore, armedBefore)
+	}
+
+	if err := p.Close(); err != nil {
+		t.Fatalf("Proc.Close = %v", err)
+	}
+
+	p.mu.Lock()
+	timerAfter := p.stallTimer
+	armedAfter := p.stallArmed
+	p.mu.Unlock()
+	if timerAfter != nil || armedAfter {
+		t.Fatalf("expected stallTimer nil and stallArmed false after Close; timer=%v armed=%v", timerAfter, armedAfter)
+	}
+	if retired(p, 20*time.Millisecond) {
+		t.Fatal("closed Proc retired after stallTimer should have been stopped")
+	}
+}
+
+func TestStall_NotifyRetireStopsArmedTimer(t *testing.T) {
+	p := stallProc(time.Hour)
+	p.strand(1)
+	p.strand(2)
+
+	p.mu.Lock()
+	if p.stallTimer == nil {
+		p.mu.Unlock()
+		t.Fatal("expected armed stallTimer before retirement")
+	}
+	p.notifyRetireLocked("engine poison")
+	timerAfter := p.stallTimer
+	armedAfter := p.stallArmed
+	p.mu.Unlock()
+
+	if timerAfter != nil || armedAfter {
+		t.Fatalf("expected stallTimer nil and stallArmed false after notifyRetireLocked; timer=%v armed=%v", timerAfter, armedAfter)
+	}
+}

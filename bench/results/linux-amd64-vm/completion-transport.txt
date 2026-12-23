@@ -1,0 +1,123 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T02:11:07Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 3
+# gusset-bench-arms: BenchmarkCompletionTransport/buf64k BenchmarkCompletionTransport/noop BenchmarkCompletionTransport/spin10us BenchmarkCompletionTransport/spin100us
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.75
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCompletionTransport/buf64k/serial/ring-4         	   17822	     60506 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/ring-4         	   17682	     83348 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/ring-4         	   20122	     67201 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/ring-4         	   19107	     61579 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/ring-4         	   18968	     77220 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/ring-4         	   13982	     84028 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/pipe-4         	   13854	    130869 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/pipe-4         	    7533	    157992 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/pipe-4         	   12525	     86535 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/pipe-4         	   14448	     78520 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/pipe-4         	   14328	     96183 ns/op	   65536 B/op	       1 allocs/op
+BenchmarkCompletionTransport/buf64k/serial/pipe-4         	   14614	     94620 ns/op	   65536 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset	27.273s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCompletionTransport/noop/serial/ring-4         	  356518	      3553 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/ring-4         	  357898	      3644 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/ring-4         	  331515	      3440 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/ring-4         	  332526	      3423 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/ring-4         	  330622	      3520 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/ring-4         	  354433	      3600 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/ring-4       	  463525	      2596 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/ring-4       	  472825	      2647 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/ring-4       	  456709	      2593 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/ring-4       	  412111	      2623 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/ring-4       	  441096	      2573 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/ring-4       	  502468	      2593 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/pipe-4         	  201325	      5113 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/pipe-4         	  232696	      4987 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/pipe-4         	  229476	      5271 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/pipe-4         	  239858	      5272 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/pipe-4         	  255386	      5066 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/serial/pipe-4         	  252945	      5083 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/pipe-4       	  304822	      4366 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/pipe-4       	  248666	      4553 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/pipe-4       	  268029	      4468 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/pipe-4       	  267224	      4283 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/pipe-4       	  280764	      4524 ns/op	       1 B/op	       1 allocs/op
+BenchmarkCompletionTransport/noop/parallel/pipe-4       	  294895	      4470 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset	30.983s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCompletionTransport/spin10us/serial/ring-4         	   67616	     17702 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/ring-4         	   61171	     17042 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/ring-4         	   71283	     17831 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/ring-4         	   61460	     17797 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/ring-4         	   70544	     17399 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/ring-4         	   63116	     17826 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/ring-4       	  200164	      5754 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/ring-4       	  214942	      5609 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/ring-4       	  205632	      5698 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/ring-4       	  222531	      5699 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/ring-4       	  198687	      5573 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/ring-4       	  217492	      5579 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/pipe-4         	   63774	     20225 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/pipe-4         	   57558	     19924 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/pipe-4         	   58480	     20745 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/pipe-4         	   59828	     20339 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/pipe-4         	   55863	     21261 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/serial/pipe-4         	   41518	     27535 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/pipe-4       	  155641	      7194 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/pipe-4       	  175005	      6982 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/pipe-4       	  156751	      7017 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/pipe-4       	  158888	      7367 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/pipe-4       	  177325	      7825 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin10us/parallel/pipe-4       	  158067	      7458 ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset	31.800s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCompletionTransport/spin100us/serial/ring-4         	    7754	    152158 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/ring-4         	    6895	    149738 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/ring-4         	    7893	    151821 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/ring-4         	    7666	    153694 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/ring-4         	    7639	    150434 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/ring-4         	    7712	    150883 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/ring-4       	   20454	     60116 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/ring-4       	   21343	     55240 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/ring-4       	   21664	     55278 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/ring-4       	   20852	     56206 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/ring-4       	   21420	     56461 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/ring-4       	   21608	     55675 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/pipe-4         	    7304	    157673 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/pipe-4         	    7542	    157385 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/pipe-4         	    7170	    156344 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/pipe-4         	    8012	    155731 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/pipe-4         	    8211	    151983 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/serial/pipe-4         	    7454	    151381 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/pipe-4       	   18679	     64643 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/pipe-4       	   18896	     64013 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/pipe-4       	   19020	     65339 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/pipe-4       	   20289	     60972 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/pipe-4       	   19058	     62151 ns/op	       8 B/op	       1 allocs/op
+BenchmarkCompletionTransport/spin100us/parallel/pipe-4       	   19992	     62489 ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset	36.807s
