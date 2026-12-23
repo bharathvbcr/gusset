@@ -61,6 +61,10 @@ func drainPipe(s *handleState) {
 				waiterErr = &drainExitError{prefix: errDrainClosed.Error(), cause: err}
 			}
 			s.mu.Lock()
+			// Publish drainExited before waking any waiter: syncPending waiters
+			// with no pending takes return waiterErr without taking s.mu, so
+			// callers observing ErrClosed must already see drainExited == true.
+			s.drainExited.Store(true)
 			for t, ch := range s.pending {
 				if ch != nil { // nil: already delivered, its waiter is collecting
 					s.pending[t] = nil
@@ -82,7 +86,6 @@ func drainPipe(s *handleState) {
 			if !s.closed.Load() {
 				toFree = s.takeUnclaimedLocked()
 			}
-			s.drainExited.Store(true)
 			// Permits held by abandoned tickets are returned by close, which
 			// drains every entry in semTickets. Clearing the set here only stops
 			// a late completion from being treated as abandoned after the drain
@@ -221,6 +224,19 @@ func (s *handleState) setProcs(procs int) {
 // waitInternal), or a submitter parked on the permit returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
 	s.mu.Lock()
+	if len(s.inFlightIDs) > 0 {
+		if id, ok := s.inFlightIDs[ticket]; ok {
+			delete(s.inFlightIDs, ticket)
+			if s.inFlightIDCounts[id] <= 1 {
+				delete(s.inFlightIDCounts, id)
+			} else {
+				s.inFlightIDCounts[id]--
+			}
+			if len(s.inFlightIDs) == 0 {
+				s.hasInFlightIDs.Store(false)
+			}
+		}
+	}
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
 		heldPermit := false

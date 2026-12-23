@@ -105,6 +105,11 @@ const (
 
 // attachRing switches the reader to the shared-memory ring.
 func (tr *ticketReader) attachRing(r ffi.Ring) {
+	if r.Owner == nil || r.Shared == nil || r.Slots == nil || r.Capacity == 0 || r.Capacity&(r.Capacity-1) != 0 {
+		tr.ring = ffi.Ring{}
+		tr.mask = 0
+		return
+	}
 	tr.ring = r
 	tr.mask = r.Capacity - 1
 }
