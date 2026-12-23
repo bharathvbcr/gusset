@@ -64,9 +64,7 @@ func TestConcurrency_Saturation_HighFanOutScaling(t *testing.T) {
 			peakThreads.Store(initialThreads)
 			stopSampler := make(chan struct{})
 			var samplerWG sync.WaitGroup
-			samplerWG.Add(1)
-			go func() {
-				defer samplerWG.Done()
+			samplerWG.Go(func() {
 				ticker := time.NewTicker(2 * time.Millisecond)
 				defer ticker.Stop()
 				for {
@@ -79,7 +77,7 @@ func TestConcurrency_Saturation_HighFanOutScaling(t *testing.T) {
 						}
 					}
 				}
-			}()
+			})
 
 			var wg sync.WaitGroup
 			var completed, cancelled, discarded atomic.Int64
@@ -440,9 +438,7 @@ func TestConcurrency_Saturation_ExtremeGoroutineSingleWorker(t *testing.T) {
 	peakThreads.Store(initialThreads)
 	stopSampler := make(chan struct{})
 	var samplerWG sync.WaitGroup
-	samplerWG.Add(1)
-	go func() {
-		defer samplerWG.Done()
+	samplerWG.Go(func() {
 		ticker := time.NewTicker(2 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -455,7 +451,7 @@ func TestConcurrency_Saturation_ExtremeGoroutineSingleWorker(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 
 	var wg sync.WaitGroup
 	var completed, cancelled, discarded atomic.Int64
@@ -885,9 +881,7 @@ func TestConcurrency_Saturation_MultiPoolMassiveChurnAndPoisonStorm(t *testing.T
 	}
 
 	// Poison injector: periodically injects panic into random pools
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 		r := rand.New(rand.NewPCG(42, 88888))
@@ -914,7 +908,7 @@ func TestConcurrency_Saturation_MultiPoolMassiveChurnAndPoisonStorm(t *testing.T
 				}
 			}
 		}
-	}()
+	})
 
 	time.Sleep(stormDuration)
 	close(stopCh)

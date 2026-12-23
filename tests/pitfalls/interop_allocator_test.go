@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
 	"runtime"
 	"strings"
 	"sync"
@@ -122,22 +122,22 @@ func TestInterop_AllocatorStress(t *testing.T) {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(g)))
+			rng := rand.New(rand.NewPCG(uint64(g), 1))
 			for i := 0; i < perG; i++ {
-				n := 1 + rng.Intn(512*1024)
-				seed := byte(rng.Intn(256))
+				n := 1 + rng.IntN(512*1024)
+				seed := byte(rng.IntN(256))
 				in := allocatedInput(n, seed)
 				// A fifth of calls get a deadline short enough to abandon the
 				// job; the rest a generous one.
 				d := 20 * time.Second
-				if rng.Intn(5) == 0 {
-					d = time.Duration(rng.Intn(3)) * time.Millisecond
+				if rng.IntN(5) == 0 {
+					d = time.Duration(rng.IntN(3)) * time.Millisecond
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), d)
 				var got []byte
 				var buf *gusset.Buffer
 				var err error
-				if rng.Intn(2) == 0 {
+				if rng.IntN(2) == 0 {
 					got, err = h.Call(ctx, in)
 				} else {
 					var ticket uint64
@@ -283,12 +283,10 @@ func TestInterop_ConcurrentCloseWaitsForTheFirst(t *testing.T) {
 
 	var firstDone atomic.Int64
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = h.Close()
 		firstDone.Store(time.Now().UnixNano())
-	}()
+	})
 	time.Sleep(50 * time.Millisecond)
 	_ = h.Close()
 	second := time.Now().UnixNano()
@@ -394,7 +392,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	}
 	stacks := make([]byte, 1<<20)
 	stacks = stacks[:runtime.Stack(stacks, true)]
-	for _, g := range strings.Split(string(stacks), "\n\n") {
+	for g := range strings.SplitSeq(string(stacks), "\n\n") {
 		if strings.Contains(g, "bufFreeCleanup") {
 			t.Fatalf("a forgotten buffer's cleanup is parked while Close joins the engine (a blocked cleanup stalls the queue behind it):\n%s", g)
 		}

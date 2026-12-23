@@ -461,15 +461,13 @@ func TestDeadline_CloseReclaimsAbandonedTickets(t *testing.T) {
 	var wg sync.WaitGroup
 	var abandoned atomic.Int64
 	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 			defer cancel()
 			if _, err := h.Call(ctx, nonCoop(600*time.Millisecond)); errors.Is(err, context.DeadlineExceeded) {
 				abandoned.Add(1)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if abandoned.Load() == 0 {
@@ -544,9 +542,7 @@ func TestChaos_NonCooperativeDeadlineStormKeepsThreadsBounded(t *testing.T) {
 
 	stopSampler := make(chan struct{})
 	var sampler sync.WaitGroup
-	sampler.Add(1)
-	go func() {
-		defer sampler.Done()
+	sampler.Go(func() {
 		for {
 			select {
 			case <-stopSampler:
@@ -558,15 +554,13 @@ func TestChaos_NonCooperativeDeadlineStormKeepsThreadsBounded(t *testing.T) {
 			}
 			time.Sleep(2 * time.Millisecond)
 		}
-	}()
+	})
 
 	var abandoned, finished atomic.Int64
 	for w := 0; w < waves; w++ {
 		var wg sync.WaitGroup
 		for i := 0; i < poolSize; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), deadline)
 				defer cancel()
 				switch _, err := h.Call(ctx, nonCoop(engineRuns)); {
@@ -577,7 +571,7 @@ func TestChaos_NonCooperativeDeadlineStormKeepsThreadsBounded(t *testing.T) {
 				default:
 					t.Errorf("unexpected error under the storm: %v", err)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 	}
@@ -607,15 +601,13 @@ func TestChaos_NonCooperativeDeadlineStormKeepsThreadsBounded(t *testing.T) {
 	var capWG sync.WaitGroup
 	capErr := make(chan error, poolSize)
 	for i := 0; i < poolSize; i++ {
-		capWG.Add(1)
-		go func() {
-			defer capWG.Done()
+		capWG.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			if _, err := h.Call(ctx, []byte{0}); err != nil {
 				capErr <- err
 			}
-		}()
+		})
 	}
 	capWG.Wait()
 	close(capErr)
@@ -778,15 +770,13 @@ func TestChaos_AbandonmentInterleavedWithEveryOtherOperation(t *testing.T) {
 	// The handle must still be usable and must still have every permit.
 	var capWG sync.WaitGroup
 	for i := 0; i < poolSize; i++ {
-		capWG.Add(1)
-		go func() {
-			defer capWG.Done()
+		capWG.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			if _, err := h.Call(ctx, []byte{0}); err != nil {
 				t.Errorf("handle lost capacity after the chaos run: %v", err)
 			}
-		}()
+		})
 	}
 	capWG.Wait()
 }

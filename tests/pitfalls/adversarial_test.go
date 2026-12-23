@@ -4,11 +4,7 @@ package pitfalls_test
 import (
 	"context"
 	"errors"
-	"os"
-	"os/exec"
 	"runtime"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/gusset/internal/procstat"
 )
 
 // mustReturnWithin fails the test if fn has not returned by d.
@@ -34,16 +31,6 @@ func mustReturnWithin(t *testing.T, d time.Duration, what string, fn func()) {
 	case <-time.After(d):
 		t.Fatalf("%s did not return within %v (hang)", what, d)
 	}
-}
-
-// openFDCount reports how many descriptors this process holds.
-func openFDCount(t *testing.T) int {
-	t.Helper()
-	out, err := exec.Command("lsof", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		t.Skipf("cannot count open fds via lsof: %v", err)
-	}
-	return len(strings.Split(strings.TrimSpace(string(out)), "\n")) - 1
 }
 
 // TestAdversarial_WaitOnUnknownTicketRespectsContext.
@@ -227,7 +214,7 @@ func TestAdversarial_HandleChurnDoesNotLeakDescriptors(t *testing.T) {
 	}
 	runtime.GC()
 
-	before := openFDCount(t)
+	before := procstat.RequireOpenFDs(t)
 
 	const cycles = 150
 	for i := 0; i < cycles; i++ {
@@ -252,7 +239,7 @@ func TestAdversarial_HandleChurnDoesNotLeakDescriptors(t *testing.T) {
 
 	runtime.GC()
 	time.Sleep(100 * time.Millisecond)
-	after := openFDCount(t)
+	after := procstat.RequireOpenFDs(t)
 
 	t.Logf("open fds before %d cycles: %d, after: %d", cycles, before, after)
 	// Each leaked cycle costs two descriptors, so 150 cycles would be +300.
@@ -367,12 +354,10 @@ func TestAdversarial_CloseRacesEveryOperation(t *testing.T) {
 			start := make(chan struct{})
 
 			worker := func(fn func()) {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					<-start
 					fn()
-				}()
+				})
 			}
 
 			for i := 0; i < 6; i++ {
@@ -455,9 +440,7 @@ func TestAdversarial_DeadlineStormDoesNotLeakPermits(t *testing.T) {
 		for w := 0; w < waves; w++ {
 			var wg sync.WaitGroup
 			for i := 0; i < poolSize; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					// Job runs 10 x 10ms = 100ms; the deadline lands at 40ms.
 					ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 					defer cancel()
@@ -466,7 +449,7 @@ func TestAdversarial_DeadlineStormDoesNotLeakPermits(t *testing.T) {
 					} else {
 						completed.Add(1)
 					}
-				}()
+				})
 			}
 			wg.Wait()
 		}
@@ -484,15 +467,13 @@ func TestAdversarial_DeadlineStormDoesNotLeakPermits(t *testing.T) {
 	mustReturnWithin(t, 30*time.Second, "post-storm capacity check", func() {
 		var wg sync.WaitGroup
 		for i := 0; i < poolSize; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				if _, err := h.Call(ctx, []byte{0, 1}); err != nil {
 					t.Errorf("handle lost capacity after the deadline storm: %v", err)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 	})

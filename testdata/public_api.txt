@@ -32,6 +32,7 @@ func Open(opts ...Option) (*Handle, error)
 func Shutdown(drain time.Duration) error
 func Stats() AllocStats
 func Threads() int64
+func WithAllowedOpcodes(opcodes ...uint32) Option
 func WithBufferBudget(bytes int64) Option
 func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
@@ -54,6 +55,10 @@ type TraceCarrier interface {
 	TraceID() [16]byte
 	SpanID() [8]byte
 }
+type TraceFlagsCarrier interface {
+	TraceCarrier
+	TraceFlags() byte
+}
 var ErrBadArg
 var ErrBufferBudget
 var ErrBufferInFlight
@@ -63,6 +68,7 @@ var ErrInputTooLarge
 var ErrNilBuffer
 var ErrNilContext
 var ErrNilHandle
+var ErrOpcodeNotAllowed
 var ErrPanic
 var ErrPoisoned
 var ErrShutdown
