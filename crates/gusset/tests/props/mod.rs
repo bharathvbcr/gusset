@@ -194,6 +194,8 @@ impl LogModel {
 pub fn drain_real(cap: usize) -> Vec<u8> {
     let mut buf = vec![0xEEu8; cap.max(1)];
     let mut written = usize::MAX;
+    // SAFETY: `buf` has length `cap.max(1) >= cap` bytes writable and `&mut written`
+    // is a valid writable `usize` pointer.
     unsafe { gusset_drain_logs(buf.as_mut_ptr(), cap, &mut written) };
     assert!(written <= cap, "drain wrote {written} bytes into {cap}");
     buf.truncate(written);
@@ -291,13 +293,20 @@ pub fn check_log_ring(ops: &[u8]) {
 fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; 8]> {
     let cap = ring.shared().capacity;
     let base = ring.slots_ptr() as *const u8;
+    // SAFETY: `cap` is a power of two, so `(*head & (cap - 1)) < cap`, keeping the
+    // byte offset within the ring's `cap * RING_SLOT_BYTES` allocation.
     let slot = unsafe { base.add(((*head & (cap - 1)) as usize) * RING_SLOT_BYTES) };
+    // SAFETY: Each ring slot is 64-byte aligned and starts with the `AtomicU64`
+    // sequence field; `ring` outlives this borrow.
     let seq = unsafe { &*(slot as *const AtomicU64) };
     if seq.load(Ordering::Acquire) != *head + 1 {
         return None;
     }
     let mut words = [0u64; 8];
     for (i, w) in words.iter_mut().enumerate() {
+        // SAFETY: `RING_SLOT_OFF_RECORD + i * 8` for `i < 8` stays within the slot's
+        // 8-byte-aligned record area, and `seq.load(Acquire) == *head + 1` establishes
+        // happens-before with the producer's stores.
         let a = unsafe { &*(slot.add(RING_SLOT_OFF_RECORD + i * 8) as *const AtomicU64) };
         *w = a.load(Ordering::Relaxed);
     }
@@ -387,6 +396,8 @@ pub fn header_from(bytes: &[u8]) -> CallHeader {
     let mut raw = [0u8; 40];
     let n = bytes.len().min(40);
     raw[..n].copy_from_slice(&bytes[..n]);
+    // SAFETY: `CallHeader` is `#[repr(C)]` plain integers of size 40 bytes, so every
+    // 40-byte bit pattern in `raw` is a valid `CallHeader`.
     unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const CallHeader) }
 }
 
@@ -427,7 +438,9 @@ fn rig(with_ring: bool) -> &'static Mutex<Rig> {
     let cell = if with_ring { &RING_RIG } else { &PIPE_RIG };
     cell.get_or_init(|| {
         let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `fds` is a valid writable 2-element `i32` array for `pipe(2)`.
+        let pipe_rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(pipe_rc, 0);
         let handle = Handle::open(1, fds[1]).unwrap_or_else(|e| panic!("open: {e}"));
         let ring = with_ring.then(|| handle.attach_ring().unwrap_or_else(|e| panic!("ring: {e}")));
         Mutex::new(Rig {
@@ -452,10 +465,12 @@ fn read_exact(fd: i32, n: usize) -> Vec<u8> {
         };
         let left = deadline.saturating_duration_since(Instant::now());
         assert!(!left.is_zero(), "no completion record within 10 s");
+        // SAFETY: `&mut pfd` points to a valid 1-element `pollfd` array for `poll(2)`.
         let rc = unsafe { libc::poll(&mut pfd, 1, left.as_millis() as i32 + 1) };
         if rc <= 0 {
             continue;
         }
+        // SAFETY: `fd` is an open pipe read end and `out[got..]` has `n - got` writable bytes.
         let r = unsafe { libc::read(fd, out[got..].as_mut_ptr().cast(), n - got) };
         assert!(r > 0, "completion pipe read returned {r}");
         got += r as usize;
