@@ -21,30 +21,107 @@ pub struct PanicLocation {
 }
 
 const MAX_INTERNED_FILES: usize = 1024;
-static FILE_STRING_CACHE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+const FILE_ARENA_BYTES: usize = 64 * 1024;
 
-/// Interns a file path string into a process-lifetime static string.
+/// Append-only static byte arena for interned panic file paths.
 ///
-/// `Location::file()` borrows from the hook's argument, so the string is copied and
-/// leaked once per distinct panic site. The cache is bounded by the number of source
-/// files that ever panic, and poisoning is recovered from rather than falling through
-/// to an uncached `Box::leak` — that fallback leaked a fresh copy on *every* panic
-/// once the lock was poisoned, turning a panic storm into unbounded memory growth.
-pub fn intern_file_string(file: &str) -> &'static str {
-    let mut cache = FILE_STRING_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    for &s in cache.iter() {
-        if s == file {
-            return s;
-        }
-    }
-    if cache.len() >= MAX_INTERNED_FILES {
-        return "unknown_file";
-    }
-    let leaked: &'static str = Box::leak(file.to_string().into_boxed_str());
-    cache.push(leaked);
-    leaked
+/// Bytes in `0..used` are written once under `FILE_INTERN_TABLE`'s lock and
+/// never mutated again. Access goes exclusively through `UnsafeCell::get()`
+/// without ever forming `&mut [u8; N]`, so previously returned `&'static str`
+/// slices remain valid under Stacked Borrows / Miri while later paths append
+/// into disjoint tail bytes.
+struct FileStringArena<const N: usize> {
+    bytes: UnsafeCell<[u8; N]>,
 }
 
+// SAFETY: Writes to unwritten tail bytes are serialized by the companion
+// `FileInternTable` mutex; once published in `0..used`, bytes are immutable
+// for the rest of the process lifetime.
+unsafe impl<const N: usize> Sync for FileStringArena<N> {}
+
+impl<const N: usize> FileStringArena<N> {
+    const fn new() -> Self {
+        Self {
+            bytes: UnsafeCell::new([0u8; N]),
+        }
+    }
+}
+
+struct FileInternTable<const MAX_FILES: usize> {
+    entries: [(usize, usize); MAX_FILES],
+    count: usize,
+    used: usize,
+}
+
+impl<const MAX_FILES: usize> FileInternTable<MAX_FILES> {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0); MAX_FILES],
+            count: 0,
+            used: 0,
+        }
+    }
+
+    fn intern<const ARENA_BYTES: usize>(
+        &mut self,
+        arena: &'static FileStringArena<ARENA_BYTES>,
+        file: &str,
+    ) -> &'static str {
+        if file.is_empty() {
+            return "";
+        }
+        let base = arena.bytes.get() as *const u8;
+        for &(start, len) in &self.entries[..self.count] {
+            // SAFETY: `start..start+len` was written as valid UTF-8 from a `&str`
+            // and never mutated again; `arena` is `'static`.
+            let slice = unsafe { std::slice::from_raw_parts(base.add(start), len) };
+            let existing = unsafe { std::str::from_utf8_unchecked(slice) };
+            if existing == file {
+                return existing;
+            }
+        }
+        let len = file.len();
+        let Some(end) = self.used.checked_add(len) else {
+            return "unknown_file";
+        };
+        if self.count >= MAX_FILES || end > ARENA_BYTES {
+            return "unknown_file";
+        }
+        let start = self.used;
+        // SAFETY: `start..end` is within `ARENA_BYTES`, disjoint from all
+        // previously handed-out `0..start` slices, and serialized by our mutex.
+        let dst = unsafe { (arena.bytes.get() as *mut u8).add(start) };
+        unsafe {
+            ptr::copy_nonoverlapping(file.as_ptr(), dst, len);
+        }
+        self.entries[self.count] = (start, len);
+        self.count += 1;
+        self.used = end;
+        // SAFETY: `dst..dst+len` now holds an exact copy of valid UTF-8 `file`
+        // inside a `'static` arena and will never be mutated again.
+        let slice = unsafe { std::slice::from_raw_parts(dst as *const u8, len) };
+        unsafe { std::str::from_utf8_unchecked(slice) }
+    }
+}
+
+static FILE_STRING_ARENA: FileStringArena<FILE_ARENA_BYTES> = FileStringArena::new();
+static FILE_INTERN_TABLE: Mutex<FileInternTable<MAX_INTERNED_FILES>> =
+    Mutex::new(FileInternTable::new());
+
+/// Interns a file path string into a process-lifetime static string without
+/// allocating on the heap.
+///
+/// `Location::file()` borrows from the hook's argument, so the string is copied
+/// once per distinct panic site into a fixed-capacity static byte arena. When
+/// either the entry table or byte arena is full, this degrades gracefully to
+/// `"unknown_file"` without allocating or panicking.
+pub fn intern_file_string(file: &str) -> &'static str {
+    if file.is_empty() {
+        return "";
+    }
+    let mut table = FILE_INTERN_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    table.intern(&FILE_STRING_ARENA, file)
+}
 /// Upper bound on remembered panic locations.
 ///
 /// An entry is added by the hook and removed by `take_panic_location` on the same
@@ -92,10 +169,7 @@ fn key_tag<K: Hash>(key: &K) -> u64 {
 /// Copies up to `dst.len()` bytes of `src`, truncating on a UTF-8 character
 /// boundary so the stored prefix is always valid UTF-8.
 fn copy_utf8_prefix(src: &str, dst: &mut [u8]) -> usize {
-    let mut end = src.len().min(dst.len());
-    while end > 0 && !src.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = src.floor_char_boundary(dst.len());
     dst[..end].copy_from_slice(&src.as_bytes()[..end]);
     end
 }
@@ -339,7 +413,8 @@ pub fn take_panic_location() -> Option<PanicLocation> {
 /// Installs the Gusset global panic hook once (R2).
 ///
 /// Records source location keyed by thread id into a lock-free, allocation-free
-/// static slot table for the firewall to read after unwinding ends.
+/// static slot table for the firewall to read after unwinding ends, and skips
+/// chained hooks on `"gusset-w"` workers.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
     // second caller (another handle opening, gusset_init) returned while the
@@ -349,9 +424,13 @@ pub fn install_panic_hook() {
     // poisoning every later call.
     static INSTALL: Once = Once::new();
     INSTALL.call_once_force(|_| {
-        // Record the location, then call the hook we replaced. libtest prints
-        // assertion failures through its hook; replacing it outright made every
-        // Rust test that opened a handle fail with no message.
+        // Record the location, then call the hook we replaced on every thread
+        // but a worker. libtest prints assertion failures through its hook.
+        //
+        // The hook itself is lock-free and allocation-free (it writes only to
+        // `PANIC_LOCATIONS`). Pre-warm `FILE_INTERN_TABLE` once here so macOS's
+        // std Mutex does not allocate its pthread mutex on first `take_panic_location`.
+        drop(FILE_INTERN_TABLE.lock().unwrap_or_else(|e| e.into_inner()));
         let previous = take_hook();
         set_hook(Box::new(move |info| {
             if let Some(l) = info.location() {
@@ -376,10 +455,7 @@ const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
 
 fn truncate_payload(mut s: String) -> String {
     if s.len() > MAX_PANIC_PAYLOAD_BYTES {
-        let mut cutoff = MAX_PANIC_PAYLOAD_BYTES;
-        while cutoff > 0 && !s.is_char_boundary(cutoff) {
-            cutoff -= 1;
-        }
+        let cutoff = s.floor_char_boundary(MAX_PANIC_PAYLOAD_BYTES);
         s.truncate(cutoff);
         s.push_str("... [truncated]");
     }
@@ -934,5 +1010,37 @@ mod tests {
             "drop bomb panic location must be cleared"
         );
         unsafe { gusset_status_free(&mut st) };
+    }
+
+    #[test]
+    fn static_file_interner_deduplicates_and_handles_overflow_gracefully() {
+        static SMALL_ARENA_COUNT: FileStringArena<64> = FileStringArena::new();
+        let mut by_count = FileInternTable::<2>::new();
+        assert_eq!(by_count.intern(&SMALL_ARENA_COUNT, ""), "");
+        let a1 = by_count.intern(&SMALL_ARENA_COUNT, "src/a.rs");
+        let a2 = by_count.intern(&SMALL_ARENA_COUNT, "src/a.rs");
+        assert_eq!(a1, "src/a.rs");
+        assert_eq!(a1.as_ptr(), a2.as_ptr());
+        let b = by_count.intern(&SMALL_ARENA_COUNT, "src/b.rs");
+        assert_eq!(b, "src/b.rs");
+        // Entry table full: degrades gracefully to "unknown_file".
+        assert_eq!(
+            by_count.intern(&SMALL_ARENA_COUNT, "src/c.rs"),
+            "unknown_file"
+        );
+        // Already-interned entries remain valid and deduplicated.
+        assert_eq!(
+            by_count.intern(&SMALL_ARENA_COUNT, "src/a.rs").as_ptr(),
+            a1.as_ptr()
+        );
+
+        static SMALL_ARENA_BYTES: FileStringArena<10> = FileStringArena::new();
+        let mut by_bytes = FileInternTable::<8>::new();
+        let first = by_bytes.intern(&SMALL_ARENA_BYTES, "123456");
+        assert_eq!(first, "123456");
+        // Exceeds remaining 4 bytes in static arena: degrades gracefully.
+        assert_eq!(by_bytes.intern(&SMALL_ARENA_BYTES, "78901"), "unknown_file");
+        // Fits in remaining 4 bytes.
+        assert_eq!(by_bytes.intern(&SMALL_ARENA_BYTES, "7890"), "7890");
     }
 }
