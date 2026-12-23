@@ -135,11 +135,8 @@ func TestPitfall_CallBytesHandlesLargePayloadsWhileCallStaysInlineOnly(t *testin
 		return p
 	}
 
-	// 1. Handle.Call and Handle.Submit must still reject 4097 bytes with ErrInputTooLarge.
+	// 1. Handle.Submit must still reject raw []byte above 4096 bytes with ErrInputTooLarge.
 	p4097 := makePayload(4097)
-	if _, err := h.Call(ctx, p4097); !errors.Is(err, gusset.ErrInputTooLarge) {
-		t.Fatalf("Call(4097B) = %v, want ErrInputTooLarge", err)
-	}
 	if _, err := h.Submit(ctx, p4097); !errors.Is(err, gusset.ErrInputTooLarge) {
 		t.Fatalf("Submit(4097B) = %v, want ErrInputTooLarge", err)
 	}

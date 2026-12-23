@@ -24,13 +24,17 @@ type Buffer struct {
 	// mu covers freed and data together. Free writes both; Bytes reads both.
 	// An atomic on freed alone still races the slice header: Bytes can load
 	// freed==false and then read data while Free nils it.
-	mu      sync.Mutex
-	id      uint64
-	state   *handleState
-	data    []byte
-	freed   atomic.Bool
-	sealed  atomic.Bool
-	cleanup runtime.Cleanup
+	mu     sync.Mutex
+	id     uint64
+	state  *handleState
+	data   []byte
+	freed  atomic.Bool
+	sealed atomic.Bool
+	// inFlight guards the brief window between entering ffi.Submit and
+	// publishing the ticket in handleState.inFlightIDs. Placed after freed so
+	// it fits in the existing alignment padding without growing Buffer.
+	inFlight atomic.Int32
+	cleanup  runtime.Cleanup
 	// owner keeps the Handle reachable for as long as this Buffer is. The
 	// Handle's AddCleanup closes it when it becomes unreachable, and closing
 	// frees every Rust buffer of that handle — so a caller who kept only the
@@ -50,6 +54,10 @@ var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free b
 // ErrBufferSealed is returned by Buffer.View when the buffer has been sealed
 // explicitly via Buffer.Seal or automatically upon submission.
 var ErrBufferSealed = errors.New("gusset: buffer is sealed and cannot be mutated")
+
+// ErrBufferInFlight is returned by Buffer.Write when a job submitted with this
+// buffer as input is still in flight.
+var ErrBufferInFlight = errors.New("gusset: buffer has an in-flight job")
 
 type bufferCleanupInfo struct {
 	state *handleState
@@ -253,12 +261,6 @@ func (s *handleState) bufFree(id uint64) error {
 
 // Bytes returns the slice view of the Rust-owned buffer memory.
 //
-// Deprecated: Bytes releases internal locks before returning a slice backed by
-// Rust memory, so a concurrent Handle.Close or Free can unmap the backing
-// memory while the slice is still in use. Use [Buffer.View] for scoped access
-// to buffer memory, or [Handle.CallBytes] for arbitrary-size byte-slice calls
-// without managing a Buffer directly.
-//
 // Returns nil once the buffer has been freed or its handle closed, so the API can
 // never hand out a window onto released Rust memory. A slice obtained from an
 // earlier call is not retracted by this check: the Go garbage collector does not
@@ -272,6 +274,13 @@ func (s *handleState) bufFree(id uint64) error {
 // &[u8], and a concurrent write is a data race on both sides of the boundary —
 // an engine that validates its input and then re-reads it can act on bytes it
 // never validated. Reading is always fine.
+//
+// Deprecated: Bytes releases internal locks before returning a slice backed by
+// Rust memory, so a concurrent Handle.Close or Free can unmap the backing
+// memory while the slice is still in use. Use [Buffer.Read], [Buffer.Write], or
+// [Buffer.View], which hold cgoMu.RLock and the buffer lock across the callback
+// and keep the *Buffer alive, or [Handle.Call] / [Handle.CallBytes] for
+// arbitrary-size byte-slice calls without managing a Buffer directly.
 func (b *Buffer) Bytes() []byte {
 	if b == nil || b.state == nil {
 		return nil
@@ -335,25 +344,12 @@ func (b *Buffer) View(fn func([]byte) error) error {
 	}
 	defer runtime.KeepAlive(b)
 
-	if b.id == 0 {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.state.closed.Load() {
+	if b.id != 0 {
+		if !b.state.enterCgo() {
 			return ErrClosed
 		}
-		if b.freed.Load() {
-			return errors.New("gusset: buffer is freed")
-		}
-		if b.sealed.Load() {
-			return ErrBufferSealed
-		}
-		return fn(b.data)
+		defer b.state.cgoMu.RUnlock()
 	}
-
-	if !b.state.enterCgo() {
-		return ErrClosed
-	}
-	defer b.state.cgoMu.RUnlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.state.closed.Load() {
@@ -365,6 +361,85 @@ func (b *Buffer) View(fn func([]byte) error) error {
 	if b.sealed.Load() {
 		return ErrBufferSealed
 	}
+	return fn(b.data)
+}
+
+// Read invokes fn with a read-only view of the buffer's bytes while holding
+// cgoMu.RLock (for Rust-backed buffers) and the buffer lock, keeping b alive
+// for the duration of fn so Handle.Close cannot free the backing memory
+// mid-read. Concurrent Read calls are allowed while a job submitted with this
+// buffer is in flight because Rust workers only read input buffers as &[u8].
+//
+// Callbacks must not retain the slice after returning and must not call
+// b.Free(), Handle.Close(), or nested b.Read/b.Write on the same buffer, as
+// b.mu and cgoMu.RLock are held for the callback duration and doing so will
+// deadlock.
+func (b *Buffer) Read(fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "buffer callback is nil"}
+	}
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		return errors.New("gusset: buffer is freed")
+	}
+	defer runtime.KeepAlive(b)
+	return fn(b.data)
+}
+
+// Write invokes fn with a mutable view of the buffer's bytes while holding
+// cgoMu.RLock (for Rust-backed buffers) and the buffer lock, keeping b alive
+// for the duration of fn so Handle.Close cannot free the backing memory
+// mid-write. Returns [ErrBufferInFlight] if any job submitted with this buffer
+// as input is still in flight.
+//
+// Callbacks must not retain the slice after returning and must not call
+// b.Free(), Handle.Close(), or nested b.Read/b.Write on the same buffer, as
+// b.mu and cgoMu.RLock are held for the callback duration and doing so will
+// deadlock.
+func (b *Buffer) Write(fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "buffer callback is nil"}
+	}
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		return errors.New("gusset: buffer is freed")
+	}
+	if b.inFlight.Load() > 0 || (b.id != 0 && b.state.isBufInFlight(b.id)) {
+		return ErrBufferInFlight
+	}
+	defer runtime.KeepAlive(b)
 	return fn(b.data)
 }
 

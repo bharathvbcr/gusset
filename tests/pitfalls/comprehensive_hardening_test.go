@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 //lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
@@ -221,9 +222,7 @@ func TestHardening_ConcurrentLogContention(t *testing.T) {
 
 	// Concurrently drain logs
 	drainBuf := make([]byte, 8192)
-	drainWg.Add(1)
-	go func() {
-		defer drainWg.Done()
+	drainWg.Go(func() {
 		for !drainStop.Load() {
 			n := gusset.DrainLogs(drainBuf)
 			if n > 0 {
@@ -231,22 +230,20 @@ func TestHardening_ConcurrentLogContention(t *testing.T) {
 			}
 			time.Sleep(1 * time.Millisecond)
 		}
-	}()
+	})
 
 	// Concurrently submit log bursts (Mode 14)
 	const workers = 8
 	const burstsPerWorker = 20
 	for w := 0; w < workers; w++ {
-		workersWg.Add(1)
-		go func() {
-			defer workersWg.Done()
+		workersWg.Go(func() {
 			for i := 0; i < burstsPerWorker; i++ {
 				_, err := h.Call(ctx, []byte{14, 5})
 				if err != nil && !errors.Is(err, context.Canceled) {
 					t.Errorf("log burst call failed: %v", err)
 				}
 			}
-		}()
+		})
 	}
 
 	workersWg.Wait()

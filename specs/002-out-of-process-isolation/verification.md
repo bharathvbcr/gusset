@@ -4,10 +4,10 @@
 
 | Check | Command | Expected Outcome | Run during authoring |
 | :--- | :--- | :--- | :--- |
-| Spec schema and strictness | `devcouncil spec validate 002-out-of-process-isolation --strict --json --project-root /Users/bharath/Code/devtools/gusset` | `valid: true`, no blocking findings | yes |
-| Isolate suite | `go -C /Users/bharath/Code/devtools/gusset test ./internal/isolate/` | passes | no (needs the Rust archive) |
-| Budget behaviour | `go -C /Users/bharath/Code/devtools/gusset test ./internal/isolate/ -run TestSupervisor_BudgetStopsAtMaxRestarts` | passes | no |
-| CI wiring guards | `go -C /Users/bharath/Code/devtools/gusset test ./tests/ci/ -count=1` | `ok` | yes, passed |
+| Spec schema and strictness | `devcouncil spec validate 002-out-of-process-isolation --strict --json --project-root "$PWD"` | `valid: true`, no blocking findings | yes |
+| Isolate suite | `go test ./internal/isolate/` | passes | no (needs the Rust archive) |
+| Budget behaviour | `go test ./internal/isolate/ -run TestSupervisor_BudgetStopsAtMaxRestarts` | passes | no |
+| CI wiring guards | `go test ./tests/ci/ -count=1` | `ok` | yes, passed |
 
 ## Not Verified Here
 

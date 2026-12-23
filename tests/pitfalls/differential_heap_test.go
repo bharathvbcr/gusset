@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 //lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
@@ -41,64 +42,40 @@ func settleGC() {
 	runtime.GC()
 }
 
-func dumpHeapProfile(t *testing.T) {
-	t.Helper()
-	var buf bytes.Buffer
-	prof := pprof.Lookup("heap")
-	if prof == nil {
-		t.Log("pprof heap profile unavailable")
-		return
-	}
-	if err := prof.WriteTo(&buf, 1); err == nil {
-		t.Logf("DIFFERENTIAL HEAP PROFILE DUMP:\n%s", buf.String())
-	}
+type mixedWorkCmd struct {
+	count int
+	done  chan struct{}
 }
 
-// TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress validates Feature 21
-// by driving 50,000 operations across 16 workers, asserting strict Go heap flatness
-// (HeapAlloc <= 64 KiB delta, HeapInuse <= 256 KiB delta, HeapObjects <= 128 delta)
-// and exact zero Rust byte leak (LiveBytes delta == 0).
-func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) {
-	totalOps := 50000
-	warmupOps := 5000
-	if testing.Short() {
-		totalOps = 5000
-		warmupOps = 500
-	}
-	if v := os.Getenv("GUSSET_DIFF_HEAP_OPS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			totalOps = n
-		}
-	}
+type mixedWorkloadHarness struct {
+	handle     *gusset.Handle
+	workerCmds []chan mixedWorkCmd
+	wg         sync.WaitGroup
+}
 
-	prevLog := slog.Default()
-	slog.SetDefault(slog.New(discardHandler{}))
-	defer slog.SetDefault(prevLog)
-
-	settleGC()
-
-	const workers = 16
+func newMixedWorkloadHarness(t *testing.T, workers int) *mixedWorkloadHarness {
+	t.Helper()
 
 	h, err := gusset.Open(
-		gusset.WithPoolSize(16),
+		gusset.WithPoolSize(workers),
 		gusset.WithDiagnosticEngine(),
 	)
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer h.Close()
 
+	harness := &mixedWorkloadHarness{
+		handle:     h,
+		workerCmds: make([]chan mixedWorkCmd, workers),
+	}
 	ctx := context.Background()
 
-	type workCmd struct {
-		count int
-		seed  uint64
-		done  chan struct{}
-	}
-	workerCmds := make([]chan workCmd, workers)
 	for w := 0; w < workers; w++ {
-		workerCmds[w] = make(chan workCmd)
-		go func(wid int, cmdCh chan workCmd) {
+		cmdCh := make(chan mixedWorkCmd)
+		harness.workerCmds[w] = cmdCh
+		harness.wg.Add(1)
+		go func(wid int, cmdCh chan mixedWorkCmd) {
+			defer harness.wg.Done()
 			scratch := make([]byte, 1024)
 			mode16 := make([]byte, 6)
 			mode16[0] = 16
@@ -165,26 +142,76 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 				}
 				cmd.done <- struct{}{}
 			}
-		}(w, workerCmds[w])
+		}(w, cmdCh)
 	}
-	defer func() {
-		for w := 0; w < workers; w++ {
-			close(workerCmds[w])
-		}
-	}()
 
-	runBatch := func(count int, seed uint64) {
-		perWorker := count / workers
-		doneCh := make(chan struct{}, workers)
-		for w := 0; w < workers; w++ {
-			workerCmds[w] <- workCmd{count: perWorker, seed: seed, done: doneCh}
-		}
-		for w := 0; w < workers; w++ {
-			<-doneCh
-		}
-		// Allow drainPipe to deliver any in-flight completions
-		time.Sleep(50 * time.Millisecond)
+	return harness
+}
+
+func (m *mixedWorkloadHarness) runBatch(count int) {
+	workers := len(m.workerCmds)
+	perWorker := count / workers
+	doneCh := make(chan struct{}, workers)
+	for w := 0; w < workers; w++ {
+		m.workerCmds[w] <- mixedWorkCmd{count: perWorker, done: doneCh}
 	}
+	for w := 0; w < workers; w++ {
+		<-doneCh
+	}
+	// Allow drainPipe to deliver any in-flight completions
+	time.Sleep(50 * time.Millisecond)
+}
+
+func (m *mixedWorkloadHarness) close() {
+	for _, ch := range m.workerCmds {
+		close(ch)
+	}
+	m.wg.Wait()
+	_ = m.handle.Close()
+}
+
+func dumpHeapProfile(t *testing.T) {
+	t.Helper()
+	var buf bytes.Buffer
+	prof := pprof.Lookup("heap")
+	if prof == nil {
+		t.Log("pprof heap profile unavailable")
+		return
+	}
+	if err := prof.WriteTo(&buf, 1); err == nil {
+		t.Logf("DIFFERENTIAL HEAP PROFILE DUMP:\n%s", buf.String())
+	}
+}
+
+// TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress validates Feature 21
+// by driving 50,000 operations across 16 workers, asserting strict Go heap flatness
+// (HeapAlloc <= 64 KiB delta, HeapInuse <= 256 KiB delta, HeapObjects <= 128 delta)
+// and exact zero Rust byte leak (LiveBytes delta == 0).
+func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) {
+	totalOps := 50000
+	warmupOps := 5000
+	if testing.Short() {
+		totalOps = 5000
+		warmupOps = 500
+	}
+	if v := os.Getenv("GUSSET_DIFF_HEAP_OPS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			totalOps = n
+		}
+	}
+
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(discardHandler{}))
+	defer slog.SetDefault(prevLog)
+
+	settleGC()
+
+	const workers = 16
+
+	harness := newMixedWorkloadHarness(t, workers)
+	defer harness.close()
+
+	ctx := context.Background()
 
 	// 1. Warmup phase: calibrate CGo Ms, hash map buckets, and channel pools
 	var warmWg sync.WaitGroup
@@ -193,13 +220,13 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 		go func(wid int) {
 			defer warmWg.Done()
 			for i := 0; i < 50; i++ {
-				_, _ = h.Call(ctx, []byte{0, byte(wid)})
+				_, _ = harness.handle.Call(ctx, []byte{0, byte(wid)})
 			}
 		}(w)
 	}
 	warmWg.Wait()
 
-	runBatch(warmupOps, 0x12345678)
+	harness.runBatch(warmupOps)
 	settleGC()
 
 	// 2. Baseline capture
@@ -212,7 +239,7 @@ func TestDifferentialHeap_SteadyStateFlatnessUnderProlongedStress(t *testing.T) 
 	// 3. Sustained stress phase
 	t.Logf("Running %d sustained stress operations across %d workers...", totalOps, workers)
 	start := time.Now()
-	runBatch(totalOps, 0x87654321)
+	harness.runBatch(totalOps)
 	elapsed := time.Since(start)
 
 	// 4. Settling and final capture

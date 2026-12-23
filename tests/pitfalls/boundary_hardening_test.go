@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 //lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
@@ -87,9 +88,7 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for i := 0; i < readers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				for j := 0; j < spins; j++ {
 					// Length only. Indexing the slice would use Rust memory
@@ -100,14 +99,12 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 					}
 					_ = j
 				}
-			}()
+			})
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			_ = buf.Free()
-		}()
+		})
 		close(start)
 		wg.Wait()
 
@@ -166,8 +163,8 @@ func TestPitfall_BoundaryRefusalsAreSentinels(t *testing.T) {
 	_, err = h.Submit(ctx, (*gusset.Buffer)(nil))
 	is("nil Submit buffer", err, gusset.ErrNilBuffer, "gusset: buffer is nil")
 
-	_, err = h.Call(ctx, make([]byte, 4097))
-	is("4097-byte Call", err, gusset.ErrInputTooLarge,
+	_, err = h.Submit(ctx, make([]byte, 4097))
+	is("4097-byte Submit", err, gusset.ErrInputTooLarge,
 		"gusset: []byte input exceeds 4096-byte copy limit; use NewBuffer")
 	if errors.Is(err, gusset.ErrNilBuffer) || errors.Is(err, gusset.ErrClosed) {
 		t.Fatalf("over-limit input matches an unrelated sentinel: %v", err)

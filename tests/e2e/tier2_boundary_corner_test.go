@@ -34,12 +34,12 @@ func TestTier2_BufferAllocation_Limits(t *testing.T) {
 		t.Errorf("expected NewBuffer(MaxBufferBytes+1) to match ErrBadArg, got: %v", errExceed)
 	}
 
-	// Inline payload exceeding 4096-byte copy limit
+	// Inline Submit payload exceeding 4096-byte copy limit
 	ctx := context.Background()
 	largeInline := make([]byte, 4097)
-	_, errInline := h.Call(ctx, largeInline)
+	_, errInline := h.Submit(ctx, largeInline)
 	if !errors.Is(errInline, gusset.ErrInputTooLarge) {
-		t.Errorf("expected inline payload > 4096 to return ErrInputTooLarge, got: %v", errInline)
+		t.Errorf("expected inline Submit payload > 4096 to return ErrInputTooLarge, got: %v", errInline)
 	}
 }
 

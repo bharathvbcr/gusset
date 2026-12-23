@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package e2e_test
 
 //lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
@@ -6,7 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -43,11 +44,11 @@ func TestTier3_ConcurrentBuffers_AsyncSubmit_Cancellation_Budget(t *testing.T) {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(workerID * 1000)))
+			rng := rand.New(rand.NewPCG(uint64(workerID)*1000, 1))
 
 			for i := 0; i < opsPerWorker; i++ {
 				// Allocate buffer between 32 KiB and 256 KiB
-				bufSize := (32 + rng.Intn(225)) * 1024
+				bufSize := (32 + rng.IntN(225)) * 1024
 				buf, err := h.NewBuffer(bufSize)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
@@ -144,9 +145,7 @@ func TestTier3_MultiHandle_ConcurrentChaos(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Lane 0: Steady echo traffic
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := 0; i < 50; i++ {
 			payload := []byte{0, byte(i), byte(i * 2)}
 			res, err := handles[0].Call(ctx, payload)
@@ -156,12 +155,10 @@ func TestTier3_MultiHandle_ConcurrentChaos(t *testing.T) {
 			}
 			assertBytesEqual(t, res, payload, "Lane 0 echo")
 		}
-	}()
+	})
 
 	// Lane 1: Vector compute (mode 10)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := 0; i < 40; i++ {
 			data := make([]byte, 100)
 			for j := range data {
@@ -180,12 +177,10 @@ func TestTier3_MultiHandle_ConcurrentChaos(t *testing.T) {
 				return
 			}
 		}
-	}()
+	})
 
 	// Lane 2: Chaos handle — induces panic, verifies poisoning, closes, and recreates
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for cycle := 0; cycle < 5; cycle++ {
 			ch, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 			if err != nil {
@@ -216,7 +211,7 @@ func TestTier3_MultiHandle_ConcurrentChaos(t *testing.T) {
 			// Clean close
 			ch.Close()
 		}
-	}()
+	})
 
 	wg.Wait()
 }
@@ -297,9 +292,7 @@ func TestTier3_BurstSubmission_And_AbandonmentStorm(t *testing.T) {
 	var wg sync.WaitGroup
 
 	for i := 0; i < burstSize; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
 			defer cancel()
 
@@ -312,7 +305,7 @@ func TestTier3_BurstSubmission_And_AbandonmentStorm(t *testing.T) {
 			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				t.Errorf("expected DeadlineExceeded/Canceled, got: %v", err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

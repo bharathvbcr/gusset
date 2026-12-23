@@ -11,6 +11,11 @@ import (
 
 // Call executes a unit of work synchronously within the caller's context deadline.
 //
+// Inputs up to 4 KiB travel inline; larger inputs (up to [MaxBufferBytes])
+// automatically spill through a temporary Rust-owned buffer copied on the Go
+// goroutine (R16), respecting [WithBufferBudget] and [ErrPoisoned], and freed
+// before Call returns.
+//
 // Invariant: callers park on the Go semaphore, never blocking on an OS thread (I4).
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 	if h == nil || h.state == nil {
@@ -25,41 +30,22 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 }
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
-	ticket, err := s.submitInput(ctx, in, nil)
-	if err != nil {
-		return nil, err
-	}
-	return s.wait(ctx, ticket)
-}
-
-// CallBytes executes a unit of work synchronously for a byte slice of any
-// supported size (up to [MaxBufferBytes]).
-//
-// Inputs up to 4 KiB take the inline [Handle.Call] path without allocating a
-// Rust buffer. Larger inputs allocate a temporary Rust-owned buffer (charging
-// [WithBufferBudget]), copy in under the handle's cgo read lock, submit by
-// buffer ID, wait for completion, and free the temporary buffer before
-// returning. Unlike [Handle.Call], which strictly refuses payloads above 4 KiB
-// with [ErrInputTooLarge], CallBytes opts into automatic spilling.
-func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error) {
-	if h == nil || h.state == nil {
-		return nil, ErrNilHandle
-	}
-	if ctx == nil {
-		return nil, ErrNilContext
-	}
-	var res []byte
-	var err error
 	if len(in) <= inlineResultBytes {
-		res, err = h.state.call(ctx, in)
-	} else {
-		res, err = h.state.callBytesLarge(ctx, in)
+		ticket, err := s.submitInput(ctx, in, nil, 0)
+		if err != nil {
+			return nil, err
+		}
+		return s.wait(ctx, ticket)
 	}
-	runtime.KeepAlive(h)
-	return res, err
+	return s.callSpill(ctx, in)
 }
 
-func (s *handleState) callBytesLarge(ctx context.Context, in []byte) ([]byte, error) {
+// callSpill handles synchronous Call inputs above inlineResultBytes (4 KiB) up
+// to MaxBufferBytes by allocating a temporary Rust buffer via ffi.BufAlloc,
+// copying in on the Go goroutine under cgoMu.RLock (R16), submitting by buffer
+// ID, waiting for the result, and freeing the temporary buffer without creating
+// a *Buffer wrapper or runtime.AddCleanup registration.
+func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) {
 	n := len(in)
 	if n > MaxBufferBytes {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer size exceeds maximum %d bytes", MaxBufferBytes)}
@@ -81,7 +67,6 @@ func (s *handleState) callBytesLarge(ctx context.Context, in []byte) ([]byte, er
 		}
 		charge = int64(n)
 	}
-
 	if !s.enterCgo() {
 		s.releaseBudget(charge)
 		return nil, ErrClosed
@@ -91,11 +76,11 @@ func (s *handleState) callBytesLarge(ctx context.Context, in []byte) ([]byte, er
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
-	id, slice, err := ffi.BufAlloc(s.ptr, n)
+	bufID, slice, err := ffi.BufAlloc(s.ptr, n)
 	if err != nil {
 		s.cgoMu.RUnlock()
 		s.releaseBudget(charge)
-		if errors.Is(err, ErrPoisoned) || errors.Is(err, ErrPanic) {
+		if errors.Is(err, ErrPoisoned) {
 			s.poisoned.Store(true)
 		}
 		return nil, err
@@ -103,16 +88,35 @@ func (s *handleState) callBytesLarge(ctx context.Context, in []byte) ([]byte, er
 	copy(slice, in)
 	s.cgoMu.RUnlock()
 
-	defer func() {
-		_ = s.bufFree(id)
-		s.releaseBudget(charge)
-	}()
-
-	ticket, err := s.submitPrepared(ctx, nil, id, nil)
+	ticket, err := s.submitInput(ctx, nil, nil, bufID)
 	if err != nil {
+		_ = s.bufFree(bufID)
+		s.releaseBudget(charge)
 		return nil, err
 	}
-	return s.wait(ctx, ticket)
+	res, err := s.wait(ctx, ticket)
+	_ = s.bufFree(bufID)
+	s.releaseBudget(charge)
+	return res, err
+}
+
+// CallBytes executes a unit of work synchronously for a byte slice of any
+// supported size (up to [MaxBufferBytes]).
+//
+// Inputs up to 4 KiB travel inline without allocating a Rust buffer. Larger
+// inputs allocate a temporary Rust-owned buffer (charging [WithBufferBudget]),
+// copy in under the handle's cgo read lock, submit by buffer ID, wait for
+// completion, and free the temporary buffer before returning.
+func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error) {
+	if h == nil || h.state == nil {
+		return nil, ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	res, err := h.state.call(ctx, in)
+	runtime.KeepAlive(h)
+	return res, err
 }
 
 // CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
@@ -143,7 +147,7 @@ func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error) {
 		return nil, errors.New("gusset: buffer is not initialized")
 	}
 	defer runtime.KeepAlive(in)
-	ticket, err := h.state.submitInput(ctx, nil, in)
+	ticket, err := h.state.submitInput(ctx, nil, in, 0)
 	if err != nil {
 		runtime.KeepAlive(h)
 		return nil, err
@@ -202,21 +206,23 @@ func (h *Handle) Submit(ctx context.Context, in any) (uint64, error) {
 func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 	switch v := in.(type) {
 	case []byte:
-		return s.submitInput(ctx, v, nil)
+		return s.submitInput(ctx, v, nil, 0)
 	case *Buffer:
 		if v == nil {
 			return 0, ErrNilBuffer
 		}
-		return s.submitInput(ctx, nil, v)
+		return s.submitInput(ctx, nil, v, 0)
 	case nil:
-		return s.submitInput(ctx, nil, nil)
+		return s.submitInput(ctx, nil, nil, 0)
 	default:
 		return 0, errors.New("gusset: input must be []byte or *Buffer")
 	}
 }
 
-// submitInput submits either inline bytes (buf == nil) or a Buffer.
-func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) (uint64, error) {
+// submitInput submits either inline bytes (buf == nil && spillBufID == 0), a
+// caller *Buffer (buf != nil), or an internal auto-spilled Rust buffer ID
+// (spillBufID != 0).
+func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64) (uint64, error) {
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
@@ -230,7 +236,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 	var rawInput []byte
 	var bufferID uint64
 
-	if buf == nil {
+	if spillBufID != 0 {
+		bufferID = spillBufID
+	} else if buf == nil {
 		if len(raw) > inlineResultBytes {
 			return 0, ErrInputTooLarge
 		}
@@ -278,7 +286,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer) 
 func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
 	// Trace carrier and opcode before the permit: the carrier is caller code,
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
-	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
+	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes)
 	if err != nil {
 		return 0, err
 	}
@@ -352,9 +360,15 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	}
 	if buf != nil {
 		buf.sealed.Store(true)
+		if bufferID != 0 {
+			buf.inFlight.Add(1)
+		}
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
+		if buf != nil && bufferID != 0 {
+			buf.inFlight.Add(-1)
+		}
 		s.cgoMu.RUnlock()
 		<-s.sem
 		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
@@ -369,11 +383,22 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	// between gusset_submit returning and this insert. deliver stored the
 	// result and left the permit, because the ticket was not in semTickets
 	// yet. Give the permit back now so a fire-and-forget Submit does not hold
-	// it for the life of the handle.
+	// it for the life of the handle, and skip registering an in-flight pin.
 	releaseNow := false
 	if _, done := s.completed[ticket]; done {
 		delete(s.semTickets, ticket)
 		releaseNow = true
+	} else if buf != nil && bufferID != 0 {
+		if s.inFlightIDs == nil {
+			s.inFlightIDs = make(map[uint64]uint64)
+			s.inFlightIDCounts = make(map[uint64]int32)
+		}
+		s.inFlightIDs[ticket] = bufferID
+		s.inFlightIDCounts[bufferID]++
+		s.hasInFlightIDs.Store(true)
+	}
+	if buf != nil && bufferID != 0 {
+		buf.inFlight.Add(-1)
 	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()

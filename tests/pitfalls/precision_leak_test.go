@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 //lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
@@ -353,100 +354,8 @@ func TestPrecisionZeroLeak_HeapPlateauVsLeak(t *testing.T) {
 	const workers = 16
 	const batchOps = 50000
 
-	h, err := gusset.Open(
-		gusset.WithPoolSize(16),
-		gusset.WithDiagnosticEngine(),
-	)
-	if err != nil {
-		t.Fatalf("Open failed: %v", err)
-	}
-	defer h.Close()
-
-	ctx := context.Background()
-
-	type workCmd struct {
-		count int
-		seed  uint64
-		done  chan struct{}
-	}
-	workerCmds := make([]chan workCmd, workers)
-	for w := 0; w < workers; w++ {
-		workerCmds[w] = make(chan workCmd)
-		go func(wid int, cmdCh chan workCmd) {
-			scratch := make([]byte, 1024)
-			mode16 := make([]byte, 6)
-			mode16[0] = 16
-			discardIn := []byte{0, byte(wid), 1}
-			r := rand.New(rand.NewPCG(1, uint64(wid)+1))
-			for cmd := range cmdCh {
-				for i := 0; i < cmd.count; i++ {
-					k := r.IntN(100)
-					switch {
-					case k < 40:
-						sz := 16 + r.IntN(496)
-						in := scratch[:sz]
-						in[0] = 0
-						_, _ = h.Call(ctx, in)
-					case k < 65:
-						n := 64 + r.IntN(1024)
-						buf, err := h.NewBuffer(n)
-						if err == nil {
-							b := buf.Bytes()
-							b[0] = 0
-							out, err := h.CallBuffer(ctx, buf)
-							if err == nil && out != nil {
-								_ = out.Free()
-							}
-							_ = buf.Free()
-						}
-					case k < 80:
-						n := 5000 + r.IntN(3000)
-						binary.LittleEndian.PutUint32(mode16[1:5], uint32(n))
-						mode16[5] = byte(wid)
-						if tk, err := h.Submit(ctx, mode16); err == nil {
-							_, _ = h.Wait(ctx, tk)
-						}
-					case k < 90:
-						n := 5000 + r.IntN(3000)
-						binary.LittleEndian.PutUint32(mode16[1:5], uint32(n))
-						mode16[5] = byte(wid)
-						if tk, err := h.Submit(ctx, mode16); err == nil {
-							if buf, err := h.WaitBuffer(ctx, tk); err == nil && buf != nil {
-								_ = buf.Free()
-							}
-						}
-					case k < 95:
-						if tk, err := h.Submit(ctx, discardIn); err == nil {
-							_ = h.Discard(tk)
-						}
-					default:
-						sz := 128 + r.IntN(256)
-						if buf, err := h.NewBuffer(sz); err == nil {
-							_ = buf.Free()
-						}
-					}
-				}
-				cmd.done <- struct{}{}
-			}
-		}(w, workerCmds[w])
-	}
-	defer func() {
-		for w := 0; w < workers; w++ {
-			close(workerCmds[w])
-		}
-	}()
-
-	runBatch := func(count int, seed uint64) {
-		perWorker := count / workers
-		doneCh := make(chan struct{}, workers)
-		for w := 0; w < workers; w++ {
-			workerCmds[w] <- workCmd{count: perWorker, seed: seed, done: doneCh}
-		}
-		for w := 0; w < workers; w++ {
-			<-doneCh
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	harness := newMixedWorkloadHarness(t, workers)
+	defer harness.close()
 
 	// Every operation above frees explicitly, so each batch is judged with
 	// Settle before the settleGC that the heap-object log lines need: a GC
@@ -460,7 +369,7 @@ func TestPrecisionZeroLeak_HeapPlateauVsLeak(t *testing.T) {
 	}
 
 	// Warmup 5k ops
-	runBatch(5000, 0x1111)
+	harness.runBatch(5000)
 	verdict("warmup")
 	settleGC()
 
@@ -470,7 +379,7 @@ func TestPrecisionZeroLeak_HeapPlateauVsLeak(t *testing.T) {
 		m0.HeapObjects, m0.HeapAlloc>>10, gusset.Stats().LiveBytes)
 
 	// Batch 1: 50,000 ops
-	runBatch(batchOps, 0x2222)
+	harness.runBatch(batchOps)
 	verdict("batch 1")
 	settleGC()
 
@@ -482,7 +391,7 @@ func TestPrecisionZeroLeak_HeapPlateauVsLeak(t *testing.T) {
 		gusset.Stats().LiveBytes)
 
 	// Batch 2: another 50,000 ops
-	runBatch(batchOps, 0x3333)
+	harness.runBatch(batchOps)
 	verdict("batch 2")
 	settleGC()
 
@@ -494,7 +403,7 @@ func TestPrecisionZeroLeak_HeapPlateauVsLeak(t *testing.T) {
 		m2.HeapAlloc>>10, gusset.Stats().LiveBytes)
 
 	// Batch 3: another 50,000 ops
-	runBatch(batchOps, 0x4444)
+	harness.runBatch(batchOps)
 	verdict("batch 3")
 	settleGC()
 

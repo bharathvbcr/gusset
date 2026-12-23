@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 //lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
@@ -62,14 +63,12 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 		start := make(chan struct{})
 
 		for r := 0; r < racierCount; r++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				if err := buf.Free(); err != nil {
 					t.Errorf("buf.Free() returned unexpected error: %v", err)
 				}
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()
@@ -112,14 +111,12 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 		start := make(chan struct{})
 
 		for r := 0; r < racierCount; r++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				if err := heapBuf.Free(); err != nil {
 					t.Errorf("heapBuf.Free() returned unexpected error: %v", err)
 				}
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()
@@ -262,12 +259,10 @@ func TestAllocatorStress_BufferFreeVsHandleCloseRace(t *testing.T) {
 		}
 
 		// Goroutine closing handle concurrently
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			_ = h.Close()
-		}()
+		})
 
 		close(start)
 		wg.Wait()
@@ -338,9 +333,7 @@ func TestAllocatorStress_AllocatorStatsMonotonicityAndMonotonicPeak(t *testing.T
 
 	// Monitor goroutine verifying monotonicity
 	var monitorWg sync.WaitGroup
-	monitorWg.Add(1)
-	go func() {
-		defer monitorWg.Done()
+	monitorWg.Go(func() {
 		lastAllocCount := baseStats.AllocCount
 		lastPeakBytes := baseStats.PeakBytes
 
@@ -359,7 +352,7 @@ func TestAllocatorStress_AllocatorStatsMonotonicityAndMonotonicPeak(t *testing.T
 			time.Sleep(1 * time.Millisecond)
 		}
 		stopFlag.Store(true)
-	}()
+	})
 
 	monitorWg.Wait()
 	wg.Wait()
@@ -488,14 +481,12 @@ func TestAllocatorStress_CleanupVsManualFreeRace(t *testing.T) {
 	)
 
 	// GC stress goroutine
-	gcWg.Add(1)
-	go func() {
-		defer gcWg.Done()
+	gcWg.Go(func() {
 		for !stopFlag.Load() {
 			runtime.GC()
 			time.Sleep(5 * time.Millisecond)
 		}
-	}()
+	})
 
 	// 8 workers allocating, randomly freeing or dropping buffers
 	for w := 0; w < 8; w++ {

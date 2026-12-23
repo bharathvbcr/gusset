@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package isolate
 
 //lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
@@ -12,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -208,6 +210,26 @@ func misbehave(mode string, out *os.File) int {
 	}
 	if mode == "no-hello" {
 		// A loader stall or a deadlocked init: alive, and never announces.
+		time.Sleep(time.Minute)
+		return 0
+	}
+	switch mode {
+	case "bad-version":
+		if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion + 1, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
+		time.Sleep(time.Minute)
+		return 0
+	case "zero-version":
+		if err := writeFrame(out, &response{Op: opHello, Version: 0, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
+		time.Sleep(time.Minute)
+		return 0
+	case "bad-op":
+		if err := writeFrame(out, &response{Op: opSubmit, Version: protocolVersion, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
 		time.Sleep(time.Minute)
 		return 0
 	}
@@ -593,8 +615,8 @@ func TestParity_DiscardSpendsTheTicket(t *testing.T) {
 
 func TestParity_InputLimitAndTypes(t *testing.T) {
 	forEachMode(t, func(t *testing.T, c Caller) {
-		if _, err := c.Call(bg(t), make([]byte, maxInlineInput+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
-			t.Fatalf("Call with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
+		if _, err := c.Submit(bg(t), make([]byte, maxInlineInput+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
+			t.Fatalf("Submit with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
 		}
 		if _, err := c.Submit(bg(t), "text"); err == nil {
 			t.Fatal("Submit of a string succeeded")
@@ -759,6 +781,57 @@ func TestStart_RefusesAWorkerThatNeverAnnounces(t *testing.T) {
 	if cmd.ProcessState == nil {
 		t.Fatal("the silent worker was not reaped")
 	}
+}
+
+func TestStart_RefusesMismatchedHelloVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		version int
+	}{
+		{"higher version", "bad-version", protocolVersion + 1},
+		{"zero version", "zero-version", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "helper.pid")
+			cmd := exec.Command(os.Args[0])
+			cmd.Env = append(os.Environ(), workerEnv+"=1", modeEnv+"="+tc.mode, forkSleepEnv+"="+path)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, err := Start(ctx, cmd)
+			if err == nil {
+				t.Fatalf("Start = nil; want handshake refusal for version %d", tc.version)
+			}
+			wantVersion := fmt.Sprintf("version %d", tc.version)
+			if !strings.Contains(err.Error(), "worker handshake") || !strings.Contains(err.Error(), wantVersion) {
+				t.Fatalf("Start = %v; want error wrapping %q naming %q", err, "worker handshake", wantVersion)
+			}
+			if cmd.ProcessState == nil {
+				t.Fatal("the rejected worker was not reaped")
+			}
+			waitGone(t, helperPID(t, path), "after a mismatched hello version")
+		})
+	}
+}
+
+func TestStart_RefusesNonHelloOp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "helper.pid")
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), workerEnv+"=1", modeEnv+"=bad-op", forkSleepEnv+"="+path)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := Start(ctx, cmd)
+	if err == nil {
+		t.Fatalf("Start = nil; want handshake refusal for op %q", opSubmit)
+	}
+	wantOp := fmt.Sprintf("op %q", opSubmit)
+	if !strings.Contains(err.Error(), "worker handshake") || !strings.Contains(err.Error(), wantOp) {
+		t.Fatalf("Start = %v; want error wrapping %q naming %q", err, "worker handshake", wantOp)
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("the rejected worker was not reaped")
+	}
+	waitGone(t, helperPID(t, path), "after a non-hello handshake frame")
 }
 
 func TestReadFrame_RefusesOversizeBeforeAllocating(t *testing.T) {
@@ -1239,6 +1312,108 @@ type nilReceiverCarrier struct{ id byte }
 
 func (c *nilReceiverCarrier) TraceID() [16]byte { return [16]byte{c.id} }
 func (c *nilReceiverCarrier) SpanID() [8]byte   { return [8]byte{c.id} }
+
+type isolateTraceFlagsCarrier struct {
+	tid   [16]byte
+	sid   [8]byte
+	flags byte
+}
+
+func (c isolateTraceFlagsCarrier) TraceID() [16]byte { return c.tid }
+func (c isolateTraceFlagsCarrier) SpanID() [8]byte   { return c.sid }
+func (c isolateTraceFlagsCarrier) TraceFlags() byte  { return c.flags }
+
+type isolateSampledCarrier struct {
+	tid     [16]byte
+	sid     [8]byte
+	sampled bool
+}
+
+func (c isolateSampledCarrier) TraceID() [16]byte { return c.tid }
+func (c isolateSampledCarrier) SpanID() [8]byte   { return c.sid }
+func (c isolateSampledCarrier) IsSampled() bool   { return c.sampled }
+
+type isolatePanicFlagsCarrier struct{}
+
+func (isolatePanicFlagsCarrier) TraceID() [16]byte { return [16]byte{1} }
+func (isolatePanicFlagsCarrier) SpanID() [8]byte   { return [8]byte{2} }
+func (isolatePanicFlagsCarrier) TraceFlags() byte  { panic("boom in isolate TraceFlags") }
+
+func TestIsolate_TraceFlagsRoundTrip(t *testing.T) {
+	tid := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	sid := [8]byte{17, 18, 19, 20, 21, 22, 23, 24}
+
+	cases := []struct {
+		name      string
+		carrier   gusset.TraceCarrier
+		wantFlags byte
+	}{
+		{
+			name:      "TraceFlagsCarrier sampled and extra bits",
+			carrier:   isolateTraceFlagsCarrier{tid: tid, sid: sid, flags: 0x03},
+			wantFlags: 0x03,
+		},
+		{
+			name:      "TraceFlagsCarrier unsampled",
+			carrier:   isolateTraceFlagsCarrier{tid: tid, sid: sid, flags: 0x00},
+			wantFlags: 0x00,
+		},
+		{
+			name:      "IsSampled true fallback",
+			carrier:   isolateSampledCarrier{tid: tid, sid: sid, sampled: true},
+			wantFlags: 0x01,
+		},
+		{
+			name:      "IsSampled false fallback",
+			carrier:   isolateSampledCarrier{tid: tid, sid: sid, sampled: false},
+			wantFlags: 0x00,
+		},
+		{
+			name:      "plain TraceCarrier",
+			carrier:   &nilReceiverCarrier{id: 0x42},
+			wantFlags: 0x00,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.WithValue(context.Background(), gusset.SpanContextKey, tc.carrier)
+			var req request
+			if err := readContext(ctx, &req); err != nil {
+				t.Fatalf("readContext: %v", err)
+			}
+			if req.Trace == nil {
+				t.Fatal("req.Trace is nil")
+			}
+			if req.TraceFlags != tc.wantFlags {
+				t.Fatalf("req.TraceFlags = %#02x, want %#02x", req.TraceFlags, tc.wantFlags)
+			}
+
+			rctx, cancel := requestContext(req)
+			defer cancel()
+			got, ok := rctx.Value(gusset.SpanContextKey).(gusset.TraceFlagsCarrier)
+			if !ok {
+				t.Fatalf("requestContext value %T does not implement gusset.TraceFlagsCarrier", rctx.Value(gusset.SpanContextKey))
+			}
+			if got.TraceID() != tc.carrier.TraceID() || got.SpanID() != tc.carrier.SpanID() {
+				t.Fatalf("rebuilt IDs mismatch: got (%x, %x), want (%x, %x)",
+					got.TraceID(), got.SpanID(), tc.carrier.TraceID(), tc.carrier.SpanID())
+			}
+			if got.TraceFlags() != tc.wantFlags {
+				t.Fatalf("rebuilt TraceFlags() = %#02x, want %#02x", got.TraceFlags(), tc.wantFlags)
+			}
+		})
+	}
+
+	t.Run("panicking TraceFlags is recovered", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), gusset.SpanContextKey, isolatePanicFlagsCarrier{})
+		var req request
+		err := readContext(ctx, &req)
+		if err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Fatalf("readContext with panicking TraceFlags: got %v, want panic error", err)
+		}
+	})
+}
 
 // Close marks the ticket abandoned and closed under one lock, then waits out
 // its budget. A Wait that enters the lookup in that window must match
@@ -2134,5 +2309,46 @@ func assertFollowingFrameRefused(t *testing.T, payload []byte, dead error, got r
 	}
 	if dead == nil || !strings.Contains(dead.Error(), want) {
 		t.Fatalf("dead = %v; want it to mention %q", dead, want)
+	}
+}
+
+func TestStart_RefusesNilCommand(t *testing.T) {
+	p, err := Start(context.Background(), nil)
+	if p != nil || !errors.Is(err, errNilCommand) {
+		t.Fatalf("Start(ctx, nil) = %v, %v; want nil, %v", p, err, errNilCommand)
+	}
+	//lint:ignore SA1012 intentionally testing nil context guard
+	p, err = Start(nil, nil)
+	if p != nil || !errors.Is(err, gusset.ErrNilContext) {
+		t.Fatalf("Start(nil, nil) = %v, %v; want nil, %v", p, err, gusset.ErrNilContext)
+	}
+}
+
+func TestProc_ZeroValueReturnsErrNilHandle(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		p    *Proc
+	}{
+		{"nil", nil},
+		{"zero", &Proc{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, err := tc.p.Call(ctx, []byte{0}); out != nil || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Call = %v, %v; want nil, ErrNilHandle", out, err)
+			}
+			if id, err := tc.p.Submit(ctx, []byte{0}); id != 0 || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Submit = %d, %v; want 0, ErrNilHandle", id, err)
+			}
+			if out, err := tc.p.Wait(ctx, 1); out != nil || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Wait = %v, %v; want nil, ErrNilHandle", out, err)
+			}
+			if err := tc.p.Discard(1); !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Discard = %v; want ErrNilHandle", err)
+			}
+			if err := tc.p.Close(); !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Close = %v; want ErrNilHandle", err)
+			}
+		})
 	}
 }

@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package e2e_test
 
 //lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
@@ -54,9 +55,7 @@ func TestTier4_MultiWorker_ETLPipeline(t *testing.T) {
 	var wg sync.WaitGroup
 
 	for w := 0; w < numWorkers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for batch := range recordsCh {
 				// Pack batch into a 64-byte aligned Rust buffer
 				// Total payload size: 1 byte (mode 0) + batchSize * 64 bytes
@@ -101,7 +100,7 @@ func TestTier4_MultiWorker_ETLPipeline(t *testing.T) {
 				}
 				resBuf.Free()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -201,9 +200,7 @@ func TestTier4_HighFrequency_StreamProcessor(t *testing.T) {
 
 	// Receiver loop
 	var recvWg sync.WaitGroup
-	recvWg.Add(1)
-	go func() {
-		defer recvWg.Done()
+	recvWg.Go(func() {
 		for item := range window {
 			res, err := h.Wait(ctx, item.ticket)
 			if err != nil {
@@ -216,7 +213,7 @@ func TestTier4_HighFrequency_StreamProcessor(t *testing.T) {
 				processedCount.Add(1)
 			}
 		}
-	}()
+	})
 
 	// Feeder loop
 	for i := 0; i < totalEvents; i++ {

@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write/View; kept for backward-compatibility tests.
 package bench_test
 
 import (
@@ -8,154 +9,186 @@ import (
 	"github.com/bharathvbcr/gusset"
 )
 
-// BenchmarkArea1 compares GoSree's previous NewBuffer + CallBuffer + bufferMem
-// copy wrapper against Handle.CallBytes and a sealed read-only reused *Buffer
-// with Handle.CallBuffer.
+// BenchmarkArea1 compares the pre-existing GoSree manual split + bufferMem
+// roundTrip wrapper against auto-spilling Handle.Call, Handle.CallBytes,
+// inline Handle.Call at 4096 bytes, and reused-buffer CallBuffer at 64 KiB.
 func BenchmarkArea1(b *testing.B) {
-	ctx := context.Background()
+	b.Run("Inline4096B", func(b *testing.B) {
+		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+		if err != nil {
+			b.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
 
-	makePayload := func(n int) []byte {
-		p := make([]byte, n)
-		for i := range p {
-			p[i] = byte(i)
+		ctx := context.Background()
+		req := make([]byte, 4096)
+		for i := range req {
+			req[i] = byte(i)
 		}
-		if n > 0 {
-			p[0] = 0 // diagnostic mode 0: echo
+		req[0] = 0
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := h.Call(ctx, req)
+			if err != nil {
+				b.Fatalf("Call failed: %v", err)
+			}
+			if len(res) != len(req) {
+				b.Fatalf("got %d bytes, want %d", len(res), len(req))
+			}
 		}
-		return p
+	})
+
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"4097B", 4097},
+		{"64KiB", 64 * 1024},
+	} {
+		b.Run("GoSreeRoundTrip/"+tc.name, func(b *testing.B) {
+			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			ctx := context.Background()
+			req := make([]byte, tc.size)
+			for i := range req {
+				req[i] = byte(i)
+			}
+			req[0] = 0
+
+			var bufferMem sync.RWMutex
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				in, err := h.NewBuffer(len(req))
+				if err != nil {
+					b.Fatalf("NewBuffer failed: %v", err)
+				}
+				bufferMem.RLock()
+				copy(in.Bytes(), req)
+				bufferMem.RUnlock()
+
+				out, err := h.CallBuffer(ctx, in)
+				_ = in.Free()
+				if err != nil {
+					b.Fatalf("CallBuffer failed: %v", err)
+				}
+				bufferMem.RLock()
+				res := append([]byte(nil), out.Bytes()...)
+				bufferMem.RUnlock()
+				_ = out.Free()
+
+				if len(res) != len(req) {
+					b.Fatalf("got %d bytes, want %d", len(res), len(req))
+				}
+			}
+		})
+
+		b.Run("AutoSpillCall/"+tc.name, func(b *testing.B) {
+			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			ctx := context.Background()
+			req := make([]byte, tc.size)
+			for i := range req {
+				req[i] = byte(i)
+			}
+			req[0] = 0
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res, err := h.Call(ctx, req)
+				if err != nil {
+					b.Fatalf("Call failed: %v", err)
+				}
+				if len(res) != len(req) {
+					b.Fatalf("got %d bytes, want %d", len(res), len(req))
+				}
+			}
+		})
+
+		b.Run("CallBytes/"+tc.name, func(b *testing.B) {
+			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			ctx := context.Background()
+			req := make([]byte, tc.size)
+			for i := range req {
+				req[i] = byte(i)
+			}
+			req[0] = 0
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res, err := h.CallBytes(ctx, req)
+				if err != nil {
+					b.Fatalf("CallBytes failed: %v", err)
+				}
+				if len(res) != len(req) {
+					b.Fatalf("got %d bytes, want %d", len(res), len(req))
+				}
+			}
+		})
 	}
 
-	b.Run("GoSreeRoundTrip/4097B", func(b *testing.B) {
-		benchGoSreeRoundTrip(b, ctx, makePayload(4097))
-	})
-	b.Run("GoSreeRoundTrip/64KiB", func(b *testing.B) {
-		benchGoSreeRoundTrip(b, ctx, makePayload(64*1024))
-	})
-	b.Run("CallBytes/4097B", func(b *testing.B) {
-		benchCallBytes(b, ctx, makePayload(4097))
-	})
-	b.Run("CallBytes/64KiB", func(b *testing.B) {
-		benchCallBytes(b, ctx, makePayload(64*1024))
-	})
 	b.Run("ReusedBufCallBuffer/64KiB", func(b *testing.B) {
-		benchReusedBufCallBuffer(b, ctx, makePayload(64*1024))
-	})
-}
+		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+		if err != nil {
+			b.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
 
-func benchGoSreeRoundTrip(b *testing.B, ctx context.Context, frame []byte) {
-	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
-	if err != nil {
-		b.Fatalf("Open failed: %v", err)
-	}
-	defer h.Close()
-
-	var bufferMem sync.RWMutex
-	withBuffer := func(buf *gusset.Buffer, fn func([]byte) bool) bool {
-		bufferMem.RLock()
-		defer bufferMem.RUnlock()
-		//lint:ignore SA1019 baseline comparison against deprecated Buffer.Bytes
-		return fn(buf.Bytes())
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		in, err := h.NewBuffer(len(frame))
+		const size = 64 * 1024
+		in, err := h.NewBuffer(size)
 		if err != nil {
 			b.Fatalf("NewBuffer failed: %v", err)
 		}
-		if !withBuffer(in, func(dst []byte) bool {
-			if len(dst) != len(frame) {
-				return false
+		defer in.Free()
+		if err := in.Write(func(dst []byte) error {
+			for i := range dst {
+				dst[i] = byte(i)
 			}
-			copy(dst, frame)
-			return true
-		}) {
-			_ = in.Free()
-			b.Fatal("input buffer unavailable")
-		}
-		out, err := h.CallBuffer(ctx, in)
-		_ = in.Free()
-		if err != nil {
-			b.Fatalf("CallBuffer failed: %v", err)
-		}
-		var result []byte
-		if !withBuffer(out, func(src []byte) bool {
-			if src == nil {
-				return false
-			}
-			result = append([]byte(nil), src...)
-			return true
-		}) {
-			_ = out.Free()
-			b.Fatal("output buffer unavailable")
-		}
-		_ = out.Free()
-		_ = result
-	}
-}
-
-func benchCallBytes(b *testing.B, ctx context.Context, frame []byte) {
-	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
-	if err != nil {
-		b.Fatalf("Open failed: %v", err)
-	}
-	defer h.Close()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		res, err := h.CallBytes(ctx, frame)
-		if err != nil {
-			b.Fatalf("CallBytes failed: %v", err)
-		}
-		_ = res
-	}
-}
-
-func benchReusedBufCallBuffer(b *testing.B, ctx context.Context, frame []byte) {
-	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
-	if err != nil {
-		b.Fatalf("Open failed: %v", err)
-	}
-	defer h.Close()
-
-	in, err := h.NewBuffer(len(frame))
-	if err != nil {
-		b.Fatalf("NewBuffer failed: %v", err)
-	}
-	defer in.Free()
-
-	if err := in.View(func(dst []byte) error {
-		copy(dst, frame)
-		return nil
-	}); err != nil {
-		b.Fatalf("View failed: %v", err)
-	}
-	in.Seal()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		out, err := h.CallBuffer(ctx, in)
-		if err != nil {
-			b.Fatalf("CallBuffer failed: %v", err)
-		}
-		var outLen int
-		if err := out.View(func(src []byte) error {
-			outLen = len(src)
+			dst[0] = 0
 			return nil
 		}); err != nil {
-			_ = out.Free()
-			b.Fatalf("out.View failed: %v", err)
+			b.Fatalf("Write failed: %v", err)
 		}
-		if outLen != len(frame) {
+
+		ctx := context.Background()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := h.CallBuffer(ctx, in)
+			if err != nil {
+				b.Fatalf("CallBuffer failed: %v", err)
+			}
+			var gotLen int
+			if err := out.Read(func(src []byte) error {
+				gotLen = len(src)
+				return nil
+			}); err != nil {
+				_ = out.Free()
+				b.Fatalf("Read failed: %v", err)
+			}
 			_ = out.Free()
-			b.Fatalf("unexpected output length %d, want %d", outLen, len(frame))
+			if gotLen != size {
+				b.Fatalf("got %d bytes, want %d", gotLen, size)
+			}
 		}
-		_ = out.Free()
-	}
+	})
 }
