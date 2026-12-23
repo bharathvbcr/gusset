@@ -124,9 +124,14 @@ func runAllocs(args []string, stdout io.Writer) error {
 }
 
 // benchLine matches one result row. The trailing -N is GOMAXPROCS.
-var benchLine = regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+.*?([0-9.]+)\s+allocs/op`)
+var benchLine = regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+.*?(\S+)\s+allocs/op`)
 
 func checkAllocs(r io.Reader, limits bounds, stdout io.Writer) error {
+	for name, bound := range limits {
+		if math.IsNaN(bound) || math.IsInf(bound, 0) || bound < 0 {
+			return fmt.Errorf("%s: invalid allocs/op bound %v", name, bound)
+		}
+	}
 	worst := map[string]float64{}
 	samples := map[string]int{}
 	sc := bufio.NewScanner(r)
@@ -323,6 +328,9 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 		}
 		oldHigh := oldC * (1 + oldCI/100)
 		newLow := newC * (1 - newCI/100)
+		if math.IsNaN(oldHigh) || math.IsInf(oldHigh, 0) || math.IsNaN(newLow) || math.IsInf(newLow, 0) {
+			return fmt.Errorf("%s: slower by %s but its confidence interval is non-finite (%q, %q)", rec[0], delta, rec[2], rec[4])
+		}
 		if newLow <= oldHigh {
 			fmt.Fprintf(stdout, "noise %s: %s but intervals overlap (old %v ± %v%%, new %v ± %v%%)\n", rec[0], delta, oldC, oldCI, newC, newCI)
 			continue

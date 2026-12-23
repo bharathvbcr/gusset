@@ -406,6 +406,10 @@ jobs:
         if: success() || failure()
         run: tools/ci/lint.sh cargo-deny
 
+      - name: ShellCheck
+        if: success() || failure()
+        run: tools/ci/lint.sh shellcheck
+
       # DevCouncil 7-layer specification schema and strictness gate. Builds the
       # pinned devcouncil CLI from bharathvbcr/DevCouncil against this checkout
       # and runs `make check-specs`; fails loudly if install or validation fails.
