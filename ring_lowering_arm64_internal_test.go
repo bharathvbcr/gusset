@@ -12,7 +12,8 @@ import (
 )
 
 // waitRingSwapLine returns the ticket_reader.go line of waitRing's
-// `atomic.SwapUint32(waiting, 1)`, the store the park handshake depends on.
+// `atomic.OrUint32(waiting, 1)` (or `atomic.SwapUint32(waiting, 1)`), the
+// acquire-release RMW the park handshake depends on.
 func waitRingSwapLine(src string) (int, error) {
 	in := false
 	for i, l := range strings.Split(src, "\n") {
@@ -23,11 +24,11 @@ func waitRingSwapLine(src string) (int, error) {
 		if in && strings.HasPrefix(l, "}") {
 			break
 		}
-		if in && strings.Contains(l, "atomic.SwapUint32(waiting, 1)") {
+		if in && (strings.Contains(l, "atomic.OrUint32(waiting, 1)") || strings.Contains(l, "atomic.SwapUint32(waiting, 1)")) {
 			return i + 1, nil
 		}
 	}
-	return 0, fmt.Errorf("ticket_reader.go: waitRing has no `atomic.SwapUint32(waiting, 1)` line")
+	return 0, fmt.Errorf("ticket_reader.go: waitRing has no `atomic.OrUint32(waiting, 1)` or `atomic.SwapUint32(waiting, 1)` line")
 }
 
 // TestWaitRing_ARM64Lowering confirms on real arm64 binaries that

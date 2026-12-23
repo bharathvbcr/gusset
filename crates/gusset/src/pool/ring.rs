@@ -85,7 +85,7 @@ impl Ring {
         let slots: Box<[Slot]> = (0..capacity)
             .map(|i| Slot {
                 seq: AtomicU64::new(i as u64),
-                words: std::array::from_fn(|_| AtomicU64::new(0)),
+                words: [const { AtomicU64::new(0) }; RECORD_WORDS],
             })
             .collect();
         Ring {
@@ -151,14 +151,23 @@ impl Ring {
     /// After a publish: true if the reader announced it is parking, in which
     /// case the caller must write exactly one wake token to the pipe.
     ///
-    /// The reader stores `waiting = 1` and then re-checks the ring; this side
-    /// stores a slot's sequence and then loads `waiting`. The full fence makes
-    /// that a Dekker pair: at least one side sees the other's store, so a
+    /// Bit 0 of `waiting` is the parked flag; bits 1..31 carry the count of
+    /// failed wake-token writes recorded by [`Ring::note_failed_wake`].
+    ///
+    /// The reader sets bit 0 (`waiting |= 1`) and then re-checks the ring; this
+    /// side stores a slot's sequence and then loads `waiting`. The full fence
+    /// makes that a Dekker pair: at least one side sees the other's store, so a
     /// completion is never left in the ring behind a parked reader.
     pub fn take_waiter(&self) -> bool {
         fence(Ordering::SeqCst);
-        self.shared.waiting.load(Ordering::Relaxed) != 0
-            && self.shared.waiting.swap(0, Ordering::AcqRel) != 0
+        (self.shared.waiting.load(Ordering::Relaxed) & 1) != 0
+            && (self.shared.waiting.fetch_and(!1, Ordering::AcqRel) & 1) != 0
+    }
+
+    /// Records that a wake-token pipe write failed after [`Ring::take_waiter`]
+    /// cleared bit 0, so the reader reconciles `tokensOwed` without drifting.
+    pub fn note_failed_wake(&self) {
+        self.shared.waiting.fetch_add(2, Ordering::Release);
     }
 
     /// Records that one completion went through the pipe instead.
@@ -233,6 +242,27 @@ mod tests {
         r.shared().waiting.store(1, Ordering::SeqCst);
         assert!(r.take_waiter());
         assert!(!r.take_waiter(), "one park, one token");
+    }
+
+    #[test]
+    fn failed_wake_records_in_upper_bits_without_disturbing_waiter_bit() {
+        let r = Ring::new(2);
+        r.shared().waiting.store(1, Ordering::SeqCst);
+        assert!(r.take_waiter());
+        assert_eq!(r.shared().waiting.load(Ordering::SeqCst), 0);
+
+        // Simulate failed pipe write after take_waiter().
+        r.note_failed_wake();
+        let val = r.shared().waiting.load(Ordering::SeqCst);
+        assert_eq!(val & 1, 0, "waiter bit must remain clear");
+        assert_eq!(val >> 1, 1, "failed wake count must be 1");
+
+        // Reader sets bit 0 again while failed wake is still unread.
+        r.shared().waiting.fetch_or(1, Ordering::SeqCst);
+        assert!(r.take_waiter(), "take_waiter must still take bit 0");
+        let after = r.shared().waiting.load(Ordering::SeqCst);
+        assert_eq!(after & 1, 0);
+        assert_eq!(after >> 1, 1, "take_waiter must preserve failed wake count");
     }
 
     /// The park handshake is a Dekker pair: never may the reader decide to
@@ -326,8 +356,8 @@ mod loom_tests {
     /// Deterministic model check of the Dekker park handshake between Rust's
     /// `try_publish` + `take_waiter` and Go's `waitRing` (`ticket_reader.go`).
     ///
-    /// Go's `atomic.SwapUint32(waiting, 1)` emits `SWPALW` on ARM64 (RCsc
-    /// sequentially consistent swap), modeled here as `swap(1, AcqRel)` plus
+    /// Go's `atomic.OrUint32(waiting, 1)` emits `LDSETALW` on ARM64 (RCsc
+    /// sequentially consistent RMW), modeled here as `fetch_or(1, AcqRel)` plus
     /// `fence(SeqCst)` before reading the slot sequence (`ringReady`).
     /// Weakening `fence(Ordering::SeqCst)` in `Ring::take_waiter` allows
     /// StoreLoad reordering and fails this test deterministically.
@@ -349,7 +379,7 @@ mod loom_tests {
 
             // Reader (Go's waitRing): announce waiting with an AcqRel swap
             // and sequential-consistency barrier, then re-check the ring.
-            r.shared().waiting.swap(1, Ordering::AcqRel);
+            r.shared().waiting.fetch_or(1, Ordering::AcqRel);
             fence(Ordering::SeqCst);
             let parks = r.slots[0].seq.load(Ordering::Acquire) != 1;
             let took = if parks {
@@ -358,11 +388,11 @@ mod loom_tests {
                 if producer.join().is_err() {
                     panic!("producer panicked");
                 }
-                r.shared().waiting.swap(0, Ordering::AcqRel) == 0
+                r.shared().waiting.swap(0, Ordering::AcqRel) & 1 == 0
             } else {
                 // Reader observed the completion and skips parking, clearing
                 // `waiting` concurrently with the producer's `take_waiter`.
-                let took = r.shared().waiting.swap(0, Ordering::AcqRel) == 0;
+                let took = r.shared().waiting.swap(0, Ordering::AcqRel) & 1 == 0;
                 if producer.join().is_err() {
                     panic!("producer panicked");
                 }
@@ -463,7 +493,7 @@ mod loom_tests {
 
             // Reader checks overflowPending() after announcing waiting, as in
             // Go's waitRing.
-            r.shared().waiting.swap(1, Ordering::AcqRel);
+            r.shared().waiting.fetch_or(1, Ordering::AcqRel);
             fence(Ordering::SeqCst);
             let ov = r.shared().overflow.load(Ordering::Acquire);
             if ov > 0 {

@@ -135,12 +135,28 @@ impl Handle {
         Ok(r)
     }
 
+    /// Hands a finished job's outcome to the reader (see [`Handle::complete_tracked`]).
+    #[cfg(test)]
+    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+        let published = AtomicBool::new(false);
+        self.complete_tracked(ticket, result, wants_inline, &published);
+    }
+
     /// Hands a finished job's outcome to the reader: in the ring if one is
     /// attached and has room, else through the pipe. A success small enough,
     /// for a caller that asked for inline records, travels in the record and
     /// is never stored; anything else is stored for `take` and announced by
     /// a bare ticket.
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    ///
+    /// Sets `published` once the completion record has landed in the ring or
+    /// pipe so panic guards know whether a fallback panic completion is needed.
+    pub(super) fn complete_tracked(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        published: &AtomicBool,
+    ) {
         let ring = self.ring.get();
         let mut record = [0u8; INLINE_RECORD_MAX];
         let (len, stored) = match result {
@@ -160,13 +176,21 @@ impl Handle {
             }
         };
         let Some(r) = ring else {
-            self.publish_completion(ticket, &record[..len]);
+            if self.publish_completion(ticket, &record[..len]) {
+                published.store(true, Ordering::Release);
+            }
             return;
         };
         if r.try_publish(&record[..len]) {
+            published.store(true, Ordering::Release);
             if r.take_waiter() {
                 // Ticket 0 is never issued: the reader drops it as a wake.
-                self.publish_completion(ticket, &0u64.to_ne_bytes());
+                // If the pipe write fails (closed or hard error), record the
+                // failed wake in bits 1..31 of `waiting` so the Go reader does
+                // not leave `tokensOwed` permanently positive.
+                if !self.publish_completion(ticket, &0u64.to_ne_bytes()) {
+                    r.note_failed_wake();
+                }
             }
             return;
         }
@@ -185,6 +209,7 @@ impl Handle {
         // so a spill abandoned on close (or lost to a hard error) counted here
         // kept it spinning until the descriptor was finally closed.
         if landed {
+            published.store(true, Ordering::Release);
             r.note_overflow();
         }
     }
