@@ -69,7 +69,7 @@ func generateRustScaffolding(meta *ComponentMetadata) ([]byte, error) {
 #[macro_export]
 macro_rules! register_uniffi_gusset_engine {
     ($init_fn:ident) => {
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn $init_fn(opcode: u32) -> i32 {
             gusset_core::guard_ffi_init(
                 || match $crate::scaffolding_gen::register_component_engine(opcode) {

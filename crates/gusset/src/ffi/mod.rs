@@ -285,7 +285,7 @@ fn ffi_guard_or<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
 /// # Safety
 ///
 /// If non-null, `out` must point to valid writable memory for an `AbiLayout` struct.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
     if !out.is_null() {
         ffi_guard_or((), || {
@@ -327,7 +327,7 @@ pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
 ///
 /// Each non-null pointer must address `cap` writable `u32`s for the duration
 /// of the call. Rust does not retain either pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, cap: u32) -> u32 {
     // A zero count cannot be a successful report: the table is non-empty, and
     // Go's init refuses anything other than ABI_FIELD_COUNT. Default is that zero.
@@ -357,7 +357,7 @@ pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, c
 /// # Safety
 ///
 /// Safe to call across FFI. Modifies global process panic state.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_init() -> i32 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
@@ -391,7 +391,7 @@ pub unsafe extern "C" fn gusset_init() -> i32 {
 /// # Safety
 ///
 /// Safe to call across FFI.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Before pool::shutdown: a test that arms the fault must not leave the
@@ -427,7 +427,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 /// # Safety
 ///
 /// `out_handle` must point to writable memory. `status` if non-null must point to writable `FfiStatus`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_handle_open(
     pool_size: u32,
     pipe_write_fd: i32,
@@ -472,7 +472,7 @@ pub unsafe extern "C" fn gusset_handle_open(
 /// must provide the same exclusion. `gusset_handle_ring` and
 /// `gusset_ring_release` have the same contract for their pointers
 /// (`DECISIONS.md` 2026-10-12).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_handle_close(handle: *mut Handle, status: *mut FfiStatus) -> i32 {
     if handle.is_null() {
         // SAFETY: FFI caller guarantees `status` is null or valid for writing an `FfiStatus`.
@@ -511,7 +511,7 @@ pub unsafe extern "C" fn gusset_handle_close(handle: *mut Handle, status: *mut F
 ///
 /// `handle`, `header`, and `out_ticket` must be valid non-null pointers.
 /// `input_ptr` must point to at least `input_len` readable bytes if `input_len > 0`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_submit(
     handle: *mut Handle,
     header: *const CallHeader,
@@ -584,7 +584,7 @@ pub unsafe extern "C" fn gusset_submit(
 /// # Safety
 ///
 /// `handle`, `out_buf_id`, `out_ptr`, and `out_len` must be valid writable pointers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_take(
     handle: *mut Handle,
     ticket: u64,
@@ -678,7 +678,7 @@ pub unsafe extern "C" fn gusset_take(
 /// # Safety
 ///
 /// `handle` must be a valid handle pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_cancel(
     handle: *mut Handle,
     ticket: u64,
@@ -713,7 +713,7 @@ pub unsafe extern "C" fn gusset_cancel(
 /// # Safety
 ///
 /// `handle` must be a valid handle pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_cancel_all(handle: *mut Handle, status: *mut FfiStatus) -> i32 {
     if handle.is_null() {
         // SAFETY: FFI caller guarantees `status` is null or valid for writing an `FfiStatus`.
@@ -753,7 +753,7 @@ pub unsafe extern "C" fn gusset_cancel_all(handle: *mut Handle, status: *mut Ffi
 ///
 /// `handle` must be a valid handle pointer, and every out pointer valid for a
 /// write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_handle_ring(
     handle: *mut Handle,
     out_ring: *mut *const Ring,
@@ -801,7 +801,7 @@ pub unsafe extern "C" fn gusset_handle_ring(
 /// released, and nothing may read the ring afterwards. Ring pointers are not
 /// authenticated: releasing one twice is a use-after-free, the same as
 /// closing a handle twice (see `gusset_handle_close`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_ring_release(ring: *const Ring) {
     if ring.is_null() {
         return;
@@ -818,7 +818,7 @@ pub unsafe extern "C" fn gusset_ring_release(ring: *const Ring) {
 /// # Safety
 ///
 /// If non-null, `status` must point to a valid `FfiStatus` struct.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
     if !status.is_null() {
         // SAFETY: `status` is checked non-null and the FFI caller guarantees
@@ -834,7 +834,7 @@ pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
 /// # Safety
 ///
 /// If non-null, `out` must point to valid writable memory for an `AllocStats` struct.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
     if !out.is_null() {
         let stats = ffi_guard_or(AllocStats::default(), get_alloc_stats);
@@ -856,7 +856,7 @@ pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
 /// # Safety
 ///
 /// `buf` must point to at least `len` writable bytes. `out_written` must point to valid writable memory.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written: *mut usize) {
     if buf.is_null() || len == 0 || out_written.is_null() {
         if !out_written.is_null() {
@@ -927,7 +927,7 @@ fn drain_cut(ring: &[u8], cap: usize) -> usize {
 /// # Safety
 ///
 /// `handle`, `out_id`, and `out_ptr` must be valid non-null writable pointers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_buf_alloc(
     handle: *mut Handle,
     len: usize,
@@ -970,7 +970,7 @@ pub unsafe extern "C" fn gusset_buf_alloc(
 /// # Safety
 ///
 /// `handle` must be a valid handle pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_buf_free(
     handle: *mut Handle,
     id: u64,
