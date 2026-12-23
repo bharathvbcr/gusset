@@ -416,6 +416,12 @@ jobs:
           git -C "$work/DevCouncil" init -q
           git -C "$work/DevCouncil" fetch -q --depth 1 https://github.com/bharathvbcr/DevCouncil.git "$DEVCOUNCIL_COMMIT"
           git -C "$work/DevCouncil" checkout -q FETCH_HEAD
+          # The pinned lockfile records this checkout's gusset by path, at the
+          # version it had then. Refresh that entry and add the dependencies
+          # gusset gained since; every registry pin already there stays, and
+          # the build below still refuses any other change.
+          RUSTUP_TOOLCHAIN=1.100.1 cargo update -p gusset \
+            --manifest-path "$work/DevCouncil/rust/gusset-engine/Cargo.toml"
           RUSTUP_TOOLCHAIN=1.100.1 cargo build --release --locked \
             --manifest-path "$work/DevCouncil/rust/gusset-engine/Cargo.toml" \
             --target-dir "$work/DevCouncil/rust/gusset-engine/target"
