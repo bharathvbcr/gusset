@@ -60,6 +60,8 @@ var gatedBenchmarks = []string{
 // not be empty.
 var manualOnlyBenchmarks = map[string]string{
 	"bench:BenchmarkHandleChurn":                  "one Open plus Close is worker-thread start and join, dominated by the kernel and the runner's load, the same reason BenchmarkSupervisorRestart is manual-only; it swings past the gate's 10% between identical runs. Package bench runs whole, so every whole-package run excludes it with -skip (TestWholePackageBenchRunsSkipManualOnlyBenchmarks). Run it by hand with `go test -run '^$' -bench HandleChurn ./bench/`.",
+	"internal/isolate:BenchmarkCrossoverParallel": "out-of-process pipe IPC crossover arm across workSizes; recorded by `make bench-crossover` alongside bench/seed/go's in-process arms.",
+	"internal/isolate:BenchmarkCrossoverSerial":   "out-of-process pipe IPC crossover arm across workSizes; recorded by `make bench-crossover` alongside bench/seed/go's in-process arms.",
 	"internal/isolate:BenchmarkSupervisorRestart": "one restart is a kill plus a process start and handshake, dominated by the kernel and the runner's load; it swings well past the gate's 10% between identical runs, so gating it would fail on noise. Record it with RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh OUT 1s COUNT BenchmarkSupervisorRestart.",
 
 	"crates/gusset/benches/dispatch.rs":       "cargo bench compares its own arms (diagnostic vs registered engine, opcode 0 vs nonzero) interleaved inside one process and has no base-versus-head mode. `make bench-dispatch` records it.",

@@ -43,26 +43,96 @@ func parallelGoroutines(f *benchfile.File) (string, error) {
 }
 
 // renderCostTable is the cost-per-call table: every work size, serial and
-// parallel, with 95% confidence intervals and the ratio of each pair. parallel
-// names the parallel columns' goroutine count.
+// parallel, with 95% confidence intervals and the ratio of Gusset to RawCgo.
+// parallel names the parallel columns' goroutine count. When PureGo, SemCgo,
+// or IsolateIPC arms are present in tm, their columns are included alongside
+// RawCgo and Gusset.
 func renderCostTable(tm map[string][]benchfile.Sample, works []workPoint, parallel string) string {
+	hasPure := hasTransport(tm, "BenchmarkCrossoverSerial/PureGo/", works) &&
+		hasTransport(tm, "BenchmarkCrossoverParallel/PureGo/", works)
+	hasSem := hasTransport(tm, "BenchmarkCrossoverSerial/SemCgo/", works) &&
+		hasTransport(tm, "BenchmarkCrossoverParallel/SemCgo/", works)
+	hasIPC := hasTransport(tm, "BenchmarkCrossoverSerial/IsolateIPC/", works) &&
+		hasTransport(tm, "BenchmarkCrossoverParallel/IsolateIPC/", works)
+
+	if !hasPure && !hasSem && !hasIPC {
+		var b strings.Builder
+		b.WriteString(fmt.Sprintf("| work per call | cgo, serial | Gusset, serial | ratio | cgo, %s | Gusset, %s | ratio |\n",
+			parallel, parallel))
+		b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, w := range works {
+			sr := summarizeByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
+			sg := summarizeByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
+			pr := summarizeByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
+			pg := summarizeByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
+			b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s |\n",
+				w.label,
+				fmtWithCI(fmtDur(sr.median), sr),
+				fmtWithCI(fmtDur(sg.median), sg),
+				tableRatio(sg.median/sr.median),
+				fmtWithCI(fmtDur(pr.median), pr),
+				fmtWithCI(fmtDur(pg.median), pg),
+				tableRatio(pg.median/pr.median)))
+		}
+		return b.String()
+	}
+
+	type col struct {
+		header string
+		prefix string
+	}
+	var serialCols, parallelCols []col
+	add := func(present bool, label, arm string) {
+		if !present {
+			return
+		}
+		serialCols = append(serialCols, col{header: label + ", serial", prefix: "BenchmarkCrossoverSerial/" + arm + "/"})
+		parallelCols = append(parallelCols, col{header: label + ", " + parallel, prefix: "BenchmarkCrossoverParallel/" + arm + "/"})
+	}
+	add(hasPure, "PureGo", "PureGo")
+	add(true, "RawCgo", "RawCgo")
+	add(hasSem, "SemCgo", "SemCgo")
+	add(true, "Gusset", "Gusset")
+	add(hasIPC, "IsolateIPC", "IsolateIPC")
+
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("| work per call | cgo, serial | Gusset, serial | ratio | cgo, %s | Gusset, %s | ratio |\n",
-		parallel, parallel))
-	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	b.WriteString("| work per call |")
+	for _, c := range serialCols {
+		b.WriteString(" " + c.header + " |")
+	}
+	b.WriteString(" Gusset/RawCgo |")
+	for _, c := range parallelCols {
+		b.WriteString(" " + c.header + " |")
+	}
+	b.WriteString(" Gusset/RawCgo |\n")
+
+	b.WriteString("| --- |")
+	for range serialCols {
+		b.WriteString(" ---: |")
+	}
+	b.WriteString(" ---: |")
+	for range parallelCols {
+		b.WriteString(" ---: |")
+	}
+	b.WriteString(" ---: |\n")
+
 	for _, w := range works {
 		sr := summarizeByIters(tm, "BenchmarkCrossoverSerial/RawCgo/", w.iters, "ns/op")
 		sg := summarizeByIters(tm, "BenchmarkCrossoverSerial/Gusset/", w.iters, "ns/op")
 		pr := summarizeByIters(tm, "BenchmarkCrossoverParallel/RawCgo/", w.iters, "ns/op")
 		pg := summarizeByIters(tm, "BenchmarkCrossoverParallel/Gusset/", w.iters, "ns/op")
-		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s |\n",
-			w.label,
-			fmtWithCI(fmtDur(sr.median), sr),
-			fmtWithCI(fmtDur(sg.median), sg),
-			tableRatio(sg.median/sr.median),
-			fmtWithCI(fmtDur(pr.median), pr),
-			fmtWithCI(fmtDur(pg.median), pg),
-			tableRatio(pg.median/pr.median)))
+
+		b.WriteString("| " + w.label + " |")
+		for _, c := range serialCols {
+			s := summarizeByIters(tm, c.prefix, w.iters, "ns/op")
+			b.WriteString(" " + fmtWithCI(fmtDur(s.median), s) + " |")
+		}
+		b.WriteString(" " + tableRatio(sg.median/sr.median) + " |")
+		for _, c := range parallelCols {
+			s := summarizeByIters(tm, c.prefix, w.iters, "ns/op")
+			b.WriteString(" " + fmtWithCI(fmtDur(s.median), s) + " |")
+		}
+		b.WriteString(" " + tableRatio(pg.median/pr.median) + " |\n")
 	}
 	return b.String()
 }
@@ -108,11 +178,21 @@ func crossoverArms(tm map[string][]benchfile.Sample, works []workPoint) []crosso
 // repetitions is the fewest and most samples any arm of the transport
 // recording has, so the block can say how many runs each median stands on.
 func repetitions(tm map[string][]benchfile.Sample, works []workPoint) (lo, hi int) {
+	prefixes := []string{
+		"BenchmarkCrossoverSerial/RawCgo/", "BenchmarkCrossoverSerial/Gusset/",
+		"BenchmarkCrossoverParallel/RawCgo/", "BenchmarkCrossoverParallel/Gusset/",
+	}
+	for _, opt := range []string{
+		"BenchmarkCrossoverSerial/PureGo/", "BenchmarkCrossoverParallel/PureGo/",
+		"BenchmarkCrossoverSerial/SemCgo/", "BenchmarkCrossoverParallel/SemCgo/",
+		"BenchmarkCrossoverSerial/IsolateIPC/", "BenchmarkCrossoverParallel/IsolateIPC/",
+	} {
+		if hasTransport(tm, opt, works) {
+			prefixes = append(prefixes, opt)
+		}
+	}
 	for _, w := range works {
-		for _, prefix := range []string{
-			"BenchmarkCrossoverSerial/RawCgo/", "BenchmarkCrossoverSerial/Gusset/",
-			"BenchmarkCrossoverParallel/RawCgo/", "BenchmarkCrossoverParallel/Gusset/",
-		} {
+		for _, prefix := range prefixes {
 			n := len(tm[findByIters(tm, prefix, w.iters)])
 			if lo == 0 || n < lo {
 				lo = n

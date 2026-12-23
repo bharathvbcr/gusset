@@ -54,6 +54,10 @@ const opSlow = 9
 
 const workerPool = 2
 
+// workerPoolEnv optionally overrides workerPool for crossover benchmarks so
+// IsolateIPC matches the host's GOMAXPROCS pool size without altering any test.
+const workerPoolEnv = "GUSSET_ISOLATE_WORKER_POOL"
+
 // Fault bytes: the worker's own process dies the way an uncatchable fault
 // kills it — SIGKILL as the OOM killer or a driver reset delivers it, SIGABRT
 // as Rust's abort() raises it. No diagnostic mode reaches either, and none
@@ -165,12 +169,18 @@ func workerMain() int {
 	if mode == "stray" {
 		fmt.Fprint(os.Stdout, "INFO engine ready\n")
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(workerPool), gusset.WithDiagnosticEngine())
+	pool := workerPool
+	if v := os.Getenv(workerPoolEnv); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= gusset.MaxPoolSize {
+			pool = n
+		}
+	}
+	h, err := gusset.Open(gusset.WithPoolSize(pool), gusset.WithDiagnosticEngine())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "worker open:", err)
 		return 1
 	}
-	serveErr := Serve(os.Stdin, out, faulty{h}, workerPool)
+	serveErr := Serve(os.Stdin, out, faulty{h}, pool)
 	closeErr := h.Close()
 	if err := errors.Join(serveErr, closeErr); err != nil {
 		fmt.Fprintln(os.Stderr, "worker:", err)
