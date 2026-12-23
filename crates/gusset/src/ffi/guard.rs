@@ -304,6 +304,48 @@ pub fn extract_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     msg
 }
 
+/// Executes an FFI initialization or reset closure behind Gusset's panic firewall (I2, R2).
+///
+/// Use this inside adopter `extern "C"` entry points that return an `i32` status code
+/// (such as engine registration or reset functions). Any panic raised by `f` is caught
+/// before it can unwind across the `extern "C"` boundary and abort the host process.
+///
+/// On panic, the payload is extracted and disposed of safely via [`extract_panic_payload`]
+/// (preventing a second abort if the payload's `Drop` implementation itself panics),
+/// recorded to the Gusset diagnostic log ring, and [`FFI_PANIC`] is returned.
+///
+/// On normal completion, the closure's `i32` return value is forwarded unchanged.
+pub fn guard_ffi_init<F: FnOnce() -> i32>(f: F) -> i32 {
+    let _ = take_panic_location();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => {
+            let _ = take_panic_location();
+            let msg = extract_panic_payload(payload);
+            super::log_event(&format!("gusset: ffi init panicked: {}", msg));
+            FFI_PANIC
+        }
+    }
+}
+
+/// Executes a void FFI entry point closure behind Gusset's panic firewall (I2, R2).
+///
+/// Use this inside adopter `extern "C"` entry points that do not return a status code.
+/// Any panic raised by `f` is caught before it can unwind across the `extern "C"`
+/// boundary and abort the host process.
+///
+/// On panic, the payload is extracted and disposed of safely via [`extract_panic_payload`]
+/// (preventing a second abort if the payload's `Drop` implementation itself panics)
+/// and recorded to the Gusset diagnostic log ring.
+pub fn guard_ffi_void<F: FnOnce()>(f: F) {
+    let _ = take_panic_location();
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        let _ = take_panic_location();
+        let msg = extract_panic_payload(payload);
+        super::log_event(&format!("gusset: ffi void entry point panicked: {}", msg));
+    }
+}
+
 fn describe_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         truncate_payload((*s).to_string())
@@ -726,6 +768,141 @@ mod tests {
         );
         // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
+    }
+
+    fn drain_all_logs() -> String {
+        let mut drained = Vec::new();
+        loop {
+            let mut buf = vec![0u8; 65536];
+            let mut written = 0usize;
+            // SAFETY: `buf` is writable for `buf.len()` bytes and `written` is a valid out pointer.
+            unsafe { crate::ffi::gusset_drain_logs(buf.as_mut_ptr(), buf.len(), &mut written) };
+            if written == 0 {
+                break;
+            }
+            drained.extend_from_slice(&buf[..written]);
+        }
+        String::from_utf8_lossy(&drained).into_owned()
+    }
+
+    #[test]
+    fn guard_ffi_init_forwards_return_code_and_contains_panics() {
+        assert_eq!(guard_ffi_init(|| FFI_OK), FFI_OK);
+        assert_eq!(guard_ffi_init(|| -1), -1);
+        assert_eq!(guard_ffi_init(|| 42), 42);
+
+        let _drain = crate::ffi::LOG_RING_DRAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = drain_all_logs();
+
+        let rc = guard_ffi_init(|| -> i32 {
+            panic!("ordinary init panic");
+        });
+        assert_eq!(rc, FFI_PANIC);
+
+        let logs = drain_all_logs();
+        assert!(
+            logs.lines()
+                .any(|l| l.contains("gusset: ffi init panicked: ordinary init panic")),
+            "expected init panic diagnostic in log ring, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn guard_ffi_init_contains_drop_bomb_and_nested_bombs() {
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("drop bomb destructor panic");
+            }
+        }
+
+        struct RecursiveBomb;
+        impl Drop for RecursiveBomb {
+            fn drop(&mut self) {
+                struct InnerBomb;
+                impl Drop for InnerBomb {
+                    fn drop(&mut self) {
+                        panic!("inner bomb destructor panic");
+                    }
+                }
+                std::panic::panic_any(InnerBomb);
+            }
+        }
+
+        let _drain = crate::ffi::LOG_RING_DRAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = drain_all_logs();
+
+        let rc = guard_ffi_init(|| -> i32 {
+            std::panic::panic_any(DropBomb);
+        });
+        assert_eq!(rc, FFI_PANIC);
+
+        let rc = guard_ffi_init(|| -> i32 {
+            std::panic::panic_any(RecursiveBomb);
+        });
+        assert_eq!(rc, FFI_PANIC);
+
+        let logs = drain_all_logs();
+        assert!(
+            logs.lines()
+                .any(|l| l.contains("gusset: ffi init panicked: ")),
+            "expected DropBomb diagnostic in log ring, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn guard_ffi_void_runs_closure_and_contains_panics_and_drop_bombs() {
+        let mut ran = false;
+        guard_ffi_void(|| {
+            ran = true;
+        });
+        assert!(ran);
+
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("void drop bomb destructor panic");
+            }
+        }
+
+        struct RecursiveBomb;
+        impl Drop for RecursiveBomb {
+            fn drop(&mut self) {
+                struct InnerBomb;
+                impl Drop for InnerBomb {
+                    fn drop(&mut self) {
+                        panic!("void inner bomb destructor panic");
+                    }
+                }
+                std::panic::panic_any(InnerBomb);
+            }
+        }
+
+        let _drain = crate::ffi::LOG_RING_DRAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = drain_all_logs();
+
+        guard_ffi_void(|| {
+            panic!("ordinary void panic");
+        });
+        guard_ffi_void(|| {
+            std::panic::panic_any(DropBomb);
+        });
+        guard_ffi_void(|| {
+            std::panic::panic_any(RecursiveBomb);
+        });
+
+        let logs = drain_all_logs();
+        assert!(
+            logs.lines()
+                .any(|l| l.contains("gusset: ffi void entry point panicked: ordinary void panic")),
+            "expected void panic diagnostic in log ring, got: {logs:?}"
+        );
     }
 
     #[test]

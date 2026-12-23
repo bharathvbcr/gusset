@@ -64,6 +64,8 @@ pub use continuation::{
     TurnOutput,
 };
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
+pub use ffi::guard::{guard_ffi_init, guard_ffi_void};
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
