@@ -75,7 +75,7 @@ func fuzzArtifactViolations(name string, lines []string) []string {
 		var cargo, gofuzz bool
 		var uploads []string
 		for _, st := range workflowSteps(jl) {
-			for _, l := range strings.Split(stepRunBody(st), "\n") {
+			for l := range strings.SplitSeq(stepRunBody(st), "\n") {
 				l = stripComment(l)
 				cargo = cargo || cargoFuzzRun.MatchString(l)
 				gofuzz = gofuzz || goFuzzRun.MatchString(l)
@@ -227,7 +227,7 @@ func nightlyReportViolations(lines []string) []string {
 	}
 	needs, _ := jobKey(report, "needs")
 	listed := map[string]bool{}
-	for _, n := range strings.Split(strings.Trim(needs, "[]"), ",") {
+	for n := range strings.SplitSeq(strings.Trim(needs, "[]"), ",") {
 		listed[strings.TrimSpace(n)] = true
 	}
 	for _, o := range others {

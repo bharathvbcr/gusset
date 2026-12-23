@@ -96,6 +96,24 @@ jobs:
       - name: Run Rust tests (release)
         run: cargo test --locked --workspace --release
 
+      # R2: Profile-level panic overrides (CARGO_PROFILE_RELEASE_PANIC=abort)
+      # are omitted from CARGO_CFG_PANIC in build.rs; the compile-time cfg gate
+      # in lib.rs must reject them before producing libgusset.a.
+      - name: Refuse panic=abort profile override (R2)
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile override correctly refused with R2 error"
+
       # examples/uniffi_bindgen_go/rust declares its own [workspace], so the
       # `--workspace` runs above never build it. Without this step a change that
       # stopped lib.rs compiling against gusset, or altered the wire bytes in
@@ -399,6 +417,12 @@ jobs:
           git -C "$work/DevCouncil" init -q
           git -C "$work/DevCouncil" fetch -q --depth 1 https://github.com/bharathvbcr/DevCouncil.git "$DEVCOUNCIL_COMMIT"
           git -C "$work/DevCouncil" checkout -q FETCH_HEAD
+          # The pinned lockfile records this checkout's gusset by path, at the
+          # version it had then. Refresh that entry and add the dependencies
+          # gusset gained since; every registry pin already there stays, and
+          # the build below still refuses any other change.
+          RUSTUP_TOOLCHAIN=1.100.1 cargo update -p gusset \
+            --manifest-path "$work/DevCouncil/rust/gusset-engine/Cargo.toml"
           RUSTUP_TOOLCHAIN=1.100.1 cargo build --release --locked \
             --manifest-path "$work/DevCouncil/rust/gusset-engine/Cargo.toml" \
             --target-dir "$work/DevCouncil/rust/gusset-engine/target"
@@ -896,6 +920,36 @@ jobs:
           fi
           echo "illumos correctly refused with the declared error"
 
+      - name: wasm32-unknown-unknown must fail with a named error, not a symbol cascade
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          if cargo check --locked -p gusset --target wasm32-unknown-unknown 2>err.txt; then
+            echo "::error::a wasm32-unknown-unknown build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+            echo "::error::wasm32-unknown-unknown build failed, but not with the declared platform error"
+            cat err.txt
+            exit 1
+          fi
+          echo "wasm32-unknown-unknown correctly refused with the declared error"
+
+      - name: wasm32-wasip1 must fail with a named error, not a symbol cascade
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-wasip1
+          if cargo check --locked -p gusset --target wasm32-wasip1 2>err.txt; then
+            echo "::error::a wasm32-wasip1 build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+            echo "::error::wasm32-wasip1 build failed, but not with the declared platform error"
+            cat err.txt
+            exit 1
+          fi
+          echo "wasm32-wasip1 correctly refused with the declared error"
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -923,7 +977,25 @@ jobs:
             cat err.txt
             exit 1
           fi
-          echo "Go correctly refused non-cgo and Windows builds"
+          if GOOS=wasip1 GOARCH=wasm go build ./... >err.txt 2>&1; then
+            echo "::error::a GOOS=wasip1 GOARCH=wasm Go build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+            echo "::error::GOOS=wasip1 GOARCH=wasm Go build failed, but not with the declared cgo error"
+            cat err.txt
+            exit 1
+          fi
+          if GOOS=freebsd CGO_ENABLED=1 go build ./... >err.txt 2>&1; then
+            echo "::error::a GOOS=freebsd CGO_ENABLED=1 Go build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+            echo "::error::GOOS=freebsd CGO_ENABLED=1 Go build failed, but not with the declared cgo error"
+            cat err.txt
+            exit 1
+          fi
+          echo "Go correctly refused non-cgo, Windows, WASI, and unsupported unix builds"
 
   bench:
     name: Benchmarks (R15)
@@ -1018,7 +1090,10 @@ jobs:
           go test -c -o "$RUNNER_TEMP/new.test" ./bench
           go test -c -o "$RUNNER_TEMP/new-root.test" .
           go test -c -o "$RUNNER_TEMP/new-isolate.test" ./internal/isolate
-          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          # Forced twice because the self-hosted runner keeps .git between jobs
+          # and empties RUNNER_TEMP: the last job's worktree is gone but still
+          # registered, and also locked if that job was killed mid-add.
+          git worktree add --force --force --detach "$RUNNER_TEMP/base" "$BASE_SHA"
           # The base may predate the staging step (the first run after it landed,
           # and any base cut before it), when its ffi.go still links from cargo's
           # output directories and the go command walks all of them. This
@@ -1175,3 +1250,67 @@ jobs:
       timeout_minutes: 30
       min_passed: 40
       seed_range: '0..4'
+
+  loom:
+    name: Loom Model Checking (pool)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.100.1'
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Run Loom model checks for pool::ring and pool::queue
+        env:
+          RUSTFLAGS: '--cfg loom'
+          LOOM_MAX_PREEMPTIONS: '2'
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- cargo test --locked --release -p gusset --lib pool::
+
+  # Three jobs shared with the other Rust and Go repositories, called from
+  # bharathvbcr/ojas at a fixed commit. `lint` already runs cargo-deny and
+  # govulncheck under this repository's own policy and stays the stricter gate:
+  # the shared deny baseline allows more licenses than deny.toml. The caller
+  # pins what the shared workflows would otherwise float (Go 1.27.x, Rust
+  # stable). Not pinnable from here: reusable-cargo-deny installs Rust `stable`,
+  # which only runs `cargo metadata`.
+  rustdoc:
+    name: rustdoc (-D warnings)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-rustdoc.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v0 (untagged; ojas main, 2026-12-14)
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 20
+      doc-args-list: '--locked --workspace'
+      rust-toolchain: '1.100.1'
+
+  cargo-deny-shared:
+    name: cargo-deny (shared baseline + overlay)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-cargo-deny.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v0 (untagged; ojas main, 2026-12-14)
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      manifest-paths: |
+        Cargo.toml
+        fuzz/Cargo.toml
+      overlay-path: deny-overlay.toml
+      policy-ref: e764ce10ab6d05ae4248b849904f34489d3fc902
+
+  govulncheck-shared:
+    name: govulncheck (shared workflow)
+    uses: bharathvbcr/ojas/.github/workflows/reusable-govulncheck.yml@e764ce10ab6d05ae4248b849904f34489d3fc902 # v0 (untagged; ojas main, 2026-12-14)
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      module-dirs: '.'
+      go-version: '1.27.5'
