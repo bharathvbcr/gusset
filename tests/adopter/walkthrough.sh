@@ -202,7 +202,7 @@ printf '%s\n' "$SHIM_GO" >"$APP/shim.go"
 cat >"$APP/go.mod" <<EOF
 module example.com/toy
 
-go 1.27
+go 1.27.5
 
 require github.com/bharathvbcr/gusset v0.0.0
 
@@ -337,8 +337,15 @@ grep -E "myservice_engine_init" "$W/expect_fail.out" >/dev/null || { cat "$W/exp
 
 step "step 3, Option A: install the umbrella archive, build with -tags gusset_pkgconfig"
 PA="$W/prefix-umbrella"
+UMB_BEFORE="$(cksum <"$UMB/target/release/libgusset.a")"
 make -C "$CHECKOUT" install ARCHIVE="$UMB/target/release/libgusset.a" PREFIX="$PA" >/dev/null
-cmp "$UMB/target/release/libgusset.a" "$PA/lib/libgusset.a" || fail "the installed archive is not the umbrella's"
+# make install stages ARCHIVE through gussetseal -stage to strip LTO bitcode
+# sections before installing, so the installed archive is not byte-identical
+# to the raw Cargo output. Verify ARCHIVE was not mutated, the installed copy
+# is not Gusset's own archive, and the link + run below proves it carries the
+# umbrella's engine symbol and is LTO-clean.
+[ "$(cksum <"$UMB/target/release/libgusset.a")" = "$UMB_BEFORE" ] || fail "make install mutated ARCHIVE"
+! cmp -s "$PM/lib/libgusset.a" "$PA/lib/libgusset.a" || fail "the installed archive is Gusset's own, not the umbrella's"
 # Go caches the cgo flags pkg-config printed, keyed without PKG_CONFIG_PATH, so an
 # earlier pkg-config build against another prefix would link that prefix's -L. Each
 # pkg-config build therefore gets its own GOCACHE.

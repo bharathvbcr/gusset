@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -146,5 +147,52 @@ func TestRunMinSamplesFlag(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"regress", "-min-samples", "0", path}, &bytes.Buffer{}, &stderr); code == 0 || !strings.Contains(stderr.String(), "at least 1") {
 		t.Errorf("-min-samples 0: exit %d, stderr %q", code, stderr.String())
+	}
+}
+
+func TestHostileNonFiniteBoundsAndThresholdsAreRejected(t *testing.T) {
+	b := bounds{}
+	for _, bad := range []string{"A=NaN", "A=nan", "A=+Inf", "A=-Inf", "A=Inf"} {
+		if err := b.Set(bad); err == nil {
+			t.Errorf("bounds.Set(%q) succeeded; must reject non-finite bound", bad)
+		}
+	}
+
+	path := "testdata/n6_steady.csv"
+	for _, bad := range []string{"NaN", "+Inf", "-Inf", "Inf", "-1"} {
+		var stderr bytes.Buffer
+		if code := run([]string{"regress", "-threshold", bad, path}, &bytes.Buffer{}, &stderr); code == 0 {
+			t.Errorf("regress -threshold %s exited 0; must reject", bad)
+		}
+	}
+
+	in := csvHeader + "Steady-8,1.0,2%,1.01,2%,~,p=0.5 n=10\n"
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.5} {
+		if err := checkRegress(strings.NewReader(in), bad, 6, nil, &bytes.Buffer{}); err == nil {
+			t.Errorf("checkRegress with threshold %v succeeded; must reject", bad)
+		}
+	}
+}
+
+func TestHostileNonFiniteCellsAndEmptyDeltaFailClosed(t *testing.T) {
+	cases := map[string]string{
+		"empty delta cell": csvHeader + "A-8,1.0,2%,1.5,2%,,p=0.000 n=10\n",
+		"blank delta cell": csvHeader + "A-8,1.0,2%,1.5,2%,   ,p=0.000 n=10\n",
+		"NaN delta":        csvHeader + "A-8,1.0,2%,1.5,2%,NaN%,p=0.000 n=10\n",
+		"+Inf delta":       csvHeader + "A-8,1.0,2%,1.5,2%,+Inf%,p=0.000 n=10\n",
+		"-Inf delta":       csvHeader + "A-8,1.0,2%,1.5,2%,-Inf%,p=0.000 n=10\n",
+		"NaN old sec/op":   csvHeader + "A-8,NaN,2%,1.5,2%,+50.00%,p=0.000 n=10\n",
+		"+Inf new sec/op":  csvHeader + "A-8,1.0,2%,+Inf,2%,+50.00%,p=0.000 n=10\n",
+		"-Inf old sec/op":  csvHeader + "A-8,-Inf,2%,1.5,2%,+50.00%,p=0.000 n=10\n",
+		"NaN old CI":       csvHeader + "A-8,1.0,NaN%,1.5,2%,+50.00%,p=0.000 n=10\n",
+		"+Inf new CI":      csvHeader + "A-8,1.0,2%,1.5,+Inf%,+50.00%,p=0.000 n=10\n",
+		"-Inf old CI":      csvHeader + "A-8,1.0,-Inf%,1.5,2%,+50.00%,p=0.000 n=10\n",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := checkRegress(strings.NewReader(body), 10, 6, nil, &bytes.Buffer{}); err == nil {
+				t.Fatalf("%s: passed the gate; must fail closed", name)
+			}
+		})
 	}
 }

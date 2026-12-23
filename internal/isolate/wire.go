@@ -43,8 +43,9 @@ const (
 	wireReqCancel  uint8 = 2
 	wireReqUnknown uint8 = 0xFF
 
-	wireRespHello  uint8 = 1
-	wireRespResult uint8 = 2
+	wireRespHello   uint8 = 1
+	wireRespResult  uint8 = 2
+	wireRespUnknown uint8 = 0xFF
 
 	wireCtrlPing uint8 = 1
 	wireCtrlPong uint8 = 2
@@ -104,6 +105,9 @@ type request struct {
 	// Trace is the context's TraceCarrier, trace id then span id, so R9
 	// correlation survives the hop.
 	Trace *[24]byte
+	// TraceFlags is the W3C trace-flags byte from TraceFlagsCarrier (or the
+	// IsSampled() fallback), carried alongside Trace.
+	TraceFlags uint8
 }
 
 type response struct {
@@ -309,7 +313,7 @@ func writeRequestBuf(w io.Writer, req *request, limit int, scratch []byte) error
 		}
 		if req.Trace != nil {
 			flags |= reqFlagTrace
-			hdrLen += 24
+			hdrLen += 25
 		}
 		if req.In != nil {
 			flags |= reqFlagHasIn
@@ -324,10 +328,10 @@ func writeRequestBuf(w io.Writer, req *request, limit int, scratch []byte) error
 		// then payload directly without copying the payload.
 		if len(req.In) <= smallWriteBuf {
 			var buf []byte
-			if len(scratch) >= 4+46+smallWriteBuf {
+			if len(scratch) >= 4+47+smallWriteBuf {
 				buf = scratch
 			} else {
-				var tmp [4 + 46 + smallWriteBuf]byte
+				var tmp [4 + 47 + smallWriteBuf]byte
 				buf = tmp[:]
 			}
 			n := encodeSubmitHeader(buf, uint32(bodyLen), flags, req)
@@ -336,10 +340,10 @@ func writeRequestBuf(w io.Writer, req *request, limit int, scratch []byte) error
 			return err
 		}
 		var hdr []byte
-		if len(scratch) >= 4+46 {
-			hdr = scratch[:4+46]
+		if len(scratch) >= 4+47 {
+			hdr = scratch[:4+47]
 		} else {
-			var tmp [4 + 46]byte
+			var tmp [4 + 47]byte
 			hdr = tmp[:]
 		}
 		n := encodeSubmitHeader(hdr, uint32(bodyLen), flags, req)
@@ -387,6 +391,8 @@ func encodeSubmitHeader(dst []byte, bodyLen uint32, flags uint8, req *request) i
 	if req.Trace != nil {
 		copy(dst[pos:pos+24], req.Trace[:])
 		pos += 24
+		dst[pos] = req.TraceFlags
+		pos++
 	}
 	return pos
 }
@@ -403,6 +409,20 @@ func writeResponse(w io.Writer, resp *response, limit int) error {
 		binary.BigEndian.PutUint32(buf[5:9], uint32(resp.Version))
 		binary.BigEndian.PutUint32(buf[9:13], uint32(resp.PoolSize))
 		_, err := w.Write(buf[:])
+		return err
+	}
+	if resp.Op != "" {
+		bodyLen := 1 + 4 + 4 + len(resp.Op)
+		if bodyLen > limit {
+			return fmt.Errorf("isolate: frame of %d bytes exceeds the %d-byte limit", bodyLen, limit)
+		}
+		buf := make([]byte, 4+bodyLen)
+		binary.BigEndian.PutUint32(buf[0:4], uint32(bodyLen))
+		buf[4] = wireRespUnknown
+		binary.BigEndian.PutUint32(buf[5:9], uint32(resp.Version))
+		binary.BigEndian.PutUint32(buf[9:13], uint32(resp.PoolSize))
+		copy(buf[13:], resp.Op)
+		_, err := w.Write(buf)
 		return err
 	}
 
@@ -597,13 +617,13 @@ func readRequest(r *bufio.Reader, limit int, req *request) error {
 		req.TimeoutNS = binary.BigEndian.Uint64(fixed[9:17])
 		rem := length - 18
 
-		var optBuf [28]byte // max optional: opcode(4) + trace(24)
+		var optBuf [29]byte // max optional: opcode(4) + trace(24) + traceFlags(1)
 		optLen := 0
 		if flags&reqFlagOpcode != 0 {
 			optLen += 4
 		}
 		if flags&reqFlagTrace != 0 {
-			optLen += 24
+			optLen += 25
 		}
 		if rem < optLen {
 			return fmt.Errorf("isolate: submit frame truncated in optional header (%d < %d)", rem, optLen)
@@ -622,6 +642,7 @@ func readRequest(r *bufio.Reader, limit int, req *request) error {
 				var tr [24]byte
 				copy(tr[:], optBuf[pos:pos+24])
 				req.Trace = &tr
+				req.TraceFlags = optBuf[pos+24]
 			}
 			rem -= optLen
 		}
@@ -735,6 +756,25 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 			resp.Out = append([]byte(nil), rest[pos:]...)
 		} else if flags&respFlagHasOut != 0 {
 			resp.Out = []byte{}
+		}
+		return nil
+
+	case wireRespUnknown:
+		if length < 9 {
+			return fmt.Errorf("isolate: unknown-op response frame length %d too short", length)
+		}
+		body := scratch[5:13]
+		if n, rerr := io.ReadFull(r, body); rerr != nil {
+			return makeFrameError(rerr, hdr, opBuf, body[:n])
+		}
+		resp.Version = int(binary.BigEndian.Uint32(body[0:4]))
+		resp.PoolSize = int(binary.BigEndian.Uint32(body[4:8]))
+		if rem := length - 9; rem > 0 {
+			name, _, rerr := readExactPayload(r, rem)
+			if rerr != nil {
+				return makeFrameError(rerr, hdr, opBuf, body, name)
+			}
+			resp.Op = string(name)
 		}
 		return nil
 

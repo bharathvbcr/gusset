@@ -173,9 +173,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 			mu.Unlock()
 			id := req.ID
 			in := req.In
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				err := runAndSend(ctx, h, id, in, send, func(detached bool) {
 					mu.Lock()
 					delete(cancels, id)
@@ -191,7 +189,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 					sendErr = errors.Join(sendErr, err)
 					mu.Unlock()
 				}
-			}()
+			})
 		case opCancel:
 			mu.Lock()
 			if cancel, ok := cancels[req.ID]; ok {
@@ -233,7 +231,13 @@ func runAndSend(ctx context.Context, h Caller, id uint64, in []byte, send func(*
 				return send(&response{ID: id, Err: encodeError(err)})
 			}
 			defer func() { _ = buf.Free() }()
-			copy(buf.Bytes(), in)
+			if werr := buf.Write(func(dst []byte) error {
+				copy(dst, in)
+				return nil
+			}); werr != nil {
+				cleanup(false)
+				return send(&response{ID: id, Err: encodeError(werr)})
+			}
 			submitArg = buf
 		}
 	}
@@ -248,23 +252,28 @@ func runAndSend(ctx context.Context, h Caller, id uint64, in []byte, send func(*
 		if werr != nil {
 			return send(&response{ID: id, Err: encodeError(werr)})
 		}
-		var out []byte
 		if outBuf != nil {
-			out = outBuf.Bytes()
 			defer func() { _ = outBuf.Free() }()
+			return outBuf.Read(func(out []byte) error {
+				return send(&response{ID: id, Out: out})
+			})
 		}
-		return send(&response{ID: id, Out: out})
+		return send(&response{ID: id})
 	}
 	out, werr := h.Wait(ctx, ticket)
 	cleanup(isWaitDetach(werr))
 	return send(&response{ID: id, Out: out, Err: encodeError(werr)})
 }
 
-// wireTrace is a TraceCarrier rebuilt from a request's trace field.
-type wireTrace [24]byte
+// wireTrace is a TraceFlagsCarrier rebuilt from a request's trace fields.
+type wireTrace struct {
+	ids   [24]byte
+	flags byte
+}
 
-func (t wireTrace) TraceID() (id [16]byte) { copy(id[:], t[:16]); return id }
-func (t wireTrace) SpanID() (id [8]byte)   { copy(id[:], t[16:]); return id }
+func (t wireTrace) TraceID() (id [16]byte) { copy(id[:], t.ids[:16]); return id }
+func (t wireTrace) SpanID() (id [8]byte)   { copy(id[:], t.ids[16:]); return id }
+func (t wireTrace) TraceFlags() byte       { return t.flags }
 
 func requestContext(req request) (context.Context, context.CancelFunc) {
 	ctx := context.Background()
@@ -272,7 +281,7 @@ func requestContext(req request) (context.Context, context.CancelFunc) {
 		ctx = gusset.ContextWithOpcode(ctx, *req.Opcode)
 	}
 	if req.Trace != nil {
-		ctx = context.WithValue(ctx, gusset.SpanContextKey, wireTrace(*req.Trace))
+		ctx = context.WithValue(ctx, gusset.SpanContextKey, wireTrace{ids: *req.Trace, flags: req.TraceFlags})
 	}
 	if req.TimeoutNS > 0 {
 		return context.WithTimeout(ctx, time.Duration(min(req.TimeoutNS, uint64(1<<63-1))))

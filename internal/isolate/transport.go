@@ -64,7 +64,7 @@ type pipeTransport struct {
 	// whose context ends can return without waiting out a writer already
 	// blocked in the pipe (I3). wbuf is guarded by writeMu.
 	writeMu chan struct{}
-	wbuf    [4 + 46 + smallWriteBuf]byte
+	wbuf    [4 + 47 + smallWriteBuf]byte
 
 	// recv state (owned exclusively by the single Proc.read goroutine).
 	src    *streamSrc
