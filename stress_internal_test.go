@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
-	"os/exec"
 	"runtime"
 	"runtime/metrics"
 	"strconv"
@@ -19,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/gusset/internal/procstat"
 )
 
 // The hammer suite drives every boundary path at once — Call, Submit/Wait,
@@ -711,9 +712,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 			}
 		}(rand.New(rand.NewPCG(seed, uint64(9000+si))))
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		tick := time.NewTicker(2 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -729,7 +728,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 
 	time.Sleep(dur)
 	close(stop)
@@ -1170,46 +1169,10 @@ func generated(b []byte, n int, seed byte) bool {
 type churnSample struct {
 	goroutines int
 	goThreads  int64  // /sched/threads/total:threads (Go's Ms)
-	osTasks    int    // countOSThreads: Go's threads and Rust's workers; -1 unmeasured
+	osTasks    int    // procstat.OSThreads: Go's threads and Rust's workers; -1 unmeasured
 	fds        int    // /proc/self/fd or /dev/fd; -1 unmeasured
 	heapLive   uint64 // /memory/classes/heap/objects:bytes after GC
 	rustLive   uint64 // Stats().LiveBytes
-}
-
-func countDir(t *testing.T, dir string) int {
-	t.Helper()
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return -1
-	}
-	return len(ents)
-}
-
-// countOSThreads counts the process's OS threads: /proc/self/task on Linux,
-// one `ps -M` line per thread on darwin, which has no /proc. Reading only
-// /proc made every thread comparison -1 against -1 on macOS, a pass that
-// measured nothing.
-func countOSThreads(t *testing.T) int {
-	t.Helper()
-	if n := countDir(t, "/proc/self/task"); n >= 0 {
-		return n
-	}
-	if runtime.GOOS != "darwin" {
-		return -1
-	}
-	out, err := exec.Command("ps", "-M", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		return -1
-	}
-	return bytes.Count(out, []byte("\n")) - 1 // minus the header
-}
-
-func countFDs(t *testing.T) int {
-	t.Helper()
-	if n := countDir(t, "/proc/self/fd"); n >= 0 {
-		return n
-	}
-	return countDir(t, "/dev/fd")
 }
 
 func takeChurnSample(t *testing.T, gc bool) churnSample {
@@ -1223,15 +1186,15 @@ func takeChurnSample(t *testing.T, gc bool) churnSample {
 	return churnSample{
 		goroutines: runtime.NumGoroutine(),
 		goThreads:  Threads(),
-		osTasks:    countOSThreads(t),
-		fds:        countFDs(t),
+		osTasks:    procstat.OSThreads(),
+		fds:        procstat.OpenFDs(),
 		heapLive:   m[0].Value.Uint64(),
 		rustLive:   Stats().LiveBytes,
 	}
 }
 
 // rustThreads is the OS threads that are not Go Ms: Rust's workers.
-func (a churnSample) rustThreads() int64 { return int64(a.osTasks) - a.goThreads }
+func (a churnSample) rustThreads() int64 { return procstat.NonGoThreads(a.osTasks, a.goThreads) }
 
 func (a churnSample) max(b churnSample) churnSample {
 	a.goroutines = max(a.goroutines, b.goroutines)

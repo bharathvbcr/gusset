@@ -64,15 +64,19 @@ release cadence must not rebuild the umbrella.
 
 ## 3. Sealing
 
-`go run ./tools/gussetseal -prefix PREFIX -o OUT.a IN.a` does these things:
+`go run ./tools/gussetseal -prefix PREFIX [-linker MODE] -o OUT.a IN.a` does these things:
 
 1. **One object.** It partially links every member of the archive into one
    relocatable object: `cc -arch <the archive's> -r -Wl,-force_load` on Mach-O,
-   `ld -r --whole-archive` on ELF. References between the engine and *its* std
-   resolve here, privately. On darwin the architecture is read from the archive
-   (`lipo -archs`). Left to default, the driver assumes the host's, and an
-   x86_64 archive sealed on arm64 came out with nothing in it. A universal
-   archive is refused: each slice needs its own seal.
+   `<ld> -r --whole-archive <archive> --no-whole-archive` on ELF. The `-linker`
+   flag selects the partial-link driver: `auto` (default: `$LD` or `ld` on Linux,
+   `$CC` or `cc` on darwin), `gnu` (GNU `ld.bfd`/`ld`), `lld` (`ld.lld` on `PATH`
+   or `<sysroot>/lib/rustlib/<host>/bin/gcc-ld/ld.lld`), `rust-lld` (rustc's
+   bundled `gcc-ld/ld.lld`, Rust 1.90+), or `ld64` (darwin). References between
+   the engine and *its* std resolve here, privately. On darwin the architecture
+   is read from the archive (`lipo -archs`). Left to default, the driver assumes
+   the host's, and an x86_64 archive sealed on arm64 came out with nothing in it.
+   A universal archive is refused: each slice needs its own seal.
 2. **One export surface.** It makes every symbol except `PREFIX*` local:
    `-exported_symbols_list` on Mach-O, `objcopy --keep-global-symbol` on ELF.
    References to libc, pthreads and the system unwinder stay undefined and
@@ -104,19 +108,37 @@ release cadence must not rebuild the umbrella.
    `odr-violation` on `gusset::ffi::alloc::LIVE_BYTES`. The seal leaves that
    common alone, so it merges with the unsealed archive's own, exactly as the
    crates inside one archive already share it.
-5. **ELF: drop `.llvmbc`/`.llvmcmd`.** `ld -r` concatenates the copies a fat-LTO
-   staticlib inherits from the prebuilt std rlibs into one invalid bitcode
-   blob. When the LLVMgold plugin is installed, binutils' `ar` aborts on it with
-   `LLVM ERROR: Invalid encoding`.
+5. **ELF and Mach-O: strip every disallowed LTO IR section.** After partial
+   linking, `gussetseal` invokes `internal/ltostrip.StripObject()` on both ELF
+   and Mach-O objects. That shared helper removes every section matched by
+   `ltostrip.ObjectSections()` — `.llvmbc`, `.llvmcmd`, `.llvm.lto`,
+   `.gnu.lto_*`, `.gnu.debuglto_*`, `SHT_LLVM_LTO`, and Mach-O `__LLVM` /
+   `__GNU_LTO` segments — and verifies that no disallowed section remains and
+   every defined global symbol is intact. This prevents both binutils `ar`'s
+   `LLVM ERROR: Invalid encoding` under LLVMgold and Go 1.26.11/1.27.4+
+   (GO-2026-6853) rejecting LTO IR in local `-L` directories.
 
-It then **re-reads the object** with `debug/elf` or `debug/macho`, not trusting
-any tool's exit status, and writes the archive only when all of these hold:
-nothing outside `PREFIX*` is global (a private external counts as global), no
+It then **re-reads the object** with `debug/elf` or `debug/macho` and
+`ltostrip.ObjectSections()`, not trusting any tool's exit status, and writes
+the archive only when all of these hold: nothing outside `PREFIX*` is global (a
+private external counts as global), no disallowed LTO section remains, no
 COMDAT group or common could be shared beyond the image-wide list, at least one
 `PREFIX*` symbol exists, and the prefix does not claim `gusset` or Rust's own
 names (`rust_`, `__rust`, `_R`, `_ZN`). After `ar` has run, it **re-reads the
 archive** too: its only member must be byte-identical to the object that passed,
 or the archive is deleted. The object check runs standalone as `-verify OBJ.o`.
+
+### Archive staging (`-stage`)
+
+`go run ./tools/gussetseal -stage -o DIR/libgusset.a IN.a` is the single shared
+staging pipeline for unsealed archives (`libgusset.a` and adopter umbrellas).
+It cleans the dedicated staging directory `DIR`, copies `IN.a` into
+`DIR/libgusset.a` with all disallowed LTO IR sections stripped via
+`internal/ltostrip`, verifies every file in `DIR` with `ltostrip.Scan()`, and
+prints the staged archive's 64-character lowercase hex SHA-256 digest to stdout
+for Go build-cache invalidation. `internal/ffi/gen.go` (`go generate ./internal/ffi`),
+`make install`, `make test-uniffi-link`, and `bench/r14/run.sh` all stage
+`libgusset.a` through `-stage` without mutating the source archive.
 
 `gussetseal` runs on darwin and Linux, which is Gusset's whole supported set
 (`docs/platforms.md`). Gusset supports only Linux and macOS and fails its own build on any other
@@ -168,10 +190,19 @@ three of them on a tree shared with the macOS host. `tools/gussetseal`'s tests,
 eight on each platform with no skips, pass on all six.
 
 To reproduce, run `bench/r14/run.sh`, or `R14_TARGET=<triple> bench/r14/run.sh`
-for another target, adding `GOARCH` when the architecture differs. The `r14`
-CI job runs it on linux x86-64 and arm64 and on macos arm64 and x86-64
-(Rosetta); `r14-musl` runs it on Alpine x86-64 and arm64. Both fail on any skipped test or
-scenario.
+for another target, adding `GOARCH` when the architecture differs. Pass
+`R14_LINKER=<auto|gnu|lld|rust-lld|ld64>` to exercise a specific linker driver
+for both `gussetseal -linker` and Go `-extldflags`. The harness also covers
+`thin` LTO (`CARGO_PROFILE_RELEASE_LTO=thin`) and, on musl targets, a
+`static-pie` scenario that links with `-buildmode=pie -extldflags=-static-pie`
+and verifies `ET_DYN`, no `PT_INTERP`, and no `DT_TEXTREL`.
+
+In CI (`.github/workflows/matrix.yml`), the `r14` job runs a parallel
+`(os, linker)` matrix across GNU `ld`, system `ld.lld`, and `rust-lld` on
+Linux x86-64, GNU `ld` and `ld.lld` on Linux arm64, and `ld64` on macOS arm64
+plus x86-64 (Rosetta). The `r14-musl` job runs on Alpine x86-64 and arm64 with
+Go 1.27.4+ (pinned Go 1.27.5). Every leg fails on any skipped
+`internal/ltostrip`/`tools/gussetseal` test or `SKIPPED` harness scenario.
 
 ## 5. What a sealed engine shares, and what it does not
 
