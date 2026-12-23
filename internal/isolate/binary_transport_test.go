@@ -379,3 +379,29 @@ func TestTransportSeam_ProcWorksOverMockTransport(t *testing.T) {
 		t.Fatalf("Call after Close = %v; want ErrClosed", err)
 	}
 }
+
+func TestBinaryWire_PreservesErrorSentinels(t *testing.T) {
+	ffiErr := &gusset.Error{
+		Code: gusset.ErrGeneric.Code,
+		Msg:  "engine failed during drain",
+		File: "engine.rs",
+		Line: 42,
+	}
+	wrapped := errors.Join(gusset.ErrShutdown, gusset.ErrInputTooLarge, ffiErr)
+	var buf bytes.Buffer
+	if err := writeResponse(&buf, &response{ID: 7, Err: encodeError(wrapped)}, maxResponseFrame); err != nil {
+		t.Fatalf("writeResponse: %v", err)
+	}
+	var got response
+	if err := readResponse(bufio.NewReader(&buf), maxResponseFrame, &got); err != nil {
+		t.Fatalf("readResponse: %v", err)
+	}
+	decoded := got.Err.decode()
+	var gotFE *gusset.Error
+	if !errors.As(decoded, &gotFE) || gotFE.Code != ffiErr.Code || gotFE.Msg != ffiErr.Msg || gotFE.File != ffiErr.File || gotFE.Line != ffiErr.Line {
+		t.Fatalf("decoded *gusset.Error = %+v; want %+v", gotFE, ffiErr)
+	}
+	if !errors.Is(decoded, gusset.ErrShutdown) || !errors.Is(decoded, gusset.ErrInputTooLarge) {
+		t.Fatalf("decoded error %v lost sentinels across binary wire", decoded)
+	}
+}

@@ -134,13 +134,16 @@ type ctrlPong struct {
 // wireError carries a worker-side error. A *gusset.Error crosses as its
 // fields, so errors.Is by code, and the cancel-message matches
 // (context.DeadlineExceeded, ErrShutdown), work on the host unchanged.
-// Anything else crosses as a kind plus its text.
+// Sentinels carries stable tags for every exported gusset and context sentinel
+// matched on the worker, so outer wrappers (such as ErrShutdown on a
+// *gusset.Error) and non-FFI sentinels survive the binary v2 hop losslessly.
 type wireError struct {
-	Code int
-	Msg  string
-	File string
-	Line int
-	Kind string
+	Code      int      `json:"code,omitempty"`
+	Msg       string   `json:"msg"`
+	File      string   `json:"file,omitempty"`
+	Line      int      `json:"line,omitempty"`
+	Kind      string   `json:"kind,omitempty"`
+	Sentinels []string `json:"sentinels,omitempty"`
 }
 
 const (
@@ -195,13 +198,63 @@ func wireToKind(b uint8) string {
 	}
 }
 
+type sentinelEntry struct {
+	tag string
+	err error
+}
+
+// wireSentinels lists every sentinel preserved across the wire in a fixed
+// order so encoded frames are deterministic.
+var wireSentinels = []sentinelEntry{
+	{tag: kindClosed, err: gusset.ErrClosed},
+	{tag: kindShutdown, err: gusset.ErrShutdown},
+	{tag: "shutdown_incomplete", err: gusset.ErrShutdownIncomplete},
+	{tag: "nil_handle", err: gusset.ErrNilHandle},
+	{tag: "nil_context", err: gusset.ErrNilContext},
+	{tag: "nil_buffer", err: gusset.ErrNilBuffer},
+	{tag: "input_too_large", err: gusset.ErrInputTooLarge},
+	{tag: "unknown_ticket", err: gusset.ErrUnknownTicket},
+	{tag: "ticket_busy", err: gusset.ErrTicketBusy},
+	{tag: "too_many_uncollected", err: gusset.ErrTooManyUncollected},
+	{tag: kindDeadline, err: contextDeadlineExceeded},
+	{tag: kindCanceled, err: contextCanceled},
+}
+
+var sentinelByTag = map[string]error{
+	kindClosed:             gusset.ErrClosed,
+	kindShutdown:           gusset.ErrShutdown,
+	"shutdown_incomplete":  gusset.ErrShutdownIncomplete,
+	"nil_handle":           gusset.ErrNilHandle,
+	"nil_context":          gusset.ErrNilContext,
+	"nil_buffer":           gusset.ErrNilBuffer,
+	"input_too_large":      gusset.ErrInputTooLarge,
+	"unknown_ticket":       gusset.ErrUnknownTicket,
+	"ticket_busy":          gusset.ErrTicketBusy,
+	"too_many_uncollected": gusset.ErrTooManyUncollected,
+	kindDeadline:           contextDeadlineExceeded,
+	kindCanceled:           contextCanceled,
+}
+
 func encodeError(err error) *wireError {
 	if err == nil {
 		return nil
 	}
+	var sentinels []string
+	for _, s := range wireSentinels {
+		if errors.Is(err, s.err) {
+			sentinels = append(sentinels, s.tag)
+		}
+	}
 	var fe *gusset.Error
 	if errors.As(err, &fe) {
-		return &wireError{Code: fe.Code, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
+		return &wireError{
+			Code:      fe.Code,
+			Msg:       fe.Msg,
+			File:      fe.File,
+			Line:      fe.Line,
+			Kind:      kindFFI,
+			Sentinels: sentinels,
+		}
 	}
 	kind := kindOther
 	switch {
@@ -214,24 +267,59 @@ func encodeError(err error) *wireError {
 	case errors.Is(err, contextCanceled):
 		kind = kindCanceled
 	}
-	return &wireError{Msg: err.Error(), Kind: kind}
+	return &wireError{Msg: err.Error(), Kind: kind, Sentinels: sentinels}
 }
 
 func (w *wireError) decode() error {
+	if w == nil {
+		return nil
+	}
+	var matched []error
+	appendUnique := func(target error) {
+		if target == nil {
+			return
+		}
+		for _, existing := range matched {
+			if existing == target {
+				return
+			}
+		}
+		matched = append(matched, target)
+	}
+	for _, tag := range w.Sentinels {
+		appendUnique(sentinelByTag[tag])
+	}
+
+	if w.Kind == kindFFI {
+		fe := &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
+		if len(matched) == 0 {
+			return fe
+		}
+		errs := make([]error, 0, 1+len(matched))
+		errs = append(errs, fe)
+		errs = append(errs, matched...)
+		return &remoteMultiError{msg: fe.Error(), errs: errs}
+	}
+
+	var kindBase error
 	switch w.Kind {
-	case kindFFI:
-		return &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
 	case kindClosed:
-		return &remoteError{msg: w.Msg, base: gusset.ErrClosed}
+		kindBase = gusset.ErrClosed
 	case kindShutdown:
-		return &remoteError{msg: w.Msg, base: gusset.ErrShutdown}
+		kindBase = gusset.ErrShutdown
 	case kindDeadline:
-		return &remoteError{msg: w.Msg, base: contextDeadlineExceeded}
+		kindBase = contextDeadlineExceeded
 	case kindCanceled:
-		return &remoteError{msg: w.Msg, base: contextCanceled}
-	default:
+		kindBase = contextCanceled
+	}
+	if len(matched) == 0 {
+		if kindBase != nil {
+			return &remoteError{msg: w.Msg, base: kindBase}
+		}
 		return &remoteError{msg: w.Msg}
 	}
+	appendUnique(kindBase)
+	return &remoteMultiError{msg: w.Msg, errs: matched}
 }
 
 // remoteError keeps the worker's text and the sentinel it matched there.
@@ -242,6 +330,16 @@ type remoteError struct {
 
 func (e *remoteError) Error() string { return e.msg }
 func (e *remoteError) Unwrap() error { return e.base }
+
+// remoteMultiError keeps the error text and every sentinel or FFI error
+// reconstructed from wireError.Sentinels.
+type remoteMultiError struct {
+	msg  string
+	errs []error
+}
+
+func (e *remoteMultiError) Error() string   { return e.msg }
+func (e *remoteMultiError) Unwrap() []error { return e.errs }
 
 // frameError is an incomplete frame. consumed is every byte already copied
 // out of the reader, in order. Unwrap is the read error.
@@ -430,7 +528,10 @@ func writeResponse(w io.Writer, resp *response, limit int) error {
 	errLen := 0
 	if resp.Err != nil {
 		flags |= respFlagHasErr
-		errLen = 1 + 4 + 4 + 4 + len(resp.Err.Msg) + 4 + len(resp.Err.File)
+		errLen = 1 + 4 + 4 + 4 + len(resp.Err.Msg) + 4 + len(resp.Err.File) + 2
+		for _, tag := range resp.Err.Sentinels {
+			errLen += 2 + len(tag)
+		}
 	}
 	if resp.Out != nil {
 		flags |= respFlagHasOut
@@ -486,7 +587,14 @@ func writeResponse(w io.Writer, resp *response, limit int) error {
 	pos += copy(meta[pos:], resp.Err.Msg)
 	binary.BigEndian.PutUint32(meta[pos:pos+4], uint32(len(resp.Err.File)))
 	pos += 4
-	copy(meta[pos:], resp.Err.File)
+	pos += copy(meta[pos:], resp.Err.File)
+	binary.BigEndian.PutUint16(meta[pos:pos+2], uint16(len(resp.Err.Sentinels)))
+	pos += 2
+	for _, tag := range resp.Err.Sentinels {
+		binary.BigEndian.PutUint16(meta[pos:pos+2], uint16(len(tag)))
+		pos += 2
+		pos += copy(meta[pos:], tag)
+	}
 	if _, err := w.Write(meta); err != nil {
 		return err
 	}
@@ -731,7 +839,7 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 		if rerr != nil {
 			return makeFrameError(rerr, hdr, opBuf, fixed, rest)
 		}
-		if len(rest) < 17 {
+		if len(rest) < 19 {
 			return fmt.Errorf("isolate: error response truncated (%d bytes)", len(rest))
 		}
 		kind := wireToKind(rest[0])
@@ -746,12 +854,30 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 		pos += msgLen
 		fileLen := int(binary.BigEndian.Uint32(rest[pos : pos+4]))
 		pos += 4
-		if len(rest)-pos < fileLen {
+		if len(rest)-pos < fileLen+2 {
 			return fmt.Errorf("isolate: error file truncated")
 		}
 		file := string(rest[pos : pos+fileLen])
 		pos += fileLen
-		resp.Err = &wireError{Code: code, Msg: msg, File: file, Line: line, Kind: kind}
+		sentCount := int(binary.BigEndian.Uint16(rest[pos : pos+2]))
+		pos += 2
+		var sentinels []string
+		if sentCount > 0 {
+			sentinels = make([]string, 0, sentCount)
+			for range sentCount {
+				if len(rest)-pos < 2 {
+					return fmt.Errorf("isolate: error sentinel length truncated")
+				}
+				tagLen := int(binary.BigEndian.Uint16(rest[pos : pos+2]))
+				pos += 2
+				if len(rest)-pos < tagLen {
+					return fmt.Errorf("isolate: error sentinel truncated")
+				}
+				sentinels = append(sentinels, string(rest[pos:pos+tagLen]))
+				pos += tagLen
+			}
+		}
+		resp.Err = &wireError{Code: code, Msg: msg, File: file, Line: line, Kind: kind, Sentinels: sentinels}
 		if pos < len(rest) {
 			resp.Out = append([]byte(nil), rest[pos:]...)
 		} else if flags&respFlagHasOut != 0 {
