@@ -114,7 +114,7 @@ func parkedStallReader(r *os.File, done chan<- error) {
 // parkedReaderIn reports whether dump shows parkedStallReader blocked in the
 // poller's IO wait: parked in the pipe read, not merely started.
 func parkedReaderIn(dump string) bool {
-	for _, g := range strings.Split(dump, "\n\n") {
+	for g := range strings.SplitSeq(dump, "\n\n") {
 		if strings.Contains(g, "parkedStallReader") && strings.Contains(g, "[IO wait") {
 			return true
 		}

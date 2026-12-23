@@ -3,9 +3,12 @@
 //! here; `respawn_and_failed_open_release_threads_and_mappings` re-executes
 //! itself as `pool::tests::...`, so it stays at this level too.
 
+#[cfg(not(loom))]
 mod completion;
+#[cfg(not(loom))]
 mod engine;
 mod respawn;
+#[cfg(not(loom))]
 mod submit;
 pub(super) use respawn::{
     injected_delay, injected_delay_ms, DELAY_AFTER_EXIT, DELAY_BEFORE_CLEAR, DELAY_BEFORE_REMOVE,
@@ -111,13 +114,13 @@ fn still_the_same_pipe(write_fd: i32, read_fd: i32) -> bool {
     };
     n == 1 && back[0] == 0xA5
 }
-
 /// An `open` that fails after the `Arc` exists must not close the caller's fd.
 ///
 /// `Handle` used to take the write descriptor in its constructor, so the `Arc`
 /// drop on a late failure path ran `close()` on a descriptor ownership had never
 /// transferred for. The caller then closed it again, and in a process that had
 /// meanwhile opened a file, the second close landed on an unrelated descriptor.
+#[cfg(not(loom))]
 #[test]
 fn failed_open_leaves_the_completion_fd_with_the_caller() {
     let _serialise = lock_recover(&INJECT_LOCK);
@@ -155,6 +158,7 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
 /// than observed: a second close of one number is invisible (EBADF), or closes
 /// another thread's file once the number is reused, which no deterministic
 /// test can arrange.
+#[cfg(not(loom))]
 #[test]
 fn the_completion_descriptor_is_closed_by_exactly_one_close() {
     let (r, w) = make_pipe();
@@ -198,6 +202,7 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
 /// the `dup2` would close that thread's file. A second `libc::close` inside
 /// `close_fd` itself is out of scope here, as in the count test: it is accepted
 /// by design (see `sys::close_fd`).
+#[cfg(not(loom))]
 #[test]
 fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
     let (r, w) = make_pipe();
@@ -230,15 +235,7 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
         "{what} left the caller's descriptor O_NONBLOCK: a refused open must not \
              mutate a descriptor it never took"
     );
-    #[cfg(all(
-        not(miri),
-        any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        )
-    ))]
+    #[cfg(all(not(miri), target_os = "macos"))]
     {
         // XNU's F_GETNOSIGPIPE (sys/fcntl.h); libc exports only SO_NOSIGPIPE.
         const F_GETNOSIGPIPE: libc::c_int = 74;
@@ -258,6 +255,7 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
 /// the pool size, so a refused open still changed the blocking mode of a
 /// descriptor whose ownership never transferred, and the caller went on
 /// writing to it with EAGAIN it had not asked for.
+#[cfg(not(loom))]
 #[test]
 fn refused_open_does_not_mutate_the_callers_descriptor() {
     let (r, w) = make_pipe();
@@ -282,6 +280,7 @@ fn refused_open_does_not_mutate_the_callers_descriptor() {
 /// Read back from the thread that actually ran the job, through the real pool.
 /// A deep-recursion probe cannot distinguish this from the platform default on
 /// glibc or darwin, which is why R8 previously had no gate outside a musl host.
+#[cfg(not(loom))]
 #[test]
 fn worker_stack_is_explicitly_sized_not_inherited() {
     let _serialise = lock_recover(&INJECT_LOCK);
@@ -411,6 +410,7 @@ fn kill_workers(handle: &Handle, read_fd: i32, n: usize) {
 /// worker left a submission was accepted, queued, and never run. Covers a
 /// total failure (pool of 1) and a partial one (pool of 3, one of two
 /// replacements spawned before the failure).
+#[cfg(not(loom))]
 #[test]
 fn failed_respawn_is_retried_by_the_next_submit() {
     let _serialise = lock_recover(&INJECT_LOCK);
@@ -480,6 +480,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
 /// but the counts are process-wide (`/proc/self`) and every other unit
 /// test runs in parallel. It therefore re-executes this test binary for
 /// itself alone and measures there.
+#[cfg(not(loom))]
 #[test]
 #[cfg(target_os = "linux")]
 fn respawn_and_failed_open_release_threads_and_mappings() {
@@ -668,6 +669,7 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 /// regular file or socket took 8-byte tickets that no reader would ever poll.
 /// Each is refused before a thread exists, and the caller's descriptor is
 /// left as it was handed in.
+#[cfg(not(loom))]
 #[test]
 fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
     let (r, w) = make_pipe();
@@ -727,6 +729,7 @@ pub(super) const DELIVER_PANIC_TRACE: [u8; 16] = *b"gusset:deliv-pnc";
 /// outer guard, which poisons the handle and still takes the unit out of
 /// flight. Before, the payload was dropped silently: the handle stayed
 /// healthy and the cancel flag stayed registered, so a drain never finished.
+#[cfg(not(loom))]
 #[test]
 fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
     let (r, w) = make_pipe();
@@ -772,11 +775,51 @@ pub(super) fn sigaltstack_should_fail() -> bool {
     *lock_recover(&ALTSTACK_FAIL_ARMED_BY) == Some(thread::current().id())
 }
 
+/// Two-stage rendezvous for `submit_classified` right before it acquires
+/// `cancel_flags`, scoped to one thread so parallel unit tests never hit it.
+struct BeforeCancelFlagsHook {
+    thread: thread::ThreadId,
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+static BEFORE_CANCEL_FLAGS_HOOK: Mutex<Option<BeforeCancelFlagsHook>> = Mutex::new(None);
+
+fn arm_before_cancel_flags_hook(
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) {
+    *lock_recover(&BEFORE_CANCEL_FLAGS_HOOK) = Some(BeforeCancelFlagsHook {
+        thread: thread::current().id(),
+        reached,
+        release,
+    });
+}
+
+pub(super) fn pause_before_cancel_flags_lock() {
+    let hook = {
+        let mut slot = lock_recover(&BEFORE_CANCEL_FLAGS_HOOK);
+        if slot
+            .as_ref()
+            .is_some_and(|h| h.thread == thread::current().id())
+        {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(hook) = hook {
+        let _ = hook.reached.send(());
+        let _ = hook.release.recv();
+    }
+}
+
 /// I2: a panic after the engine call, in storing or announcing the result,
 /// still completes the ticket. The worker comment promised this ("whatever
 /// unwinds here, the ticket still gets a completion") but the result path ran
 /// outside both guards: the worker died between dequeue and write, and its Go
 /// waiter parked forever on a permit that never came back.
+#[cfg(not(loom))]
 #[test]
 fn a_panic_after_the_engine_still_completes_the_ticket() {
     let (r, w) = make_pipe();
@@ -811,6 +854,7 @@ fn a_panic_after_the_engine_still_completes_the_ticket() {
 /// I5/R8: a worker that cannot install its sigaltstack is a refused open and
 /// a refused respawn, not a running pool that logs once and then aborts the
 /// process on a stack-pressure signal.
+#[cfg(not(loom))]
 #[test]
 fn a_worker_without_sigaltstack_is_refused() {
     let _serialise = lock_recover(&INJECT_LOCK);
