@@ -207,6 +207,7 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // waitInternal), or a submitter parked on the permit returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (readied bool) {
 	s.mu.Lock()
+	s.releaseInFlightIDLocked(ticket)
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
 		s.abandonedCount.Add(-1)
