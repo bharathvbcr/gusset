@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"os"
 	"testing"
+	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -106,5 +107,40 @@ func TestRingReaderConsumesZeroWakeToken(t *testing.T) {
 	}
 	if tr.tokensOwed != 0 {
 		t.Fatalf("tokensOwed = %d, want the token paid off", tr.tokensOwed)
+	}
+}
+
+func TestTicketReaderAttachRingRejectsInvalidRing(t *testing.T) {
+	var ownerMarker, sharedMarker, slotsMarker byte
+	validOwner := unsafe.Pointer(&ownerMarker)
+	validShared := unsafe.Pointer(&sharedMarker)
+	validSlots := unsafe.Pointer(&slotsMarker)
+
+	cases := []struct {
+		name string
+		ring ffi.Ring
+	}{
+		{"zero capacity", ffi.Ring{Owner: validOwner, Shared: validShared, Slots: validSlots, Capacity: 0}},
+		{"non-power-of-two capacity", ffi.Ring{Owner: validOwner, Shared: validShared, Slots: validSlots, Capacity: 3}},
+		{"nil owner", ffi.Ring{Owner: nil, Shared: validShared, Slots: validSlots, Capacity: 4}},
+		{"nil shared", ffi.Ring{Owner: validOwner, Shared: nil, Slots: validSlots, Capacity: 4}},
+		{"nil slots", ffi.Ring{Owner: validOwner, Shared: validShared, Slots: nil, Capacity: 4}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := pipeReaderWith(t, bareTicket(13))
+			tr.attachRing(tc.ring)
+			if tr.ring != (ffi.Ring{}) {
+				t.Fatalf("expected invalid ring to be left unset, got %+v", tr.ring)
+			}
+			if tr.mask != 0 {
+				t.Fatalf("expected tr.mask == 0 without underflow, got %#x", tr.mask)
+			}
+			rec, err := tr.next()
+			if err != nil || rec.ticket != 13 || rec.inline {
+				t.Fatalf("expected fallback to pipe reader, got (%d, %v, %v)", rec.ticket, rec.inline, err)
+			}
+		})
 	}
 }

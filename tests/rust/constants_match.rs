@@ -62,6 +62,7 @@ fn constants_agree_across_rust_c_and_go() {
     use gusset::ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
     use gusset::header::{
         GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR,
+        GUSSET_FLAG_TRACE_FLAGS_MASK, GUSSET_FLAG_TRACE_FLAGS_SHIFT,
     };
     use gusset::pool::{
         ring, INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX,
@@ -88,6 +89,14 @@ fn constants_agree_across_rust_c_and_go() {
             GUSSET_FLAG_INLINE_COMPLETION as u64,
         ),
         ("GUSSET_FLAG_INLINE_ERROR", GUSSET_FLAG_INLINE_ERROR as u64),
+        (
+            "GUSSET_FLAG_TRACE_FLAGS_SHIFT",
+            GUSSET_FLAG_TRACE_FLAGS_SHIFT as u64,
+        ),
+        (
+            "GUSSET_FLAG_TRACE_FLAGS_MASK",
+            GUSSET_FLAG_TRACE_FLAGS_MASK as u64,
+        ),
         ("GUSSET_INLINE_RECORD_FLAG", INLINE_RECORD_FLAG),
         ("GUSSET_INLINE_ERROR_FLAG", INLINE_ERROR_FLAG),
         ("GUSSET_INLINE_RESULT_MAX", INLINE_RESULT_MAX as u64),
