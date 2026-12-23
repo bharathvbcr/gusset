@@ -54,6 +54,55 @@ func spinPayload(iters uint32) []byte {
 	return p
 }
 
+// verifySpinResult checks that a Gusset diagnostic mode 11 response is an
+// 8-byte little-endian uint64 matching Spin(uint64(iters)).
+func verifySpinResult(res []byte, want uint64) error {
+	if len(res) != 8 {
+		return fmt.Errorf("spin result length = %d, want 8", len(res))
+	}
+	if got := binary.LittleEndian.Uint64(res); got != want {
+		return fmt.Errorf("spin checksum = %#x, want %#x", got, want)
+	}
+	return nil
+}
+
+func TestVerifySpinResult(t *testing.T) {
+	want := Spin(1_000)
+	var good [8]byte
+	binary.LittleEndian.PutUint64(good[:], want)
+	if err := verifySpinResult(good[:], want); err != nil {
+		t.Fatalf("valid spin result rejected: %v", err)
+	}
+	if err := verifySpinResult(good[:7], want); err == nil {
+		t.Fatal("truncated spin result was accepted")
+	}
+	bad := good
+	bad[0] ^= 0xff
+	if err := verifySpinResult(bad[:], want); err == nil {
+		t.Fatal("corrupted spin checksum was accepted")
+	}
+}
+
+func TestSpinParity(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	ctx := context.Background()
+	for _, iters := range []uint32{0, 1, 1_000, 10_000} {
+		want := Spin(uint64(iters))
+		res, err := h.Call(ctx, spinPayload(iters))
+		if err != nil {
+			t.Fatalf("Call(%d) failed: %v", iters, err)
+		}
+		if err := verifySpinResult(res, want); err != nil {
+			t.Fatalf("Call(%d) parity mismatch: %v", iters, err)
+		}
+	}
+}
+
 // workSizes are iteration counts spanning a noop to roughly a millisecond.
 //
 // On the recording host an iteration costs about 0.7 ns, so 1_000 and 10_000
@@ -262,11 +311,16 @@ func BenchmarkCrossoverSerial(b *testing.B) {
 		name := names[i]
 
 		b.Run("RawCgo/"+name, func(b *testing.B) {
+			want := Spin(uint64(iters))
 			b.ReportAllocs()
 			b.ResetTimer()
 			var acc uint64
 			for i := 0; i < b.N; i++ {
-				acc += Spin(uint64(iters))
+				got := Spin(uint64(iters))
+				if got != want {
+					b.Fatalf("Spin(%d) = %#x, want %#x", iters, got, want)
+				}
+				acc += got
 			}
 			runtime.KeepAlive(acc)
 		})
@@ -279,15 +333,24 @@ func BenchmarkCrossoverSerial(b *testing.B) {
 			defer h.Close()
 			ctx := context.Background()
 			payload := spinPayload(iters)
-			if _, err := h.Call(ctx, payload); err != nil {
+			want := Spin(uint64(iters))
+			warm, err := h.Call(ctx, payload)
+			if err != nil {
 				b.Fatalf("warm-up Call failed: %v", err)
+			}
+			if err := verifySpinResult(warm, want); err != nil {
+				b.Fatalf("warm-up Call parity mismatch: %v", err)
 			}
 
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := h.Call(ctx, payload); err != nil {
+				res, err := h.Call(ctx, payload)
+				if err != nil {
 					b.Fatalf("Call failed: %v", err)
+				}
+				if len(res) != 8 || binary.LittleEndian.Uint64(res) != want {
+					b.Fatalf("Call parity mismatch: %v", verifySpinResult(res, want))
 				}
 			}
 		})
@@ -307,13 +370,19 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 		name := names[i]
 
 		b.Run("RawCgo/"+name, func(b *testing.B) {
+			want := Spin(uint64(iters))
 			before := gusset.Threads()
 			b.ReportAllocs()
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
 				var acc uint64
 				for pb.Next() {
-					acc += Spin(uint64(iters))
+					got := Spin(uint64(iters))
+					if got != want {
+						b.Errorf("Spin(%d) = %#x, want %#x", iters, got, want)
+						return
+					}
+					acc += got
 				}
 				runtime.KeepAlive(acc)
 			})
@@ -329,8 +398,13 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 			defer h.Close()
 			ctx := context.Background()
 			payload := spinPayload(iters)
-			if _, err := h.Call(ctx, payload); err != nil {
+			want := Spin(uint64(iters))
+			warm, err := h.Call(ctx, payload)
+			if err != nil {
 				b.Fatalf("warm-up Call failed: %v", err)
+			}
+			if err := verifySpinResult(warm, want); err != nil {
+				b.Fatalf("warm-up Call parity mismatch: %v", err)
 			}
 
 			before := gusset.Threads()
@@ -338,8 +412,13 @@ func BenchmarkCrossoverParallel(b *testing.B) {
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
 				for pb.Next() {
-					if _, err := h.Call(ctx, payload); err != nil {
+					res, err := h.Call(ctx, payload)
+					if err != nil {
 						b.Errorf("Call failed: %v", err)
+						return
+					}
+					if len(res) != 8 || binary.LittleEndian.Uint64(res) != want {
+						b.Errorf("Call parity mismatch: %v", verifySpinResult(res, want))
 						return
 					}
 				}
@@ -521,6 +600,7 @@ func BenchmarkThreadPressure(b *testing.B) {
 
 func threadPressure(b *testing.B, iters uint32) {
 	b.Run(fmt.Sprintf("RawCgo/conc%d", threadPressureConcurrency), func(b *testing.B) {
+		want := Spin(uint64(iters))
 		base := gusset.Threads()
 		var peak atomic.Int64
 		peak.Store(base)
@@ -535,7 +615,11 @@ func threadPressure(b *testing.B, iters uint32) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					runtime.KeepAlive(Spin(uint64(iters)))
+					got := Spin(uint64(iters))
+					if got != want {
+						b.Errorf("Spin(%d) = %#x, want %#x", iters, got, want)
+					}
+					runtime.KeepAlive(got)
 				}()
 			}
 			wg.Wait()
@@ -554,8 +638,13 @@ func threadPressure(b *testing.B, iters uint32) {
 		defer h.Close()
 		ctx := context.Background()
 		payload := spinPayload(iters)
-		if _, err := h.Call(ctx, payload); err != nil {
+		want := Spin(uint64(iters))
+		warm, err := h.Call(ctx, payload)
+		if err != nil {
 			b.Fatalf("warm-up Call failed: %v", err)
+		}
+		if err := verifySpinResult(warm, want); err != nil {
+			b.Fatalf("warm-up Call parity mismatch: %v", err)
 		}
 
 		base := gusset.Threads()
@@ -572,8 +661,13 @@ func threadPressure(b *testing.B, iters uint32) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					if _, err := h.Call(ctx, payload); err != nil {
+					res, err := h.Call(ctx, payload)
+					if err != nil {
 						b.Errorf("Call failed: %v", err)
+						return
+					}
+					if len(res) != 8 || binary.LittleEndian.Uint64(res) != want {
+						b.Errorf("Call parity mismatch: %v", verifySpinResult(res, want))
 					}
 				}()
 			}
@@ -612,6 +706,7 @@ func BenchmarkThreadScaling(b *testing.B) {
 
 	for _, conc := range threadScalingConcurrency {
 		b.Run(fmt.Sprintf("RawCgo/conc%d", conc), func(b *testing.B) {
+			want := Spin(uint64(iters))
 			base := gusset.Threads()
 			var peak atomic.Int64
 			peak.Store(base)
@@ -627,7 +722,11 @@ func BenchmarkThreadScaling(b *testing.B) {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						runtime.KeepAlive(Spin(uint64(iters)))
+						got := Spin(uint64(iters))
+						if got != want {
+							b.Errorf("Spin(%d) = %#x, want %#x", iters, got, want)
+						}
+						runtime.KeepAlive(got)
 					}()
 				}
 				wg.Wait()
@@ -650,8 +749,13 @@ func BenchmarkThreadScaling(b *testing.B) {
 			defer h.Close()
 			ctx := context.Background()
 			payload := spinPayload(iters)
-			if _, err := h.Call(ctx, payload); err != nil {
+			want := Spin(uint64(iters))
+			warm, err := h.Call(ctx, payload)
+			if err != nil {
 				b.Fatalf("warm-up Call failed: %v", err)
+			}
+			if err := verifySpinResult(warm, want); err != nil {
+				b.Fatalf("warm-up Call parity mismatch: %v", err)
 			}
 
 			base := gusset.Threads()
@@ -669,8 +773,13 @@ func BenchmarkThreadScaling(b *testing.B) {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						if _, err := h.Call(ctx, payload); err != nil {
+						res, err := h.Call(ctx, payload)
+						if err != nil {
 							b.Errorf("Call failed: %v", err)
+							return
+						}
+						if len(res) != 8 || binary.LittleEndian.Uint64(res) != want {
+							b.Errorf("Call parity mismatch: %v", verifySpinResult(res, want))
 						}
 					}()
 				}

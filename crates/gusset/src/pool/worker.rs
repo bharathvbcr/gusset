@@ -29,6 +29,17 @@ pub(super) struct Startup {
     ready: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+#[cfg(feature = "tracing")]
+fn encode_hex<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; M];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[2 * i] = HEX[(b >> 4) as usize];
+        out[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
 /// Runs one dequeued work unit to a result: early cancellation, the engine call
 /// behind its panic firewall, and the refusal of aliased output buffers.
 ///
@@ -51,7 +62,25 @@ fn execute_unit(weak: &Weak<Handle>, unit: WorkUnit) -> JobResult {
     // `resume_unwind` (rayon, cross-thread joins) never runs the hook, so the
     // stale entry was reported as this job's panic site.
     let _ = take_panic_location();
-    let dispatch_res = catch_unwind(AssertUnwindSafe(|| default_dispatch(&unit.ctx, slice)));
+    let dispatch_res = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(feature = "tracing")]
+        let _span = {
+            let trace_id_buf = encode_hex::<16, 32>(&unit.ctx.trace_id());
+            let span_id_buf = encode_hex::<8, 16>(&unit.ctx.span_id());
+            let trace_id = std::str::from_utf8(&trace_id_buf).unwrap_or("");
+            let span_id = std::str::from_utf8(&span_id_buf).unwrap_or("");
+            tracing::info_span!(
+                "gusset.job",
+                opcode = unit.ctx.opcode(),
+                trace_id = trace_id,
+                span_id = span_id,
+                trace_flags = unit.ctx.trace_flags(),
+                sampled = unit.ctx.is_sampled(),
+            )
+            .entered()
+        };
+        default_dispatch(&unit.ctx, slice)
+    }));
 
     match dispatch_res {
         Ok(Ok(JobOutput::Bytes(out))) => JobResult::Ok(out),
@@ -200,10 +229,11 @@ impl Handle {
     /// wait is bounded by one shared deadline for the whole batch, not one per
     /// worker (a pool of 1024 would otherwise serialise 1024 thread start-ups).
     pub(super) fn spawn_workers(&self, count: usize) -> Result<(), String> {
-        let starting = {
+        let mut starting = Vec::with_capacity(count);
+        {
             let mut workers = lock_recover(&self.workers);
-            self.spawn_workers_locked(&mut workers, count)?
-        };
+            self.spawn_workers_locked(&mut workers, count, &mut starting)?;
+        }
         self.await_ready(starting)
     }
 
@@ -265,9 +295,10 @@ impl Handle {
         &self,
         workers: &mut Vec<thread::JoinHandle<()>>,
         count: usize,
-    ) -> Result<Vec<Startup>, String> {
+        starting: &mut Vec<Startup>,
+    ) -> Result<(), String> {
         let weak_handle = lock_recover(&self.self_weak).clone();
-        let mut starting = Vec::with_capacity(count);
+        starting.reserve(count);
 
         for _ in 0..count {
             // Deterministic trigger for the failure path below. The fd-ownership
@@ -292,7 +323,7 @@ impl Handle {
 
             let weak_clone = weak_handle.clone();
             let exited = Arc::clone(&self.exited);
-            let receiver_clone = Arc::clone(&self.receiver);
+            let receiver_clone = super::sync::Arc::clone(&self.receiver);
             // Monotonic, so a respawned worker never reuses a retired worker's name
             // in a thread dump (workers.len() shrinks when dead entries are reaped).
             let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
@@ -504,7 +535,7 @@ impl Handle {
             workers.push(join_handle);
         }
 
-        Ok(starting)
+        Ok(())
     }
 
     /// Verifies worker health and respawns replacement workers if any died (I5).
@@ -562,13 +593,22 @@ impl Handle {
         let dying = self.exited.load(Ordering::Acquire).min(workers.len());
         let running = workers.len() - dying;
         let mut starting = Vec::new();
-        if running < self.pool_size {
+        let spawn_err = if running < self.pool_size {
             let needed = self.pool_size - running;
-            starting = self.spawn_workers_locked(&mut workers, needed)?;
-        }
+            self.spawn_workers_locked(&mut workers, needed, &mut starting)
+                .err()
+        } else {
+            None
+        };
         // Not across the wait: close takes this lock outside its join budget.
+        // Always await startup reports for any already-spawned workers even if a
+        // later spawn failed, so unverified or failed-sigaltstack threads are
+        // never left in `workers`.
         drop(workers);
-        self.await_ready(starting)?;
+        let ready_err = self.await_ready(starting).err();
+        if let Some(err) = spawn_err.or(ready_err) {
+            return Err(err);
+        }
         #[cfg(test)]
         super::tests::injected_delay(&super::tests::DELAY_BEFORE_CLEAR);
         // Whole again only if no exit is left to reap; otherwise it stays

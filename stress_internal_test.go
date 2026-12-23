@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
-	"os/exec"
 	"runtime"
 	"runtime/metrics"
 	"strconv"
@@ -19,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/gusset/internal/procstat"
 )
 
 // The hammer suite drives every boundary path at once — Call, Submit/Wait,
@@ -328,11 +329,21 @@ func (hm *hammer) check(h *Handle, op int, err error, short bool) {
 	}
 }
 
-func (hm *hammer) verify(op int, got, want []byte) {
+// checkEchoPayload reports how got differs from want, or "" when they match.
+// It is the hammer's whole echo check, split out of verify so a planted
+// corruption can be run through it (from #153).
+func checkEchoPayload(op int, got, want []byte) string {
 	if !bytes.Equal(got, want) {
 		i := firstDiff(got, want)
-		hm.failf("%s: corrupted result: got %d bytes, want %d (first diff at %d: got % x, want % x)",
+		return fmt.Sprintf("%s: corrupted result: got %d bytes, want %d (first diff at %d: got % x, want % x)",
 			opNames[op], len(got), len(want), i, got[i:min(i+8, len(got))], want[i:min(i+8, len(want))])
+	}
+	return ""
+}
+
+func (hm *hammer) verify(op int, got, want []byte) {
+	if msg := checkEchoPayload(op, got, want); msg != "" {
+		hm.failf("%s", msg)
 		return
 	}
 	hm.okBytes.Add(int64(len(got)))
@@ -701,9 +712,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 			}
 		}(rand.New(rand.NewPCG(seed, uint64(9000+si))))
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		tick := time.NewTicker(2 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -719,7 +728,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 
 	time.Sleep(dur)
 	close(stop)
@@ -773,21 +782,6 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	t.Logf("final close: %d handle states closed after %d GCs in %v", len(all), gcs, time.Since(tailStart).Round(time.Millisecond))
 	settle()
 
-	for i, st := range all {
-		st.mu.Lock()
-		if n := len(st.sem); n != 0 {
-			t.Errorf("handle %d: %d pool permits still held after Close (I4)", i, n)
-		}
-		if n := len(st.semTickets) + len(st.pending) + len(st.completed) + len(st.abandoned) + len(st.takeIDs); n != 0 {
-			t.Errorf("handle %d: bookkeeping left behind: semTickets %d pending %d completed %d abandoned %d takeIDs %d",
-				i, len(st.semTickets), len(st.pending), len(st.completed), len(st.abandoned), len(st.takeIDs))
-		}
-		st.mu.Unlock()
-		if n := st.bufBytes.Load(); n != 0 {
-			t.Errorf("handle %d: buffer budget charge %d after every buffer was freed or collected", i, n)
-		}
-	}
-
 	var goroutines int
 	for end := time.Now().Add(10 * time.Second); ; {
 		goroutines = runtime.NumGoroutine()
@@ -796,25 +790,35 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if goroutines > baseGoroutines {
-		buf := make([]byte, 1<<20)
-		t.Errorf("goroutines: %d after, %d before:\n%s", goroutines, baseGoroutines, buf[:runtime.Stack(buf, true)])
-	}
 
 	// Rust keeps a bounded log ring and panic-location map; anything beyond
 	// that is a leaked buffer, result or handle.
 	const slack = 512 << 10
 	live := Stats().LiveBytes
-	if live > baseLive+slack {
-		t.Errorf("Rust live bytes %d after, %d before: %d leaked", live, baseLive, live-baseLive)
-	}
 
 	// Each goroutine inside a cgo call pins at most one M; the calls are short
 	// and nothing parks on an OS thread, so threads stay near GOMAXPROCS plus
 	// the callers that can be in cgo at once.
 	bound := int64(runtime.GOMAXPROCS(0) + slots*(lanes+4) + 16)
-	if mt := maxThreads.Load(); mt > bound {
-		t.Errorf("peak Go threads %d exceeds bound %d (R11)", mt, bound)
+
+	snap := hammerPostSnapshot{
+		handles:        all,
+		goroutines:     goroutines,
+		baseGoroutines: baseGoroutines,
+		liveBytes:      live,
+		baseLiveBytes:  baseLive,
+		liveSlack:      slack,
+		peakThreads:    maxThreads.Load(),
+		threadBound:    bound,
+		unexpected:     hm.unexpected.Load(),
+	}
+	problems := verifyHammerPostInvariants(snap)
+	for _, p := range problems {
+		t.Errorf("%s", p)
+	}
+	if goroutines > baseGoroutines {
+		buf := make([]byte, 1<<20)
+		t.Logf("post-chaos goroutine stacks:\n%s", buf[:runtime.Stack(buf, true)])
 	}
 
 	var summary []string
@@ -827,6 +831,94 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	if n := hm.unexpected.Load(); n != 0 {
 		t.Fatalf("%d unexpected outcomes", n)
 	}
+}
+
+// hammerPostSnapshot captures the post-chaos state verified after all Hammer
+// lanes have stopped and all handles have closed.
+type hammerPostSnapshot struct {
+	handles        []*handleState
+	goroutines     int
+	baseGoroutines int
+	liveBytes      uint64
+	baseLiveBytes  uint64
+	liveSlack      uint64
+	peakThreads    int64
+	threadBound    int64
+	unexpected     int64
+}
+
+// verifyHammerPostInvariants checks every post-chaos Hammer invariant and
+// returns a human-readable problem for each violation. Extracted as a pure
+// verifier so planted-fault self-tests can prove each check catches regressions.
+func verifyHammerPostInvariants(snap hammerPostSnapshot) []string {
+	var problems []string
+
+	for i, st := range snap.handles {
+		st.mu.Lock()
+		if n := len(st.sem); n != 0 {
+			problems = append(problems, fmt.Sprintf("handle %d: %d pool permits still held after Close (I4)", i, n))
+		}
+		if n := len(st.semTickets) + len(st.pending) + len(st.completed) + len(st.abandoned) + len(st.takeIDs); n != 0 {
+			problems = append(problems, fmt.Sprintf("handle %d: bookkeeping left behind: semTickets %d pending %d completed %d abandoned %d takeIDs %d",
+				i, len(st.semTickets), len(st.pending), len(st.completed), len(st.abandoned), len(st.takeIDs)))
+		}
+		st.mu.Unlock()
+		if n := st.bufBytes.Load(); n != 0 {
+			problems = append(problems, fmt.Sprintf("handle %d: buffer budget charge %d after every buffer was freed or collected", i, n))
+		}
+	}
+
+	if snap.goroutines > snap.baseGoroutines {
+		problems = append(problems, fmt.Sprintf("goroutines: %d after, %d before", snap.goroutines, snap.baseGoroutines))
+	}
+
+	if snap.liveBytes > snap.baseLiveBytes+snap.liveSlack {
+		problems = append(problems, fmt.Sprintf("Rust live bytes %d after, %d before: %d leaked",
+			snap.liveBytes, snap.baseLiveBytes, snap.liveBytes-snap.baseLiveBytes))
+	}
+
+	if snap.peakThreads > snap.threadBound {
+		problems = append(problems, fmt.Sprintf("peak Go threads %d exceeds bound %d (R11)", snap.peakThreads, snap.threadBound))
+	}
+
+	if snap.unexpected != 0 {
+		problems = append(problems, fmt.Sprintf("%d unexpected outcomes", snap.unexpected))
+	}
+
+	return problems
+}
+
+// stressReporter is the subset of *testing.T needed by stressKnownHole so
+// planted-fault self-tests can capture logs and errors without failing the
+// outer test.
+type stressReporter interface {
+	Helper()
+	Logf(format string, args ...any)
+	Errorf(format string, args ...any)
+}
+
+// stressKnownHole tracks a known stress-suite hole bidirectionally:
+//   - every tracked hole must carry a non-empty id and reason (blank id or
+//     reason fails immediately via Errorf);
+//   - while the hole is still present (present == true), it logs the active
+//     hole;
+//   - once the hole is fixed (present == false), it fails with Errorf so stale
+//     known-hole records cannot silently linger.
+func stressKnownHole(t stressReporter, id, reason string, present bool) {
+	t.Helper()
+	if strings.TrimSpace(id) == "" {
+		t.Errorf("known hole record requires a non-empty id (reason: %q)", reason)
+		return
+	}
+	if strings.TrimSpace(reason) == "" {
+		t.Errorf("KNOWN HOLE %s requires a non-empty reason", id)
+		return
+	}
+	if present {
+		t.Logf("KNOWN HOLE %s (still present): %s", id, reason)
+		return
+	}
+	t.Errorf("KNOWN HOLE %s appears fixed: remove or flip this assertion (%s)", id, reason)
 }
 
 // TestSoak_SingleHandleBookkeepingStaysFlat runs a long mix of Call,
@@ -1077,46 +1169,10 @@ func generated(b []byte, n int, seed byte) bool {
 type churnSample struct {
 	goroutines int
 	goThreads  int64  // /sched/threads/total:threads (Go's Ms)
-	osTasks    int    // countOSThreads: Go's threads and Rust's workers; -1 unmeasured
+	osTasks    int    // procstat.OSThreads: Go's threads and Rust's workers; -1 unmeasured
 	fds        int    // /proc/self/fd or /dev/fd; -1 unmeasured
 	heapLive   uint64 // /memory/classes/heap/objects:bytes after GC
 	rustLive   uint64 // Stats().LiveBytes
-}
-
-func countDir(t *testing.T, dir string) int {
-	t.Helper()
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return -1
-	}
-	return len(ents)
-}
-
-// countOSThreads counts the process's OS threads: /proc/self/task on Linux,
-// one `ps -M` line per thread on darwin, which has no /proc. Reading only
-// /proc made every thread comparison -1 against -1 on macOS, a pass that
-// measured nothing.
-func countOSThreads(t *testing.T) int {
-	t.Helper()
-	if n := countDir(t, "/proc/self/task"); n >= 0 {
-		return n
-	}
-	if runtime.GOOS != "darwin" {
-		return -1
-	}
-	out, err := exec.Command("ps", "-M", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		return -1
-	}
-	return bytes.Count(out, []byte("\n")) - 1 // minus the header
-}
-
-func countFDs(t *testing.T) int {
-	t.Helper()
-	if n := countDir(t, "/proc/self/fd"); n >= 0 {
-		return n
-	}
-	return countDir(t, "/dev/fd")
 }
 
 func takeChurnSample(t *testing.T, gc bool) churnSample {
@@ -1130,15 +1186,15 @@ func takeChurnSample(t *testing.T, gc bool) churnSample {
 	return churnSample{
 		goroutines: runtime.NumGoroutine(),
 		goThreads:  Threads(),
-		osTasks:    countOSThreads(t),
-		fds:        countFDs(t),
+		osTasks:    procstat.OSThreads(),
+		fds:        procstat.OpenFDs(),
 		heapLive:   m[0].Value.Uint64(),
 		rustLive:   Stats().LiveBytes,
 	}
 }
 
 // rustThreads is the OS threads that are not Go Ms: Rust's workers.
-func (a churnSample) rustThreads() int64 { return int64(a.osTasks) - a.goThreads }
+func (a churnSample) rustThreads() int64 { return procstat.NonGoThreads(a.osTasks, a.goThreads) }
 
 func (a churnSample) max(b churnSample) churnSample {
 	a.goroutines = max(a.goroutines, b.goroutines)
