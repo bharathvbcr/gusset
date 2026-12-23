@@ -78,7 +78,7 @@ func (s *handleState) submitStream(ctx context.Context, h *Handle, raw []byte) (
 		return nil, ErrInputTooLarge
 	}
 
-	header, err := callHeaderIDs(ctx, s.callFlags|ffi.FlagStreaming, s.defaultOpcode)
+	header, err := callHeaderIDs(ctx, s.callFlags|ffi.FlagStreaming, s.defaultOpcode, s.allowedOpcodes)
 	if err != nil {
 		return nil, err
 	}

@@ -1,5 +1,6 @@
 //! CallHeader and job context tracking trace context, timeout, and cancellation.
 
+use crate::continuation::ContinuationStore;
 use static_assertions::{assert_eq_align, assert_eq_size};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -58,12 +59,22 @@ pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 /// [`JobContext::emit_chunk`] without this bit returns [`StreamError::NotStreaming`].
 pub const GUSSET_FLAG_STREAMING: u32 = 1 << 2;
 
+/// Bit offset of the 8-bit W3C Trace Context `trace-flags` field in
+/// `CallHeader::flags` (bits 8 through 15).
+pub const GUSSET_FLAG_TRACE_FLAGS_SHIFT: u32 = 8;
+
+/// Mask of the 8-bit W3C Trace Context `trace-flags` field in
+/// `CallHeader::flags` (bits 8 through 15; bit 8 is the W3C `sampled` bit).
+pub const GUSSET_FLAG_TRACE_FLAGS_MASK: u32 = 255 << GUSSET_FLAG_TRACE_FLAGS_SHIFT;
+
 /// Mask of every `flags` bit this ABI version understands.
 ///
 /// A submission carrying an unknown bit is rejected rather than silently ignored,
 /// so a newer caller cannot believe a flag took effect against an older library.
-pub const GUSSET_FLAGS_KNOWN: u32 =
-    GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_STREAMING;
+pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE
+    | GUSSET_FLAG_INLINE_COMPLETION
+    | GUSSET_FLAG_STREAMING
+    | GUSSET_FLAG_TRACE_FLAGS_MASK;
 
 /// Cancellation or timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,11 +205,21 @@ pub struct JobContext {
     dequeued_at: Option<Instant>,
     ticket: u64,
     runtime: Option<RuntimeRef>,
+    continuations: Arc<ContinuationStore>,
 }
 
 impl JobContext {
     /// Creates a new job context with submit instant and cancel flag.
     pub fn new(header: CallHeader, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self::with_continuations(header, cancel_flag, Arc::new(ContinuationStore::default()))
+    }
+
+    /// Creates a new job context bound to a handle-scoped [`ContinuationStore`].
+    pub fn with_continuations(
+        header: CallHeader,
+        cancel_flag: Arc<AtomicBool>,
+        continuations: Arc<ContinuationStore>,
+    ) -> Self {
         let submit_instant = Instant::now();
         let deadline = resolve_deadline(submit_instant, header.timeout_ns);
         Self {
@@ -209,7 +230,13 @@ impl JobContext {
             dequeued_at: None,
             ticket: 0,
             runtime: None,
+            continuations,
         }
+    }
+
+    /// Returns the handle-scoped continuation store for yield-resume turns.
+    pub fn continuations(&self) -> &ContinuationStore {
+        &self.continuations
     }
 
     /// Attaches the executing ticket and handle reference so `emit_chunk` and
@@ -279,6 +306,27 @@ impl JobContext {
     /// Returns the engine dispatch opcode passed in CallHeader.reserved (R9).
     pub fn opcode(&self) -> u32 {
         self.header.reserved
+    }
+
+    /// Returns the 16-byte W3C/OpenTelemetry trace ID from the call header.
+    pub fn trace_id(&self) -> [u8; 16] {
+        self.header.trace_id
+    }
+
+    /// Returns the 8-byte W3C/OpenTelemetry span ID from the call header.
+    pub fn span_id(&self) -> [u8; 8] {
+        self.header.span_id
+    }
+
+    /// Returns the 8-bit W3C Trace Context `trace-flags` byte packed into
+    /// `CallHeader::flags` bits 8 through 15.
+    pub fn trace_flags(&self) -> u8 {
+        ((self.header.flags & GUSSET_FLAG_TRACE_FLAGS_MASK) >> GUSSET_FLAG_TRACE_FLAGS_SHIFT) as u8
+    }
+
+    /// Returns whether the W3C Trace Context `sampled` flag (bit 0, `0x01`) is set.
+    pub fn is_sampled(&self) -> bool {
+        (self.trace_flags() & 0x01) != 0
     }
 
     /// Marks the instant when this job was dequeued by a worker thread.
@@ -429,12 +477,49 @@ mod tests {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
         assert_eq!(GUSSET_FLAG_STREAMING, 4);
+        assert_eq!(GUSSET_FLAG_TRACE_FLAGS_SHIFT, 8);
+        assert_eq!(GUSSET_FLAG_TRACE_FLAGS_MASK, 255 << 8);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
-            GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION | GUSSET_FLAG_STREAMING
+            GUSSET_FLAG_DIAGNOSTIC_ENGINE
+                | GUSSET_FLAG_INLINE_COMPLETION
+                | GUSSET_FLAG_STREAMING
+                | GUSSET_FLAG_TRACE_FLAGS_MASK
         );
-        // Anything outside the known mask must be detectable as unknown.
-        assert_ne!((1u32 << 31) & !GUSSET_FLAGS_KNOWN, 0);
+        // Anything outside the known mask must be detectable as unknown:
+        // bits 3..=7 and bits 16..=31.
+        for bit in (3..=7).chain(16..=31) {
+            assert_ne!(
+                (1u32 << bit) & !GUSSET_FLAGS_KNOWN,
+                0,
+                "bit {bit} must be outside GUSSET_FLAGS_KNOWN"
+            );
+        }
+    }
+
+    #[test]
+    fn job_context_trace_accessors_round_trip() {
+        let trace_id = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let span_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+        for flags_byte in [0x00u8, 0x01, 0x02, 0x03, 0xfe, 0xff] {
+            let header = CallHeader {
+                trace_id,
+                span_id,
+                flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE
+                    | GUSSET_FLAG_INLINE_COMPLETION
+                    | (u32::from(flags_byte) << GUSSET_FLAG_TRACE_FLAGS_SHIFT),
+                ..Default::default()
+            };
+            let ctx = JobContext::new(header, Arc::new(AtomicBool::new(false)));
+            assert_eq!(ctx.trace_id(), trace_id);
+            assert_eq!(ctx.span_id(), span_id);
+            assert_eq!(ctx.trace_flags(), flags_byte);
+            assert_eq!(ctx.is_sampled(), flags_byte & 0x01 != 0);
+        }
     }
 
     #[test]

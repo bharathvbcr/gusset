@@ -9,12 +9,36 @@ pub mod math_service {
 
     static OPERATIONS_COUNTER: AtomicI64 = AtomicI64::new(0);
 
-    pub enum MathOp { Add, Subtract, Multiply, Divide, Sqrt, Power }
-    pub struct CalculateRequest { pub op: MathOp, pub a: f64, pub b: f64 }
-    pub struct CalculateResponse { pub result: f64, pub operations_total: i64 }
-    pub struct TextTransformRequest { pub text: String, pub to_uppercase: bool, pub reverse: bool }
-    pub struct TextTransformResponse { pub transformed: String, pub length: i32 }
-    pub struct SlowJobResponse { pub elapsed_ms: i64, pub status: String }
+    pub enum MathOp {
+        Add,
+        Subtract,
+        Multiply,
+        Divide,
+        Sqrt,
+        Power,
+    }
+    pub struct CalculateRequest {
+        pub op: MathOp,
+        pub a: f64,
+        pub b: f64,
+    }
+    pub struct CalculateResponse {
+        pub result: f64,
+        pub operations_total: i64,
+    }
+    pub struct TextTransformRequest {
+        pub text: String,
+        pub to_uppercase: bool,
+        pub reverse: bool,
+    }
+    pub struct TextTransformResponse {
+        pub transformed: String,
+        pub length: i32,
+    }
+    pub struct SlowJobResponse {
+        pub elapsed_ms: i64,
+        pub status: String,
+    }
 
     pub enum MathError {
         UnknownOp(String),
@@ -42,15 +66,25 @@ pub mod math_service {
             }
         };
         let total = OPERATIONS_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(CalculateResponse { result, operations_total: total })
+        Ok(CalculateResponse {
+            result,
+            operations_total: total,
+        })
     }
 
     pub fn transform_text(req: TextTransformRequest) -> TextTransformResponse {
         let mut s = req.text;
-        if req.to_uppercase { s = s.to_uppercase(); }
-        if req.reverse { s = s.chars().rev().collect(); }
+        if req.to_uppercase {
+            s = s.to_uppercase();
+        }
+        if req.reverse {
+            s = s.chars().rev().collect();
+        }
         let length = s.len() as i32;
-        TextTransformResponse { transformed: s, length }
+        TextTransformResponse {
+            transformed: s,
+            length,
+        }
     }
 
     pub fn execute_slow_job(ctx: &JobContext, delay_ms: i32) -> Result<SlowJobResponse, String> {
