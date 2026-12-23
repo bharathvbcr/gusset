@@ -27,6 +27,9 @@ import (
 // memory is its own, so ending it frees nothing the host still reads.
 const closeBudget = 30 * time.Second
 
+// errNilCommand is Start's answer to a nil *exec.Cmd.
+var errNilCommand = errors.New("isolate: nil command")
+
 // errProcClosed is what a waiter released by Close gets, with the text an
 // in-process waiter released by the drain reader sees.
 var errProcClosed error = &remoteError{msg: "gusset: handle closed", base: gusset.ErrClosed}
@@ -229,6 +232,9 @@ func Start(ctx context.Context, cmd *exec.Cmd, opts ...Option) (*Proc, error) {
 func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.Duration, budget *budgetTracker) (*Proc, error) {
 	if ctx == nil {
 		return nil, gusset.ErrNilContext
+	}
+	if cmd == nil {
+		return nil, errNilCommand
 	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -820,7 +826,7 @@ func (p *Proc) onWorkerBufFree(id uint64) {
 // NewBuffer allocates a 64-byte aligned POSIX shared-memory *gusset.Buffer
 // attached to this worker process and accounted against WithBufferBudget.
 func (p *Proc) NewBuffer(n int) (*gusset.Buffer, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if n <= 0 {
@@ -1033,7 +1039,7 @@ func (p *Proc) findHostShmID(target *shm.Segment) (uint64, bool) {
 
 // Call submits in and waits for its result.
 func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -1050,7 +1056,7 @@ func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
 // a *gusset.Buffer (zero-copy over POSIX shared memory for results > 4 KiB, or
 // 64-byte aligned Go memory for small results).
 func (p *Proc) CallBuffer(ctx context.Context, in *gusset.Buffer) (*gusset.Buffer, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -1071,26 +1077,37 @@ func (p *Proc) CallBuffer(ctx context.Context, in *gusset.Buffer) (*gusset.Buffe
 // most 4096 bytes, as in process), *gusset.Buffer (any size up to
 // MaxBufferBytes), or nil.
 func (p *Proc) Submit(ctx context.Context, in any) (uint64, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return 0, gusset.ErrNilHandle
 	}
 	if ctx == nil {
 		return 0, gusset.ErrNilContext
 	}
+	payload, buf, err := decodeInput(in)
+	if err != nil {
+		return 0, err
+	}
+	if buf != nil {
+		defer runtime.KeepAlive(buf)
+		id, _, err := p.submitBufferCounted(ctx, buf, false)
+		return id, err
+	}
+	return p.submit(ctx, payload)
+}
+
+func decodeInput(in any) ([]byte, *gusset.Buffer, error) {
 	switch v := in.(type) {
 	case []byte:
-		return p.submit(ctx, v)
+		return v, nil, nil
 	case nil:
-		return p.submit(ctx, nil)
+		return nil, nil, nil
 	case *gusset.Buffer:
 		if v == nil {
-			return 0, gusset.ErrNilBuffer
+			return nil, nil, gusset.ErrNilBuffer
 		}
-		defer runtime.KeepAlive(v)
-		id, _, err := p.submitBufferCounted(ctx, v, false)
-		return id, err
+		return nil, v, nil
 	default:
-		return 0, errors.New("gusset: input must be []byte or *Buffer")
+		return nil, nil, errors.New("gusset: input must be []byte or *Buffer")
 	}
 }
 
@@ -1247,15 +1264,13 @@ func (p *Proc) writeLocked(ctx context.Context, req *request) error {
 	if ctx.Done() != nil {
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			select {
 			case <-ctx.Done():
 				_ = p.stdin.SetWriteDeadline(time.Unix(1, 0))
 			case <-stop:
 			}
-		}()
+		})
 		err = writeRequestWithBuf(p.stdin, req, p.writeBuf)
 		close(stop)
 		wg.Wait()
@@ -1470,7 +1485,7 @@ func (p *Proc) waitResult(ctx context.Context, ticket uint64) (result, error) {
 
 // Wait waits for ticket's result and returns its bytes.
 func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -1506,7 +1521,7 @@ func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 // (zero-copy over POSIX shared memory when > 4 KiB, or 64-byte aligned Go
 // memory otherwise).
 func (p *Proc) WaitBuffer(ctx context.Context, ticket uint64) (*gusset.Buffer, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -1552,7 +1567,7 @@ func (p *Proc) WaitBuffer(ctx context.Context, ticket uint64) (*gusset.Buffer, e
 
 // Discard gives up ticket's result without cancelling the work.
 func (p *Proc) Discard(ticket uint64) error {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return gusset.ErrNilHandle
 	}
 	p.mu.Lock()
@@ -1580,7 +1595,7 @@ func (p *Proc) Discard(ticket uint64) error {
 // Close ends the worker, closes the control channel, releases any unfreed
 // shared-memory buffers deterministically, and unmaps all segments.
 func (p *Proc) Close() error {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return gusset.ErrNilHandle
 	}
 	return p.close(closeBudget)
@@ -1660,6 +1675,7 @@ func (p *Proc) close(budget time.Duration) error {
 func readContext(ctx context.Context, req *request) error {
 	if sc, ok := ctx.Value(gusset.SpanContextKey).(gusset.TraceCarrier); ok && sc != nil {
 		var trace [24]byte
+		var traceFlags byte
 		err := func() (err error) {
 			defer func() {
 				if r := recover(); r != nil {
@@ -1669,6 +1685,11 @@ func readContext(ctx context.Context, req *request) error {
 			tid, sid := sc.TraceID(), sc.SpanID()
 			copy(trace[:16], tid[:])
 			copy(trace[16:], sid[:])
+			if fc, ok := sc.(gusset.TraceFlagsCarrier); ok {
+				traceFlags = fc.TraceFlags()
+			} else if s, ok := sc.(interface{ IsSampled() bool }); ok && s.IsSampled() {
+				traceFlags = 0x01
+			}
 			return nil
 		}()
 		if err != nil {
@@ -1676,6 +1697,7 @@ func readContext(ctx context.Context, req *request) error {
 		}
 		req.Flags |= reqFlagHasTrace
 		req.Trace = trace
+		req.TraceFlags = traceFlags
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
 		op, ok := v.(uint32)

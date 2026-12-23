@@ -101,9 +101,10 @@ type request struct {
 	PayloadLen uint32
 	// TimeoutNS is relative to the moment the host stamped it, as in the
 	// in-process CallHeader (R9): 0 means no deadline, 1 already expired.
-	TimeoutNS uint64
-	Opcode    uint32
-	Trace     [24]byte
+	TimeoutNS  uint64
+	Opcode     uint32
+	Trace      [24]byte
+	TraceFlags uint8
 }
 
 type response struct {
@@ -301,6 +302,7 @@ func writeRequestWithBuf(w io.Writer, req *request, scratch []byte) error {
 	clear(hdr)
 	hdr[0] = req.Op
 	hdr[1] = req.Flags
+	hdr[2] = req.TraceFlags
 	binary.LittleEndian.PutUint32(hdr[4:8], req.Opcode)
 	binary.LittleEndian.PutUint64(hdr[8:16], req.ID)
 	binary.LittleEndian.PutUint64(hdr[16:24], req.TimeoutNS)
@@ -340,6 +342,7 @@ func readRequest(r *bufio.Reader, req *request) error {
 	*req = request{
 		Op:         op,
 		Flags:      flags,
+		TraceFlags: hdr[2],
 		Opcode:     binary.LittleEndian.Uint32(hdr[4:8]),
 		ID:         binary.LittleEndian.Uint64(hdr[8:16]),
 		TimeoutNS:  binary.LittleEndian.Uint64(hdr[16:24]),
