@@ -3,10 +3,12 @@
 [Documentation Hub](README.md) · [Why Gusset is Needed](why.md) · [Adoption Guide](adoption.md)
 
 Gusset supports **linux-gnu, linux-musl and macOS**. `crates/gusset/src/lib.rs`
-fails the build with a named error on any other target, including Windows and
-other unix systems, rather than letting it fail deep inside `pool::sys` with a
-pile of missing `libc` symbols. cgo is required: a Go build with `CGO_ENABLED=0`
-or `GOOS=windows` fails with `gusset requires cgo on a unix target`.
+fails the build with a named error on any other target, including Windows,
+WebAssembly/WASI, and other unix systems, rather than letting it fail deep
+inside `pool::sys` with a pile of missing `libc` symbols. cgo is required: a Go
+build with `CGO_ENABLED=0` or any `GOOS` other than `linux` and `darwin`
+(including `windows`, `wasip1`, and other unix targets such as `freebsd`) fails
+with `gusset requires cgo on a unix target`.
 
 This page exists because the CI matrix used to list a `cross` job covering
 `windows/amd64-gnu`, and no such job existed. A documented Windows leg that never
@@ -23,8 +25,18 @@ completion path works there.
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
 | `x86_64-unknown-linux-musl` | supported | `musl` (full Rust workspace suite and full Go suite with `GUSSET_REQUIRE_LEAK_PROFILE=1` on Go 1.27.5+ Alpine), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (runtime); `cross` (compile) |
 | `aarch64-unknown-linux-musl` | compile-only (runtime unverified) | `cross` (compile); ARM64 musl runtime is unverified |
-| `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error |
-| other unix (FreeBSD, OpenBSD, illumos, …) | **not supported** | Rust build fails with the same named error |
+| `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error (`cross`) |
+| other unix (FreeBSD, OpenBSD, illumos, …) | **not supported** | Rust and Go builds fail with the named error (`cross`) |
+| `wasm32-unknown-unknown`, `wasm32-wasip1` | **not supported** | Rust build fails with the named error (`cross`) |
+| `GOOS=wasip1 GOARCH=wasm` | **not supported** | Go build fails with the named error (`cross`) |
+
+WebAssembly and WASI targets are out of scope by construction: neither
+`wasm32-unknown-unknown` nor WASI provides POSIX pipes, `sigaltstack`, or
+pthread stack accounting. The [Go 1.28 release notes](https://go.dev/doc/go1.28)
+and [Go issue #63131](https://github.com/golang/go/issues/63131) add 32-bit
+`GOARCH=wasm32` on `GOOS=wasip1`; that target stays unsupported for the same
+reason. See [Why Gusset is Needed](why.md) for the Wasm sandbox fault-domain
+trade-off and measured `wazero` comparison.
 
 A job runs only where this table says. On macOS, PR CI runs `cgocheck2`,
 `memlimit`, and the race detector on root-package tests (`.`) alongside
