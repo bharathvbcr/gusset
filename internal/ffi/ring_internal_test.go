@@ -113,9 +113,9 @@ func TestHandleRing_RejectsBadSlotBytesMismatchedAndNonPowerOfTwoCapacity(t *tes
 			var releasedOwner unsafe.Pointer
 			cHandleRing = func(unsafe.Pointer) (Ring, error) {
 				return Ring{
-					Owner:    ownerPtr,
-					Shared:   sharedPtr,
-					Slots:    slotsPtr,
+					owner:    ownerPtr,
+					shared:   sharedPtr,
+					slots:    slotsPtr,
 					Capacity: tc.returnedCap,
 				}, nil
 			}
@@ -124,7 +124,7 @@ func TestHandleRing_RejectsBadSlotBytesMismatchedAndNonPowerOfTwoCapacity(t *tes
 				releasedOwner = owner
 			}
 
-			got, err := HandleRing(nil)
+			got, err := HandleRing(Handle{})
 			if err == nil {
 				t.Fatalf("HandleRing accepted invalid ring (%+v)", got)
 			}
@@ -151,9 +151,9 @@ func TestHandleRing_AcceptsValidRingWithoutReleasing(t *testing.T) {
 
 	cHandleRing = func(unsafe.Pointer) (Ring, error) {
 		return Ring{
-			Owner:    unsafe.Pointer(&sentinelOwner),
-			Shared:   unsafe.Pointer(&hdr[0]),
-			Slots:    unsafe.Pointer(&sentinelSlots[0]),
+			owner:    unsafe.Pointer(&sentinelOwner),
+			shared:   unsafe.Pointer(&hdr[0]),
+			slots:    unsafe.Pointer(&sentinelSlots[0]),
 			Capacity: 8,
 		}, nil
 	}
@@ -161,11 +161,11 @@ func TestHandleRing_AcceptsValidRingWithoutReleasing(t *testing.T) {
 		t.Fatal("RingRelease must not be called on a valid ring")
 	}
 
-	r, err := HandleRing(nil)
+	r, err := HandleRing(Handle{})
 	if err != nil {
 		t.Fatalf("HandleRing rejected valid ring: %v", err)
 	}
-	if r.Capacity != 8 || r.Owner != unsafe.Pointer(&sentinelOwner) {
+	if r.Capacity != 8 || r.owner != unsafe.Pointer(&sentinelOwner) {
 		t.Fatalf("unexpected ring returned: %+v", r)
 	}
 }

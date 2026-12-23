@@ -7,7 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
+
+	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 // TestAllocBuffer_LatchesPoisonedOnErrPanicAndErrPoisoned verifies that
@@ -30,7 +31,7 @@ func TestAllocBuffer_LatchesPoisonedOnErrPanicAndErrPoisoned(t *testing.T) {
 
 			orig := bufAllocFn
 			calls := 0
-			bufAllocFn = func(ptr unsafe.Pointer, n int) (uint64, []byte, error) {
+			bufAllocFn = func(h ffi.Handle, n int) (uint64, []byte, error) {
 				calls++
 				return 0, nil, tc.err
 			}
