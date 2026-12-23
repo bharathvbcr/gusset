@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 //go:generate go run gen.go
 
 package ffi
@@ -76,6 +78,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -275,6 +278,14 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagTraceFlagsShift is the bit offset of the 8-bit W3C trace-flags byte in
+// CallHeader.flags. See GUSSET_FLAG_TRACE_FLAGS_SHIFT in gusset.h.
+const FlagTraceFlagsShift uint32 = C.GUSSET_FLAG_TRACE_FLAGS_SHIFT
+
+// FlagTraceFlagsMask is the mask of the 8-bit W3C trace-flags byte in
+// CallHeader.flags (bits 8..15). See GUSSET_FLAG_TRACE_FLAGS_MASK in gusset.h.
+const FlagTraceFlagsMask uint32 = C.GUSSET_FLAG_TRACE_FLAGS_MASK
+
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
@@ -452,7 +463,9 @@ func Init() error {
 	msg := "initialization failed"
 	buf := make([]byte, initLogBytes)
 	n := drainLogs(buf)
-	if n > len(buf) {
+	if n < 0 {
+		n = 0
+	} else if n > len(buf) {
 		n = len(buf)
 	}
 	if line := lastLogLine(buf[:n]); line != "" {
@@ -527,56 +540,68 @@ const (
 	RingSlotOffRecord = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
 )
 
-// Test hooks for HandleRing's attach and release calls, matching cInit above.
 var (
-	cHandleRing  = handleRingC
-	cRingRelease = RingRelease
+	cHandleRing = func(h unsafe.Pointer) (Ring, error) {
+		var st C.FfiStatus
+		var owner *C.GussetRing
+		var shared, slots *C.uint8_t
+		var capacity C.uint64_t
+		code := C.gusset_handle_ring((*C.GussetHandle)(h), &owner, &shared, &slots, &capacity, &st)
+		if code != C.FFI_OK {
+			return Ring{}, statusToError(&st)
+		}
+		return Ring{
+			Owner:    unsafe.Pointer(owner),
+			Shared:   unsafe.Pointer(shared),
+			Slots:    unsafe.Pointer(slots),
+			Capacity: uint64(capacity),
+		}, nil
+	}
+	ringRelease = RingRelease
 )
 
-func handleRingC(h unsafe.Pointer) (Ring, error) {
-	var st C.FfiStatus
-	var owner *C.GussetRing
-	var shared, slots *C.uint8_t
-	var capacity C.uint64_t
-	code := C.gusset_handle_ring((*C.GussetHandle)(h), &owner, &shared, &slots, &capacity, &st)
-	if code != C.FFI_OK {
-		return Ring{}, statusToError(&st)
-	}
-	return Ring{
-		Owner:    unsafe.Pointer(owner),
-		Shared:   unsafe.Pointer(shared),
-		Slots:    unsafe.Pointer(slots),
-		Capacity: uint64(capacity),
-	}, nil
-}
-
-// validateRing checks the ring header's slot stride and capacity on the cold
-// attach path before any slot read occurs.
+// validateRing checks the ring pointers, capacity, and header slot stride on
+// the cold attach path before any slot read occurs.
 func validateRing(r Ring) error {
-	if r.Shared == nil || r.Slots == nil {
-		return fmt.Errorf("gusset: completion ring ABI mismatch: null ring memory pointer")
+	if r.Owner == nil || r.Shared == nil || r.Slots == nil {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: null ring memory pointer (owner=%t shared=%t slots=%t capacity=%d)",
+				r.Owner != nil, r.Shared != nil, r.Slots != nil, r.Capacity,
+			),
+		}
+	}
+	if r.Capacity < 2 || r.Capacity&(r.Capacity-1) != 0 {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: capacity %d is not a power of two >= 2",
+				r.Capacity,
+			),
+		}
 	}
 	slotBytes := atomic.LoadUint64((*uint64)(unsafe.Add(r.Shared, RingOffSlotBytes)))
 	if slotBytes != uint64(RingSlotBytes) {
-		return fmt.Errorf(
-			"gusset: completion ring ABI mismatch: slot_bytes is %d, expected %d",
-			slotBytes,
-			RingSlotBytes,
-		)
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: slot_bytes is %d, expected %d",
+				slotBytes,
+				RingSlotBytes,
+			),
+		}
 	}
 	sharedCap := atomic.LoadUint64((*uint64)(unsafe.Add(r.Shared, RingOffCapacity)))
 	if sharedCap != r.Capacity {
-		return fmt.Errorf(
-			"gusset: completion ring ABI mismatch: header capacity %d does not match returned capacity %d",
-			sharedCap,
-			r.Capacity,
-		)
-	}
-	if r.Capacity < 2 || r.Capacity&(r.Capacity-1) != 0 {
-		return fmt.Errorf(
-			"gusset: completion ring ABI mismatch: capacity %d is not a power of two >= 2",
-			r.Capacity,
-		)
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: header capacity %d does not match returned capacity %d",
+				sharedCap,
+				r.Capacity,
+			),
+		}
 	}
 	return nil
 }
@@ -589,7 +614,9 @@ func HandleRing(h unsafe.Pointer) (Ring, error) {
 		return Ring{}, err
 	}
 	if err := validateRing(r); err != nil {
-		cRingRelease(r.Owner)
+		if r.Owner != nil {
+			ringRelease(r.Owner)
+		}
 		return Ring{}, err
 	}
 	return r, nil
@@ -638,8 +665,7 @@ func Submit(h unsafe.Pointer, header CallHeader, input []byte, bufferID uint64) 
 	return uint64(ticket), nil
 }
 
-// Take retrieves a job result.
-func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
+var cTake = func(h unsafe.Pointer, ticket uint64) (uint64, unsafe.Pointer, uint64, error) {
 	var bufID C.uint64_t
 	var outPtr *C.uint8_t
 	var outLen C.size_t
@@ -654,15 +680,35 @@ func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
 		&st,
 	)
 	if code != C.FFI_OK {
-		return 0, nil, statusToError(&st)
+		return 0, nil, 0, statusToError(&st)
+	}
+	return uint64(bufID), unsafe.Pointer(outPtr), uint64(outLen), nil
+}
+
+// Take retrieves a job result.
+func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
+	bufID, outPtr, outLen, err := cTake(h, ticket)
+	if err != nil {
+		return 0, nil, err
+	}
+	if outLen == 0 {
+		return bufID, nil, nil
+	}
+	if outLen > uint64(math.MaxInt) {
+		return 0, nil, &Error{
+			Code: FFI_ERR,
+			Msg:  fmt.Sprintf("take returned length %d exceeding max int", outLen),
+		}
+	}
+	if outPtr == nil {
+		return 0, nil, &Error{
+			Code: FFI_ERR,
+			Msg:  fmt.Sprintf("take returned nil pointer with length %d", outLen),
+		}
 	}
 
-	var slice []byte
-	if outLen > 0 && outPtr != nil {
-		slice = unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(outLen))
-	}
-
-	return uint64(bufID), slice, nil
+	slice := unsafe.Slice((*byte)(outPtr), int(outLen))
+	return bufID, slice, nil
 }
 
 // Cancel cancels a task by ticket. A nil error does not mean the ticket was
@@ -689,29 +735,58 @@ func GetAllocStats() AllocStats {
 	}
 }
 
+var cDrainLogs = func(buf []byte) uint64 {
+	var written C.size_t
+	C.gusset_drain_logs((*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &written)
+	return uint64(written)
+}
+
 // DrainLogs drains logs from the internal buffer.
 func DrainLogs(buf []byte) int {
 	if len(buf) == 0 {
 		return 0
 	}
-	var written C.size_t
-	C.gusset_drain_logs((*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &written)
+	written := cDrainLogs(buf)
+	if written > uint64(len(buf)) {
+		return len(buf)
+	}
 	return int(written)
 }
 
-// BufAlloc allocates a 64-byte aligned buffer in Rust memory.
-func BufAlloc(h unsafe.Pointer, len int) (uint64, []byte, error) {
+var cBufAlloc = func(h unsafe.Pointer, length int) (uint64, unsafe.Pointer, error) {
 	var id C.uint64_t
 	var ptr *C.uint8_t
 	var st C.FfiStatus
 
-	code := C.gusset_buf_alloc((*C.GussetHandle)(h), C.size_t(len), &id, &ptr, &st)
+	code := C.gusset_buf_alloc((*C.GussetHandle)(h), C.size_t(length), &id, &ptr, &st)
 	if code != C.FFI_OK {
 		return 0, nil, statusToError(&st)
 	}
+	return uint64(id), unsafe.Pointer(ptr), nil
+}
 
-	slice := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len)
-	return uint64(id), slice, nil
+// BufAlloc allocates a 64-byte aligned buffer in Rust memory.
+func BufAlloc(h unsafe.Pointer, length int) (uint64, []byte, error) {
+	if length <= 0 {
+		return 0, nil, &Error{
+			Code: FFI_BAD_ARG,
+			Msg:  "buffer length must be greater than zero",
+		}
+	}
+
+	id, ptr, err := cBufAlloc(h, length)
+	if err != nil {
+		return 0, nil, err
+	}
+	if ptr == nil {
+		return 0, nil, &Error{
+			Code: FFI_ERR,
+			Msg:  "buffer allocation succeeded with nil pointer",
+		}
+	}
+
+	slice := unsafe.Slice((*byte)(ptr), length)
+	return id, slice, nil
 }
 
 // BufFree frees a Rust-owned buffer by id.

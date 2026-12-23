@@ -17,8 +17,8 @@
 
 use crate::header::CallHeader;
 use crate::pool::ring::{RingShared, Slot, RECORD_WORDS};
+use crate::pool::sync::{AtomicU32, AtomicU64};
 use std::mem::{offset_of, size_of};
-use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use super::alloc::AllocStats;
 use super::status::FfiStatus;

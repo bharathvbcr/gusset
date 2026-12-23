@@ -17,10 +17,10 @@ func makeFakeRingHeader(capacity, slotBytes uint64) []uint64 {
 }
 
 func TestHandleRing_RejectsBadSlotBytesMismatchedAndNonPowerOfTwoCapacity(t *testing.T) {
-	origAttach, origRelease := cHandleRing, cRingRelease
+	origAttach, origRelease := cHandleRing, ringRelease
 	t.Cleanup(func() {
 		cHandleRing = origAttach
-		cRingRelease = origRelease
+		ringRelease = origRelease
 	})
 
 	var sentinelOwner byte
@@ -119,7 +119,7 @@ func TestHandleRing_RejectsBadSlotBytesMismatchedAndNonPowerOfTwoCapacity(t *tes
 					Capacity: tc.returnedCap,
 				}, nil
 			}
-			cRingRelease = func(owner unsafe.Pointer) {
+			ringRelease = func(owner unsafe.Pointer) {
 				released++
 				releasedOwner = owner
 			}
@@ -139,10 +139,10 @@ func TestHandleRing_RejectsBadSlotBytesMismatchedAndNonPowerOfTwoCapacity(t *tes
 }
 
 func TestHandleRing_AcceptsValidRingWithoutReleasing(t *testing.T) {
-	origAttach, origRelease := cHandleRing, cRingRelease
+	origAttach, origRelease := cHandleRing, ringRelease
 	t.Cleanup(func() {
 		cHandleRing = origAttach
-		cRingRelease = origRelease
+		ringRelease = origRelease
 	})
 
 	var sentinelOwner byte
@@ -157,7 +157,7 @@ func TestHandleRing_AcceptsValidRingWithoutReleasing(t *testing.T) {
 			Capacity: 8,
 		}, nil
 	}
-	cRingRelease = func(unsafe.Pointer) {
+	ringRelease = func(unsafe.Pointer) {
 		t.Fatal("RingRelease must not be called on a valid ring")
 	}
 
