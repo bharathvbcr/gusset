@@ -4,7 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -142,7 +142,7 @@ func testingPlanGaps(agents string, jobs, fuzzTargets []string) []string {
 			gaps = append(gaps, "libFuzzer target `"+f+"` (fuzz/fuzz_targets) has no mention in the Testing plan")
 		}
 	}
-	sort.Strings(gaps)
+	slices.Sort(gaps)
 	return gaps
 }
 

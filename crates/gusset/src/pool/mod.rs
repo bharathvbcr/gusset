@@ -16,6 +16,7 @@ mod engine;
 mod lifecycle;
 pub mod queue;
 pub mod ring;
+mod sync;
 pub mod sys;
 mod worker;
 
@@ -30,6 +31,7 @@ pub use engine::{
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
 
+use crate::continuation::ContinuationStore;
 use crate::ffi::guard::install_panic_hook;
 use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
 use buffers::BufferSlot;
@@ -239,7 +241,7 @@ pub struct Handle {
     buffers: Mutex<IdMap<u64, BufferSlot>>,
     next_worker_id: AtomicU64,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
-    receiver: Arc<JobQueue<WorkUnit>>,
+    receiver: sync::Arc<JobQueue<WorkUnit>>,
     self_weak: Mutex<Weak<Handle>>,
     /// Workers that have exited since the last reap. Bumped by a drop guard
     /// in each worker (normal exit or unwind), read by `ensure_workers` so the
@@ -267,6 +269,9 @@ pub struct Handle {
     /// (`gusset_handle_ring`). Until then, and for any host that never does,
     /// completions go through the pipe.
     ring: std::sync::OnceLock<Arc<ring::Ring>>,
+    /// Handle-scoped table of suspended yield-resume continuations.
+    /// Cleared deterministically on handle poison or close.
+    continuations: Arc<ContinuationStore>,
 }
 
 /// Default worker count when the caller passes 0.
@@ -433,6 +438,7 @@ impl Handle {
             respawn_lock: Mutex::new(()),
             inline_ok,
             ring: std::sync::OnceLock::new(),
+            continuations: Arc::new(ContinuationStore::default()),
         });
 
         // Store weak self reference for worker threads. If this were skipped the
@@ -545,15 +551,22 @@ impl Handle {
         };
 
         let ticket = reserve_id(&NEXT_TICKET)?;
+        #[cfg(test)]
+        tests::pause_before_cancel_flags_lock();
+
         let Some((cancel_slot, cancel_gen)) = self.cancel_table.alloc(ticket) else {
             return Err("submission queue is full".to_string().into());
         };
-        // begin_shutdown sets SHUTTING_DOWN (SeqCst) and then runs cancel_all.
-        // CancelTable::alloc activates the slot with SeqCst; checking
-        // is_shutting_down() (SeqCst) here guarantees either cancel_all saw our
-        // active slot or we see SHUTTING_DOWN and cancel it immediately.
+        // `begin_shutdown` sets `SHUTTING_DOWN` (SeqCst) and then calls
+        // `cancel_all` before `shutdown` checks `total_in_flight()`.
+        // `CancelTable::alloc` activates the slot and increments `in_flight`
+        // with `SeqCst`; checking `is_shutting_down()` (SeqCst) here guarantees
+        // either `cancel_all`/`total_in_flight` saw our active slot, or we
+        // observe `SHUTTING_DOWN`, release the slot, and refuse the submit
+        // instead of enqueueing work after a clean drain.
         if is_shutting_down() {
-            self.cancel_table.cancel_slot(cancel_slot, cancel_gen);
+            self.cancel_table.release(cancel_slot, cancel_gen);
+            return Err("gusset runtime is shutting down".to_string().into());
         }
 
         let ctx = JobContext::new_with_slot(
@@ -561,6 +574,7 @@ impl Handle {
             Arc::clone(&self.cancel_table),
             cancel_slot,
             cancel_gen,
+            Arc::clone(&self.continuations),
         );
         let unit = WorkUnit {
             ticket,
@@ -575,7 +589,9 @@ impl Handle {
         // is refused, so a failed submit leaves no slot for `in_flight` to
         // count. A queued unit's cancel slot is therefore always active, and
         // `close`, which closes the queue before `cancel_all`, cancels every
-        // unit that made it in.
+        // unit that made it in. A full queue is a contract break (the Go
+        // semaphore is the bound): `try_send` refuses it rather than blocking
+        // the cgo thread.
         if let Err(err) = self.sender.try_send(unit) {
             self.cancel_table.release(cancel_slot, cancel_gen);
             return Err(match err {
@@ -615,8 +631,16 @@ impl Handle {
     }
 
     /// Latches the poison flag: a panic was caught on this handle's behalf (I2).
+    /// Also closes and clears all handle-scoped continuations so suspended state
+    /// never leaks after a panic during any turn.
     pub(crate) fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
+        self.continuations.close_and_clear();
+    }
+
+    /// Returns a reference to this handle's continuation store.
+    pub fn continuations(&self) -> &ContinuationStore {
+        &self.continuations
     }
 
     /// Checks whether the handle is currently poisoned.
@@ -636,4 +660,5 @@ impl Handle {
 // scoped to the test module: `pool` itself stays under the crate-wide
 // `deny(unsafe_code)`, with `pool::sys` the only module permitted unsafe.
 #[allow(unsafe_code)]
+#[cfg_attr(loom, allow(dead_code, unused_imports))]
 mod tests;

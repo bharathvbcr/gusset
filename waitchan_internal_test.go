@@ -7,8 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"math/rand"
-	randv2 "math/rand/v2"
+	"math/rand/v2"
 	"os"
 	"runtime"
 	"runtime/metrics"
@@ -88,11 +87,13 @@ func TestReusedWaitChansNeverCrossDeliver(t *testing.T) {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(g)))
+			rng := rand.New(rand.NewPCG(uint64(g), 1))
 			for i := 0; i < 400; i++ {
 				// Mode 0 echoes its input, so the payload identifies the call.
-				in := make([]byte, 1+rng.Intn(40))
-				rng.Read(in)
+				in := make([]byte, 1+rng.IntN(40))
+				for j := range in {
+					in[j] = byte(rng.Uint32())
+				}
 				in[0] = 0
 				if len(in) >= 9 {
 					binary.LittleEndian.PutUint64(in[1:], uint64(g)<<32|uint64(i))
@@ -100,22 +101,22 @@ func TestReusedWaitChansNeverCrossDeliver(t *testing.T) {
 				ctx := context.Background()
 				var cancel context.CancelFunc = func() {}
 				var want []byte
-				if rng.Intn(2) == 0 {
+				if rng.IntN(2) == 0 {
 					// A short job whose deadline lands near its end: the
 					// completion races the deadline, which drives the raced
 					// receive and the abandon path. Mode 11's result is a
 					// function of its iteration count, so it identifies the call.
-					iters := uint32(2_000 + rng.Intn(18_000))
+					iters := uint32(2_000 + rng.IntN(18_000))
 					in = []byte{11, 0, 0, 0, 0}
 					binary.LittleEndian.PutUint32(in[1:], iters)
 					want = spinResult(iters)
-					ctx, cancel = context.WithTimeout(ctx, time.Duration(2+rng.Intn(25))*time.Microsecond)
+					ctx, cancel = context.WithTimeout(ctx, time.Duration(2+rng.IntN(25))*time.Microsecond)
 				} else {
 					want = in
 				}
-				switch rng.Intn(3) {
+				switch rng.IntN(3) {
 				case 0: // expires around the round trip
-					ctx, cancel = context.WithTimeout(ctx, time.Duration(rng.Intn(8))*time.Microsecond)
+					ctx, cancel = context.WithTimeout(ctx, time.Duration(rng.IntN(8))*time.Microsecond)
 				case 1: // already expired
 					if want[0] != 0 || len(want) == 0 {
 						break
@@ -302,7 +303,7 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 	end := time.Now().Add(dur)
 	for round := 0; time.Now().Before(end); round++ {
 		rounds.Add(1)
-		rng := randv2.New(randv2.NewPCG(uint64(round), 7))
+		rng := rand.New(rand.NewPCG(uint64(round), 7))
 		opts := []Option{WithPoolSize(1 + rng.IntN(4)), WithDiagnosticEngine()}
 		if rng.IntN(3) == 0 {
 			opts = append(opts, withPipeOnly())
@@ -319,7 +320,7 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 			wg.Add(1)
 			go func(seed uint64) {
 				defer wg.Done()
-				r := randv2.New(randv2.NewPCG(seed, uint64(round)))
+				r := rand.New(rand.NewPCG(seed, uint64(round)))
 				for {
 					select {
 					case <-stop:

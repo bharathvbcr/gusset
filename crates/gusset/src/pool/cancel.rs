@@ -80,7 +80,7 @@ impl CancelTable {
                 .is_ok()
             {
                 slot.ticket.store(ticket, Ordering::Release);
-                self.in_flight.fetch_add(1, Ordering::AcqRel);
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
                 return Some((idx, new_gen));
             }
         }
@@ -95,6 +95,7 @@ impl CancelTable {
     }
 
     /// Marks `(idx, gen)` as cancelled if it is still active at that generation.
+    #[cfg(test)]
     pub(crate) fn cancel_slot(&self, idx: usize, gen: u64) {
         let slot = &self.slots[idx];
         loop {
@@ -218,7 +219,7 @@ impl CancelTable {
     /// Number of currently active (in-flight) slots.
     #[inline]
     pub(crate) fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
+        self.in_flight.load(Ordering::SeqCst)
     }
 }
 

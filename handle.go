@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -58,18 +59,20 @@ func genOf(sg uint64) uint64 {
 type callSlot struct {
 	stateGen atomic.Uint64
 	ticket   atomic.Uint64
+	bufID    atomic.Uint64
 	ch       chan callResult
 	takeID   uint64
-	_        [96]byte
+	_        [88]byte
 }
 
 // handleState owns the active Gusset runtime session resources (I4).
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
 type handleState struct {
-	ptr           unsafe.Pointer
-	callFlags     uint32
-	defaultOpcode uint32
+	ptr            unsafe.Pointer
+	callFlags      uint32
+	defaultOpcode  uint32
+	allowedOpcodes []uint32
 	// slots is a fixed poolSize array of cache-line-padded in-flight call slots.
 	// freeSlots enforces the I4 concurrency bound by holding the indices of
 	// currently free slots (cap == len(slots) == poolSize).
@@ -184,6 +187,19 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}
+	var allowedOpcodes []uint32
+	if cfg.allowedOpcodesSet {
+		if len(cfg.allowedOpcodes) == 0 {
+			return nil, &Error{Code: ErrBadArg.Code, Msg: "allowed opcodes must not be empty"}
+		}
+		allowedOpcodes = make([]uint32, len(cfg.allowedOpcodes))
+		copy(allowedOpcodes, cfg.allowedOpcodes)
+		slices.Sort(allowedOpcodes)
+		allowedOpcodes = slices.Compact(allowedOpcodes)
+		if !opcodeAllowed(allowedOpcodes, cfg.defaultOpcode) {
+			return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("default opcode %d is not in allowed opcodes", cfg.defaultOpcode)}
+		}
+	}
 
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -244,18 +260,19 @@ func Open(opts ...Option) (*Handle, error) {
 	}
 
 	state := &handleState{
-		ptr:           hPtr,
-		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
-		defaultOpcode: cfg.defaultOpcode,
-		bufBudget:     cfg.bufferBudget,
-		slots:         slots,
-		freeSlots:     freeSlots,
-		ring:          ring,
-		pipe:          r,
-		drainDone:     make(chan struct{}),
-		closeDone:     make(chan struct{}),
-		completed:     make(map[uint64]callResult),
-		takeIDs:       make(map[uint64]uint64),
+		ptr:            hPtr,
+		callFlags:      cfg.callFlags | ffi.FlagInlineCompletion,
+		defaultOpcode:  cfg.defaultOpcode,
+		allowedOpcodes: allowedOpcodes,
+		bufBudget:      cfg.bufferBudget,
+		slots:          slots,
+		freeSlots:      freeSlots,
+		ring:           ring,
+		pipe:           r,
+		drainDone:      make(chan struct{}),
+		closeDone:      make(chan struct{}),
+		completed:      make(map[uint64]callResult),
+		takeIDs:        make(map[uint64]uint64),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
@@ -362,6 +379,7 @@ func (s *handleState) close() error {
 	_ = s.takeUnclaimedLocked()
 	for i := range s.slots {
 		slot := &s.slots[i]
+		slot.bufID.Store(0)
 		for {
 			sg := slot.stateGen.Load()
 			st := stateOf(sg)
@@ -391,6 +409,18 @@ func shutdownCause(ctx context.Context, err error) error {
 		return fmt.Errorf("%w (%v)", ErrShutdown, err)
 	}
 	return err
+}
+
+func (s *handleState) isBufInFlight(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	for i := range s.slots {
+		if s.slots[i].bufID.Load() == id {
+			return true
+		}
+	}
+	return false
 }
 
 // enterCgo takes cgoMu for reading without ever blocking, and only while the

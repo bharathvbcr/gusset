@@ -212,12 +212,14 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 		switch stateOf(sg) {
 		case slotWaiting:
 			if slot.stateGen.CompareAndSwap(sg, makeStateGen(gen, slotDelivered)) {
+				slot.bufID.Store(0)
 				slot.takeID = takeID
 				slot.ch <- res
 				return s.parkedWaiters.Load() > 0
 			}
 		case slotAbandoned:
 			if slot.stateGen.CompareAndSwap(sg, makeStateGen(gen, slotFree)) {
+				slot.bufID.Store(0)
 				slot.ticket.Store(0)
 				s.discardTake(takeID)
 				s.freeSlots <- idx
@@ -234,6 +236,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 			}
 			s.uncollected.Add(1)
 			if slot.stateGen.CompareAndSwap(sg, makeStateGen(gen, slotFree)) {
+				slot.bufID.Store(0)
 				slot.ticket.Store(0)
 				s.mu.Unlock()
 				s.freeSlots <- idx
