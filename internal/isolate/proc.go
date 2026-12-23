@@ -29,6 +29,9 @@ const closeBudget = 30 * time.Second
 // memory transport the spike stands in for.
 var ErrBufferUnsupported = errors.New("isolate: *gusset.Buffer input needs a shared-memory transport; pass []byte")
 
+// errNilCommand is Start's answer to a nil *exec.Cmd.
+var errNilCommand = errors.New("isolate: nil command")
+
 // errProcClosed is what a waiter released by Close gets, with the text an
 // in-process waiter released by the drain reader sees.
 var errProcClosed error = &remoteError{msg: "gusset: handle closed", base: gusset.ErrClosed}
@@ -198,6 +201,9 @@ func Start(ctx context.Context, cmd *exec.Cmd) (*Proc, error) {
 func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.Duration) (*Proc, error) {
 	if ctx == nil {
 		return nil, gusset.ErrNilContext
+	}
+	if cmd == nil {
+		return nil, errNilCommand
 	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -554,7 +560,7 @@ func (p *Proc) deliver(resp response) bool {
 
 // Call submits in and waits for its result.
 func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -570,24 +576,32 @@ func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
 // Submit sends a job to the worker and returns its ticket. in is []byte (at
 // most 4096 bytes, as in process) or nil.
 func (p *Proc) Submit(ctx context.Context, in any) (uint64, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return 0, gusset.ErrNilHandle
 	}
 	if ctx == nil {
 		return 0, gusset.ErrNilContext
 	}
+	payload, err := decodeInput(in)
+	if err != nil {
+		return 0, err
+	}
+	return p.submit(ctx, payload)
+}
+
+func decodeInput(in any) ([]byte, error) {
 	switch v := in.(type) {
 	case []byte:
-		return p.submit(ctx, v)
+		return v, nil
 	case nil:
-		return p.submit(ctx, nil)
+		return nil, nil
 	case *gusset.Buffer:
 		if v == nil {
-			return 0, gusset.ErrNilBuffer
+			return nil, gusset.ErrNilBuffer
 		}
-		return 0, ErrBufferUnsupported
+		return nil, ErrBufferUnsupported
 	default:
-		return 0, errors.New("gusset: input must be []byte or *Buffer")
+		return nil, errors.New("gusset: input must be []byte or *Buffer")
 	}
 }
 
@@ -734,15 +748,13 @@ func (p *Proc) writeLocked(ctx context.Context, req *request) error {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	if ctx.Done() != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			select {
 			case <-ctx.Done():
 				_ = p.stdin.SetWriteDeadline(time.Unix(1, 0))
 			case <-stop:
 			}
-		}()
+		})
 	}
 	err := writeFrame(p.stdin, req, maxRequestFrame)
 	close(stop)
@@ -903,7 +915,7 @@ func (p *Proc) refusalLocked() error {
 // best-effort, gives up the ticket and returns ctx.Err() at once; the result,
 // when it lands, is dropped.
 func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -969,7 +981,7 @@ func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 
 // Discard gives up ticket's result without cancelling the work.
 func (p *Proc) Discard(ticket uint64) error {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return gusset.ErrNilHandle
 	}
 	p.mu.Lock()
@@ -997,7 +1009,7 @@ func (p *Proc) Discard(ticket uint64) error {
 // killed and Close reports it. A second Close waits for the first and returns
 // its result.
 func (p *Proc) Close() error {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return gusset.ErrNilHandle
 	}
 	return p.close(closeBudget)
@@ -1048,7 +1060,7 @@ func (p *Proc) close(budget time.Duration) error {
 }
 
 func readContext(ctx context.Context, req *request, extractor traceextract.Extractor) error {
-	tid, sid, ok, err := traceextract.Extract(ctx, extractor, gusset.SpanContextKey)
+	tid, sid, traceFlags, ok, err := traceextract.Extract(ctx, extractor, gusset.SpanContextKey)
 	if err != nil {
 		return err
 	}
@@ -1057,6 +1069,7 @@ func readContext(ctx context.Context, req *request, extractor traceextract.Extra
 		copy(trace[:16], tid[:])
 		copy(trace[16:], sid[:])
 		req.Trace = &trace
+		req.TraceFlags = traceFlags
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
 		op, ok := v.(uint32)

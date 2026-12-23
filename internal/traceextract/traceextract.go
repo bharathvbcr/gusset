@@ -15,34 +15,41 @@ type Carrier interface {
 	SpanID() [8]byte
 }
 
+// FlagsCarrier matches gusset.TraceFlagsCarrier structurally.
+type FlagsCarrier interface {
+	Carrier
+	TraceFlags() byte
+}
+
 // Extractor is a per-handle callback that extracts OpenTelemetry trace and
 // span IDs from a context. Returning ok == false falls back to the carrier key.
 type Extractor = func(context.Context) ([16]byte, [8]byte, bool)
 
-// Extract reads trace and span IDs from ctx.
+// Extract reads trace ID, span ID, and W3C trace flags from ctx.
 //
 // If extractor is non-nil, it is invoked first under open-coded panic recovery.
-// When extractor returns ok == true, those IDs are returned without inspecting
-// carrierKey. When extractor is nil or returns false, ctx.Value(carrierKey) is
-// checked for a Carrier and read under open-coded panic recovery.
-func Extract(ctx context.Context, extractor Extractor, carrierKey any) (traceID [16]byte, spanID [8]byte, ok bool, err error) {
+// When extractor returns ok == true, those IDs are returned (with zero trace
+// flags) without inspecting carrierKey. When extractor is nil or returns false,
+// ctx.Value(carrierKey) is checked for a Carrier and read under open-coded
+// panic recovery.
+func Extract(ctx context.Context, extractor Extractor, carrierKey any) (traceID [16]byte, spanID [8]byte, traceFlags byte, ok bool, err error) {
 	if ctx == nil {
-		return [16]byte{}, [8]byte{}, false, nil
+		return [16]byte{}, [8]byte{}, 0, false, nil
 	}
 	if extractor != nil {
 		traceID, spanID, ok, err = callExtractor(ctx, extractor)
 		if err != nil || ok {
-			return traceID, spanID, ok, err
+			return traceID, spanID, 0, ok, err
 		}
 	}
 	if sc, has := ctx.Value(carrierKey).(Carrier); has && sc != nil {
-		traceID, spanID, err = ReadCarrier(sc)
+		traceID, spanID, traceFlags, err = ReadCarrier(sc)
 		if err != nil {
-			return [16]byte{}, [8]byte{}, false, err
+			return [16]byte{}, [8]byte{}, 0, false, err
 		}
-		return traceID, spanID, true, nil
+		return traceID, spanID, traceFlags, true, nil
 	}
-	return [16]byte{}, [8]byte{}, false, nil
+	return [16]byte{}, [8]byte{}, 0, false, nil
 }
 
 // callExtractor invokes fn under open-coded panic recovery so a panicking
@@ -58,15 +65,22 @@ func callExtractor(ctx context.Context, fn Extractor) (tid [16]byte, sid [8]byte
 	return tid, sid, ok, nil
 }
 
-// ReadCarrier copies the carrier's IDs, turning a panic in its methods (such
-// as a typed-nil pointer receiver) into an error. The defer is open-coded so
-// the hot path stays allocation-free.
-func ReadCarrier(sc Carrier) (tid [16]byte, sid [8]byte, err error) {
+// ReadCarrier copies the carrier's IDs and W3C trace flags, turning a panic in
+// its methods (such as a typed-nil pointer receiver) into an error. The defer
+// is open-coded so the hot path stays allocation-free.
+func ReadCarrier(sc Carrier) (tid [16]byte, sid [8]byte, flags byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			tid, sid = [16]byte{}, [8]byte{}
+			tid, sid, flags = [16]byte{}, [8]byte{}, 0
 			err = fmt.Errorf("gusset: trace carrier %T panicked: %v", sc, r)
 		}
 	}()
-	return sc.TraceID(), sc.SpanID(), nil
+	tid = sc.TraceID()
+	sid = sc.SpanID()
+	if fc, ok := sc.(FlagsCarrier); ok {
+		flags = fc.TraceFlags()
+	} else if s, ok := sc.(interface{ IsSampled() bool }); ok && s.IsSampled() {
+		flags = 0x01
+	}
+	return tid, sid, flags, nil
 }

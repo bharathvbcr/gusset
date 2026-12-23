@@ -27,6 +27,7 @@ import (
 	"math"
 	"reflect"
 	"runtime/metrics"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -98,6 +99,9 @@ var (
 	// ErrTooManyUncollected reports that Submit cannot proceed because the
 	// number of uncollected results has reached the configured ceiling.
 	ErrTooManyUncollected = errors.New("gusset: too many uncollected results")
+	// ErrOpcodeNotAllowed reports that a call's context specified an opcode
+	// outside the handle's WithAllowedOpcodes allowlist.
+	ErrOpcodeNotAllowed = errors.New("gusset: opcode not allowed")
 )
 
 // errDrainClosed is the error a waiter gets when the completion reader ends
@@ -423,6 +427,19 @@ type TraceCarrier interface {
 	SpanID() [8]byte
 }
 
+// TraceFlagsCarrier is an optional extension of TraceCarrier that also carries
+// the W3C Trace Context 8-bit trace-flags byte (bit 0 = sampled, 0x01) packed
+// into CallHeader.flags bits 8 through 15 (R9).
+//
+// Callers that only implement TraceCarrier continue to work unchanged and
+// transmit 0x00 unless they also implement IsSampled() bool (as OpenTelemetry's
+// trace.SpanContext does), in which case bit 0x01 is set when IsSampled() is true.
+type TraceFlagsCarrier interface {
+	TraceCarrier
+	// TraceFlags returns the W3C trace-flags byte packed into CallHeader.flags.
+	TraceFlags() byte
+}
+
 // OpcodeContextKey is the context key for attaching an engine dispatch opcode (R9).
 var OpcodeContextKey = opcodeContextKey{}
 
@@ -447,7 +464,7 @@ func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 //
 // An opcode that does not fit in the header's u32 is an error. Narrowing it
 // used to store the low 32 bits, and `1<<32` became 0 — the diagnostic engine.
-func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, extractor func(context.Context) ([16]byte, [8]byte, bool)) (ffi.CallHeader, error) {
+func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, allowedOpcodes []uint32, extractor func(context.Context) ([16]byte, [8]byte, bool)) (ffi.CallHeader, error) {
 	header := ffi.CallHeader{
 		Flags:    flags,
 		Reserved: defaultOpcode,
@@ -457,13 +474,14 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, extr
 		return header, nil
 	}
 
-	tid, sid, ok, err := traceextract.Extract(ctx, extractor, SpanContextKey)
+	tid, sid, traceFlags, ok, err := traceextract.Extract(ctx, extractor, SpanContextKey)
 	if err != nil {
 		return header, err
 	}
 	if ok {
 		header.TraceID = tid
 		header.SpanID = sid
+		header.Flags = (header.Flags &^ ffi.FlagTraceFlagsMask) | (uint32(traceFlags) << ffi.FlagTraceFlagsShift)
 	}
 
 	if opVal := ctx.Value(OpcodeContextKey); opVal != nil {
@@ -471,10 +489,28 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, extr
 		if err != nil {
 			return header, err
 		}
+		if len(allowedOpcodes) > 0 && !opcodeAllowed(allowedOpcodes, op) {
+			return header, fmt.Errorf("%w: opcode %d", ErrOpcodeNotAllowed, op)
+		}
 		header.Reserved = op
 	}
 
 	return header, nil
+}
+
+// opcodeAllowed reports whether op is present in the sorted, deduplicated
+// allowlist. Lock-free and allocation-free on the hot path.
+func opcodeAllowed(allowed []uint32, op uint32) bool {
+	if len(allowed) <= 16 {
+		for _, a := range allowed {
+			if a == op {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := slices.BinarySearch(allowed, op)
+	return ok
 }
 
 // stampTimeout sets the header's relative timeout from the context deadline.
@@ -508,12 +544,13 @@ func stampTimeout(ctx context.Context, header *ffi.CallHeader) {
 // those working and costs nothing unless a carrier is present. The defer is
 // open-coded, so the hot path stays allocation-free.
 func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) error {
-	tid, sid, err := traceextract.ReadCarrier(sc)
+	tid, sid, flags, err := traceextract.ReadCarrier(sc)
 	if err != nil {
 		return err
 	}
 	header.TraceID = tid
 	header.SpanID = sid
+	header.Flags = (header.Flags &^ ffi.FlagTraceFlagsMask) | (uint32(flags) << ffi.FlagTraceFlagsShift)
 	return nil
 }
 

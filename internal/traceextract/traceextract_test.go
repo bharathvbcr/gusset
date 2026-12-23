@@ -32,46 +32,46 @@ func TestExtract_ExtractorPrecedenceAndFallback(t *testing.T) {
 	ctx := context.WithValue(context.Background(), testKey{}, stubCarrier{tid: carrierTID, sid: carrierSID})
 
 	// Extractor returns true: takes precedence over carrier.
-	tid, sid, ok, err := Extract(ctx, func(context.Context) ([16]byte, [8]byte, bool) {
+	tid, sid, flags, ok, err := Extract(ctx, func(context.Context) ([16]byte, [8]byte, bool) {
 		return extTID, extSID, true
 	}, testKey{})
-	if err != nil || !ok || tid != extTID || sid != extSID {
-		t.Fatalf("extractor hit: got (%x, %x, %v, %v)", tid, sid, ok, err)
+	if err != nil || !ok || tid != extTID || sid != extSID || flags != 0 {
+		t.Fatalf("extractor hit: got (%x, %x, %#02x, %v, %v)", tid, sid, flags, ok, err)
 	}
 
 	// Extractor returns false: falls back to carrier.
-	tid, sid, ok, err = Extract(ctx, func(context.Context) ([16]byte, [8]byte, bool) {
+	tid, sid, flags, ok, err = Extract(ctx, func(context.Context) ([16]byte, [8]byte, bool) {
 		return [16]byte{}, [8]byte{}, false
 	}, testKey{})
-	if err != nil || !ok || tid != carrierTID || sid != carrierSID {
-		t.Fatalf("extractor fallback: got (%x, %x, %v, %v)", tid, sid, ok, err)
+	if err != nil || !ok || tid != carrierTID || sid != carrierSID || flags != 0 {
+		t.Fatalf("extractor fallback: got (%x, %x, %#02x, %v, %v)", tid, sid, flags, ok, err)
 	}
 
 	// Nil extractor: uses carrier.
-	tid, sid, ok, err = Extract(ctx, nil, testKey{})
-	if err != nil || !ok || tid != carrierTID || sid != carrierSID {
-		t.Fatalf("nil extractor: got (%x, %x, %v, %v)", tid, sid, ok, err)
+	tid, sid, flags, ok, err = Extract(ctx, nil, testKey{})
+	if err != nil || !ok || tid != carrierTID || sid != carrierSID || flags != 0 {
+		t.Fatalf("nil extractor: got (%x, %x, %#02x, %v, %v)", tid, sid, flags, ok, err)
 	}
 
 	// Empty context: returns ok == false, err == nil.
-	tid, sid, ok, err = Extract(context.Background(), nil, testKey{})
-	if err != nil || ok || tid != ([16]byte{}) || sid != ([8]byte{}) {
-		t.Fatalf("empty ctx: got (%x, %x, %v, %v)", tid, sid, ok, err)
+	tid, sid, flags, ok, err = Extract(context.Background(), nil, testKey{})
+	if err != nil || ok || tid != ([16]byte{}) || sid != ([8]byte{}) || flags != 0 {
+		t.Fatalf("empty ctx: got (%x, %x, %#02x, %v, %v)", tid, sid, flags, ok, err)
 	}
 
 	// Nil context: returns ok == false, err == nil.
 	//lint:ignore SA1012 intentionally testing nil context safety
-	tid, sid, ok, err = Extract(nil, func(context.Context) ([16]byte, [8]byte, bool) {
+	tid, sid, flags, ok, err = Extract(nil, func(context.Context) ([16]byte, [8]byte, bool) {
 		t.Fatal("extractor should not be called for nil ctx")
 		return [16]byte{}, [8]byte{}, false
 	}, testKey{})
-	if err != nil || ok {
-		t.Fatalf("nil ctx: got (%x, %x, %v, %v)", tid, sid, ok, err)
+	if err != nil || ok || flags != 0 {
+		t.Fatalf("nil ctx: got (%x, %x, %#02x, %v, %v)", tid, sid, flags, ok, err)
 	}
 }
 
 func TestExtract_PanicsRecovered(t *testing.T) {
-	_, _, ok, err := Extract(context.Background(), func(context.Context) ([16]byte, [8]byte, bool) {
+	_, _, _, ok, err := Extract(context.Background(), func(context.Context) ([16]byte, [8]byte, bool) {
 		panic("boom extractor")
 	}, testKey{})
 	if ok || err == nil || !strings.Contains(err.Error(), "trace extractor panicked: boom extractor") {
@@ -80,7 +80,7 @@ func TestExtract_PanicsRecovered(t *testing.T) {
 
 	var nilCarrier *typedNilCarrier
 	ctx := context.WithValue(context.Background(), testKey{}, nilCarrier)
-	_, _, ok, err = Extract(ctx, nil, testKey{})
+	_, _, _, ok, err = Extract(ctx, nil, testKey{})
 	if ok || err == nil || !strings.Contains(err.Error(), "trace carrier") {
 		t.Fatalf("expected carrier panic error, got ok=%v err=%v", ok, err)
 	}

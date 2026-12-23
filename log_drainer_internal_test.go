@@ -143,7 +143,7 @@ func TestWithTraceExtractor_EndToEndAndFallback(t *testing.T) {
 	// 2. When extractor returns false, fall back to SpanContextKey.
 	fallbackTID := [16]byte{0xfe, 0xed, 0xfa, 0xce}
 	fallbackCtx := context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: fallbackTID})
-	hdr, err := callHeaderIDs(fallbackCtx, 0, 0, h.state.traceExtractor)
+	hdr, err := callHeaderIDs(fallbackCtx, 0, 0, nil, h.state.traceExtractor)
 	if err != nil {
 		t.Fatalf("callHeaderIDs fallback: %v", err)
 	}
