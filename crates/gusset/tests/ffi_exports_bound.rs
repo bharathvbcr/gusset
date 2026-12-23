@@ -123,4 +123,31 @@ mod tests {
         assert_eq!(buf_alloc_len(5, 0), 0);
         assert_eq!(buf_alloc_len(0, u64::MAX), 0);
     }
+
+    /// Every symbol in `internal/ffi/exports.txt` must be referenced by the
+    /// `ffi_exports` fuzz target so no exported C ABI function slips out of
+    /// fuzz coverage.
+    #[test]
+    fn ffi_exports_fuzz_target_covers_all_exports() {
+        let exports = include_str!("../../../internal/ffi/exports.txt");
+        let harness = include_str!("../../../fuzz/fuzz_targets/ffi_exports.rs");
+        let symbols: Vec<&str> = exports
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert!(
+            !symbols.is_empty(),
+            "internal/ffi/exports.txt must list at least one export"
+        );
+        for sym in symbols {
+            let present = harness
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|tok| tok == sym);
+            assert!(
+                present,
+                "export `{sym}` from internal/ffi/exports.txt is missing from fuzz/fuzz_targets/ffi_exports.rs"
+            );
+        }
+    }
 }
