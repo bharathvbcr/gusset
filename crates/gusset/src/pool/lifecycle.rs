@@ -151,7 +151,9 @@ impl Handle {
             let mut workers = lock_recover(&self.workers);
             workers.drain(..).collect()
         };
-        self.join_workers(handles, budget)
+        let res = self.join_workers(handles, budget);
+        self.continuations.close_and_clear();
+        res
     }
 
     /// Joins `handles`, skipping this thread, within `budget` when a strong
