@@ -50,6 +50,7 @@ fn header() -> CallHeader {
 /// awaiting thread found that worker failed and raised it. Before the lock was
 /// released across the wait, the second submit blocked until the first had
 /// removed the failed worker, then respawned it itself.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn concurrent_respawn_does_not_lose_a_failed_worker() {
@@ -101,6 +102,7 @@ fn concurrent_respawn_does_not_lose_a_failed_worker() {
 /// Only the one that removes a failed worker from `workers` uncounts its
 /// exit: when a concurrent reap took it first, `await_ready` must not
 /// subtract again (that wraps `exited` to usize::MAX).
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn only_the_remover_uncounts_a_failed_worker() {
@@ -141,6 +143,7 @@ fn only_the_remover_uncounts_a_failed_worker() {
 /// which drains `workers` and joins everything in it. When it got there first,
 /// `await_ready` finds nothing to remove and must leave the worker's exit
 /// counted: uncounting it as well would subtract an exit nobody reaped.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn a_failed_worker_closed_away_is_not_uncounted() {
@@ -181,6 +184,7 @@ fn a_failed_worker_closed_away_is_not_uncounted() {
 /// `is_finished`, which flips after `ExitMark` ran: that submit reaped
 /// nothing, spawned nothing, and queued its unit with no thread to run it
 /// until some later submit retried.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
 fn a_submit_replaces_a_worker_that_is_still_dying() {
@@ -243,4 +247,87 @@ fn a_submit_replaces_a_worker_that_is_still_dying() {
         "a single submit left the queued unit without a running worker"
     );
     assert_eq!((len, exited), (1, 0), "the pool did not settle at its size");
+}
+
+/// A partial respawn (first worker spawns, second fails `builder.spawn()`) must
+/// still await the already-spawned workers' startup reports before returning
+/// the spawn error (I4, I5).
+///
+/// Before the fix, `spawn_workers_locked` dropped its local `starting` vector
+/// on the second worker's spawn error and `ensure_workers` propagated that
+/// error without calling `await_ready`. If the first worker failed to install
+/// its `sigaltstack`, its thread stayed in `workers` unverified and unremoved.
+#[cfg(not(loom))]
+#[test]
+#[cfg_attr(miri, ignore)] // pipe(2), worker threads and fcntl: not Miri-runnable
+fn partial_respawn_awaits_and_removes_failed_workers_before_returning_spawn_error() {
+    let _serialise = lock_recover(&INJECT_LOCK);
+    let (r, w) = make_pipe();
+    let handle = Handle::open(2, w as usize).must("open");
+    kill_workers(&handle, r, 2);
+
+    // Worker 0 spawns, lingers briefly, and fails its sigaltstack check;
+    // worker 1 fails to spawn immediately.
+    FAILING_WORKER_MS.store(150, Ordering::Release);
+    arm_sigaltstack_failure();
+    arm_spawn_failure(1);
+    let refused = handle.submit(header(), &[0, 1], 0);
+    disarm_spawn_failure();
+    disarm_sigaltstack_failure();
+    FAILING_WORKER_MS.store(0, Ordering::Release);
+
+    match refused {
+        Ok(_) => panic!("partial respawn failure must refuse the submit"),
+        Err(e) => assert!(
+            e.contains("injected spawn failure"),
+            "expected the second worker's spawn error, got: {e}"
+        ),
+    }
+
+    // Worker 0 must have been awaited, joined, and removed from `workers`
+    // before `ensure_workers` returned worker 1's spawn error, with its exit
+    // uncounted and `respawn_pending` still raised for the next submit.
+    let workers_after = lock_recover(&handle.workers).len();
+    let exited_after = handle.exited.load(Ordering::Acquire);
+    let pending_after = handle.respawn_pending.load(Ordering::Acquire);
+
+    // The next submit must recover the full 2-worker pool.
+    let recovery = handle.submit(header(), &[0, 1], 0);
+    let ran = recovery.is_ok() && completion_ready_within(r, 3_000);
+    let seen = if ran { Some(read_ticket(r)) } else { None };
+    let workers_recovered = lock_recover(&handle.workers).len();
+    let exited_recovered = handle.exited.load(Ordering::Acquire);
+
+    let _ = handle.close();
+    // SAFETY: the read end is still this test's.
+    unsafe {
+        libc::close(r);
+    }
+
+    assert_eq!(
+        workers_after, 0,
+        "ensure_workers must await and remove the failed first worker before returning the spawn error"
+    );
+    assert_eq!(
+        exited_after, 0,
+        "removing the failed first worker must uncount its exit"
+    );
+    assert!(
+        pending_after,
+        "respawn_pending must remain set after a partial respawn error"
+    );
+    let expected_ticket = recovery.must("recovery submit");
+    assert_eq!(
+        seen,
+        Some(expected_ticket),
+        "recovery submit must run on a freshly respawned worker"
+    );
+    assert_eq!(
+        workers_recovered, 2,
+        "recovery submit must restore the full 2-worker pool"
+    );
+    assert_eq!(
+        exited_recovered, 0,
+        "no stale exited count after pool recovery"
+    );
 }

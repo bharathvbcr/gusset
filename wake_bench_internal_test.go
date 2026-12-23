@@ -49,7 +49,8 @@ func TestThreadCap_ThousandConcurrentBlockedCalls(t *testing.T) {
 		}
 		return v, true
 	}
-	if _, ok := sampleOnce(); !ok {
+	baseline, ok := sampleOnce()
+	if !ok {
 		t.Skip("/sched/threads/total:threads is not available in this Go runtime")
 	}
 
@@ -99,13 +100,15 @@ func TestThreadCap_ThousandConcurrentBlockedCalls(t *testing.T) {
 		}
 	}
 
-	limit := int64(runtime.GOMAXPROCS(0) + poolSize + 16)
+	// Go never destroys an OS thread (M), so threads created by earlier tests in
+	// the same binary remain in baseline; bound growth above baseline.
+	limit := baseline + int64(runtime.GOMAXPROCS(0)+poolSize+16)
 	peak := peakThreads.Load()
-	t.Logf("1,000 concurrent blocked calls on %d-worker handle: peak Go OS threads = %d (limit <= %d, GOMAXPROCS=%d)",
-		poolSize, peak, limit, runtime.GOMAXPROCS(0))
+	t.Logf("1,000 concurrent blocked calls on %d-worker handle: baseline=%d peak=%d (limit <= %d, GOMAXPROCS=%d)",
+		poolSize, baseline, peak, limit, runtime.GOMAXPROCS(0))
 	if peak > limit {
-		t.Fatalf("peak OS threads %d exceeds limit %d (GOMAXPROCS=%d + pool_size=%d + 16)",
-			peak, limit, runtime.GOMAXPROCS(0), poolSize)
+		t.Fatalf("peak OS threads %d exceeds limit %d (baseline=%d + GOMAXPROCS=%d + pool_size=%d + 16)",
+			peak, limit, baseline, runtime.GOMAXPROCS(0), poolSize)
 	}
 }
 
