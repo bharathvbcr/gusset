@@ -12,7 +12,7 @@
 
 ### Changed
 
-- **A completion ring that fails validation stops the reader with an error; it used to be ignored in favour of the pipe (`ticket_reader.go`, `drain.go`, `internal/ffi/ffi.go`).** `Open` also refuses a ring whose header does not match the expected slot size and capacity.
+- **A completion ring that fails validation stops the reader with an error; it used to be ignored in favour of the pipe (`ticket_reader.go`, `drain.go`, `internal/ffi/ffi.go`).** `Open` also refuses a ring with a nil pointer or a capacity that is not a power of two.
 
 ## [0.1.0] - 2026-12-13
 
