@@ -893,7 +893,7 @@ func nestedModulesWithoutShim(mods, exportDirs []string) []string {
 
 // discoverCgoShimTags inspects non-test .go files in dir that import "C" and
 // reports whether any are compiled with default tags plus any custom build tags
-// gating cgo files in dir.
+// gating cgo files or #cgo directives in dir.
 func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -932,8 +932,51 @@ func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
 				tagSet[t] = true
 			}
 		}
+		for _, t := range extractCgoDirectiveTags(data) {
+			if t == "ignore" || t == "cgo" || t == "unix" || knownGOOS[t] || knownGOARCH[t] || goReleaseTagRe.MatchString(t) {
+				continue
+			}
+			tagSet[t] = true
+		}
 	}
 	return hasDefault, sortedKeys(tagSet)
+}
+
+// extractCgoDirectiveTags extracts build tags referenced in `#cgo <constraint> <key>:`
+// directive lines (for example `#cgo gusset_pkgconfig pkg-config: gusset`).
+func extractCgoDirectiveTags(data []byte) []string {
+	var tags []string
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "#cgo") {
+			continue
+		}
+		rest := line[len("#cgo"):]
+		if len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
+			continue
+		}
+		fields := strings.Fields(rest)
+		colonIdx := -1
+		for i, f := range fields {
+			if strings.HasSuffix(f, ":") {
+				colonIdx = i
+				break
+			}
+		}
+		if colonIdx <= 0 {
+			continue
+		}
+		for _, expr := range fields[:colonIdx] {
+			for _, part := range strings.Split(expr, ",") {
+				tag := strings.TrimPrefix(strings.TrimSpace(part), "!")
+				if tag != "" {
+					tags = append(tags, tag)
+				}
+			}
+		}
+	}
+	return tags
 }
 
 func (c *lintConfig) stepStaticcheck() error {

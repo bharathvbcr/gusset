@@ -577,3 +577,29 @@ func TestTestFilteredFailsClosedOnUnreadableOutput(t *testing.T) {
 		t.Errorf("diagnostic does not say the count is untrusted:\n%s", errBuf.String())
 	}
 }
+
+func TestDiscoverCgoShimTagsExtractsCgoDirectiveTags(t *testing.T) {
+	dir := t.TempDir()
+	src := `package ffi
+
+/*
+#cgo CFLAGS: -I${SRCDIR}
+#cgo !gusset_pkgconfig LDFLAGS: -L${SRCDIR} -lgusset
+#cgo gusset_pkgconfig pkg-config: gusset
+#cgo linux,amd64 LDFLAGS: -lm
+#cgo noescape gusset_init
+*/
+import "C"
+`
+	if err := os.WriteFile(filepath.Join(dir, "ffi.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hasDefault, tags := discoverCgoShimTags(dir)
+	if !hasDefault {
+		t.Fatalf("hasDefault = false, want true")
+	}
+	want := []string{"gusset_pkgconfig"}
+	if !slices.Equal(tags, want) {
+		t.Fatalf("customTags = %v, want %v", tags, want)
+	}
+}
