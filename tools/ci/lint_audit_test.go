@@ -80,7 +80,7 @@ func TestCargoDenyRunsBothWorkspacesWhateverTheFirstSays(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want string
-	for _, l := range strings.Split(string(versions), "\n") {
+	for l := range strings.SplitSeq(string(versions), "\n") {
 		if v, ok := strings.CutPrefix(l, "CARGO_DENY_VERSION="); ok {
 			want = v
 		}

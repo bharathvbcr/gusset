@@ -18,12 +18,9 @@ use gusset::ffi::{gusset_buf_alloc, gusset_buf_free, gusset_handle_close, gusset
 use gusset::{get_alloc_stats, Counting, Handle};
 use std::alloc::System;
 use std::ptr;
-use std::sync::Mutex;
 
 #[global_allocator]
 static ALLOC: Counting<System> = Counting::new(System);
-
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 const MIB: usize = 1 << 20;
 const SLACK: usize = 256 * 1024;
@@ -40,9 +37,34 @@ fn check(what: &str, delta: isize, want: usize) {
     );
 }
 
+fn assert_panic_hook_storage_performs_zero_heap_allocations() {
+    install_panic_hook();
+
+    // Ensure thread::current() is initialized on this thread before counting.
+    let _ = take_panic_location();
+
+    let allocs_before = get_alloc_stats().alloc_count;
+    let a = intern_file_string("zero_alloc/test_file_a.rs");
+    let b = intern_file_string("zero_alloc/test_file_b.rs");
+    let a2 = intern_file_string("zero_alloc/test_file_a.rs");
+    let _ = take_panic_location();
+    let allocs_after = get_alloc_stats().alloc_count;
+
+    assert_eq!(a, "zero_alloc/test_file_a.rs");
+    assert_eq!(b, "zero_alloc/test_file_b.rs");
+    assert_eq!(a.as_ptr(), a2.as_ptr());
+    assert_eq!(
+        allocs_after, allocs_before,
+        "panic hook storage must perform zero heap allocations"
+    );
+}
+
 #[test]
 fn a_go_visible_buffer_is_counted_once_under_a_counting_global_allocator() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Run while this is the only test thread and before any worker thread is
+    // spawned so process-wide `alloc_count` has zero background noise.
+    assert_panic_hook_storage_performs_zero_heap_allocations();
+
     let mut fds = [0i32; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let mut handle: *mut Handle = ptr::null_mut();
@@ -70,28 +92,4 @@ fn a_go_visible_buffer_is_counted_once_under_a_counting_global_allocator() {
         FFI_OK
     );
     unsafe { libc::close(fds[0]) };
-}
-
-#[test]
-fn panic_hook_storage_performs_zero_heap_allocations() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    install_panic_hook();
-
-    // Ensure thread::current() is initialized on this thread before counting.
-    let _ = take_panic_location();
-
-    let allocs_before = get_alloc_stats().alloc_count;
-    let a = intern_file_string("zero_alloc/test_file_a.rs");
-    let b = intern_file_string("zero_alloc/test_file_b.rs");
-    let a2 = intern_file_string("zero_alloc/test_file_a.rs");
-    let _ = take_panic_location();
-    let allocs_after = get_alloc_stats().alloc_count;
-
-    assert_eq!(a, "zero_alloc/test_file_a.rs");
-    assert_eq!(b, "zero_alloc/test_file_b.rs");
-    assert_eq!(a.as_ptr(), a2.as_ptr());
-    assert_eq!(
-        allocs_after, allocs_before,
-        "panic hook storage must perform zero heap allocations"
-    );
 }

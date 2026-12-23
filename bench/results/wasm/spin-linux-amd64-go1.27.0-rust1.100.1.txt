@@ -1,0 +1,243 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-14T20:16:58Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/wasm .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 9
+# gusset-bench-arms: WasmSpin/RawCgo WasmSpin/Gusset WasmSpin/Wazero
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 10
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 86.10
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: wasmbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkWasmSpin/RawCgo/noop-4         	21303177	        56.63 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	21138339	        55.99 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	21237542	        57.91 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	20600479	        56.72 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	21705078	        57.61 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	22677642	        57.68 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	21514682	        55.79 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	21399622	        56.85 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	21142399	        57.03 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/noop-4         	20374590	        56.85 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  881029	      1334 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  934489	      1299 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  888522	      1311 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  930930	      1292 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  893272	      1314 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  928044	      1302 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  965586	      1282 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  895562	      1282 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  955824	      1274 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000it-4       	  931772	      1290 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  636856	      1809 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  662551	      1852 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  632144	      1865 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  658718	      1840 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  657025	      1855 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  639662	      1895 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  660633	      1882 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  657441	      1805 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  666715	      1812 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1450it-4       	  685689	      1832 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   89925	     12900 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   97077	     12356 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   98538	     12255 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   97944	     12236 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   98605	     12532 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   92528	     12753 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   94959	     12768 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   98337	     12521 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   94672	     12777 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/10000it-4      	   95671	     12425 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   64581	     18264 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   66142	     18209 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   65554	     18002 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   66847	     18341 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   66679	     17986 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   66122	     18299 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   66760	     18478 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   67704	     18011 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   66522	     17751 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/14500it-4      	   68036	     18146 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9674	    125356 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9334	    125877 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9567	    126529 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9556	    126557 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9668	    124424 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9866	    124794 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9636	    124469 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9780	    133483 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	    9502	    125033 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/100000it-4     	   10000	    125910 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     961	   1256007 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     956	   1262990 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     976	   1221818 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	    1004	   1223041 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     980	   1261139 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     979	   1245326 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     985	   1237647 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     956	   1213548 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     915	   1261735 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/RawCgo/1000000it-4    	     991	   1248130 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	wasmbench	90.140s
+goos: linux
+goarch: amd64
+pkg: wasmbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkWasmSpin/Gusset/noop-4         	  352621	      3183 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  318193	      3330 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  326402	      3571 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  384980	      3382 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  375985	      3221 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  400459	      3491 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  338521	      3154 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  389676	      3096 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  378752	      3308 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/noop-4         	  378560	      3274 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  260502	      4844 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  238705	      4700 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  226350	      5062 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  242163	      4884 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  252566	      4680 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  235725	      4589 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  254264	      5089 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  245984	      4975 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  238590	      4612 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000it-4       	  217864	      4636 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  199742	      5695 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  199976	      5448 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  207132	      5591 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  197344	      5335 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  224424	      5600 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  196570	      5305 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  216771	      5250 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  211070	      5363 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  218731	      5236 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1450it-4       	  207926	      5228 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   72256	     16481 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   71726	     18169 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   66390	     17788 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   70442	     17751 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   57498	     18372 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   57918	     17374 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   63524	     18012 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   68886	     16380 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   71768	     17222 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/10000it-4      	   70952	     17743 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   45138	     25851 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   49570	     23334 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   46783	     25373 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   48991	     24977 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   47017	     25971 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   50890	     24610 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   36836	     27678 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   47358	     23767 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   48522	     24801 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/14500it-4      	   46930	     25503 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    7658	    157982 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    6878	    153796 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    7468	    150208 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    7664	    154120 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    7603	    159046 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    7059	    157604 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    6678	    157137 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    6828	    155993 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    7506	    155627 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/100000it-4     	    7359	    158391 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     836	   1420446 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     828	   1434127 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     828	   1448908 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     837	   1453703 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     818	   1490995 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     812	   1486707 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     801	   1438832 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     807	   1465363 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     819	   1465806 ns/op	       8 B/op	       1 allocs/op
+BenchmarkWasmSpin/Gusset/1000000it-4    	     801	   1460529 ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	wasmbench	92.482s
+goos: linux
+goarch: amd64
+pkg: wasmbench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkWasmSpin/Wazero/noop-4         	31492928	        34.74 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	33104472	        34.91 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	34551825	        34.32 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	36094076	        34.65 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	35533166	        34.05 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	33296316	        34.11 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	34542519	        34.53 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	34346008	        34.82 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	34707957	        35.15 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/noop-4         	34650952	        34.87 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  936558	      1266 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  911364	      1282 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  963981	      1246 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	 1000000	      1248 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  945337	      1298 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  953008	      1280 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  906249	      1277 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  939934	      1274 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  927370	      1276 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000it-4       	  904128	      1276 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  625122	      1813 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  624789	      1829 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  621220	      1830 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  650566	      1812 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  667623	      1796 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  643701	      1828 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  675409	      1810 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  647013	      1869 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  668120	      1824 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1450it-4       	  657680	      1808 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   93852	     12848 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   95361	     12792 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   94966	     12744 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   92781	     13180 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   92002	     12538 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   92875	     12640 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   92576	     12611 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   92834	     12468 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   95715	     12492 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/10000it-4      	   94129	     12486 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   68104	     18065 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   66786	     18557 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   66154	     18491 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   65632	     18088 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   64742	     17953 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   65598	     18545 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   68068	     18034 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   66340	     18023 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   64830	     18090 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/14500it-4      	   66162	     18366 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9350	    123242 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9189	    125533 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9554	    124252 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9345	    127162 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9240	    126035 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    8953	    127066 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9772	    123813 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9584	    123581 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9571	    125454 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/100000it-4     	    9158	    126856 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     979	   1258567 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     972	   1268296 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     950	   1285325 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     948	   1274918 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     940	   1264466 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     931	   1258303 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     976	   1240243 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     949	   1258954 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     969	   1236671 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWasmSpin/Wazero/1000000it-4    	     980	   1269690 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	wasmbench	89.182s

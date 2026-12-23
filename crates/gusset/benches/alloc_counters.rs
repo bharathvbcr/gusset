@@ -91,59 +91,13 @@ fn time_pairs(threads: usize, iters: u32) -> Duration {
     })
 }
 
-fn arm_name(threads: usize) -> String {
-    format!("threads_{threads}")
-}
-
-/// The arms in the order round `round` (1-based) runs them: as listed on odd rounds,
-/// reversed on even ones.
-fn round_order(round: u32) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..ARMS.len()).collect();
-    if round.is_multiple_of(2) {
-        order.reverse();
-    }
-    order
-}
-
 fn main() {
     let cfg = parse_args("alloc_counters", DEFAULT_ITERS);
-
-    // Round 0: every arm once, discarded. An idle machine is not yet at a steady clock,
-    // and the first arm to run would otherwise pay for the ramp.
-    for threads in ARMS {
-        let _ = time_pairs(threads, cfg.iters);
-    }
-
-    let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); ARMS.len()];
-    let mut orders: Vec<String> = Vec::new();
-    for round in 1..=cfg.rounds {
-        let order = round_order(round);
-        let names: Vec<String> = order.iter().map(|&arm| arm_name(ARMS[arm])).collect();
-        orders.push(format!(
-            "# gusset-bench-rust-round-{round}: {}",
-            names.join(" ")
-        ));
-        for arm in order {
-            samples[arm].push(time_pairs(ARMS[arm], cfg.iters));
-        }
-    }
-
-    println!(
-        "# gusset-bench-rust-order: {} rounds after a discarded round 0; each round ran every \
-         arm once; order alternates (odd rounds as listed, even rounds reversed)",
-        cfg.rounds
+    let output = common::run_interleaved(
+        &cfg,
+        &ARMS,
+        |&threads| format!("threads_{threads}"),
+        |&threads, iters| time_pairs(threads, iters),
     );
-    for line in &orders {
-        println!("{line}");
-    }
-    for (threads, runs) in ARMS.iter().zip(&samples) {
-        for elapsed in runs {
-            let ns = elapsed.as_secs_f64() * 1e9 / f64::from(cfg.iters);
-            println!(
-                "BenchmarkAllocCounters/{}\t{}\t{ns:.1} ns/op",
-                arm_name(*threads),
-                cfg.iters
-            );
-        }
-    }
+    output.print_results("BenchmarkAllocCounters");
 }

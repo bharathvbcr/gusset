@@ -31,7 +31,8 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-cd "${LINT_ROOT:-$here/../..}" || exit 1
+repo_root=$(cd "$here/../.." && pwd)
+cd "${LINT_ROOT:-$repo_root}" || exit 1
 # shellcheck source=tools/ci/versions.env
 . "$here/versions.env"
 
@@ -40,8 +41,16 @@ lint_not_verified=
 STEPS="gofmt go-vet gussetvet staticcheck govulncheck forbidden-patterns version-parity cargo-clippy cargo-fmt cargo-deny"
 
 gobin=$(go env GOBIN 2>/dev/null)
-[ -n "$gobin" ] || gobin="$(go env GOPATH 2>/dev/null)/bin"
-PATH="$PATH:$gobin"
+if [ -z "$gobin" ]; then
+	gopath=$(go env GOPATH 2>/dev/null)
+	[ -n "$gopath" ] && gobin="$gopath/bin"
+fi
+[ -n "$gobin" ] && PATH="$gobin:$PATH"
+export PATH
+
+run_cigate() {
+	(cd "$repo_root" && go run ./tools/ci/cigate "$@")
+}
 
 # need <tool> <wanted version substring> <install command>
 need() {
@@ -128,21 +137,19 @@ step_gofmt() {
 	fi
 }
 
-step_go_vet() { go vet ./...; }
+step_go_vet() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" go-vet; }
 
 # R5 enforcer.
-step_gussetvet() { go run ./tools/gussetvet; }
+step_gussetvet() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" gussetvet; }
 
 step_staticcheck() {
 	need staticcheck "(${STATICCHECK_VERSION#v})" "go install honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION" -version || return 1
-	# The version in the log is what a future "export data" failure is read against.
-	staticcheck -version
-	staticcheck ./...
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" staticcheck
 }
 
 step_govulncheck() {
 	need govulncheck "govulncheck@$GOVULNCHECK_VERSION" "go install golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" -version || return 1
-	govulncheck ./...
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" govulncheck
 }
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
@@ -170,7 +177,11 @@ step_forbidden_patterns() {
 	# looked like a clean tree. Anything above 1 is now a FAIL.
 	check() {
 		rc=0
-		hits=$(git grep -nF -e "$1" -- '*.go' '*.rs') || rc=$?
+		if [ -n "${4:-}" ]; then
+			hits=$(git grep -nF -e "$1" -- '*.go' '*.rs' "$4") || rc=$?
+		else
+			hits=$(git grep -nF -e "$1" -- '*.go' '*.rs') || rc=$?
+		fi
 		if [ "$rc" -gt 1 ]; then
 			echo "::error::the forbidden-pattern audit could not search for '$1' (git grep exit $rc); it did not run"
 			fail=1
@@ -187,7 +198,9 @@ step_forbidden_patterns() {
 	}
 	check '//go:linkname' 'linkname forbidden (R13)'
 	check 'asmcgocall' 'asmcgocall forbidden (R13)' code-only
-	check 'extern "C-unwind"' 'extern "C-unwind" forbidden (R2): unwinding across FFI aborts or causes UB in Go' code-only
+	# tests/rust/rust_c_unwind_boundary.rs intentionally tests that internal
+	# extern "C-unwind" panics inside an engine are contained by execute_unit.
+	check 'extern "C-unwind"' 'extern "C-unwind" forbidden (R2): unwinding across FFI aborts or causes UB in Go' code-only ':(exclude)tests/rust/rust_c_unwind_boundary.rs'
 	check 'cgocheck=0' 'GODEBUG cgocheck=0 forbidden'
 	check 'invalidptr=0' 'GODEBUG invalidptr=0 forbidden'
 	# //nolint is golangci-lint syntax; staticcheck ignores it, so the
@@ -207,6 +220,18 @@ step_forbidden_patterns() {
 # Each must yield exactly one x.y.z: an input this cannot read is a FAIL, not a
 # match nobody checked.
 #
+# vp_semver_le <a> <b>: true when x.y.z triple <a> <= <b>.
+vp_semver_le() {
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		split(a, x, "."); split(b, y, ".");
+		for (i = 1; i <= 3; i++) {
+			if (x[i] + 0 < y[i] + 0) exit 0;
+			if (x[i] + 0 > y[i] + 0) exit 1;
+		}
+		exit 0;
+	}'
+}
+
 # vp_check <what> <values>: <values> is what the input said, one per line.
 vp_check() {
 	vp_n=$(printf '%s' "$2" | grep -c '')
@@ -219,7 +244,7 @@ vp_check() {
 		return 1
 	fi
 	if [ -n "$vp_want" ] && [ "$2" != "$vp_want" ]; then
-		echo "::error::version-parity: $1 says $2, Cargo.toml says $vp_want"
+		echo "::error::version-parity: $1 says $2, expected $vp_want"
 		return 1
 	fi
 	echo "  $1: $2"
@@ -232,13 +257,42 @@ step_version_parity() {
 			return 1
 		fi
 	done
+	vp_release_tag=0
+	if [ "${GITHUB_REF_TYPE:-}" = "tag" ] || [ "${GUSSET_RELEASE_TAG:-0}" = "1" ]; then
+		vp_release_tag=1
+	fi
 	vp_want=""
 	vp_cargo=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
-	vp_check "Cargo.toml [workspace.package] version" "$vp_cargo" || return 1
-	vp_want=$vp_cargo
+	vp_cargo_n=$(printf '%s' "$vp_cargo" | grep -c '')
+	if [ "$vp_cargo_n" -ne 1 ]; then
+		echo "::error::version-parity: Cargo.toml [workspace.package] version: found $vp_cargo_n values, want exactly one"
+		return 1
+	fi
+	vp_is_dev=0
+	if printf '%s\n' "$vp_cargo" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-dev$'; then
+		if [ "$vp_release_tag" -eq 1 ]; then
+			echo "::error::version-parity: release tag cannot use pre-release version '$vp_cargo'"
+			return 1
+		fi
+		vp_is_dev=1
+		echo "  Cargo.toml [workspace.package] version: $vp_cargo (pre-release dev branch)"
+	else
+		vp_check "Cargo.toml [workspace.package] version" "$vp_cargo" || return 1
+		vp_want=$vp_cargo
+	fi
 	fail=0
-	vp_check "CHANGELOG.md newest release heading" \
-		"$(grep -E '^## \[[0-9]' CHANGELOG.md | head -n 1 | sed 's/^## \[\([^]]*\)\].*/\1/')" || fail=1
+	vp_changelog=$(grep -E '^## \[[0-9]' CHANGELOG.md | head -n 1 | sed 's/^## \[\([^]]*\)\].*/\1/')
+	if [ "$vp_is_dev" -eq 1 ]; then
+		vp_check "CHANGELOG.md newest release heading" "$vp_changelog" || return 1
+		vp_cargo_base=${vp_cargo%-dev}
+		if ! vp_semver_le "$vp_changelog" "$vp_cargo_base"; then
+			echo "::error::version-parity: CHANGELOG.md newest release ($vp_changelog) is ahead of Cargo.toml ($vp_cargo)"
+			return 1
+		fi
+		vp_want=$vp_changelog
+	else
+		vp_check "CHANGELOG.md newest release heading" "$vp_changelog" || fail=1
+	fi
 	vp_check "SECURITY.md supported row" \
 		"$(sed -n 's/^| *`v\([^`]*\)` *| *:white_check_mark: *|.*/\1/p' SECURITY.md)" || fail=1
 	vp_check "SECURITY.md unsupported row" \
@@ -300,19 +354,15 @@ vp_baked_commit() {
 # --all-targets: without it clippy skips test targets, and the R3
 # disallowed-method rules go unenforced in exactly the code most likely to
 # reach for unwrap.
-step_cargo_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
+step_cargo_clippy() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-clippy; }
 
-step_cargo_fmt() { cargo fmt --all -- --check; }
+step_cargo_fmt() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-fmt; }
 
-# fuzz/ is its own workspace, so the root check never sees its dependencies.
+# All standalone Cargo manifests (root, fuzz, examples, bench) are checked with
+# the root deny.toml config; a failure in one must not hide the others.
 step_cargo_deny() {
 	need cargo-deny "cargo-deny $CARGO_DENY_VERSION" "cargo install cargo-deny --locked --version $CARGO_DENY_VERSION" --version || return 1
-	# Both workspaces always run: a failure in the root must not hide the fuzz
-	# workspace's verdict, which is the point of the second invocation.
-	deny_rc=0
-	cargo deny check || deny_rc=1
-	cargo deny --manifest-path fuzz/Cargo.toml check || deny_rc=1
-	return $deny_rc
+	run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" cargo-deny
 }
 
 install_tools() {
