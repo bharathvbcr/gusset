@@ -1277,12 +1277,8 @@ func (c *lintConfig) stepCargoClippy() error {
 	if len(manifests) == 0 {
 		manifests = []string{"Cargo.toml"}
 	}
-	rust2024Env := c.env
-	if existing := strings.TrimSpace(getEnv(c.env, "RUSTFLAGS")); existing != "" {
-		rust2024Env = setEnv(c.env, "RUSTFLAGS", existing+" -D rust-2024-compatibility")
-	} else {
-		rust2024Env = setEnv(c.env, "RUSTFLAGS", "-D rust-2024-compatibility")
-	}
+	rustflags := strings.TrimSpace(getEnv(c.env, "RUSTFLAGS") + " -D rust-2024-compatibility")
+	rust2024Env := setEnv(c.env, "RUSTFLAGS", rustflags)
 	failed := false
 	for _, m := range manifests {
 		fmt.Fprintf(c.stdout, "  cargo clippy [%s]\n", m)
