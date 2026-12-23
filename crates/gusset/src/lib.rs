@@ -44,23 +44,30 @@ compile_error!(
     "gusset requires panic = 'unwind'; building without stack unwinding disables the panic firewall (R2)."
 );
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub mod alloc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod continuation;
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub mod ffi;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub mod header;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub mod pool;
 
 // Convenient re-exports
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use alloc::{get_alloc_stats, AllocStats, BufferAlloc, Counting, ALLOCATOR_API, BUFFER_ALIGN};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use continuation::{
+    component_opcode, dispatch_framed, encode_turn_output, Continuation, ContinuationStore,
+    TurnOutput,
+};
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use header::{CallHeader, CancelReason, JobContext};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use pool::{clear_engine_handlers, register_engine, set_engine_handler, Handle, JobOutput};
