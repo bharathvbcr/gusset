@@ -1,0 +1,10 @@
+# Repo-specific cargo-deny overlay merged onto bharathvbcr/ojas ci/deny-baseline.toml
+# by reusable-cargo-deny.yml.
+#
+# libfuzzer-sys bundles LLVM's libFuzzer and is licensed
+# "(MIT OR Apache-2.0) AND NCSA". NCSA is permissive and OSI approved; the
+# exception is scoped to that one crate, which only the fuzz/ workspace links
+# and which never reaches libgusset.a.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]

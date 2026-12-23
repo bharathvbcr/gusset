@@ -5,7 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -66,7 +66,7 @@ func undocumentedExports(t *testing.T, fset *token.FileSet, files map[string]*as
 			}
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -182,8 +182,8 @@ func sameSet(a, b []string) bool {
 	}
 	x := append([]string(nil), a...)
 	y := append([]string(nil), b...)
-	sort.Strings(x)
-	sort.Strings(y)
+	slices.Sort(x)
+	slices.Sort(y)
 	for i := range x {
 		if x[i] != y[i] {
 			return false
