@@ -539,23 +539,52 @@ var (
 	ringRelease = RingRelease
 )
 
-// HandleRing attaches a completion ring to the handle.
+// ValidateRing checks r without reading ring memory: non-nil pointers, a
+// power-of-two capacity of at least 2, and slot offsets that cannot overflow
+// uintptr.
+func ValidateRing(r Ring) error {
+	if r.Owner == nil || r.Shared == nil || r.Slots == nil {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: null ring memory pointer (owner=%t shared=%t slots=%t capacity=%d)",
+				r.Owner != nil, r.Shared != nil, r.Slots != nil, r.Capacity,
+			),
+		}
+	}
+	if r.Capacity < 2 || r.Capacity&(r.Capacity-1) != 0 {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: capacity %d is not a power of two >= 2",
+				r.Capacity,
+			),
+		}
+	}
+	if r.Capacity > uint64(^uintptr(0)/RingSlotBytes) {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: capacity %d overflows slot offset arithmetic",
+				r.Capacity,
+			),
+		}
+	}
+	return nil
+}
+
+// HandleRing attaches a completion ring to the handle and checks the returned
+// pointers and capacity before any caller uses them.
 func HandleRing(h unsafe.Pointer) (Ring, error) {
 	r, err := cHandleRing(h)
 	if err != nil {
 		return Ring{}, err
 	}
-	if r.Owner == nil || r.Shared == nil || r.Slots == nil || r.Capacity == 0 || r.Capacity&(r.Capacity-1) != 0 {
+	if err := ValidateRing(r); err != nil {
 		if r.Owner != nil {
 			ringRelease(r.Owner)
 		}
-		return Ring{}, &Error{
-			Code: FFI_ERR,
-			Msg: fmt.Sprintf(
-				"handle ring returned invalid metadata (owner=%t shared=%t slots=%t capacity=%d)",
-				r.Owner != nil, r.Shared != nil, r.Slots != nil, r.Capacity,
-			),
-		}
+		return Ring{}, err
 	}
 	return r, nil
 }
@@ -603,6 +632,27 @@ func Submit(h unsafe.Pointer, header CallHeader, input []byte, bufferID uint64) 
 	return uint64(ticket), nil
 }
 
+// takeSlice validates the output pointer and length returned by gusset_take
+// before constructing a Go slice over Rust memory.
+func takeSlice(outPtr unsafe.Pointer, outLen uint64) ([]byte, error) {
+	if outLen == 0 {
+		return nil, nil
+	}
+	if outLen > uint64(math.MaxInt) {
+		return nil, &Error{
+			Code: FFI_ERR,
+			Msg:  fmt.Sprintf("take returned length %d exceeding max int", outLen),
+		}
+	}
+	if outPtr == nil {
+		return nil, &Error{
+			Code: FFI_ERR,
+			Msg:  fmt.Sprintf("take returned nil pointer with length %d", outLen),
+		}
+	}
+	return unsafe.Slice((*byte)(outPtr), int(outLen)), nil
+}
+
 var cTake = func(h unsafe.Pointer, ticket uint64) (uint64, unsafe.Pointer, uint64, error) {
 	var bufID C.uint64_t
 	var outPtr *C.uint8_t
@@ -629,23 +679,14 @@ func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	if outLen == 0 {
-		return bufID, nil, nil
-	}
-	if outLen > uint64(math.MaxInt) {
-		return 0, nil, &Error{
-			Code: FFI_ERR,
-			Msg:  fmt.Sprintf("take returned length %d exceeding max int", outLen),
+	slice, err := takeSlice(outPtr, outLen)
+	if err != nil {
+		// The result is refused, so nothing else will free its buffer (R4).
+		if id := bufID &^ TakeOwnedFlag; id != 0 {
+			_ = BufFree(h, id)
 		}
+		return 0, nil, err
 	}
-	if outPtr == nil {
-		return 0, nil, &Error{
-			Code: FFI_ERR,
-			Msg:  fmt.Sprintf("take returned nil pointer with length %d", outLen),
-		}
-	}
-
-	slice := unsafe.Slice((*byte)(outPtr), int(outLen))
 	return bufID, slice, nil
 }
 
@@ -691,6 +732,24 @@ func DrainLogs(buf []byte) int {
 	return int(written)
 }
 
+// bufAllocSlice validates the pointer and length of a Rust-allocated buffer
+// before constructing a Go slice over it.
+func bufAllocSlice(ptr unsafe.Pointer, length int) ([]byte, error) {
+	if length <= 0 {
+		return nil, &Error{
+			Code: FFI_BAD_ARG,
+			Msg:  "buffer length must be greater than zero",
+		}
+	}
+	if ptr == nil {
+		return nil, &Error{
+			Code: FFI_ERR,
+			Msg:  "buffer allocation succeeded with nil pointer",
+		}
+	}
+	return unsafe.Slice((*byte)(ptr), length), nil
+}
+
 var cBufAlloc = func(h unsafe.Pointer, length int) (uint64, unsafe.Pointer, error) {
 	var id C.uint64_t
 	var ptr *C.uint8_t
@@ -716,14 +775,13 @@ func BufAlloc(h unsafe.Pointer, length int) (uint64, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	if ptr == nil {
-		return 0, nil, &Error{
-			Code: FFI_ERR,
-			Msg:  "buffer allocation succeeded with nil pointer",
+	slice, err := bufAllocSlice(ptr, length)
+	if err != nil {
+		if id != 0 {
+			_ = BufFree(h, id)
 		}
+		return 0, nil, err
 	}
-
-	slice := unsafe.Slice((*byte)(ptr), length)
 	return id, slice, nil
 }
 
