@@ -341,9 +341,18 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 						}
 						continue
 					}
-					data := inBuf.Bytes()
-					data[0] = 0
-					data[len(data)-1] = byte(iter)
+					err = inBuf.Write(func(data []byte) error {
+						data[0] = 0
+						data[len(data)-1] = byte(iter)
+						return nil
+					})
+					if err != nil {
+						_ = inBuf.Free()
+						if ctx.Err() == nil {
+							totalErrs.Add(1)
+						}
+						continue
+					}
 					ticket, err := h.Submit(ctx, inBuf)
 					if err != nil {
 						_ = inBuf.Free()
@@ -360,7 +369,12 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 						}
 						continue
 					}
-					if len(outBuf.Bytes()) != largeSize {
+					got := 0
+					err = outBuf.Read(func(p []byte) error {
+						got = len(p)
+						return nil
+					})
+					if err != nil || got != largeSize {
 						totalErrs.Add(1)
 					} else {
 						recordCompletion(time.Since(start), true)

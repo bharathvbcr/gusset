@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -576,10 +575,6 @@ func TestStrip_CleanInPlacePreservesModeInodeAndMtime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeStat, ok := before.Sys().(*syscall.Stat_t)
-	if !ok {
-		t.Fatalf("unexpected Stat Sys type %T", before.Sys())
-	}
 
 	// objcopy must not be invoked on a clean archive.
 	t.Setenv("OBJCOPY", filepath.Join(dir, "no-such-objcopy"))
@@ -598,12 +593,11 @@ func TestStrip_CleanInPlacePreservesModeInodeAndMtime(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: Stat: %v", label, err)
 		}
-		afterStat := after.Sys().(*syscall.Stat_t)
 		if after.Mode().Perm() != 0o640 {
 			t.Errorf("%s: mode = %o, want 0640", label, after.Mode().Perm())
 		}
-		if afterStat.Ino != beforeStat.Ino {
-			t.Errorf("%s: inode changed from %d to %d", label, beforeStat.Ino, afterStat.Ino)
+		if !os.SameFile(before, after) {
+			t.Errorf("%s: the file was replaced, want it left in place", label)
 		}
 		if !after.ModTime().Equal(before.ModTime()) {
 			t.Errorf("%s: mtime changed from %v to %v", label, before.ModTime(), after.ModTime())

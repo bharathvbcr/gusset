@@ -122,9 +122,11 @@ func BenchmarkAdversarialMemLimitGC(b *testing.B) {
 						b.Errorf("NewBuffer failed: %v", err)
 						return
 					}
-					data := inBuf.Bytes()
-					data[0] = 0
-					data[len(data)-1] = byte(iter)
+					if err := fillEcho(inBuf, byte(iter)); err != nil {
+						_ = inBuf.Free()
+						b.Errorf("Buffer.Write failed: %v", err)
+						return
+					}
 
 					if tc.advise {
 						gusset.AdviseMemoryLimit(totalBudget)

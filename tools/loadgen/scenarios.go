@@ -389,15 +389,20 @@ func runMode0BufferRoundTrip(ctx context.Context, h *gusset.Handle, size int, se
 	}
 	defer func() { _ = inBuf.Free() }()
 
-	data := inBuf.Bytes()
-	if len(data) != size {
-		return RequestOutcome{UnexpectedError: true}
+	err = inBuf.Write(func(data []byte) error {
+		if len(data) != size {
+			return fmt.Errorf("buffer holds %d bytes, want %d", len(data), size)
+		}
+		// Header, midpoint, and tail sentinels (mode 0 echoes the full buffer).
+		data[0] = 0
+		data[1] = seedByte
+		data[size/2] = seedByte ^ 0x5A
+		data[size-1] = seedByte ^ 0xA5
+		return nil
+	})
+	if err != nil {
+		return classifyStandardOutcome(err, false, 0)
 	}
-	// Write header, midpoint, and tail sentinels (mode 0 echoes full buffer).
-	data[0] = 0
-	data[1] = seedByte
-	data[size/2] = seedByte ^ 0x5A
-	data[size-1] = seedByte ^ 0xA5
 
 	outBuf, err := h.CallBuffer(callCtx, inBuf)
 	if err != nil {
@@ -405,12 +410,18 @@ func runMode0BufferRoundTrip(ctx context.Context, h *gusset.Handle, size int, se
 	}
 	defer func() { _ = outBuf.Free() }()
 
-	outBytes := outBuf.Bytes()
-	ok := len(outBytes) == size &&
-		outBytes[0] == 0 &&
-		outBytes[1] == seedByte &&
-		outBytes[size/2] == (seedByte^0x5A) &&
-		outBytes[size-1] == (seedByte^0xA5)
+	var ok bool
+	err = outBuf.Read(func(p []byte) error {
+		ok = len(p) == size &&
+			p[0] == 0 &&
+			p[1] == seedByte &&
+			p[size/2] == (seedByte^0x5A) &&
+			p[size-1] == (seedByte^0xA5)
+		return nil
+	})
+	if err != nil {
+		return classifyStandardOutcome(err, false, 0)
+	}
 	return RequestOutcome{
 		Succeeded:        ok,
 		UnexpectedError:  !ok,
@@ -437,11 +448,17 @@ func runMode16ChunkedAlloc(ctx context.Context, h *gusset.Handle, size int, seed
 	}
 	defer func() { _ = outBuf.Free() }()
 
-	outBytes := outBuf.Bytes()
-	ok := len(outBytes) == size &&
-		outBytes[0] == (0^seedByte) &&
-		outBytes[size/2] == (byte(size/2)^seedByte) &&
-		outBytes[size-1] == (byte(size-1)^seedByte)
+	var ok bool
+	err = outBuf.Read(func(p []byte) error {
+		ok = len(p) == size &&
+			p[0] == seedByte &&
+			p[size/2] == (byte(size/2)^seedByte) &&
+			p[size-1] == (byte(size-1)^seedByte)
+		return nil
+	})
+	if err != nil {
+		return classifyStandardOutcome(err, false, 0)
+	}
 	return RequestOutcome{
 		Succeeded:        ok,
 		UnexpectedError:  !ok,

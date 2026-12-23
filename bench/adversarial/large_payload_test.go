@@ -50,9 +50,10 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 				if err != nil {
 					b.Fatalf("NewBuffer(%d) failed: %v", sz.bytes, err)
 				}
-				inData := inBuf.Bytes()
-				inData[0] = 0 // diagnostic mode 0: echo
-				inData[len(inData)-1] = byte(i)
+				if err := fillEcho(inBuf, byte(i)); err != nil {
+					_ = inBuf.Free()
+					b.Fatalf("Buffer.Write failed: %v", err)
+				}
 
 				ticket, err := h.Submit(ctx, inBuf)
 				if err != nil {
@@ -64,11 +65,10 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 					_ = inBuf.Free()
 					b.Fatalf("WaitBuffer failed: %v", err)
 				}
-				outData := outBuf.Bytes()
-				if len(outData) != sz.bytes || outData[len(outData)-1] != byte(i) {
+				if n, tail, err := lengthAndTail(outBuf); err != nil || n != sz.bytes || tail != byte(i) {
 					_ = outBuf.Free()
 					_ = inBuf.Free()
-					b.Fatalf("echo mismatch: got len %d", len(outData))
+					b.Fatalf("echo mismatch: got len %d (err=%v)", n, err)
 				}
 				_ = outBuf.Free()
 				_ = inBuf.Free()
@@ -106,9 +106,9 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 				if err != nil {
 					b.Fatalf("WaitBuffer failed: %v", err)
 				}
-				if len(outBuf.Bytes()) != sz.bytes {
+				if n, _, err := lengthAndTail(outBuf); err != nil || n != sz.bytes {
 					_ = outBuf.Free()
-					b.Fatalf("mode 16 output length = %d, want %d", len(outBuf.Bytes()), sz.bytes)
+					b.Fatalf("mode 16 output length = %d, want %d (err=%v)", n, sz.bytes, err)
 				}
 				_ = outBuf.Free()
 				samples = append(samples, time.Since(start).Nanoseconds())
@@ -140,9 +140,10 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 					if err != nil {
 						b.Fatalf("NewBuffer(%d) failed: %v", chunkSize, err)
 					}
-					inData := inBuf.Bytes()
-					inData[0] = 0
-					inData[len(inData)-1] = byte(c)
+					if err := fillEcho(inBuf, byte(c)); err != nil {
+						_ = inBuf.Free()
+						b.Fatalf("Buffer.Write chunk %d failed: %v", c, err)
+					}
 
 					ticket, err := h.Submit(ctx, inBuf)
 					if err != nil {
@@ -154,10 +155,10 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 						_ = inBuf.Free()
 						b.Fatalf("WaitBuffer chunk %d failed: %v", c, err)
 					}
-					if len(outBuf.Bytes()) != chunkSize {
+					if n, _, err := lengthAndTail(outBuf); err != nil || n != chunkSize {
 						_ = outBuf.Free()
 						_ = inBuf.Free()
-						b.Fatalf("chunk %d length = %d, want %d", c, len(outBuf.Bytes()), chunkSize)
+						b.Fatalf("chunk %d length = %d, want %d (err=%v)", c, n, chunkSize, err)
 					}
 					_ = outBuf.Free()
 					_ = inBuf.Free()
@@ -168,4 +169,24 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 			reportLatencyPercentiles(b, samples)
 		})
 	}
+}
+
+// fillEcho makes buf a diagnostic mode 0 (echo) request ending in tail.
+func fillEcho(buf *gusset.Buffer, tail byte) error {
+	return buf.Write(func(p []byte) error {
+		p[0] = 0
+		p[len(p)-1] = tail
+		return nil
+	})
+}
+
+// lengthAndTail returns buf's length and last byte.
+func lengthAndTail(buf *gusset.Buffer) (n int, tail byte, err error) {
+	err = buf.Read(func(p []byte) error {
+		if n = len(p); n > 0 {
+			tail = p[n-1]
+		}
+		return nil
+	})
+	return n, tail, err
 }
