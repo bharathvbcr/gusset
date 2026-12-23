@@ -203,6 +203,19 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64) (rea
 	if res.err != nil {
 		s.errorTotal++
 	}
+	if len(s.inFlightIDs) > 0 {
+		if id, ok := s.inFlightIDs[ticket]; ok {
+			delete(s.inFlightIDs, ticket)
+			if s.inFlightIDCounts[id] <= 1 {
+				delete(s.inFlightIDCounts, id)
+			} else {
+				s.inFlightIDCounts[id]--
+			}
+			if len(s.inFlightIDs) == 0 {
+				s.hasInFlightIDs.Store(false)
+			}
+		}
+	}
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
 		if s.callTimings != nil {

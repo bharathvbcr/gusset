@@ -119,3 +119,48 @@ func AdviseMemoryLimit(total int64) int64 {
 
 	return debug.SetMemoryLimit(target)
 }
+
+// AdviseMemoryLimitWithExtra adjusts Go's runtime memory limit based on total
+// budget, Gusset's Rust live memory, and any caller-supplied extra live byte
+// counts (such as heaps from R14 sealed engines whose allocators are invisible
+// to Stats).
+//
+// Calls debug.SetMemoryLimit(max(total - (rustLive + sum(extraLiveBytes)), floor)).
+// If total < 0, queries the current limit non-destructively.
+//
+// Overflow when summing LiveBytes and extraLiveBytes saturates at math.MaxInt64
+// so the target clamps safely to the 16 MiB floor instead of wrapping.
+func AdviseMemoryLimitWithExtra(total int64, extraLiveBytes ...uint64) int64 {
+	if total < 0 {
+		return debug.SetMemoryLimit(-1)
+	}
+
+	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
+	st := Stats()
+	live := st.LiveBytes
+	saturated := live > uint64(math.MaxInt64)
+	for _, extra := range extraLiveBytes {
+		if saturated {
+			break
+		}
+		if extra > uint64(math.MaxInt64)-live {
+			saturated = true
+			break
+		}
+		live += extra
+	}
+
+	var used int64
+	if saturated {
+		used = math.MaxInt64
+	} else {
+		used = int64(live)
+	}
+
+	target := total - used
+	if target < floor {
+		target = floor
+	}
+
+	return debug.SetMemoryLimit(target)
+}
