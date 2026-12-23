@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,9 @@ const closeBudget = 30 * time.Second
 // Rust memory in this process; carrying one to a worker needs the shared
 // memory transport the spike stands in for.
 var ErrBufferUnsupported = errors.New("isolate: *gusset.Buffer input needs a shared-memory transport; pass []byte")
+
+// errNilCommand is Start's answer to a nil *exec.Cmd.
+var errNilCommand = errors.New("isolate: nil command")
 
 // errProcClosed is what a waiter released by Close gets, with the text an
 // in-process waiter released by the drain reader sees.
@@ -151,8 +156,11 @@ type Proc struct {
 	// stall is the supervisor's liveness bound, 0 when there is none.
 	// stallArmed is true while a judgement timer is pending, so a ticket
 	// that is dropped and re-abandoned cannot stack a second one.
+	// stallTimer holds the active timer so Close, retirement, and reader exit
+	// stop it immediately rather than leaking it until expiry.
 	stall      time.Duration
 	stallArmed bool
+	stallTimer *time.Timer
 
 	// stdinOnce makes the retirement close and poisonStream's close the same
 	// close. A second Close on an *os.File errors and does not close the
@@ -195,7 +203,7 @@ func start(ctx context.Context, cmd *exec.Cmd, retire chan struct{}, stall time.
 		return nil, gusset.ErrNilContext
 	}
 	if cmd == nil {
-		return nil, errors.New("isolate: nil command")
+		return nil, errNilCommand
 	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -361,6 +369,7 @@ func (p *Proc) read(initial *bufio.Reader) {
 	<-p.procExited
 
 	p.mu.Lock()
+	p.stopStallLocked()
 	waitErr := p.waitErr
 	if !p.closed {
 		p.dead = workerExitError(cause, waitErr)
@@ -552,7 +561,7 @@ func (p *Proc) deliver(resp response) bool {
 
 // Call submits in and waits for its result.
 func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -568,24 +577,32 @@ func (p *Proc) Call(ctx context.Context, in []byte) ([]byte, error) {
 // Submit sends a job to the worker and returns its ticket. in is []byte (at
 // most 4096 bytes, as in process) or nil.
 func (p *Proc) Submit(ctx context.Context, in any) (uint64, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return 0, gusset.ErrNilHandle
 	}
 	if ctx == nil {
 		return 0, gusset.ErrNilContext
 	}
+	payload, err := decodeInput(in)
+	if err != nil {
+		return 0, err
+	}
+	return p.submit(ctx, payload)
+}
+
+func decodeInput(in any) ([]byte, error) {
 	switch v := in.(type) {
 	case []byte:
-		return p.submit(ctx, v)
+		return v, nil
 	case nil:
-		return p.submit(ctx, nil)
+		return nil, nil
 	case *gusset.Buffer:
 		if v == nil {
-			return 0, gusset.ErrNilBuffer
+			return nil, gusset.ErrNilBuffer
 		}
-		return 0, ErrBufferUnsupported
+		return nil, ErrBufferUnsupported
 	default:
-		return 0, errors.New("gusset: input must be []byte or *Buffer")
+		return nil, errors.New("gusset: input must be []byte or *Buffer")
 	}
 }
 
@@ -628,6 +645,11 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 		p.mu.Unlock()
 		<-p.sem
 		return 0, true, err
+	}
+	if p.next >= supervisorIDCeiling-1 {
+		p.mu.Unlock()
+		<-p.sem
+		return 0, true, errTicketSpace
 	}
 	p.next++
 	req.ID = p.next
@@ -732,15 +754,13 @@ func (p *Proc) writeLocked(ctx context.Context, req *request) error {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	if ctx.Done() != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			select {
 			case <-ctx.Done():
 				_ = p.stdin.SetWriteDeadline(time.Unix(1, 0))
 			case <-stop:
 			}
-		}()
+		})
 	}
 	err := writeFrame(p.stdin, req, maxRequestFrame)
 	close(stop)
@@ -778,6 +798,7 @@ func (p *Proc) poisonStream() {
 // buffer-1 and the send does not block; a second call is a no-op. The caller
 // holds p.mu.
 func (p *Proc) notifyRetireLocked(cause string) {
+	p.stopStallLocked()
 	if p.retire == nil || p.retireSent {
 		return
 	}
@@ -789,6 +810,16 @@ func (p *Proc) notifyRetireLocked(cause string) {
 	case p.retire <- struct{}{}:
 	default:
 	}
+}
+
+// stopStallLocked stops and clears any armed stall timer. The caller holds
+// p.mu. Timer.Stop does not block on I/O or channel sends.
+func (p *Proc) stopStallLocked() {
+	if p.stallTimer != nil {
+		p.stallTimer.Stop()
+		p.stallTimer = nil
+	}
+	p.stallArmed = false
 }
 
 // judgeStallLocked is the liveness rule, beside the reader and not in it. It
@@ -811,11 +842,17 @@ func (p *Proc) judgeStallLocked() {
 // armStallLocked starts one stall window. The caller holds p.mu and has
 // checked that the generation is stalled and not yet signalled.
 func (p *Proc) armStallLocked() {
+	p.stopStallLocked()
 	p.stallArmed = true
 	seen := p.frames.Load()
-	time.AfterFunc(p.stall, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(p.stall, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		if p.stallTimer != timer {
+			return
+		}
+		p.stallTimer = nil
 		p.stallArmed = false
 		if p.closed || p.dead != nil || p.retireSent || !p.stalledLocked() {
 			return
@@ -826,6 +863,7 @@ func (p *Proc) armStallLocked() {
 		}
 		p.notifyRetireLocked("unresponsive")
 	})
+	p.stallTimer = timer
 }
 
 // stalledLocked reports whether cancelled tickets hold every permit.
@@ -901,7 +939,7 @@ func (p *Proc) refusalLocked() error {
 // best-effort, gives up the ticket and returns ctx.Err() at once; the result,
 // when it lands, is dropped.
 func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -967,7 +1005,7 @@ func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 
 // Discard gives up ticket's result without cancelling the work.
 func (p *Proc) Discard(ticket uint64) error {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return gusset.ErrNilHandle
 	}
 	p.mu.Lock()
@@ -995,7 +1033,7 @@ func (p *Proc) Discard(ticket uint64) error {
 // killed and Close reports it. A second Close waits for the first and returns
 // its result.
 func (p *Proc) Close() error {
-	if p == nil {
+	if p == nil || p.sem == nil {
 		return gusset.ErrNilHandle
 	}
 	return p.close(closeBudget)
@@ -1009,6 +1047,7 @@ func (p *Proc) close(budget time.Duration) error {
 		return p.closeErr
 	}
 	p.closed = true
+	p.stopStallLocked()
 	for id, t := range p.tickets {
 		if t.res != nil {
 			// Stored and never collected; a closed Proc returns ErrClosed to
@@ -1053,6 +1092,7 @@ func readContext(ctx context.Context, req *request) error {
 		// recover is duplicated here. A reflect nil check would refuse a
 		// carrier whose methods are nil-safe.
 		var trace [24]byte
+		var traceFlags byte
 		err := func() (err error) {
 			defer func() {
 				if r := recover(); r != nil {
@@ -1062,21 +1102,53 @@ func readContext(ctx context.Context, req *request) error {
 			tid, sid := sc.TraceID(), sc.SpanID()
 			copy(trace[:16], tid[:])
 			copy(trace[16:], sid[:])
+			if fc, ok := sc.(gusset.TraceFlagsCarrier); ok {
+				traceFlags = fc.TraceFlags()
+			} else if s, ok := sc.(interface{ IsSampled() bool }); ok && s.IsSampled() {
+				traceFlags = 0x01
+			}
 			return nil
 		}()
 		if err != nil {
 			return err
 		}
 		req.Trace = &trace
+		req.TraceFlags = traceFlags
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
-		op, ok := v.(uint32)
-		if !ok {
-			return fmt.Errorf("isolate: opcode context value must be uint32 (gusset.ContextWithOpcode), got %T", v)
+		op, err := opcodeFromContext(v)
+		if err != nil {
+			return err
 		}
 		req.Opcode = &op
 	}
 	return nil
+}
+
+// opcodeFromContext mirrors gusset.opcodeFromContext so out-of-process Submit
+// accepts the same integer kinds and named integer types as in-process Handle.
+func opcodeFromContext(opVal any) (uint32, error) {
+	const reject = "gusset: opcode does not fit in uint32"
+	if v, ok := opVal.(uint32); ok { // ContextWithOpcode's type: no reflection
+		return v, nil
+	}
+	rv := reflect.ValueOf(opVal)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n := rv.Int()
+		if n < 0 || n > math.MaxUint32 {
+			return 0, errors.New(reject)
+		}
+		return uint32(n), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		n := rv.Uint()
+		if n > math.MaxUint32 {
+			return 0, errors.New(reject)
+		}
+		return uint32(n), nil
+	default:
+		return 0, fmt.Errorf("gusset: opcode context value must be an integer, got %T", opVal)
+	}
 }
 
 func relativeTimeout(ctx context.Context) uint64 {

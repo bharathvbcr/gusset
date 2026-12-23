@@ -20,21 +20,21 @@ import (
 	"github.com/bharathvbcr/gusset"
 )
 
-type blockingCaller struct {
+type hardeningBlockingCaller struct {
 	started chan struct{}
 	release chan struct{}
 }
 
-func (b *blockingCaller) Call(ctx context.Context, in []byte) ([]byte, error) {
+func (b *hardeningBlockingCaller) Call(ctx context.Context, in []byte) ([]byte, error) {
 	return nil, errors.New("unexpected Call")
 }
 
-func (b *blockingCaller) Submit(ctx context.Context, in any) (uint64, error) {
+func (b *hardeningBlockingCaller) Submit(ctx context.Context, in any) (uint64, error) {
 	b.started <- struct{}{}
 	return 1, nil
 }
 
-func (b *blockingCaller) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
+func (b *hardeningBlockingCaller) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -43,11 +43,11 @@ func (b *blockingCaller) Wait(ctx context.Context, ticket uint64) ([]byte, error
 	}
 }
 
-func (b *blockingCaller) Discard(ticket uint64) error { return nil }
-func (b *blockingCaller) Close() error                { return nil }
+func (b *hardeningBlockingCaller) Discard(ticket uint64) error { return nil }
+func (b *hardeningBlockingCaller) Close() error                { return nil }
 
 func TestServe_RejectsNilArgumentsWithoutPanic(t *testing.T) {
-	h := &blockingCaller{started: make(chan struct{}, 1), release: make(chan struct{})}
+	h := &hardeningBlockingCaller{started: make(chan struct{}, 1), release: make(chan struct{})}
 	for _, tc := range []struct {
 		name string
 		r    io.Reader
@@ -105,7 +105,7 @@ func TestServe_RejectsConcurrentSubmitsAbovePoolSize(t *testing.T) {
 		_ = pw.Close()
 	}()
 
-	caller := &blockingCaller{
+	caller := &hardeningBlockingCaller{
 		started: make(chan struct{}, poolSize+2),
 		release: make(chan struct{}),
 	}
@@ -307,12 +307,20 @@ func TestWireError_PreservesShutdownWrapperAndPublicSentinels(t *testing.T) {
 		Code: gusset.ErrGeneric.Code,
 		Msg:  "cancelled: Explicit",
 	})
+	t.Run("ErrShutdown wrapping *gusset.Error", func(t *testing.T) {
+		got := encodeError(shutdownWrappingFFI).decode()
+		if !errors.Is(got, gusset.ErrShutdown) {
+			t.Errorf("errors.Is(%q, ErrShutdown) = false; want true", got)
+		}
+		if !errors.Is(got, gusset.ErrGeneric) {
+			t.Errorf("errors.Is(%q, ErrGeneric) = false; want true", got)
+		}
+	})
 	for _, tc := range []struct {
 		name string
 		err  error
 		want error
 	}{
-		{"ErrShutdown wrapping *gusset.Error", shutdownWrappingFFI, gusset.ErrShutdown},
 		{"ErrInputTooLarge", gusset.ErrInputTooLarge, gusset.ErrInputTooLarge},
 		{"wrapped ErrInputTooLarge", fmt.Errorf("submit: %w", gusset.ErrInputTooLarge), gusset.ErrInputTooLarge},
 		{"ErrBufferBudget", gusset.ErrBufferBudget, gusset.ErrBufferBudget},
