@@ -162,13 +162,13 @@ echo "step 5 snippet compiled"
 step "R2: umbrella crate refuses CARGO_PROFILE_RELEASE_PANIC=abort at compile time"
 expect_fail "umbrella crate with CARGO_PROFILE_RELEASE_PANIC=abort" \
 	bash -c "cd '$UMB' && CARGO_TARGET_DIR='$UMB/target' CARGO_PROFILE_RELEASE_PANIC=abort cargo check --release"
-grep -F 'Requirement R2' "$W/expect_fail.out" >/dev/null || {
+grep -F '(R2)' "$W/expect_fail.out" >/dev/null || {
 	cat "$W/expect_fail.out" >&2
 	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but not with the R2 compile_error!"
 }
-grep -F 'panic = "unwind"' "$W/expect_fail.out" >/dev/null || {
+grep -F "requires panic = 'unwind'" "$W/expect_fail.out" >/dev/null || {
 	cat "$W/expect_fail.out" >&2
-	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but did not name panic = \"unwind\""
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but did not name panic = 'unwind'"
 }
 
 step "step 5: a snippet with a bad type fails to compile"
@@ -349,8 +349,15 @@ grep -E "myservice_engine_init" "$W/expect_fail.out" >/dev/null || { cat "$W/exp
 
 step "step 3, Option A: install the umbrella archive, build with -tags gusset_pkgconfig"
 PA="$W/prefix-umbrella"
+UMB_BEFORE="$(cksum <"$UMB/target/release/libgusset.a")"
 make -C "$CHECKOUT" install ARCHIVE="$UMB/target/release/libgusset.a" PREFIX="$PA" >/dev/null
-cmp "$UMB/target/release/libgusset.a" "$PA/lib/libgusset.a" || fail "the installed archive is not the umbrella's"
+# make install stages ARCHIVE through gussetseal -stage to strip LTO bitcode
+# sections before installing, so the installed archive is not byte-identical
+# to the raw Cargo output. Verify ARCHIVE was not mutated, the installed copy
+# is not Gusset's own archive, and the link + run below proves it carries the
+# umbrella's engine symbol and is LTO-clean.
+[ "$(cksum <"$UMB/target/release/libgusset.a")" = "$UMB_BEFORE" ] || fail "make install mutated ARCHIVE"
+! cmp -s "$PM/lib/libgusset.a" "$PA/lib/libgusset.a" || fail "the installed archive is Gusset's own, not the umbrella's"
 # Go caches the cgo flags pkg-config printed, keyed without PKG_CONFIG_PATH, so an
 # earlier pkg-config build against another prefix would link that prefix's -L. Each
 # pkg-config build therefore gets its own GOCACHE.
