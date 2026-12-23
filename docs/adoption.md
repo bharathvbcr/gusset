@@ -480,17 +480,19 @@ on Linux and macOS (`.github/workflows/adopter.yml`).
 
 ### Checking your shim with `gussetvet`
 
-`make install` puts `gussetvet` in `BINDIR`. Point it at the directory holding your
-cgo shim and at the list of C symbols that shim imports:
+`make install` puts `gussetvet` in `BINDIR`. Run it across your module:
 
 ```bash
-gussetvet -exports engine-exports.txt ./internal/engine
+gussetvet ./...
 ```
 
-The list is one symbol per line (`#` comments allowed). It checks that each symbol
-carries `#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper, and that
-nothing in your module calls `C.free` or exports a Go callback. An empty or missing
-list is an error: nothing was checked.
+`gussetvet` walks every package in your module, discovers C function declarations
+from `import "C"` preambles automatically, and checks that each symbol carries
+`#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper (R1), that nothing
+in your module calls `C.free` (R4) or exports a Go callback (`//export`), and
+that local `NewBuffer`/`CallBuffer`/`Submit` calls follow buffer lifetime and
+ticket rules. Pass `-exports engine-exports.txt` if you want to override symbol
+discovery with an explicit list (one symbol per line, `#` comments allowed).
 
 ## 4. Use the handle
 

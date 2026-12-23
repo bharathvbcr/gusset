@@ -6,17 +6,17 @@ import (
 	"strings"
 )
 
-type cTokenKind int
+type trampTokKind int
 
 const (
-	cTokIdent cTokenKind = iota
-	cTokNumber
-	cTokString
-	cTokPunct
+	trampTokIdent trampTokKind = iota
+	trampTokNumber
+	trampTokString
+	trampTokPunct
 )
 
-type cToken struct {
-	kind         cTokenKind
+type trampToken struct {
+	kind         trampTokKind
 	text         string
 	line         int
 	inDefineBody bool
@@ -89,7 +89,7 @@ func isCgoDirectiveLine(line string) bool {
 // punctuation, stripping C line comments, block comments, string literal
 // contents, and character literals. When lineMap is non-nil, logical line index
 // i is mapped to lineMap[i]; otherwise 1-based line numbers are used.
-func tokenizeC(src string, lineMap []int) []cToken {
+func tokenizeC(src string, lineMap []int) []trampToken {
 	lineOf := func(idx int) int {
 		if lineMap != nil && idx >= 0 && idx < len(lineMap) {
 			return lineMap[idx]
@@ -97,7 +97,7 @@ func tokenizeC(src string, lineMap []int) []cToken {
 		return idx + 1
 	}
 
-	var tokens []cToken
+	var tokens []trampToken
 	n := len(src)
 	i := 0
 	lineIdx := 0
@@ -315,7 +315,7 @@ func tokenizeC(src string, lineMap []int) []cToken {
 				}
 				i++
 			}
-			tokens = append(tokens, cToken{kind: cTokString, line: tokLine, inDefineBody: inDefineBody})
+			tokens = append(tokens, trampToken{kind: trampTokString, line: tokLine, inDefineBody: inDefineBody})
 			continue
 		}
 
@@ -350,8 +350,8 @@ func tokenizeC(src string, lineMap []int) []cToken {
 			for i < n && isCIdentPart(src[i]) {
 				i++
 			}
-			tokens = append(tokens, cToken{
-				kind:         cTokIdent,
+			tokens = append(tokens, trampToken{
+				kind:         trampTokIdent,
 				text:         src[start:i],
 				line:         tokLine,
 				inDefineBody: inDefineBody,
@@ -367,8 +367,8 @@ func tokenizeC(src string, lineMap []int) []cToken {
 			for i < n && (isCIdentPart(src[i]) || src[i] == '.') {
 				i++
 			}
-			tokens = append(tokens, cToken{
-				kind:         cTokNumber,
+			tokens = append(tokens, trampToken{
+				kind:         trampTokNumber,
 				text:         src[start:i],
 				line:         tokLine,
 				inDefineBody: inDefineBody,
@@ -378,8 +378,8 @@ func tokenizeC(src string, lineMap []int) []cToken {
 
 		// Multi-character arrow operator -> for struct pointer member access.
 		if c == '-' && i+1 < n && src[i+1] == '>' {
-			tokens = append(tokens, cToken{
-				kind:         cTokPunct,
+			tokens = append(tokens, trampToken{
+				kind:         trampTokPunct,
 				text:         "->",
 				line:         lineOf(lineIdx),
 				inDefineBody: inDefineBody,
@@ -389,8 +389,8 @@ func tokenizeC(src string, lineMap []int) []cToken {
 		}
 
 		// Single-character punctuation.
-		tokens = append(tokens, cToken{
-			kind:         cTokPunct,
+		tokens = append(tokens, trampToken{
+			kind:         trampTokPunct,
 			text:         src[i : i+1],
 			line:         lineOf(lineIdx),
 			inDefineBody: inDefineBody,
@@ -409,29 +409,11 @@ func isCIdentPart(c byte) bool {
 	return isCIdentStart(c) || (c >= '0' && c <= '9')
 }
 
-// findCAllocatorViolations reports every reference to libc free or realloc in
-// tokenized C source, excluding struct member accesses (.free, ->free,
-// .realloc, ->realloc). Symbols such as gusset_buf_free or gusset_status_free
-// are distinct identifiers and never match.
-func findCAllocatorViolations(tokens []cToken) []cViolation {
-	var out []cViolation
-	for i, tok := range tokens {
-		if tok.kind != cTokIdent || (tok.text != "free" && tok.text != "realloc") {
-			continue
-		}
-		if i > 0 && tokens[i-1].kind == cTokPunct && (tokens[i-1].text == "." || tokens[i-1].text == "->") {
-			continue
-		}
-		out = append(out, cViolation{line: tok.line, sym: tok.text})
-	}
-	return out
-}
-
 // findCExportTrampolines reports every reference to an exported Rust symbol
 // inside a C function body, a #define macro body, or a file-scope initializer.
 // File-scope forward declarations (including inside `extern "C" { ... }`) are
 // allowed.
-func findCExportTrampolines(tokens []cToken, exportSet map[string]bool) []cViolation {
+func findCExportTrampolines(tokens []trampToken, exportSet map[string]bool) []cViolation {
 	var out []cViolation
 	// braceStack records true for `extern "C" {` linkage blocks and false for
 	// regular `{ ... }` blocks (function bodies, compound initializers, etc.).
@@ -440,11 +422,11 @@ func findCExportTrampolines(tokens []cToken, exportSet map[string]bool) []cViola
 	afterAssign := false
 
 	for i, tok := range tokens {
-		if tok.kind == cTokPunct {
+		if tok.kind == trampTokPunct {
 			switch tok.text {
 			case "{":
 				isExternBlock := false
-				if i >= 2 && tokens[i-1].kind == cTokString && tokens[i-2].kind == cTokIdent && tokens[i-2].text == "extern" {
+				if i >= 2 && tokens[i-1].kind == trampTokString && tokens[i-2].kind == trampTokIdent && tokens[i-2].text == "extern" {
 					isExternBlock = true
 				}
 				braceStack = append(braceStack, isExternBlock)
@@ -474,10 +456,10 @@ func findCExportTrampolines(tokens []cToken, exportSet map[string]bool) []cViola
 			continue
 		}
 
-		if tok.kind != cTokIdent || !exportSet[tok.text] {
+		if tok.kind != trampTokIdent || !exportSet[tok.text] {
 			continue
 		}
-		if i > 0 && tokens[i-1].kind == cTokPunct && (tokens[i-1].text == "." || tokens[i-1].text == "->") {
+		if i > 0 && tokens[i-1].kind == trampTokPunct && (tokens[i-1].text == "." || tokens[i-1].text == "->") {
 			continue
 		}
 		if tok.inDefineBody || codeBraceDepth > 0 || afterAssign {
