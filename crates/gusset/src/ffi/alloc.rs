@@ -1,6 +1,7 @@
 //! Allocator accounting wrapper and stats export (R4).
 #![allow(unsafe_code)]
 
+use static_assertions::{assert_eq_align, assert_eq_size, const_assert_eq};
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -37,6 +38,20 @@ pub struct AllocStats {
     /// Total number of allocations made.
     pub alloc_count: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+assert_eq_size!(AllocStats, [u8; 24]);
+assert_eq_size!(AllocStats, [usize; 3]);
+assert_eq_align!(AllocStats, usize);
+const_assert_eq!(std::mem::offset_of!(AllocStats, live_bytes), 0);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, peak_bytes),
+    std::mem::size_of::<usize>()
+);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, alloc_count),
+    2 * std::mem::size_of::<usize>()
+);
 
 /// A value that owns its cache lines, so nothing else shares one with it.
 ///
@@ -672,11 +687,28 @@ pub fn count_buffer_dealloc(size: usize) {
 mod tests {
     use super::*;
 
+    /// Serializes tests that assert deltas on the process-wide `COUNTERS` or
+    /// flip `COUNTING_ACTIVE`.
+    static GLOBAL_ALLOC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Restores `COUNTING_ACTIVE` on drop so a direct `GlobalAlloc` test on
+    /// `Counting::new(System)` does not leave the flag flipped for sibling tests.
+    struct RestoreCountingActive(bool);
+
+    impl Drop for RestoreCountingActive {
+        fn drop(&mut self) {
+            COUNTING_ACTIVE.store(self.0, Ordering::Relaxed);
+        }
+    }
+
     /// One test, not four: the counters are process globals, so parallel tests in
     /// this binary would read each other's deltas. Everything here is expressed as a
     /// delta for the same reason.
     #[test]
     fn accounting_is_balanced_saturating_and_peak_monotonic() {
+        let _guard = GLOBAL_ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Gusset installs no global allocator (DECISIONS 2026-09-20); the
         // adopter does. A library that installed one would count every heap
         // allocation in this binary under the deltas below.
@@ -995,5 +1027,200 @@ mod tests {
             "stored {stored}: must stop within the adds already in flight of the bound"
         );
         assert_eq!(c.snapshot().alloc_count, usize::MAX);
+    }
+
+    #[test]
+    fn counting_global_alloc_methods_and_realloc() {
+        let _guard = GLOBAL_ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _restore = RestoreCountingActive(COUNTING_ACTIVE.load(Ordering::Relaxed));
+
+        let alloc = Counting::new(System);
+        let layout_a = match Layout::from_size_align(64, 16) {
+            Ok(l) => l,
+            Err(e) => panic!("invalid layout: {e}"),
+        };
+
+        let before = get_alloc_stats();
+
+        // GlobalAlloc::alloc + write + GlobalAlloc::realloc (grow, equal, shrink) + dealloc
+        // SAFETY: layout_a is non-zero; every pointer returned is checked non-null
+        // and deallocated with its matching layout.
+        unsafe {
+            let p = GlobalAlloc::alloc(&alloc, layout_a);
+            assert!(!p.is_null(), "GlobalAlloc::alloc returned null");
+            assert!(
+                counting_is_active(),
+                "GlobalAlloc::alloc must mark counting active"
+            );
+            std::ptr::write_bytes(p, 0xAB, 64);
+
+            let after_alloc = get_alloc_stats();
+            assert_eq!(after_alloc.live_bytes, before.live_bytes + 64);
+            assert_eq!(after_alloc.alloc_count, before.alloc_count + 1);
+
+            // Grow: 64 -> 192
+            let p_grown = GlobalAlloc::realloc(&alloc, p, layout_a, 192);
+            assert!(
+                !p_grown.is_null(),
+                "GlobalAlloc::realloc (grow) returned null"
+            );
+            let grown_prefix = std::slice::from_raw_parts(p_grown, 64);
+            assert!(
+                grown_prefix.iter().all(|&b| b == 0xAB),
+                "realloc grow must preserve existing bytes"
+            );
+            std::ptr::write_bytes(p_grown.add(64), 0xCD, 128);
+            let after_grow = get_alloc_stats();
+            assert_eq!(after_grow.live_bytes, before.live_bytes + 192);
+            assert_eq!(after_grow.alloc_count, before.alloc_count + 2);
+
+            let layout_grown = match Layout::from_size_align(192, 16) {
+                Ok(l) => l,
+                Err(e) => panic!("invalid layout: {e}"),
+            };
+
+            // Equal size: 192 -> 192
+            let p_eq = GlobalAlloc::realloc(&alloc, p_grown, layout_grown, 192);
+            assert!(
+                !p_eq.is_null(),
+                "GlobalAlloc::realloc (equal) returned null"
+            );
+            assert!(std::slice::from_raw_parts(p_eq, 64)
+                .iter()
+                .all(|&b| b == 0xAB));
+            assert!(std::slice::from_raw_parts(p_eq.add(64), 128)
+                .iter()
+                .all(|&b| b == 0xCD));
+            let after_eq = get_alloc_stats();
+            assert_eq!(after_eq.live_bytes, before.live_bytes + 192);
+            assert_eq!(after_eq.alloc_count, before.alloc_count + 3);
+
+            // Shrink: 192 -> 32
+            let p_shrunk = GlobalAlloc::realloc(&alloc, p_eq, layout_grown, 32);
+            assert!(
+                !p_shrunk.is_null(),
+                "GlobalAlloc::realloc (shrink) returned null"
+            );
+            assert!(std::slice::from_raw_parts(p_shrunk, 32)
+                .iter()
+                .all(|&b| b == 0xAB));
+            let after_shrink = get_alloc_stats();
+            assert_eq!(after_shrink.live_bytes, before.live_bytes + 32);
+            assert_eq!(after_shrink.alloc_count, before.alloc_count + 4);
+
+            let layout_shrunk = match Layout::from_size_align(32, 16) {
+                Ok(l) => l,
+                Err(e) => panic!("invalid layout: {e}"),
+            };
+            GlobalAlloc::dealloc(&alloc, p_shrunk, layout_shrunk);
+            assert_eq!(get_alloc_stats().live_bytes, before.live_bytes);
+
+            // GlobalAlloc::alloc_zeroed + dealloc
+            let layout_z = match Layout::from_size_align(128, 32) {
+                Ok(l) => l,
+                Err(e) => panic!("invalid layout: {e}"),
+            };
+            let pz = GlobalAlloc::alloc_zeroed(&alloc, layout_z);
+            assert!(!pz.is_null(), "GlobalAlloc::alloc_zeroed returned null");
+            assert!(
+                std::slice::from_raw_parts(pz, 128).iter().all(|&b| b == 0),
+                "alloc_zeroed must return zero-initialized memory"
+            );
+            let after_z = get_alloc_stats();
+            assert_eq!(after_z.live_bytes, before.live_bytes + 128);
+            assert_eq!(after_z.alloc_count, before.alloc_count + 5);
+
+            GlobalAlloc::dealloc(&alloc, pz, layout_z);
+            assert_eq!(get_alloc_stats().live_bytes, before.live_bytes);
+        }
+    }
+
+    #[test]
+    fn allocator_api_allocate_zeroed_and_grow_zeroed() {
+        let _guard = GLOBAL_ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let old_layout = match Layout::from_size_align(48, 8) {
+            Ok(l) => l,
+            Err(e) => panic!("invalid layout: {e}"),
+        };
+        let new_layout = match Layout::from_size_align(160, 8) {
+            Ok(l) => l,
+            Err(e) => panic!("invalid layout: {e}"),
+        };
+
+        // 1. BufferAlloc: allocate_zeroed + grow_zeroed + deallocate
+        let before_buf = get_alloc_stats();
+        let buf_block = match BufferAlloc.allocate_zeroed(old_layout) {
+            Ok(b) => b,
+            Err(e) => panic!("BufferAlloc::allocate_zeroed failed: {e:?}"),
+        };
+        assert_eq!(
+            (buf_block.as_ptr() as *const u8 as usize) % BUFFER_ALIGN,
+            0,
+            "BufferAlloc must return 64-byte aligned blocks"
+        );
+        // SAFETY: buf_block was just allocated with at least 48 zeroed bytes.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(buf_block.as_ptr() as *mut u8, 48);
+            assert!(slice.iter().all(|&b| b == 0));
+            slice.fill(0x5A);
+        }
+        assert_eq!(get_alloc_stats().live_bytes, before_buf.live_bytes + 48);
+
+        // SAFETY: buf_block came from BufferAlloc with old_layout.
+        let buf_grown = unsafe {
+            match BufferAlloc.grow_zeroed(buf_block.cast(), old_layout, new_layout) {
+                Ok(b) => b,
+                Err(e) => panic!("BufferAlloc::grow_zeroed failed: {e:?}"),
+            }
+        };
+        assert_eq!(
+            (buf_grown.as_ptr() as *const u8 as usize) % BUFFER_ALIGN,
+            0,
+            "BufferAlloc::grow_zeroed must preserve 64-byte alignment"
+        );
+        // SAFETY: buf_grown is at least 160 bytes; first 48 preserved, rest zeroed.
+        unsafe {
+            let slice = std::slice::from_raw_parts(buf_grown.as_ptr() as *const u8, 160);
+            assert!(slice[..48].iter().all(|&b| b == 0x5A));
+            assert!(slice[48..].iter().all(|&b| b == 0));
+            BufferAlloc.deallocate(buf_grown.cast(), new_layout);
+        }
+        assert_eq!(get_alloc_stats().live_bytes, before_buf.live_bytes);
+
+        // 2. Counting<System>: allocate_zeroed + grow_zeroed + deallocate
+        let counting = Counting::new(System);
+        let before_cnt = get_alloc_stats();
+        let cnt_block = match counting.allocate_zeroed(old_layout) {
+            Ok(b) => b,
+            Err(e) => panic!("Counting<System>::allocate_zeroed failed: {e:?}"),
+        };
+        // SAFETY: cnt_block was just allocated with at least 48 zeroed bytes.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(cnt_block.as_ptr() as *mut u8, 48);
+            assert!(slice.iter().all(|&b| b == 0));
+            slice.fill(0x3C);
+        }
+        assert_eq!(get_alloc_stats().live_bytes, before_cnt.live_bytes + 48);
+
+        // SAFETY: cnt_block came from counting with old_layout.
+        let cnt_grown = unsafe {
+            match counting.grow_zeroed(cnt_block.cast(), old_layout, new_layout) {
+                Ok(b) => b,
+                Err(e) => panic!("Counting<System>::grow_zeroed failed: {e:?}"),
+            }
+        };
+        // SAFETY: cnt_grown is at least 160 bytes; first 48 preserved, rest zeroed.
+        unsafe {
+            let slice = std::slice::from_raw_parts(cnt_grown.as_ptr() as *const u8, 160);
+            assert!(slice[..48].iter().all(|&b| b == 0x3C));
+            assert!(slice[48..].iter().all(|&b| b == 0));
+            counting.deallocate(cnt_grown.cast(), new_layout);
+        }
+        assert_eq!(get_alloc_stats().live_bytes, before_cnt.live_bytes);
     }
 }
