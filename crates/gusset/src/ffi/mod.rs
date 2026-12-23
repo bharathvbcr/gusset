@@ -264,6 +264,18 @@ unsafe fn refuse_poisoned(status: *mut FfiStatus) -> i32 {
     FFI_POISONED
 }
 
+/// Runs `f` behind a panic firewall, returning `fallback` and safely disposing
+/// of any panic payload if `f` unwinds.
+fn ffi_guard_or<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(val) => val,
+        Err(payload) => {
+            drop_panic_payload(payload);
+            fallback
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // The 17 Exported C Functions (R1)
 // ----------------------------------------------------------------------------
@@ -276,7 +288,7 @@ unsafe fn refuse_poisoned(status: *mut FfiStatus) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
     if !out.is_null() {
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ffi_guard_or((), || {
             let layout = AbiLayout {
                 version: GUSSET_ABI_VERSION,
                 sizes: [
@@ -297,9 +309,7 @@ pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
             unsafe {
                 ptr::write(out, layout);
             }
-        })) {
-            drop_panic_payload(payload);
-        }
+        });
     }
 }
 
@@ -321,7 +331,7 @@ pub unsafe extern "C" fn gusset_abi_layout(out: *mut AbiLayout) {
 pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, cap: u32) -> u32 {
     // A zero count cannot be a successful report: the table is non-empty, and
     // Go's init refuses anything other than ABI_FIELD_COUNT. Default is that zero.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    ffi_guard_or(0, || {
         let (off, sz) = fields::layout();
         let take = (cap as usize).min(fields::ABI_FIELD_COUNT);
         // SAFETY: `take <= cap`, and the FFI caller guarantees each non-null
@@ -339,13 +349,7 @@ pub unsafe extern "C" fn gusset_abi_fields(offsets: *mut u32, sizes: *mut u32, c
             }
         }
         fields::ABI_FIELD_COUNT as u32
-    })) {
-        Ok(count) => count,
-        Err(payload) => {
-            drop_panic_payload(payload);
-            0
-        }
-    }
+    })
 }
 
 /// 2. Initializes the Gusset runtime and installs panic hook.
@@ -802,13 +806,11 @@ pub unsafe extern "C" fn gusset_ring_release(ring: *const Ring) {
     if ring.is_null() {
         return;
     }
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    ffi_guard_or((), || {
         // SAFETY: `ring` is non-null and was produced by `Arc::into_raw` in
         // `gusset_handle_ring` and released at most once per the FFI contract.
         drop(unsafe { Arc::from_raw(ring) });
-    })) {
-        drop_panic_payload(payload);
-    }
+    });
 }
 
 /// 10. Frees a status message allocated by Rust (R4).
@@ -819,15 +821,11 @@ pub unsafe extern "C" fn gusset_ring_release(ring: *const Ring) {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
     if !status.is_null() {
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: `status` is checked non-null and the FFI caller guarantees
-            // it points to a valid `FfiStatus` initialized by Gusset.
-            unsafe {
-                (*status).free_msg();
-            }
-        })) {
-            drop_panic_payload(payload);
-        }
+        // SAFETY: `status` is checked non-null and the FFI caller guarantees
+        // it points to a valid `FfiStatus` initialized by Gusset.
+        ffi_guard_or((), || unsafe {
+            (*status).free_msg();
+        });
     }
 }
 
@@ -839,17 +837,7 @@ pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
     if !out.is_null() {
-        let stats = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(get_alloc_stats)) {
-            Ok(s) => s,
-            Err(payload) => {
-                drop_panic_payload(payload);
-                AllocStats {
-                    live_bytes: 0,
-                    peak_bytes: 0,
-                    alloc_count: 0,
-                }
-            }
-        };
+        let stats = ffi_guard_or(AllocStats::default(), get_alloc_stats);
         // SAFETY: `out` is checked non-null and the FFI caller guarantees it
         // points to valid, writable memory for an `AllocStats`.
         unsafe {
@@ -880,7 +868,7 @@ pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written
         return;
     }
 
-    let written = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let written = ffi_guard_or(0, || {
         // `None` only when re-entered from a panic hook on the thread
         // draining: there is nothing to hand over then.
         let Some(mut ring) = lock_log_ring() else {
@@ -896,13 +884,7 @@ pub unsafe extern "C" fn gusset_drain_logs(buf: *mut u8, len: usize, out_written
         }
         log_buf.drain(..count);
         count
-    })) {
-        Ok(count) => count,
-        Err(payload) => {
-            drop_panic_payload(payload);
-            0
-        }
-    };
+    });
     // SAFETY: `out_written` was checked non-null above and is valid for writing a `usize`.
     unsafe {
         ptr::write(out_written, written);
