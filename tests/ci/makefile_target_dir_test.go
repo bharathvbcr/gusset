@@ -53,7 +53,7 @@ func TestMakefile_RedirectedTargetDirIsRefused(t *testing.T) {
 	elsewhere := t.TempDir()
 	built := filepath.Join(elsewhere, "release", "libgusset.a")
 
-	for _, goal := range []string{"build", "test", "bench", "bench-crossover", "bench-scaling", "bench-baselines", "ci-local"} {
+	for _, goal := range []string{"build", "test", "bench", "bench-crossover", "bench-scaling", "bench-baselines", "bench-wasm", "ci-local"} {
 		t.Run(goal+"/refused", func(t *testing.T) {
 			out, err := makeDry(t, makePath, goal, elsewhere)
 			if err == nil {
@@ -64,7 +64,7 @@ func TestMakefile_RedirectedTargetDirIsRefused(t *testing.T) {
 					t.Errorf("the refusal does not name %s:\n%s", p, out)
 				}
 			}
-			for _, line := range strings.Split(out, "\n") {
+			for line := range strings.SplitSeq(out, "\n") {
 				if strings.HasPrefix(line, "cargo ") || strings.HasPrefix(line, "go ") {
 					t.Errorf("make printed a command before refusing: %q\n%s", line, out)
 				}
