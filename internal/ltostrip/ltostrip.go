@@ -31,7 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -213,7 +213,7 @@ func definedGlobals(data []byte) ([]string, error) {
 	default:
 		return nil, errors.New("member is neither ELF nor Mach-O")
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names, nil
 }
 
@@ -376,7 +376,7 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 	for s := range removed {
 		res.Removed = append(res.Removed, s)
 	}
-	sort.Strings(res.Removed)
+	slices.Sort(res.Removed)
 
 	tmp, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".*.tmp")
 	if err != nil {
@@ -428,95 +428,106 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 	return res, nil
 }
 
-// StripObject removes all disallowed LTO sections from a single ELF or Mach-O
-// object file in place and returns the sorted distinct section names removed.
-// If the object has no disallowed sections, it is left untouched without
-// invoking objcopy. On any error the original file is preserved unchanged.
-func StripObject(ctx context.Context, path string) ([]string, error) {
-	data, err := ReadFile(path)
+// StripObject writes out as the single ELF or Mach-O object in without its LTO
+// IR sections. out may equal in. It writes out only when the stripped object
+// re-reads clean via ObjectSections with every defined global symbol intact,
+// and on any error leaves out as it was. An object with nothing to remove is
+// copied unchanged and needs no objcopy.
+func StripObject(ctx context.Context, in, out string) (Result, error) {
+	data, err := ReadFile(in)
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	secs, err := ObjectSections(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return Result{}, fmt.Errorf("%s: %w", in, err)
 	}
-	if len(secs) == 0 {
-		return nil, nil
-	}
-	seen := make(map[string]bool, len(secs))
-	removed := make([]string, 0, len(secs))
-	for _, s := range secs {
-		if !seen[s] {
-			seen[s] = true
-			removed = append(removed, s)
-		}
-	}
-	sort.Strings(removed)
-
 	before, err := definedGlobals(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return Result{}, fmt.Errorf("%s: %w", in, err)
 	}
+	res := Result{Members: 1}
+	removed := map[string]bool{}
+	if len(secs) > 0 {
+		res.Stripped = 1
+	}
+	for _, s := range secs {
+		removed[s] = true
+	}
+	for s := range removed {
+		res.Removed = append(res.Removed, s)
+	}
+	slices.Sort(res.Removed)
 
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".*.tmp")
 	if err != nil {
-		return nil, fmt.Errorf("cannot create a temporary file next to %s: %w", path, err)
+		return res, fmt.Errorf("cannot create a temporary file next to %s: %w", out, err)
 	}
 	defer os.Remove(tmp.Name())
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return nil, fmt.Errorf("cannot write %s: %w", tmp.Name(), err)
+		return res, fmt.Errorf("cannot write %s: %w", tmp.Name(), err)
 	}
 	if err := tmp.Close(); err != nil {
-		return nil, fmt.Errorf("cannot close %s: %w", tmp.Name(), err)
+		return res, fmt.Errorf("cannot close %s: %w", tmp.Name(), err)
 	}
 	data = nil
 
-	tool, err := FindTool(ctx)
-	if err != nil {
-		return nil, err
+	if len(res.Removed) > 0 {
+		tool, err := FindTool(ctx)
+		if err != nil {
+			return res, err
+		}
+		res.Tool = tool
+		absTmp, err := filepath.Abs(tmp.Name())
+		if err != nil {
+			return res, fmt.Errorf("cannot resolve temporary file path %s: %w", tmp.Name(), err)
+		}
+		args := make([]string, 0, len(res.Removed)+2)
+		for _, s := range res.Removed {
+			args = append(args, "--remove-section="+s)
+		}
+		args = append(args, "--", absTmp)
+		rctx, cancel := context.WithTimeout(ctx, toolTimeout)
+		defer cancel()
+		if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
+			return res, fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
+		}
+		if err := verifyStrippedObject(absTmp, before); err != nil {
+			return res, fmt.Errorf("%s did not produce a clean object, %s not written: %w", filepath.Base(tool), out, err)
+		}
 	}
-	absTmp, err := filepath.Abs(tmp.Name())
-	if err != nil {
-		return nil, fmt.Errorf("cannot resolve temporary file path %s: %w", tmp.Name(), err)
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		return res, fmt.Errorf("cannot chmod %s: %w", tmp.Name(), err)
 	}
-	args := make([]string, 0, len(removed)+2)
-	for _, s := range removed {
-		args = append(args, "--remove-section="+s)
+	if err := os.Rename(tmp.Name(), out); err != nil {
+		return res, fmt.Errorf("cannot replace %s: %w", out, err)
 	}
-	args = append(args, "--", absTmp)
-	rctx, cancel := context.WithTimeout(ctx, toolTimeout)
-	defer cancel()
-	if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("%s %s: %w\n%s", filepath.Base(tool), strings.Join(args, " "), err, output)
-	}
+	return res, nil
+}
 
-	afterData, err := ReadFile(absTmp)
+// verifyStrippedObject re-reads a single stripped object: no disallowed LTO
+// sections remain and every defined global symbol is intact.
+func verifyStrippedObject(path string, globals []string) error {
+	data, err := ReadFile(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	afterSecs, err := ObjectSections(afterData)
+	secs, err := ObjectSections(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s did not produce a readable object, %s not written: %w", filepath.Base(tool), path, err)
+		return err
 	}
-	if len(afterSecs) > 0 {
-		return nil, fmt.Errorf("%s did not produce a clean object, %s not written: still has %s", filepath.Base(tool), path, strings.Join(afterSecs, ", "))
+	if len(secs) > 0 {
+		return fmt.Errorf("object still has %s", strings.Join(secs, ", "))
 	}
-	afterGlobals, err := definedGlobals(afterData)
+	got, err := definedGlobals(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s did not produce a readable object, %s not written: %w", filepath.Base(tool), path, err)
+		return err
 	}
-	if strings.Join(afterGlobals, "\x00") != strings.Join(before, "\x00") {
-		return nil, fmt.Errorf("%s changed the globals %s defines (%d before, %d after)", filepath.Base(tool), path, len(before), len(afterGlobals))
+	if strings.Join(got, "\x00") != strings.Join(globals, "\x00") {
+		return fmt.Errorf("object changed the globals it defines (%d before, %d after)", len(globals), len(got))
 	}
-	if err := os.Chmod(absTmp, 0o644); err != nil {
-		return nil, fmt.Errorf("cannot chmod %s: %w", absTmp, err)
-	}
-	if err := os.Rename(absTmp, path); err != nil {
-		return nil, fmt.Errorf("cannot replace %s: %w", path, err)
-	}
-	return removed, nil
+	return nil
 }
 
 // verifyStripped re-reads the archive objcopy wrote: the same members in the
@@ -638,7 +649,7 @@ func rustObjcopy(ctx context.Context) string {
 		return ""
 	}
 	var host string
-	for _, line := range strings.Split(string(verbose), "\n") {
+	for line := range strings.SplitSeq(string(verbose), "\n") {
 		if h, ok := strings.CutPrefix(line, "host: "); ok {
 			host = strings.TrimSpace(h)
 		}
