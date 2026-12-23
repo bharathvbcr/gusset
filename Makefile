@@ -85,7 +85,7 @@ install: $(INSTALL_BUILD)
 		case "$$d" in *[[:space:]]*) echo "install: '$$d' contains whitespace; pkg-config cannot use it" >&2; exit 1;; esac; \
 	done; \
 	[ -f $(call shq,$(ARCHIVE)) ] || { echo "install: archive $(call shq,$(ARCHIVE)) does not exist" >&2; exit 1; }; \
-	go build -o $(call shq,$(TARGET_DIR))/gussetvet ./tools/gussetvet || exit 1; \
+	go -C tools/gussetvet build -o $(call shq,$(abspath $(TARGET_DIR)))/gussetvet . || exit 1; \
 	install -d $(call shq,$(DESTDIR)$(LIBDIR)) $(call shq,$(DESTDIR)$(INCLUDEDIR)) \
 		$(call shq,$(DESTDIR)$(BINDIR)) $(call shq,$(DESTDIR)$(PKGCONFIGDIR)) || exit 1; \
 	stage_dir=$$(mktemp -d) || exit 1; \
@@ -114,6 +114,7 @@ test: linked-target-dir
 	cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go generate ./internal/ffi
 	go test -v ./...
+	go -C tools/gussetvet test -v ./...
 
 # Fail-closed tiered E2E acceptance suite (tests/e2e, tiers 1-5).
 acceptance:
@@ -155,7 +156,7 @@ UNIFFI_STAGED := $(UNIFFI_STAGED_DIR)/libgusset.a
 
 test-uniffi-link:
 	cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
-	go run ./tools/gussetvet -tags gusset_uniffi_engine examples/uniffi_bindgen_go
+	go -C tools/gussetvet run . -tags gusset_uniffi_engine "$(CURDIR)/examples/uniffi_bindgen_go"
 	umbrella_sha=$$(go run ./tools/gussetseal -stage -o $(UNIFFI_STAGED) $(UNIFFI_UMBRELLA)); \
 	test $${#umbrella_sha} -eq 64 || { echo "cannot stage $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
 	CGO_LDFLAGS="-L$(CURDIR)/$(UNIFFI_STAGED_DIR)" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...

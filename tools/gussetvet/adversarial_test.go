@@ -193,7 +193,7 @@ static void drop(void *p) {
 import "C"
 `,
 			wantLine: "evade.go:5:",
-			wantSub:  "R4: realloc(..., 0)",
+			wantSub:  "R4: realloc in a cgo preamble",
 		},
 		{
 			name: "realloc_zero_cast_and_hex_suffix",
@@ -208,7 +208,7 @@ static void drop(void *p) {
 import "C"
 `,
 			wantLine: "evade.go:5:",
-			wantSub:  "R4: realloc(..., 0)",
+			wantSub:  "R4: realloc in a cgo preamble",
 		},
 		{
 			name: "realloc_zero_parenthesized_commented_multiline",
@@ -225,7 +225,7 @@ import "C"
 import "C"
 `,
 			wantLine: "evade.go:5:",
-			wantSub:  "R4: realloc(..., 0)",
+			wantSub:  "R4: realloc in a cgo preamble",
 		},
 	}
 
@@ -251,9 +251,9 @@ import "C"
 	}
 }
 
-// TestAdversarialR4PreambleNegativeControls ensures the hardened C preamble
+// TestAdversarialR4PreambleNegativeControls ensures the C AST preamble
 // scanner does not produce false positives on comments, strings, *_free
-// exports, non-zero realloc, or struct field/tag names.
+// exports, or struct field/tag names.
 func TestAdversarialR4PreambleNegativeControls(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "clean.go", `package p
@@ -262,8 +262,6 @@ func TestAdversarialR4PreambleNegativeControls(t *testing.T) {
 // // line comment mentioning free(p) and realloc(p, 0)
 // static const char *msg = "free(p) and realloc(p, 0)";
 // struct free { int free; };
-// static void *grow(void *p, size_t n) { return realloc(p, n); }
-// static void *grow64(void *p) { return realloc(p, 64); }
 // static void ok(struct free *s) { s->free = 1; gusset_buf_free(0, 0, 0); }
 import "C"
 `)

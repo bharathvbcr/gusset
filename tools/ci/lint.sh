@@ -139,7 +139,7 @@ step_gofmt() {
 
 step_go_vet() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" go-vet; }
 
-# R5 enforcer.
+# R5/R4/R1 enforcer.
 step_gussetvet() { run_cigate lint -no-summary -root "$PWD" -versions "$here/versions.env" gussetvet; }
 
 step_staticcheck() {

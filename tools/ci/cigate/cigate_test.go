@@ -51,7 +51,7 @@ func TestDiscoverGoModulesAndBuildTagsInRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantMods := []string{".", "bench/r14/host", "bench/seed/esc", "bench/seed/go", "bench/wasm"}
+	wantMods := []string{".", "bench/r14/host", "bench/seed/esc", "bench/seed/go", "bench/wasm", "tools/gussetvet"}
 	if !slices.Equal(mods, wantMods) {
 		t.Fatalf("discoverGoModules = %v, want %v", mods, wantMods)
 	}

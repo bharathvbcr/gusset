@@ -815,6 +815,15 @@ func runGoList(modDir string, env []string) []goListPkg {
 	return pkgs
 }
 
+func isTestdataPath(p string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == "testdata" {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *lintConfig) stepGussetvet() error {
 	files, err := gitTrackedFiles(c.root)
 	if err != nil {
@@ -822,15 +831,19 @@ func (c *lintConfig) stepGussetvet() error {
 	}
 	var exportDirs []string
 	for _, f := range files {
-		if filepath.Base(f) == "exports.txt" {
+		if filepath.Base(f) == "exports.txt" && !isTestdataPath(f) {
 			exportDirs = append(exportDirs, filepath.ToSlash(filepath.Dir(f)))
 		}
 	}
 	sort.Strings(exportDirs)
 
 	gussetvetPkg := filepath.Join(c.toolRoot, "tools", "gussetvet")
+	runGussetvet := func(args ...string) error {
+		cmdArgs := append([]string{"-C", gussetvetPkg, "run", "."}, args...)
+		return c.runCmd(c.root, c.env, "go", cmdArgs...)
+	}
 	if len(exportDirs) == 0 {
-		return c.runCmd(c.root, c.env, "go", "run", gussetvetPkg)
+		return runGussetvet(filepath.Join(c.root, "internal", "ffi"))
 	}
 
 	failed := false
@@ -839,13 +852,13 @@ func (c *lintConfig) stepGussetvet() error {
 		defaultCgo, taggedCgo := discoverCgoShimTags(absDir)
 		if defaultCgo || len(taggedCgo) == 0 {
 			fmt.Fprintf(c.stdout, "  gussetvet [%s] (default)\n", dir)
-			if err := c.runCmd(c.root, c.env, "go", "run", gussetvetPkg, dir); err != nil {
+			if err := runGussetvet(absDir); err != nil {
 				failed = true
 			}
 		}
 		for _, tag := range taggedCgo {
 			fmt.Fprintf(c.stdout, "  gussetvet [%s] (-tags %s)\n", dir, tag)
-			if err := c.runCmd(c.root, c.env, "go", "run", gussetvetPkg, "-tags", tag, dir); err != nil {
+			if err := runGussetvet("-tags", tag, absDir); err != nil {
 				failed = true
 			}
 		}
@@ -859,7 +872,8 @@ func (c *lintConfig) stepGussetvet() error {
 	}
 	for _, mod := range nestedModulesWithoutShim(mods, exportDirs) {
 		fmt.Fprintf(c.stdout, "  gussetvet [%s] (-scan-module)\n", mod)
-		if err := c.runCmd(c.root, c.env, "go", "run", gussetvetPkg, "-scan-module", mod); err != nil {
+		absMod := filepath.Join(c.root, filepath.FromSlash(mod))
+		if err := runGussetvet("-scan-module", absMod); err != nil {
 			failed = true
 		}
 	}
