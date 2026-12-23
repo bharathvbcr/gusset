@@ -12,12 +12,13 @@
 package main
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -51,7 +52,7 @@ func median(samples []benchfile.Sample, unit string) (float64, bool) {
 	if len(vs) == 0 {
 		return 0, false
 	}
-	sort.Float64s(vs)
+	slices.Sort(vs)
 	n := len(vs)
 	if n%2 == 1 {
 		return vs[n/2], true
@@ -341,7 +342,7 @@ func checkCalibrationAgreement(m map[string][]benchfile.Sample) error {
 	for it := range byIters {
 		iterList = append(iterList, it)
 	}
-	sort.Ints(iterList)
+	slices.Sort(iterList)
 
 	for _, it := range iterList {
 		arms := byIters[it]
@@ -352,7 +353,7 @@ func checkCalibrationAgreement(m map[string][]benchfile.Sample) error {
 		for a := range arms {
 			names = append(names, a)
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 
 		// Each name pins its arm's calibration to an interval, not a point:
 		// label() formats with Duration.Microseconds(), which truncates, so
@@ -719,7 +720,8 @@ func main() {
 		fatal(err)
 	}
 
-	simdLegacy, simdMulti, simdCopyIn := loadSIMDFiles()
+	simdMulti, simdNative, simdSSE2 := loadSIMDFiles()
+	simdCopyIn := loadSIMDCopyInFile()
 
 	files := map[string]string{
 		"crossover.svg": crossoverChart(tm, works),
@@ -745,9 +747,35 @@ func main() {
 	// neither could `make docs-check`.
 	stale := writeDocTables(
 		transportFile, linuxTransportFile, scalingRawFile, scalingGusFile,
-		works, linuxWorks, concs, parallel, linuxParallel,
-		simdLegacy, simdMulti, simdCopyIn, *check,
+		works, linuxWorks, concs, parallel, linuxParallel, *check,
 	)
+
+	simdBody := renderSIMDBlock(simdMulti, simdNative, simdSSE2)
+	choosingSIMDBody := simdBody + renderSIMDTable(
+		simdCopyIn,
+		"**Per-call buffer allocation + copy-in (`GussetCopyIn`, AVX2).** Unlike `Gusset (copy)` above (which reuses one `Buffer`), `GussetCopyIn` allocates a fresh `Buffer`, copies input bytes, submits, waits, and frees on every call. Cells show `median (min–max)`.",
+		"Gusset → Rust (zero-copy)",
+	)
+	if writeDocBlock(docPath, simdDocBlockName, choosingSIMDBody, *check) {
+		stale = true
+	}
+
+	vmTransportFile, vmWorks, vmParallel := loadVMTransportCrossover()
+	vmCrossoverBody := renderVMCrossoverBlock(vmTransportFile.ByName, vmWorks, vmParallel)
+	if writeDocBlock(vmReadmePath, vmCrossoverBlock, vmCrossoverBody, *check) {
+		stale = true
+	}
+
+	vmCompletion := mustLoad(filepath.Join(vmResultsDir, "completion-transport.txt"))
+	vmTransportBody := renderVMTransportBlock(vmCompletion)
+	if writeDocBlock(vmReadmePath, vmTransportBlock, vmTransportBody, *check) {
+		stale = true
+	}
+	if writeDocBlock(vmReadmePath, vmSIMDDocBlockName, simdBody, *check) {
+		stale = true
+	}
+
+	files["vm-crossover.svg"] = vmCrossoverChart(vmTransportFile.ByName, vmWorks)
 	for name, body := range files {
 		path := filepath.Join(outDir, name)
 		old, err := os.ReadFile(path)
@@ -806,7 +834,7 @@ func discoverWorks(m map[string][]benchfile.Sample) []workPoint {
 		}
 		out = append(out, workPoint{iters: n, label: humanDuration(parts[1])})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].iters < out[j].iters })
+	slices.SortFunc(out, func(a, b workPoint) int { return cmp.Compare(a.iters, b.iters) })
 	if len(out) < 2 {
 		fatal(fmt.Errorf("found %d work sizes in the committed results; need at least 2", len(out)))
 	}
@@ -839,7 +867,7 @@ func discoverConcurrencies(m map[string][]benchfile.Sample) []int {
 			out = append(out, n)
 		}
 	}
-	sort.Ints(out)
+	slices.Sort(out)
 	if len(out) < 2 {
 		fatal(fmt.Errorf("found %d concurrency levels in the committed results; need at least 2; "+
 			"run `make bench-scaling`", len(out)))
@@ -871,7 +899,7 @@ func resolveOne(dir, glob string) (string, error) {
 	case 0:
 		return "", fmt.Errorf("no %s in %s; run `make bench-crossover` and `make bench-scaling`", glob, dir)
 	}
-	sort.Strings(hits)
+	slices.Sort(hits)
 	names := make([]string, len(hits))
 	for i, h := range hits {
 		names[i] = filepath.Base(h)
@@ -887,15 +915,8 @@ func resolveOne(dir, glob string) (string, error) {
 // -check mode reports whether they are stale. It returns true when stale.
 func writeDocTables(
 	transportFile, linuxTransportFile, scalingRawFile, scalingGusFile *benchfile.File,
-	works, linuxWorks []workPoint, concs []int, parallel, linuxParallel string,
-	simdLegacy, simdMulti, simdCopyIn *benchfile.File, check bool,
+	works, linuxWorks []workPoint, concs []int, parallel, linuxParallel string, check bool,
 ) bool {
-	body := renderDocTables(
-		transportFile, linuxTransportFile, scalingRawFile, scalingGusFile,
-		works, linuxWorks, concs, parallel, linuxParallel,
-	)
-	simdBody := renderSIMDDocBlock(simdLegacy, simdMulti, simdCopyIn)
-
 	doc, err := os.ReadFile(docPath)
 	if err != nil {
 		fatal(err)
@@ -903,26 +924,34 @@ func writeDocTables(
 	if err := checkMixedToolchainHeader(string(doc), transportFile, scalingRawFile); err != nil {
 		fatal(err)
 	}
-	updated, err := docblock.Replace(string(doc), docPath, docBlockName, body)
+	body := renderDocTables(
+		transportFile, linuxTransportFile, scalingRawFile, scalingGusFile,
+		works, linuxWorks, concs, parallel, linuxParallel,
+	)
+	return writeDocBlock(docPath, docBlockName, body, check)
+}
+
+func writeDocBlock(path, blockName, body string, check bool) bool {
+	doc, err := os.ReadFile(path)
 	if err != nil {
 		fatal(err)
 	}
-	updated, err = docblock.Replace(updated, docPath, simdDocBlockName, simdBody)
+	updated, err := docblock.Replace(string(doc), path, blockName, body)
 	if err != nil {
 		fatal(err)
 	}
 	if updated == string(doc) {
-		fmt.Printf("benchplot: %s tables already current\n", docPath)
+		fmt.Printf("benchplot: %s (%s) already current\n", path, blockName)
 		return false
 	}
 	if check {
-		fmt.Fprintf(os.Stderr, "benchplot: %s tables are stale; run `go run ./tools/benchplot`\n", docPath)
+		fmt.Fprintf(os.Stderr, "benchplot: %s (%s) is stale; run `go run ./tools/benchplot`\n", path, blockName)
 		return true
 	}
-	if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("benchplot: rewrote %s tables\n", docPath)
+	fmt.Printf("benchplot: rewrote %s (%s)\n", path, blockName)
 	return false
 }
 
@@ -939,7 +968,7 @@ func renderDocTables(
 	b.WriteString("<!-- Generated by `make docs` (tools/benchplot). Do not edit by hand. -->\n")
 
 	b.WriteString("\n**Cost per call, by how much work the call does (darwin/arm64).** " +
-		"Both transports run a byte-identical Rust loop, so the difference is transport alone. Cells show `median (min–max)`.\n\n")
+		"Medians with 95% confidence intervals (`± %`) and `(min–max)` spread. Both transports run a byte-identical Rust loop, so the difference is transport alone.\n\n")
 	b.WriteString(renderCostTable(tm, works, parallel))
 	b.WriteString("\n" + formatCaption(extractProvenance(transportFile)))
 
@@ -947,27 +976,33 @@ func renderDocTables(
 	b.WriteString(renderCrossover(crossoverArms(tm, works), repLo, repHi, parallel))
 
 	b.WriteString("\n**Cost per call, by how much work the call does (Linux x86-64).** " +
-		"Certified on linux/amd64 under the same 10% calibration-agreement and transport-ordering gates. Cells show `median (min–max)`.\n\n")
+		"Certified on linux/amd64 under the same 10% calibration-agreement and transport-ordering gates. Cells show `median ± 95% CI (min–max)`.\n\n")
 	b.WriteString(renderCostTable(ltm, linuxWorks, linuxParallel))
 	b.WriteString("\n" + formatCaption(extractProvenance(linuxTransportFile)))
 
 	lRepLo, lRepHi := repetitions(ltm, linuxWorks)
 	b.WriteString(renderCrossover(crossoverArms(ltm, linuxWorks), lRepLo, lRepHi, linuxParallel))
 
-	b.WriteString("\n**Cost of concurrency (darwin/arm64).** Medians with `min–max` spread over the committed sweep, each transport in its own process.\n\n")
+	b.WriteString("\n**Cost of concurrency (darwin/arm64).** Medians with 95% confidence intervals (`± %`) and `(min–max)` spread over the committed sweep, each transport in its own process.\n\n")
 	b.WriteString("| in-flight calls | peak threads, cgo | peak threads, Gusset | peak RSS, cgo | peak RSS, Gusset | wall clock, cgo | wall clock, Gusset |\n")
 	b.WriteString("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	name := func(transport string, c int) string {
 		return fmt.Sprintf("BenchmarkThreadScaling/%s/conc%d", transport, c)
 	}
 	for _, c := range concs {
+		rThreadsCI := mustSummarize(rm, name("RawCgo", c), "peakThreads")
+		gThreadsCI := mustSummarize(gm, name("Gusset", c), "peakThreads")
+		rRSSCI := mustSummarize(rm, name("RawCgo", c), "peakRSSmib")
+		gRSSCI := mustSummarize(gm, name("Gusset", c), "peakRSSmib")
+		rTimeCI := mustSummarize(rm, name("RawCgo", c), "ns/op")
+		gTimeCI := mustSummarize(gm, name("Gusset", c), "ns/op")
 		b.WriteString(fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s |\n", c,
-			fmtIntSpread(mustStats(rm, name("RawCgo", c), "peakThreads")),
-			fmtIntSpread(mustStats(gm, name("Gusset", c), "peakThreads")),
-			fmtMiBSpread(mustStats(rm, name("RawCgo", c), "peakRSSmib")),
-			fmtMiBSpread(mustStats(gm, name("Gusset", c), "peakRSSmib")),
-			fmtDurSpread(mustStats(rm, name("RawCgo", c), "ns/op")),
-			fmtDurSpread(mustStats(gm, name("Gusset", c), "ns/op"))))
+			fmtIntCISpread(mustStats(rm, name("RawCgo", c), "peakThreads"), rThreadsCI),
+			fmtIntCISpread(mustStats(gm, name("Gusset", c), "peakThreads"), gThreadsCI),
+			fmtMiBCISpread(mustStats(rm, name("RawCgo", c), "peakRSSmib"), rRSSCI),
+			fmtMiBCISpread(mustStats(gm, name("Gusset", c), "peakRSSmib"), gRSSCI),
+			fmtDurCISpread(mustStats(rm, name("RawCgo", c), "ns/op"), rTimeCI),
+			fmtDurCISpread(mustStats(gm, name("Gusset", c), "ns/op"), gTimeCI)))
 	}
 	b.WriteString("\n" + formatCaption(extractProvenance(scalingRawFile), extractProvenance(scalingGusFile)))
 

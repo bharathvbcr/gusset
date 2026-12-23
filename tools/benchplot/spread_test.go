@@ -94,8 +94,8 @@ func TestRenderCostTableFlagsHighVarianceOutlier(t *testing.T) {
 	table := renderCostTable(m, works, "18 goroutines")
 
 	for _, want := range []string{
-		"16.20 ns (16.00 ns–16.50 ns)",
-		"2.17 µs (2.05 µs–20.02 µs) ⚠ 828.4%",
+		"16.20 ns ± ∞ (16.00 ns–16.50 ns)",
+		"2.17 µs ± 28% (2.05 µs–20.02 µs) ⚠ 828.4%",
 		"**High-variance rows**",
 		"`BenchmarkCrossoverSerial/Gusset/1000it-697ns`",
 		"**828.4%** spread across 10 samples",

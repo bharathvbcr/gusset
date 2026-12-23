@@ -41,7 +41,7 @@ func extractProvenance(f *benchfile.File) fileProvenance {
 	}
 	if f.Env != nil {
 		p.Host = f.Env.Host
-		p.Recorded = recordedDate(f.Env.Recorded)
+		p.Recorded = recordedDate(f.Env.Raw["recorded"])
 		if v := f.Env.Raw["go"]; v != "" {
 			p.GoVersion = strings.TrimPrefix(v, "go")
 		}

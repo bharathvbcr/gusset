@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
@@ -47,7 +47,7 @@ func computeStats(samples []benchfile.Sample, unit string) (sampleStats, bool) {
 	if len(vs) == 0 {
 		return sampleStats{}, false
 	}
-	sort.Float64s(vs)
+	slices.Sort(vs)
 	n := len(vs)
 	var med float64
 	if n%2 == 1 {
@@ -116,6 +116,48 @@ func fmtMiBSpread(s sampleStats) string {
 		return fmt.Sprintf("%.1f MiB", s.med)
 	}
 	cell := fmt.Sprintf("%.1f MiB (%.1f–%.1f)", s.med, s.min, s.max)
+	if s.isHighSpread() {
+		return fmt.Sprintf("%s ⚠ %.1f%%", cell, s.spreadPct())
+	}
+	return cell
+}
+
+// fmtDurCISpread renders a duration median with its 95% confidence interval
+// ("± N%"), min–max sample spread, and high-variance warning marker.
+func fmtDurCISpread(s sampleStats, sum statSummary) string {
+	base := fmtWithCI(fmtDur(s.med), sum)
+	if s.count <= 1 {
+		return base
+	}
+	cell := fmt.Sprintf("%s (%s–%s)", base, fmtDur(s.min), fmtDur(s.max))
+	if s.isHighSpread() {
+		return fmt.Sprintf("%s ⚠ %.1f%%", cell, s.spreadPct())
+	}
+	return cell
+}
+
+// fmtIntCISpread renders an integer metric median with its 95% CI, min–max
+// range, and high-variance warning marker.
+func fmtIntCISpread(s sampleStats, sum statSummary) string {
+	base := fmtWithCI(fmt.Sprintf("%.0f", s.med), sum)
+	if s.count <= 1 {
+		return base
+	}
+	cell := fmt.Sprintf("%s (%.0f–%.0f)", base, s.min, s.max)
+	if s.isHighSpread() {
+		return fmt.Sprintf("%s ⚠ %.1f%%", cell, s.spreadPct())
+	}
+	return cell
+}
+
+// fmtMiBCISpread renders a MiB metric median with its 95% CI, min–max range,
+// and high-variance warning marker.
+func fmtMiBCISpread(s sampleStats, sum statSummary) string {
+	base := fmtWithCI(fmt.Sprintf("%.1f MiB", s.med), sum)
+	if s.count <= 1 {
+		return base
+	}
+	cell := fmt.Sprintf("%s (%.1f–%.1f)", base, s.min, s.max)
 	if s.isHighSpread() {
 		return fmt.Sprintf("%s ⚠ %.1f%%", cell, s.spreadPct())
 	}
