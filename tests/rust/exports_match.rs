@@ -91,6 +91,9 @@ fn defined_symbols(nm: &Path, lib: &Path) -> Result<BTreeSet<String>, String> {
     Ok(found)
 }
 
+// Guards R1 against symbol-lowering regressions (including Rust 1.102.0 lowering
+// `#[no_mangle]` to `#[symbol_name]` and `#[link_name]`) so the shipped archive
+// always exports the exact 17 `extern "C"` names in `internal/ffi/exports.txt`.
 #[test]
 fn test_exports_match_list() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
