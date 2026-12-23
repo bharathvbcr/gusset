@@ -3,14 +3,15 @@
 [Documentation Hub](README.md) · [Why Gusset is Needed](why.md) · [Adoption Guide](adoption.md)
 
 Gusset supports **linux-gnu, linux-musl and macOS**. `crates/gusset/src/lib.rs`
-fails the build with a named error on any other target, including Windows and
-other unix systems, rather than letting it fail deep inside `pool::sys` with a
-pile of missing `libc` symbols. The Go side enforces the same allow-list
-(`//go:build (linux || darwin) && cgo` in `internal/ffi/ffi.go` and
-`//go:build !(linux || darwin) || !cgo` in `internal/ffi/unsupported.go`): a Go
-build with `CGO_ENABLED=0`, `CGO_ENABLED=bindings`, or any `GOOS` other than
-`linux` or `darwin` (including Windows, FreeBSD, OpenBSD, NetBSD, illumos,
-Solaris, and AIX) fails at compile time with
+fails the build with a named error on any other target, including Windows,
+WebAssembly/WASI, and other unix systems, rather than letting it fail deep
+inside `pool::sys` with a pile of missing `libc` symbols. The Go side enforces
+the same allow-list (`//go:build (linux || darwin) && cgo` in
+`internal/ffi/ffi.go` and `//go:build !(linux || darwin) || !cgo` in
+`internal/ffi/unsupported.go`): a Go build with `CGO_ENABLED=0`,
+`CGO_ENABLED=bindings`, or any `GOOS` other than `linux` or `darwin` (including
+`windows`, `wasip1`, FreeBSD, OpenBSD, NetBSD, illumos, Solaris, and AIX) fails
+at compile time with
 `gusset requires CGO_ENABLED=1 on Linux or macOS; see docs/platforms.md`.
 
 ### Go 1.28 `CGO_ENABLED=bindings` status
@@ -39,8 +40,18 @@ completion path works there.
 | `x86_64-unknown-linux-gnu` | supported | `unit`, `race`, `soak`, `cgocheck2`, `memlimit`, `lint`, `bench`, `fuzz`, `r14`, `adopter`, the two floor jobs; nightly `sanitizer` (ASan), `miri`, `hammer`, `hammer-heap` (runtime) |
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
 | `x86_64-unknown-linux-musl` | supported for what CI checks: a release build, the deep-recursion and thread-cap soak tests, the worker stack-size read-back, and the R14 sealed-staticlib harness. The rest of the Go and Rust suites does not run on musl | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `worker_stack_is_explicitly_sized_not_inherited`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`) (runtime); `cross` (compile) |
-| `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error |
-| other unix (FreeBSD, OpenBSD, NetBSD, illumos, Solaris, AIX, …) | **not supported** | Rust and Go builds fail with a named error |
+| `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error (`cross`) |
+| other unix (FreeBSD, OpenBSD, NetBSD, illumos, Solaris, AIX, …) | **not supported** | Rust and Go builds fail with the named error (`cross`) |
+| `wasm32-unknown-unknown`, `wasm32-wasip1` | **not supported** | Rust build fails with the named error (`cross`) |
+| `GOOS=wasip1 GOARCH=wasm` | **not supported** | Go build fails with the named error (`cross`) |
+
+WebAssembly and WASI targets are out of scope by construction: neither
+`wasm32-unknown-unknown` nor WASI provides POSIX pipes, `sigaltstack`, or
+pthread stack accounting. The [Go 1.28 release notes](https://go.dev/doc/go1.28)
+and [Go issue #63131](https://github.com/golang/go/issues/63131) add 32-bit
+`GOARCH=wasm32` on `GOOS=wasip1`; that target stays unsupported for the same
+reason. See [Why Gusset is Needed](why.md) for the Wasm sandbox fault-domain
+trade-off and measured `wazero` comparison.
 
 A job runs only where this table says. In particular macOS does not run
 `race`, `cgocheck2`, `memlimit`, `lint` or `bench` (the committed darwin
