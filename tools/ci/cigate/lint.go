@@ -43,6 +43,7 @@ var forbiddenPatterns = []struct {
 }{
 	{"//go:" + "link" + "name", "linkname forbidden (R13)", false},
 	{"asmcgo" + "call", "asmcgo" + "call forbidden (R13)", true},
+	{"pure" + "go", "pure" + "go forbidden (R13)", true},
 	{"cgocheck" + "=0", "GODEBUG cgocheck" + "=0 forbidden", false},
 	{"invalidptr" + "=0", "GODEBUG invalidptr" + "=0 forbidden", false},
 	{"//" + "nolint", "//" + "nolint is not honored by staticcheck; use //lint:ignore <CHECK> <reason>", false},
@@ -1033,7 +1034,7 @@ var commentLineRe = regexp.MustCompile(`^[^:]+:\d+:\s*//`)
 func (c *lintConfig) stepForbiddenPatterns() error {
 	failed := false
 	for _, p := range forbiddenPatterns {
-		cmd := exec.Command("git", "grep", "-nF", "-e", p.pattern, "--", "*.go", "*.rs")
+		cmd := exec.Command("git", "grep", "-nF", "-e", p.pattern, "--", "*.go", "*.rs", ":(glob)**/go.mod")
 		cmd.Dir = c.root
 		cmd.Env = c.env
 		out, err := cmd.Output()
