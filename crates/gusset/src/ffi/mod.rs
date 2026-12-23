@@ -218,10 +218,7 @@ fn append_frame(buf: &mut Vec<u8>, meta: LogRecordMeta, msg: &str) {
     }
     let bytes = if msg.len() > max_payload {
         flags |= LOG_FLAG_TRUNCATED;
-        let mut end = max_payload;
-        while end > 0 && !msg.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = msg.floor_char_boundary(max_payload);
         &msg.as_bytes()[..end]
     } else {
         msg.as_bytes()

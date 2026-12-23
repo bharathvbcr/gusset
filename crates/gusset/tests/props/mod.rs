@@ -86,11 +86,7 @@ pub fn check_truncate(fill: &[u8], len_hint: u32) {
         s.push_str(&unit);
     }
     // Trim back to near the target on a char boundary.
-    let mut cut = target.min(s.len());
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s.truncate(cut);
+    s.truncate(s.floor_char_boundary(target));
     check_truncate_str(s);
 }
 
@@ -158,10 +154,7 @@ struct LogModel {
 impl LogModel {
     fn append(&mut self, line: &str) {
         let max_payload = gusset::ffi::LOG_FRAME_MAX_LEN - gusset::ffi::LOG_FRAME_HEADER_LEN;
-        let mut end = line.len().min(max_payload);
-        while end > 0 && !line.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = line.floor_char_boundary(max_payload);
         let msg = line.as_bytes()[..end].to_vec();
         let frame_len = gusset::ffi::LOG_FRAME_HEADER_LEN + msg.len();
         while self.total_bytes + frame_len > LOG_RING_CAPACITY {
@@ -514,7 +507,7 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
     let mut h = header_from(header_bytes);
     // Keep the flags space interesting: mostly known bits, sometimes others.
     if header_bytes.get(40).is_none_or(|b| b & 7 != 0) {
-        h.flags &= 3;
+        h.flags &= gusset::header::GUSSET_FLAGS_KNOWN;
     }
     // Long deadlines only: a short one races the pre-dispatch check, which is
     // correct behaviour but not what this property is about.
@@ -534,12 +527,20 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
     let mut rig = rig(with_ring).lock().unwrap_or_else(|e| e.into_inner());
     let ticket = match rig.handle.submit(h, &input, 0) {
         Err(e) => {
-            assert!(h.flags & !3 != 0, "known flags {:#x} refused: {e}", h.flags);
+            assert!(
+                h.flags & !gusset::header::GUSSET_FLAGS_KNOWN != 0,
+                "known flags {:#x} refused: {e}",
+                h.flags
+            );
             assert!(e.contains("unknown CallHeader flag"), "{e}");
             return;
         }
         Ok(t) => {
-            assert!(h.flags & !3 == 0, "unknown flags {:#x} accepted", h.flags);
+            assert!(
+                h.flags & !gusset::header::GUSSET_FLAGS_KNOWN == 0,
+                "unknown flags {:#x} accepted",
+                h.flags
+            );
             t
         }
     };

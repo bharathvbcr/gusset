@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os/exec"
 	"strings"
 	"sync"
@@ -44,11 +45,17 @@ const supervisorIDCeiling uint64 = 1 << 63
 // than StallTimeout is indistinguishable from a wedge and is retired. Default
 // 30 seconds (defaultStallTimeout). A caller that passes context.Background
 // and never abandons is not bounded by this rule; Close is its bound.
+// InitialBackoff and MaxBackoff bound exponential delay before a restart
+// attempt. Zero disables backoff (the default). When InitialBackoff > 0, the
+// k-th in-window restart sleeps InitialBackoff * 2^(k-1), capped at MaxBackoff
+// (or InitialBackoff when MaxBackoff is zero). Negative values are refused.
 type Policy struct {
-	MaxRestarts  int
-	Window       time.Duration
-	StartTimeout time.Duration
-	StallTimeout time.Duration
+	MaxRestarts    int
+	Window         time.Duration
+	StartTimeout   time.Duration
+	StallTimeout   time.Duration
+	InitialBackoff time.Duration
+	MaxBackoff     time.Duration
 }
 
 const (
@@ -66,6 +73,7 @@ var (
 	errNegRestarts = errors.New("isolate: MaxRestarts must not be negative")
 	errZeroWindow  = errors.New("isolate: Window must be positive")
 	errNegTimeout  = errors.New("isolate: StartTimeout and StallTimeout must not be negative")
+	errNegBackoff  = errors.New("isolate: InitialBackoff and MaxBackoff must not be negative")
 	errNilFactory  = errors.New("isolate: nil factory")
 	errNoCommand   = errors.New("isolate: factory returned no command")
 	errTicketSpace = errors.New("isolate: ticket id space exhausted; refusing to wrap onto a live id")
@@ -144,6 +152,7 @@ type startAttempt struct {
 	g       *generation
 	err     error
 	prepaid bool // the restart this attempt uses was charged when its predecessor died
+	backoff time.Duration
 }
 
 // Supervise returns a supervisor that starts nothing until the first Call or
@@ -168,6 +177,9 @@ func Supervise(ctx context.Context, factory Factory, policy Policy, opts ...Opti
 	}
 	if policy.StartTimeout < 0 || policy.StallTimeout < 0 {
 		return nil, errNegTimeout
+	}
+	if policy.InitialBackoff < 0 || policy.MaxBackoff < 0 {
+		return nil, errNegBackoff
 	}
 	if policy.StartTimeout == 0 {
 		policy.StartTimeout = defaultStartTimeout
@@ -236,7 +248,7 @@ func supervisedRefusal(err error) error {
 // returned; a retirement during the call is not a second Start, and the
 // payload is not written again.
 func (s *Supervisor) Call(ctx context.Context, in []byte) ([]byte, error) {
-	if s == nil {
+	if s == nil || s.ctx == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	id, err := s.Submit(ctx, in)
@@ -255,27 +267,30 @@ func (s *Supervisor) Call(ctx context.Context, in []byte) ([]byte, error) {
 // Close. Ticket ids are the supervisor's. The child id stays inside this
 // process and is what Proc.Wait, Proc.Discard, and the cancel frame use.
 func (s *Supervisor) Submit(ctx context.Context, in any) (uint64, error) {
-	if s == nil {
+	if s == nil || s.ctx == nil {
 		return 0, gusset.ErrNilHandle
 	}
 	if ctx == nil {
 		return 0, gusset.ErrNilContext
 	}
-	if err := validateInput(in); err != nil {
+	payload, err := decodeInput(in)
+	if err != nil {
 		return 0, err
+	}
+	if len(payload) > maxInlineInput {
+		return 0, gusset.ErrInputTooLarge
 	}
 	g, err := s.ensure(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return s.submitVia(ctx, in, g)
+	return s.submitVia(ctx, payload, g)
 }
 
-// submitVia sends in to g and registers the ticket. A generation that refuses
-// the job unsent because it is dying is replaced by one more ensure and one
-// more attempt; there is no second retry.
-func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation) (uint64, error) {
-	payload, _ := in.([]byte)
+// submitVia sends payload to g and registers the ticket. A generation that
+// refuses the job unsent because it is dying is replaced by one more ensure and
+// one more attempt; there is no second retry.
+func (s *Supervisor) submitVia(ctx context.Context, payload []byte, g *generation) (uint64, error) {
 	child, unsent, err := g.proc.submitCounted(ctx, payload)
 	if err != nil && unsent && errors.Is(err, gusset.ErrPoisoned) && ctx.Err() == nil {
 		var gerr error
@@ -305,32 +320,13 @@ func (s *Supervisor) submitVia(ctx context.Context, in any, g *generation) (uint
 	return id, nil
 }
 
-func validateInput(in any) error {
-	switch v := in.(type) {
-	case []byte:
-		if len(v) > maxInlineInput {
-			return gusset.ErrInputTooLarge
-		}
-		return nil
-	case nil:
-		return nil
-	case *gusset.Buffer:
-		if v == nil {
-			return gusset.ErrNilBuffer
-		}
-		return ErrBufferUnsupported
-	default:
-		return errors.New("gusset: input must be []byte or *Buffer")
-	}
-}
-
 // Wait waits for the supervisor ticket. A result stored on a retired
 // generation is still returned. A ticket with no stored result and no
 // in-flight response fails with that generation's error, without the advice to
 // Close (supervisedRefusal): the next call is served by a replacement. The
 // cancel frame, when the deadline wins, carries the child id.
 func (s *Supervisor) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
-	if s == nil {
+	if s == nil || s.ctx == nil {
 		return nil, gusset.ErrNilHandle
 	}
 	if ctx == nil {
@@ -356,7 +352,7 @@ func (s *Supervisor) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 
 // Discard gives up the supervisor ticket and the child ticket under it.
 func (s *Supervisor) Discard(ticket uint64) error {
-	if s == nil {
+	if s == nil || s.ctx == nil {
 		return gusset.ErrNilHandle
 	}
 	s.mu.Lock()
@@ -382,7 +378,7 @@ func (s *Supervisor) Discard(ticket uint64) error {
 // A Start that is already running is cancelled with the lifetime context and
 // its process is not left behind. A second Close waits for the first.
 func (s *Supervisor) Close() error {
-	if s == nil {
+	if s == nil || s.ctx == nil {
 		return gusset.ErrNilHandle
 	}
 	s.mu.Lock()
@@ -507,12 +503,13 @@ func (s *Supervisor) ensure(ctx context.Context) (*generation, error) {
 			}
 		}
 		now := s.now()
-		if s.everAttempted && !s.prepaid && s.inWindowLocked(now) >= s.policy.MaxRestarts {
+		inWindow := s.inWindowLocked(now)
+		if s.everAttempted && !s.prepaid && inWindow >= s.policy.MaxRestarts {
 			err := budgetExhausted(s.policy)
 			s.mu.Unlock()
 			return nil, err
 		}
-		att := s.beginAttemptLocked()
+		att := s.beginAttemptLocked(inWindow)
 		s.mu.Unlock()
 		go s.finishAttempt(att)
 		return s.waitAttempt(ctx, att)
@@ -534,12 +531,57 @@ func (s *Supervisor) waitAttempt(ctx context.Context, att *startAttempt) (*gener
 	}
 }
 
-func (s *Supervisor) beginAttemptLocked() *startAttempt {
-	att := &startAttempt{done: make(chan struct{}), prepaid: s.prepaid}
+func (p Policy) backoffDelay(inWindow int) time.Duration {
+	if p.InitialBackoff <= 0 || inWindow <= 0 {
+		return 0
+	}
+	capDelay := p.MaxBackoff
+	if capDelay == 0 {
+		capDelay = p.InitialBackoff
+	}
+	delay := p.InitialBackoff
+	if delay >= capDelay {
+		return capDelay
+	}
+	for step := 1; step < inWindow; step++ {
+		if delay > math.MaxInt64/2 {
+			return capDelay
+		}
+		delay *= 2
+		if delay >= capDelay {
+			return capDelay
+		}
+	}
+	return delay
+}
+
+func (s *Supervisor) beginAttemptLocked(inWindow int) *startAttempt {
+	var delay time.Duration
+	if s.everAttempted && s.policy.InitialBackoff > 0 {
+		delay = s.policy.backoffDelay(inWindow)
+	}
+	att := &startAttempt{
+		done:    make(chan struct{}),
+		prepaid: s.prepaid,
+		backoff: delay,
+	}
 	s.prepaid = false
 	s.attempt = att
 	s.everAttempted = true
 	return att
+}
+
+// callFactory invokes the caller-supplied Factory and turns any panic into an
+// error so a panicking factory fails the attempt cleanly instead of crashing
+// the host process.
+func (s *Supervisor) callFactory() (cmd *exec.Cmd, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			cmd = nil
+			err = fmt.Errorf("isolate: factory panicked: %v", r)
+		}
+	}()
+	return s.factory()
 }
 
 // finishAttempt is the one Start for this attempt. It does not set Pdeathsig
@@ -551,7 +593,26 @@ func (s *Supervisor) finishAttempt(att *startAttempt) {
 		s.finishStart(att, nil, s.currentStopErr(), false)
 		return
 	}
-	cmd, err := s.factory()
+	if att.backoff > 0 {
+		timer := time.NewTimer(att.backoff)
+		select {
+		case <-timer.C:
+		case <-s.ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			s.finishStart(att, nil, s.currentStopErr(), false)
+			return
+		}
+		if s.blocked() {
+			s.finishStart(att, nil, s.currentStopErr(), false)
+			return
+		}
+	}
+	cmd, err := s.callFactory()
 	if err == nil && cmd == nil {
 		err = errNoCommand
 	}

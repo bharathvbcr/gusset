@@ -1,6 +1,6 @@
 module github.com/bharathvbcr/gusset/contrib/otel
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/bharathvbcr/gusset v0.0.0
