@@ -29,30 +29,111 @@ func (s *stubCarrier) SpanID() [8]byte {
 	return s.span
 }
 
+type flagsCarrier struct {
+	stubCarrier
+	flags      byte
+	panicFlags bool
+}
+
+func (f *flagsCarrier) TraceFlags() byte {
+	if f.panicFlags {
+		panic("flags boom")
+	}
+	return f.flags
+}
+
+type sampledCarrier struct {
+	stubCarrier
+	sampled      bool
+	panicSampled bool
+}
+
+func (s *sampledCarrier) IsSampled() bool {
+	if s.panicSampled {
+		panic("sampled boom")
+	}
+	return s.sampled
+}
+
+type bothFlagsAndSampledCarrier struct {
+	flagsCarrier
+	sampled bool
+}
+
+func (b *bothFlagsAndSampledCarrier) IsSampled() bool {
+	return b.sampled
+}
+
 func TestReadTraceCarrier(t *testing.T) {
 	wantTrace := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	wantSpan := [8]byte{0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8}
 
-	tid, sid, err := ReadTraceCarrier(&stubCarrier{trace: wantTrace, span: wantSpan})
+	tid, sid, flags, err := ReadTraceCarrier(&stubCarrier{trace: wantTrace, span: wantSpan})
 	if err != nil {
 		t.Fatalf("valid carrier: unexpected error %v", err)
 	}
-	if tid != wantTrace || sid != wantSpan {
-		t.Fatalf("got (%x, %x), want (%x, %x)", tid, sid, wantTrace, wantSpan)
+	if tid != wantTrace || sid != wantSpan || flags != 0 {
+		t.Fatalf("got (%x, %x, 0x%02x), want (%x, %x, 0x00)", tid, sid, flags, wantTrace, wantSpan)
 	}
 
-	if _, _, err := ReadTraceCarrier(&stubCarrier{panicTrace: true}); err == nil ||
+	tid, sid, flags, err = ReadTraceCarrier(&flagsCarrier{
+		stubCarrier: stubCarrier{trace: wantTrace, span: wantSpan},
+		flags:       0x03,
+	})
+	if err != nil || tid != wantTrace || sid != wantSpan || flags != 0x03 {
+		t.Fatalf("flags carrier: got (%x, %x, 0x%02x, %v), want flags 0x03", tid, sid, flags, err)
+	}
+
+	_, _, flags, err = ReadTraceCarrier(&sampledCarrier{
+		stubCarrier: stubCarrier{trace: wantTrace, span: wantSpan},
+		sampled:     true,
+	})
+	if err != nil || flags != 0x01 {
+		t.Fatalf("sampled=true carrier: got (0x%02x, %v), want (0x01, nil)", flags, err)
+	}
+
+	_, _, flags, err = ReadTraceCarrier(&sampledCarrier{
+		stubCarrier: stubCarrier{trace: wantTrace, span: wantSpan},
+		sampled:     false,
+	})
+	if err != nil || flags != 0x00 {
+		t.Fatalf("sampled=false carrier: got (0x%02x, %v), want (0x00, nil)", flags, err)
+	}
+
+	// TraceFlagsCarrier takes precedence over IsSampled.
+	_, _, flags, err = ReadTraceCarrier(&bothFlagsAndSampledCarrier{
+		flagsCarrier: flagsCarrier{
+			stubCarrier: stubCarrier{trace: wantTrace, span: wantSpan},
+			flags:       0x00,
+		},
+		sampled: true,
+	})
+	if err != nil || flags != 0x00 {
+		t.Fatalf("both carrier: got (0x%02x, %v), want (0x00, nil)", flags, err)
+	}
+
+	if _, _, _, err := ReadTraceCarrier(&stubCarrier{panicTrace: true}); err == nil ||
 		err.Error() != "gusset: trace carrier *callctx.stubCarrier panicked: trace boom" {
 		t.Fatalf("panicking TraceID: got %v", err)
 	}
 
-	if _, _, err := ReadTraceCarrier(&stubCarrier{panicSpan: true}); err == nil ||
+	if _, _, _, err := ReadTraceCarrier(&stubCarrier{panicSpan: true}); err == nil ||
 		err.Error() != "gusset: trace carrier *callctx.stubCarrier panicked: span boom" {
 		t.Fatalf("panicking SpanID: got %v", err)
 	}
 
+	if _, _, _, err := ReadTraceCarrier(&flagsCarrier{panicFlags: true}); err == nil ||
+		err.Error() != "gusset: trace carrier *callctx.flagsCarrier panicked: flags boom" {
+		t.Fatalf("panicking TraceFlags: got %v", err)
+	}
+
+	if _, _, _, err := ReadTraceCarrier(&sampledCarrier{panicSampled: true}); err == nil ||
+		err.Error() != "gusset: trace carrier *callctx.sampledCarrier panicked: sampled boom" {
+		t.Fatalf("panicking IsSampled: got %v", err)
+	}
+
 	var typedNil *stubCarrier
-	if _, _, err := ReadTraceCarrier(typedNil); err == nil ||
+	if _, _, _, err := ReadTraceCarrier(typedNil); err == nil ||
 		!strings.HasPrefix(err.Error(), "gusset: trace carrier *callctx.stubCarrier panicked: ") {
 		t.Fatalf("typed-nil carrier: got %v", err)
 	}

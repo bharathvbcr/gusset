@@ -18,19 +18,38 @@ type TraceCarrier interface {
 	SpanID() [8]byte
 }
 
-// ReadTraceCarrier reads the carrier's trace and span IDs, converting any
-// panic in its methods (including typed-nil receivers) into an error.
+// TraceFlagsCarrier is the structural interface satisfied by trace carriers
+// that also provide W3C trace-flags (including gusset.TraceFlagsCarrier).
+type TraceFlagsCarrier interface {
+	TraceCarrier
+	TraceFlags() byte
+}
+
+// ReadTraceCarrier reads the carrier's trace ID, span ID, and W3C trace-flags
+// byte, converting any panic in its methods (including typed-nil receivers)
+// into an error.
+//
+// If sc implements TraceFlagsCarrier, its TraceFlags() byte is returned.
+// Otherwise, if sc implements interface{ IsSampled() bool } and IsSampled()
+// returns true, 0x01 is returned; otherwise 0x00.
 //
 // Returning values rather than writing through a pointer keeps the caller's
 // header on the stack, and the single non-loop defer is open-coded so the hot
 // path stays allocation-free.
-func ReadTraceCarrier(sc TraceCarrier) (traceID [16]byte, spanID [8]byte, err error) {
+func ReadTraceCarrier(sc TraceCarrier) (traceID [16]byte, spanID [8]byte, traceFlags byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("gusset: trace carrier %T panicked: %v", sc, r)
 		}
 	}()
-	return sc.TraceID(), sc.SpanID(), nil
+	traceID = sc.TraceID()
+	spanID = sc.SpanID()
+	if fc, ok := sc.(TraceFlagsCarrier); ok {
+		traceFlags = fc.TraceFlags()
+	} else if s, ok := sc.(interface{ IsSampled() bool }); ok && s.IsSampled() {
+		traceFlags = 0x01
+	}
+	return traceID, spanID, traceFlags, nil
 }
 
 // ParseOpcode converts a context opcode value into a uint32.
