@@ -60,6 +60,9 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bits 8..15: W3C Trace Context 8-bit trace-flags byte (bit 8 is sampled, 0x01). */
+#define GUSSET_FLAG_TRACE_FLAGS_SHIFT 8u
+#define GUSSET_FLAG_TRACE_FLAGS_MASK (255u << 8)
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u

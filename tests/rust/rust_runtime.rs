@@ -4,10 +4,13 @@
 //! the pre-fix code; the comment on each names the failure it reproduces.
 //!
 //! These run in one test binary and share process globals, so no test here touches
-//! the shutdown flag or registers an engine handler. Those live in their own test
-//! binaries (`rust_shutdown.rs`, and the adopter test in `crates/gusset-example`)
-//! precisely because a global that one test mutates is a global every parallel test
-//! in the same binary observes.
+//! the shutdown flag, registers an engine handler, or asserts on a descriptor
+//! *number* after closing it. Those live in their own test binaries
+//! (`rust_shutdown.rs`, `rust_fd_ownership.rs`, and the adopter test in
+//! `crates/gusset-example`) precisely because a global that one test mutates is a
+//! global every parallel test in the same binary observes, and the descriptor
+//! table is one: a number one test frees is the next number another test's
+//! `pipe()` is handed.
 
 #![cfg(unix)]
 
@@ -18,12 +21,7 @@ use gusset::pool::{Handle, MAX_POOL_SIZE};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{make_pipe, read_ticket_within, Must};
-
-/// Reports whether a descriptor number is currently open in this process.
-fn fd_is_open(fd: i32) -> bool {
-    unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
-}
+use common::{make_pipe, read_ticket_within, still_the_same_pipe, Must};
 
 /// Pool size came straight from a caller argument with no ceiling. Each worker is an
 /// OS thread with an 8 MiB stack, so `WithPoolSize(1 << 20)` was a request for a
@@ -44,61 +42,17 @@ fn open_rejects_pool_size_above_maximum() {
         }
     }
 
-    // The refusal must leave the caller's descriptors untouched.
-    assert!(fd_is_open(w), "refused open must not close the write fd");
-    assert!(fd_is_open(r), "refused open must not close the read fd");
+    // The refusal must leave the caller's descriptors untouched. Identity, not
+    // liveness: a closed number reused by a parallel test would pass a liveness
+    // check against the very bug this guards.
+    assert!(
+        still_the_same_pipe(w, r),
+        "refused open must not close either end of the caller's pipe"
+    );
 
     unsafe {
         libc::close(r);
         libc::close(w);
-    }
-}
-
-/// `Handle` used to take the write descriptor at construction, so an `open` that
-/// failed after the `Arc` existed ran `Drop` -> `close` -> `close(fd)` on a
-/// descriptor the caller still owned and would close itself. Double-closing an fd
-/// number shuts whatever unrelated file has since been handed that number.
-///
-/// The descriptor is now published only once `open` has fully succeeded, and `close`
-/// takes it back with a swap, so it is released exactly once and only by the owner.
-#[test]
-fn descriptor_ownership_transfers_only_on_successful_open() {
-    // A rejected open leaves the descriptor with the caller.
-    let (r1, w1) = make_pipe();
-    assert!(Handle::open((MAX_POOL_SIZE + 1) as u32, w1).is_err());
-    assert!(
-        fd_is_open(w1),
-        "a handle that never opened must not close the caller's descriptor"
-    );
-    unsafe {
-        libc::close(r1);
-        libc::close(w1);
-    }
-
-    // A successful open takes ownership, and close releases it exactly once.
-    let (r2, w2) = make_pipe();
-    let handle = match Handle::open(2, w2) {
-        Ok(h) => h,
-        Err(e) => panic!("open failed: {}", e),
-    };
-    assert!(fd_is_open(w2), "an open handle owns a live descriptor");
-
-    assert!(handle.close().is_ok());
-    assert!(
-        !fd_is_open(w2),
-        "close must release the completion pipe descriptor"
-    );
-
-    // Second close, and the Drop that follows, must not close it again.
-    assert!(handle.close().is_ok());
-    drop(handle);
-    assert!(
-        !fd_is_open(w2),
-        "descriptor must stay closed, not be closed twice"
-    );
-
-    unsafe {
-        libc::close(r2);
     }
 }
 
@@ -113,28 +67,30 @@ fn submit_rejects_unknown_header_flags() {
         Err(e) => panic!("open failed: {}", e),
     };
 
-    // No such bit in this ABI version.
-    let header = CallHeader {
-        flags: 1 << 31,
-        ..Default::default()
-    };
-    match handle.submit(header, &[0u8], 0) {
-        Ok(_) => panic!("an unknown flag bit must be refused, not ignored"),
-        Err(e) => assert!(
-            e.contains("unknown CallHeader flag"),
-            "error should name the offending bits, got: {}",
-            e
-        ),
+    // Bits outside GUSSET_FLAGS_KNOWN (2..=7 and 16..=31) must be refused.
+    for bit in [2u32, 7, 16, 31] {
+        let header = CallHeader {
+            flags: 1 << bit,
+            ..Default::default()
+        };
+        match handle.submit(header, &[0u8], 0) {
+            Ok(_) => panic!("unknown flag bit {bit} must be refused, not ignored"),
+            Err(e) => assert!(
+                e.contains("unknown CallHeader flag"),
+                "error for bit {bit} should name the offending bits, got: {}",
+                e
+            ),
+        }
     }
 
-    // The known bit is accepted, so the check rejects the unknown rather than all.
+    // Known bits (including all 8 W3C trace-flags bits 8..=15) are accepted.
     let known = CallHeader {
-        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | gusset::header::GUSSET_FLAG_TRACE_FLAGS_MASK,
         ..Default::default()
     };
     match handle.submit(known, &[0u8], 0) {
         Ok(_) => {}
-        Err(e) => panic!("known flag bit must be accepted: {}", e),
+        Err(e) => panic!("known flag bits must be accepted: {}", e),
     }
 
     assert!(handle.close().is_ok());

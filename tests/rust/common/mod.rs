@@ -72,6 +72,63 @@ pub fn make_pipe() -> (i32, i32) {
     (fds[0], fds[1])
 }
 
+/// True when `write_fd` is open *and still refers to the same pipe as
+/// `read_fd`*.
+///
+/// `fcntl(F_GETFD)` alone is not enough: a descriptor number that Gusset closed
+/// can be handed straight back out by a later `open` in another thread, and the
+/// check would then pass against exactly the bug it exists to catch. Writing a
+/// sentinel and reading it off the far end tests identity, not just liveness.
+/// The pipe must hold no unread bytes, or the read returns those instead.
+#[cfg(unix)]
+pub fn still_the_same_pipe(write_fd: i32, read_fd: i32) -> bool {
+    let out: [u8; 1] = [0xA5];
+    // SAFETY: writing one byte from a valid stack buffer to a candidate fd.
+    let n = unsafe { libc::write(write_fd, out.as_ptr() as *const libc::c_void, 1) };
+    if n != 1 {
+        return false;
+    }
+    let mut back = [0u8; 1];
+    // SAFETY: reading one byte into a valid stack buffer.
+    let n = unsafe { libc::read(read_fd, back.as_mut_ptr() as *mut libc::c_void, 1) };
+    n == 1 && back[0] == 0xA5
+}
+
+/// True when every write end of the pipe behind `read_fd` is closed, which a
+/// read reports as end of file once the unread bytes are drained.
+///
+/// This is the release check that survives descriptor-number reuse. Asking
+/// whether the write end's *number* is still open fails spuriously when a
+/// parallel test's `pipe()` is handed that number the moment it is freed; end
+/// of file on the read end is a property of this pipe alone. It also fails if
+/// any copy of the write end survives (a `dup` the code under test kept), which
+/// the number check could not see. `read_fd` is left non-blocking.
+#[cfg(unix)]
+pub fn write_end_released(read_fd: i32) -> bool {
+    // SAFETY: F_GETFL/F_SETFL on a descriptor the caller owns.
+    let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+    assert!(flags != -1, "F_GETFL on the read end failed");
+    // SAFETY: as above; only O_NONBLOCK is added.
+    let rc = unsafe { libc::fcntl(read_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert!(rc != -1, "F_SETFL O_NONBLOCK on the read end failed");
+    let mut buf = [0u8; 256];
+    loop {
+        // SAFETY: reading into a valid stack buffer of the length passed.
+        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n == 0 {
+            return true;
+        }
+        if n > 0 {
+            continue;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK => return false,
+            other => panic!("read on the pipe's read end failed: {other:?}"),
+        }
+    }
+}
+
 /// Reads one completion ticket, failing the test if none arrives within
 /// [`TICKET_WAIT`] or the pipe closes first.
 #[cfg(unix)]
