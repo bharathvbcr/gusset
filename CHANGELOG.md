@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`Submit` no longer holds a pool permit while it waits at the `WithMaxUncollected` ceiling, and closing or poisoning the handle wakes it at once (`submit.go`, `handle.go`, `drain.go`).** A submitter that is told a slot is free and then loses its context passes the wake to the next one.
+- **`NewBuffer` latches the poisoned state when the allocation panics in Rust (`buffer.go`).**
+- **A worker panic before a completion is published now delivers a panic result instead of leaving the waiter without one (`crates/gusset/src/pool/worker.rs`, `completion.rs`).**
+- **A wake token whose pipe write failed is counted in bits 1..31 of the ring's `waiting` word, so the reader stops polling for it (`ring.rs`, `ticket_reader.go`, `internal/ffi/gusset.h`).**
+- **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
+
+### Changed
+
+- **A completion ring that fails validation stops the reader with an error; it used to be ignored in favour of the pipe (`ticket_reader.go`, `drain.go`, `internal/ffi/ffi.go`).** `Open` also refuses a ring whose header does not match the expected slot size and capacity.
+
 ## [0.1.0] - 2026-12-13
 
 Breaking toolchain, C-ABI, and Go behavior release since `v0.0.3`: Rust floor moves from `1.97` to `1.100` (`Cargo.toml`), Go floor moves from `1.26` to `1.27` (`go.mod`), C-ABI argument refusals move from `FFI_ERR` to `FFI_BAD_ARG` (`internal/ffi/gusset.h`), uncollected async completions are bounded by `DefaultMaxUncollected = 1024` (`options.go`), and Go refusal error prefixes move from `gusset: ` to `gusset error [4]: `. The C ABI layout is unchanged (17 exports, ABI layout version 2): the status-code change below is a change of value, not of layout, so an installed v0.0.3 library and a rebuilt Go package still agree on every struct. Automated release management (`release-please`), tag-triggered GitHub Releases, and post-release `-dev` versioning are added for subsequent releases.
