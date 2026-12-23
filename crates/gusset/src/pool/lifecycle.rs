@@ -151,6 +151,7 @@ impl Handle {
         // Release any streaming sessions owned by this handle after workers
         // have finished (or immediately if close timed out).
         super::stream::drop_handle_sessions(self.handle_id);
+        self.continuations.close_and_clear();
         res
     }
 

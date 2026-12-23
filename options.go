@@ -26,6 +26,8 @@ type handleConfig struct {
 	pipeOnly          bool
 	defaultOpcode     uint32
 	engineNameErr     error
+	allowedOpcodes    []uint32
+	allowedOpcodesSet bool
 	bufferBudget      int64
 	maxUncollected    int
 	maxUncollectedSet bool
@@ -157,6 +159,25 @@ func WithEngineName(name string) Option {
 		}
 		c.engineNameErr = nil
 		c.defaultOpcode = EngineOpcode(name)
+	}
+}
+
+// WithAllowedOpcodes restricts the opcodes this handle will accept from
+// [ContextWithOpcode] or [OpcodeContextKey] (R9).
+//
+// When set, every submission whose context carries an opcode outside this
+// allowlist is rejected with an error matching [ErrOpcodeNotAllowed] before
+// acquiring a pool permit or crossing FFI. Calling Open with an empty allowlist
+// or with a default opcode (from [WithOpcode], or 0 by default) that is not in
+// the allowlist fails with an error matching [ErrBadArg].
+//
+// Handles opened without WithAllowedOpcodes preserve unrestricted
+// ContextWithOpcode dispatch.
+func WithAllowedOpcodes(opcodes ...uint32) Option {
+	cp := append([]uint32(nil), opcodes...)
+	return func(c *handleConfig) {
+		c.allowedOpcodesSet = true
+		c.allowedOpcodes = cp
 	}
 }
 
