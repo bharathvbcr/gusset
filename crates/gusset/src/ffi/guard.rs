@@ -203,130 +203,10 @@ pub fn take_panic_location() -> Option<PanicLocation> {
     table.take(id)
 }
 
-/// Upper bound on concurrently active guarded FFI frames tracked for hook
-/// suppression. Sized well above typical concurrent cgo call counts while
-/// remaining fixed-capacity in `.bss` with zero heap allocations.
-const MAX_ACTIVE_GUARD_FRAMES: usize = 1024;
-
-struct ActiveGuardTable<const MAX_ENTRIES: usize> {
-    entries: [Option<(ThreadId, usize)>; MAX_ENTRIES],
-    len: usize,
-}
-
-impl<const MAX_ENTRIES: usize> ActiveGuardTable<MAX_ENTRIES> {
-    const fn new() -> Self {
-        Self {
-            entries: [None; MAX_ENTRIES],
-            len: 0,
-        }
-    }
-
-    fn enter(&mut self, id: ThreadId) -> bool {
-        for (t, depth) in self.entries[..self.len].iter_mut().flatten() {
-            if *t == id {
-                *depth = depth.saturating_add(1);
-                return true;
-            }
-        }
-        if self.len >= MAX_ENTRIES {
-            return false;
-        }
-        self.entries[self.len] = Some((id, 1));
-        self.len += 1;
-        true
-    }
-
-    fn leave(&mut self, id: ThreadId) {
-        let mut found = None;
-        for (idx, slot) in self.entries[..self.len].iter().enumerate() {
-            if let Some((t, _)) = slot {
-                if *t == id {
-                    found = Some(idx);
-                    break;
-                }
-            }
-        }
-        let Some(pos) = found else {
-            return;
-        };
-        if let Some((_, depth)) = &mut self.entries[pos] {
-            if *depth > 1 {
-                *depth -= 1;
-                return;
-            }
-        }
-        self.len -= 1;
-        if pos != self.len {
-            self.entries[pos] = self.entries[self.len];
-        }
-        self.entries[self.len] = None;
-    }
-
-    fn contains(&self, id: ThreadId) -> bool {
-        for (t, depth) in self.entries[..self.len].iter().flatten() {
-            if *t == id && *depth > 0 {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-static ACTIVE_GUARD_FRAMES: Mutex<ActiveGuardTable<MAX_ACTIVE_GUARD_FRAMES>> =
-    Mutex::new(ActiveGuardTable::new());
-
-/// RAII token marking the current thread as inside an active Gusset FFI guard
-/// frame.
-///
-/// Uses a fixed-capacity static `ThreadId` table rather than `thread_local!`
-/// (banned in `ffi/` under R7) and cleans up deterministically on drop,
-/// including across unwinds.
-pub(crate) struct GuardFrameToken {
-    id: ThreadId,
-    tracked: bool,
-}
-
-impl GuardFrameToken {
-    pub(crate) fn enter() -> Self {
-        let id = thread::current().id();
-        let tracked = ACTIVE_GUARD_FRAMES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .enter(id);
-        Self { id, tracked }
-    }
-}
-
-impl Drop for GuardFrameToken {
-    fn drop(&mut self) {
-        if self.tracked {
-            ACTIVE_GUARD_FRAMES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .leave(self.id);
-        }
-    }
-}
-
-fn is_in_active_guard_frame(id: ThreadId) -> bool {
-    ACTIVE_GUARD_FRAMES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(id)
-}
-
-fn should_chain_previous_hook(id: ThreadId) -> bool {
-    let is_worker = thread::current()
-        .name()
-        .is_some_and(|n| n.starts_with("gusset-w"));
-    !is_worker && !is_in_active_guard_frame(id)
-}
-
 /// Installs the Gusset global panic hook once (R2).
 ///
 /// Records source location keyed by thread id in fixed-capacity static memory
-/// with zero heap allocations, and skips chained hooks on `"gusset-w"` workers
-/// or threads inside an active Gusset FFI guard frame.
+/// with zero heap allocations, and skips chained hooks on `"gusset-w"` workers.
 pub fn install_panic_hook() {
     // A `Once`, not a flag swapped before the hook exists: with the flag, a
     // second caller (another handle opening, gusset_init) returned while the
@@ -336,20 +216,13 @@ pub fn install_panic_hook() {
     // poisoning every later call.
     static INSTALL: Once = Once::new();
     INSTALL.call_once_force(|_| {
-        // Record the location, then call the hook we replaced only on unguarded
-        // non-worker threads. libtest prints assertion failures through its hook;
-        // skipping it inside active FFI guard frames avoids stderr writes on Go
-        // cgo threads (including closed-fd-2 EBADF hazards in Rust 1.102+).
+        // Record the location, then call the hook we replaced on every thread
+        // but a worker. libtest prints assertion failures through its hook.
         //
         // macOS's std Mutex allocates its pthread mutex on the first lock. Take
         // each lock the hook uses once here, so the first panic does not.
         drop(FILE_INTERN_TABLE.lock().unwrap_or_else(|e| e.into_inner()));
         drop(PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner()));
-        drop(
-            ACTIVE_GUARD_FRAMES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
         let previous = take_hook();
         set_hook(Box::new(move |info| {
             let id = thread::current().id();
@@ -360,7 +233,10 @@ pub fn install_panic_hook() {
                 };
                 record_panic_location(id, loc);
             }
-            if should_chain_previous_hook(id) {
+            if !thread::current()
+                .name()
+                .is_some_and(|n| n.starts_with("gusset-w"))
+            {
                 previous(info);
             }
         }));
@@ -528,11 +404,6 @@ where
             ptr::write(status, FfiStatus::ok());
         }
     }
-
-    // Mark this thread as inside an active guarded FFI frame for the entire
-    // firewall scope (including payload extraction and destructor disposal) so
-    // the panic hook skips chaining to `previous(info)`.
-    let _guard_frame = GuardFrameToken::enter();
 
     // Go reuses OS threads across cgo calls; drop any location an earlier,
     // already-handled panic on this thread left behind (see execute_unit).
@@ -886,59 +757,5 @@ mod tests {
             assert_eq!(table.take(t3).map(|l| l.line), Some(30));
             assert_eq!(table.len(), 0);
         }
-    }
-
-    #[test]
-    fn active_guard_table_tracks_nesting_raii_and_overflow() {
-        let id = thread::current().id();
-        let mut table = ActiveGuardTable::<1>::new();
-        assert!(!table.contains(id));
-        assert!(table.enter(id));
-        assert!(table.contains(id));
-        // Nested enter on same thread increments depth rather than consuming a new slot.
-        assert!(table.enter(id));
-        assert!(table.contains(id));
-        table.leave(id);
-        assert!(table.contains(id), "outer frame still active");
-        table.leave(id);
-        assert!(!table.contains(id), "all frames released");
-
-        // Zero-capacity table degrades gracefully without panicking.
-        let mut full = ActiveGuardTable::<0>::new();
-        assert!(!full.enter(id));
-        assert!(!full.contains(id));
-        full.leave(id);
-
-        // RAII GuardFrameToken marks the current thread inside ffi_guard_code
-        // and cleans up on both Ok and Panic returns.
-        assert!(should_chain_previous_hook(id));
-        let mut st = FfiStatus::ok();
-        let r = unsafe {
-            ffi_guard_code(&mut st, || {
-                assert!(
-                    !should_chain_previous_hook(id),
-                    "previous hook must be suppressed inside ffi_guard_code"
-                );
-                Ok(123u32)
-            })
-        };
-        assert_eq!(r, Ok(123));
-        assert!(
-            should_chain_previous_hook(id),
-            "guard frame must be released after Ok return"
-        );
-
-        let r: Result<(), i32> = unsafe {
-            ffi_guard_code(&mut st, || -> Result<(), FfiError> {
-                assert!(!should_chain_previous_hook(id));
-                panic!("guarded panic cleans up frame")
-            })
-        };
-        assert_eq!(r, Err(FFI_PANIC));
-        unsafe { gusset_status_free(&mut st) };
-        assert!(
-            should_chain_previous_hook(id),
-            "guard frame must be released after caught panic"
-        );
     }
 }
