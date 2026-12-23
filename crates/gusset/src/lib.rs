@@ -37,7 +37,8 @@ compile_error!(
 
 // R2: Enforce panic = "unwind" at compile time.
 // Cargo omits profile-level panic overrides (e.g. CARGO_PROFILE_RELEASE_PANIC=abort)
-// from CARGO_CFG_PANIC in build.rs, so build.rs alone cannot catch them.
+// from CARGO_CFG_PANIC in build.rs, so this cfg(panic = "unwind") guard is the
+// authoritative compile-time check while build.rs still catches RUSTFLAGS="-C panic=abort" early.
 #[cfg(not(panic = "unwind"))]
 compile_error!(
     "gusset requires panic = 'unwind'; building without stack unwinding disables the panic firewall (R2)."
