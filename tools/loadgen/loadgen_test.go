@@ -81,7 +81,10 @@ func TestCLI_AllSixScenariosEndToEnd(t *testing.T) {
 			// Verify compare policy check passes on the freshly generated report.
 			stdout.Reset()
 			stderr.Reset()
-			cmpCode := runCLI([]string{"compare", "--max-rss-slope-mib-per-min=0", outFile}, &stdout, &stderr)
+			// These runs sample every 250 ms, so a 0.5 s stall interval can only come
+			// from a starved host. The stall gate has its own case in
+			// TestCompare_DetectsRegressionsOnSyntheticFailingReports.
+			cmpCode := runCLI([]string{"compare", "--max-rss-slope-mib-per-min=0", "--max-ring-stalls=10", outFile}, &stdout, &stderr)
 			if cmpCode != 0 {
 				t.Errorf("compare %s exited %d\nstdout: %s\nstderr: %s", outFile, cmpCode, stdout.String(), stderr.String())
 			}

@@ -103,7 +103,9 @@ func percentileAt(sorted []int64, p float64) int64 {
 
 func readRSSMiB() float64 {
 	if runtime.GOOS == "darwin" {
-		out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
 		if err != nil {
 			return -1
 		}
@@ -274,6 +276,19 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 	)
 	lastCompUnixNS.Store(time.Now().UnixNano())
 
+	// countErr records an unexpected error, unless the run is over. The clock
+	// decides, not ctx.Err alone: on a loaded host Rust can report the deadline
+	// before Go's timer has fired and set ctx.Err.
+	var firstErr atomic.Pointer[error]
+	runEnd, _ := ctx.Deadline()
+	countErr := func(err error) {
+		if ctx.Err() != nil || !time.Now().Before(runEnd) {
+			return
+		}
+		totalErrs.Add(1)
+		firstErr.CompareAndSwap(nil, &err)
+	}
+
 	recordCompletion := func(dur time.Duration, recordLatency bool) {
 		if cfg.InjectLeak == "stall" && injectActive.Load() {
 			return
@@ -311,9 +326,7 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 					start := time.Now()
 					res, err := h.Call(ctx, echoReq)
 					if err != nil {
-						if ctx.Err() == nil {
-							totalErrs.Add(1)
-						}
+						countErr(err)
 						continue
 					}
 					if len(res) != len(echoReq) {
@@ -325,9 +338,7 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 				case slot < 14: // 25%: mode 11 CPU spin
 					start := time.Now()
 					if _, err := h.Call(ctx, spinReq); err != nil {
-						if ctx.Err() == nil {
-							totalErrs.Add(1)
-						}
+						countErr(err)
 						continue
 					}
 					recordCompletion(time.Since(start), true)
@@ -336,9 +347,7 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 					start := time.Now()
 					inBuf, err := h.NewBuffer(largeSize)
 					if err != nil {
-						if ctx.Err() == nil {
-							totalErrs.Add(1)
-						}
+						countErr(err)
 						continue
 					}
 					err = inBuf.Write(func(data []byte) error {
@@ -348,25 +357,19 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 					})
 					if err != nil {
 						_ = inBuf.Free()
-						if ctx.Err() == nil {
-							totalErrs.Add(1)
-						}
+						countErr(err)
 						continue
 					}
 					ticket, err := h.Submit(ctx, inBuf)
 					if err != nil {
 						_ = inBuf.Free()
-						if ctx.Err() == nil {
-							totalErrs.Add(1)
-						}
+						countErr(err)
 						continue
 					}
 					outBuf, err := h.WaitBuffer(ctx, ticket)
 					if err != nil {
 						_ = inBuf.Free()
-						if ctx.Err() == nil {
-							totalErrs.Add(1)
-						}
+						countErr(err)
 						continue
 					}
 					got := 0
@@ -387,9 +390,7 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 					_, err := h.Call(dctx, coopReq)
 					dcancel()
 					if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
-						if ctx.Err() == nil {
-							totalErrs.Add(1)
-						}
+						countErr(err)
 						continue
 					}
 					recordCompletion(0, false)
@@ -399,9 +400,7 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 					_, err := h.Call(dctx, nonCoopReq)
 					dcancel()
 					if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
-						if ctx.Err() == nil {
-							totalErrs.Add(1)
-						}
+						countErr(err)
 						continue
 					}
 					recordCompletion(0, false)
@@ -426,18 +425,16 @@ func runSoak(parent context.Context, cfg config, out io.Writer) error {
 				gusset.AdviseMemoryLimit(256 << 20)
 				ph, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 				if err != nil {
-					if ctx.Err() == nil {
-						totalErrs.Add(1)
-					}
+					countErr(err)
 					continue
 				}
 				_, perr := ph.Call(ctx, []byte{1})
-				if !errors.Is(perr, gusset.ErrPanic) && ctx.Err() == nil {
-					totalErrs.Add(1)
+				if !errors.Is(perr, gusset.ErrPanic) {
+					countErr(fmt.Errorf("panic call returned %v, want ErrPanic", perr))
 				}
 				_, poisonErr := ph.Call(ctx, []byte{0})
-				if !errors.Is(poisonErr, gusset.ErrPoisoned) && ctx.Err() == nil {
-					totalErrs.Add(1)
+				if !errors.Is(poisonErr, gusset.ErrPoisoned) {
+					countErr(fmt.Errorf("call on a poisoned handle returned %v, want ErrPoisoned", poisonErr))
 				}
 				_ = ph.Close()
 				panicCycles.Add(1)
@@ -568,7 +565,11 @@ loop:
 	}
 
 	if final.Errors > 0 {
-		violations = append(violations, fmt.Sprintf("unexpected runtime errors: %d", final.Errors))
+		msg := fmt.Sprintf("unexpected runtime errors: %d", final.Errors)
+		if first := firstErr.Load(); first != nil {
+			msg += fmt.Sprintf(" (first: %v)", *first)
+		}
+		violations = append(violations, msg)
 	}
 	if final.Ops == 0 {
 		violations = append(violations, "zero operations completed during soak")
