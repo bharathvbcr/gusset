@@ -1,10 +1,11 @@
 //! `BufferAlloc` and `Counting`-as-`Allocator` under an installed `Counting`
 //! global allocator: every byte must be counted exactly once.
 //!
-//! With `Counting` as the `#[global_allocator]`, `BufferAlloc` (which routes to
-//! `Global`) must leave its manual recorders idle, and a local `Counting<Global>`
-//! must not count what the global wrapper already counted. Double counting shows
-//! up in `AdviseMemoryLimit` as Rust memory subtracted twice from the Go budget.
+//! With `Counting` as the `#[global_allocator]`, `BufferAlloc` allocates from
+//! `System` and counts allocations directly (bypassing the global allocator),
+//! and a local `Counting<Global>` must not count what the global wrapper
+//! already counted. Double counting shows up in `AdviseMemoryLimit` as Rust
+//! memory subtracted twice from the Go budget.
 //!
 //! Separate binary because it installs the global allocator. The harness and
 //! test threads allocate too, so sizes are large and bounds carry slack.
