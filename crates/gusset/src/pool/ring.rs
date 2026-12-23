@@ -85,7 +85,7 @@ impl Ring {
         let slots: Box<[Slot]> = (0..capacity)
             .map(|i| Slot {
                 seq: AtomicU64::new(i as u64),
-                words: [const { AtomicU64::new(0) }; RECORD_WORDS],
+                words: std::array::from_fn(|_| AtomicU64::new(0)),
             })
             .collect();
         Ring {

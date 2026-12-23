@@ -699,6 +699,7 @@ pub(super) const DELIVER_PRE_COMPLETE_PANIC_TRACE: [u8; 16] = *b"gusset:precm-pn
 /// I2/I4: a panic inside `h.complete_tracked` before publication must poison
 /// the handle and publish a fallback panic completion so the Go waiter permit
 /// never strands.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_panic_in_complete_publishes_fallback_panic_completion() {
@@ -735,6 +736,7 @@ fn a_panic_in_complete_publishes_fallback_panic_completion() {
 /// I2/I4: a panic inside `deliver` before publication (caught only by the
 /// outer worker guard) must poison the handle and publish a fallback panic
 /// completion so the Go waiter permit never strands.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_pre_complete_outer_guard_panic_publishes_fallback_panic_completion() {
