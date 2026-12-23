@@ -33,6 +33,7 @@ func (s *Session) Close() error
 func (s *Session) ID() uint64
 func (s *Session) Next(ctx context.Context) ([]byte, error)
 func AdviseMemoryLimit(total int64) int64
+func AdviseMemoryLimitWithExtra(total int64, extraLiveBytes ...uint64) int64
 func ContextWithEngineName(ctx context.Context, name string) context.Context
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
