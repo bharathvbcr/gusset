@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"maps"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -115,8 +116,27 @@ func (st *bufState) walkStmt(stmt ast.Stmt) {
 			st.walkStmt(s.Init)
 		}
 		st.checkExpr(s.Cond)
-		st.walkBlock(s.Body)
-		st.walkStmt(s.Else)
+		thenSt := st.clone()
+		thenSt.walkBlock(s.Body)
+		thenTerm := blockTerminates(s.Body)
+		if s.Else == nil {
+			if !thenTerm {
+				st.mergeFrom(thenSt)
+			}
+		} else {
+			elseSt := st.clone()
+			elseSt.walkStmt(s.Else)
+			elseTerm := stmtTerminates(s.Else)
+			switch {
+			case !thenTerm && !elseTerm:
+				st.mergeFrom(thenSt)
+				st.mergeFrom(elseSt)
+			case !thenTerm:
+				*st = *thenSt
+			case !elseTerm:
+				*st = *elseSt
+			}
+		}
 	case *ast.ForStmt:
 		if s.Init != nil {
 			st.walkStmt(s.Init)
@@ -134,7 +154,28 @@ func (st *bufState) walkStmt(stmt ast.Stmt) {
 			st.walkStmt(s.Init)
 		}
 		st.checkExpr(s.Tag)
-		st.walkBlock(s.Body)
+		if s.Body != nil {
+			var live []*bufState
+			for _, item := range s.Body.List {
+				cc, ok := item.(*ast.CaseClause)
+				if !ok {
+					continue
+				}
+				caseSt := st.clone()
+				for _, e := range cc.List {
+					caseSt.checkExpr(e)
+				}
+				for _, sub := range cc.Body {
+					caseSt.walkStmt(sub)
+				}
+				if !stmtsTerminate(cc.Body) {
+					live = append(live, caseSt)
+				}
+			}
+			for _, l := range live {
+				st.mergeFrom(l)
+			}
+		}
 	case *ast.CaseClause:
 		for _, e := range s.List {
 			st.checkExpr(e)
@@ -143,7 +184,26 @@ func (st *bufState) walkStmt(stmt ast.Stmt) {
 			st.walkStmt(sub)
 		}
 	case *ast.SelectStmt:
-		st.walkBlock(s.Body)
+		if s.Body != nil {
+			var live []*bufState
+			for _, item := range s.Body.List {
+				cc, ok := item.(*ast.CommClause)
+				if !ok {
+					continue
+				}
+				caseSt := st.clone()
+				caseSt.walkStmt(cc.Comm)
+				for _, sub := range cc.Body {
+					caseSt.walkStmt(sub)
+				}
+				if !stmtsTerminate(cc.Body) {
+					live = append(live, caseSt)
+				}
+			}
+			for _, l := range live {
+				st.mergeFrom(l)
+			}
+		}
 	case *ast.CommClause:
 		st.walkStmt(s.Comm)
 		for _, sub := range s.Body {
@@ -189,9 +249,68 @@ func (st *bufState) checkAssign(s *ast.AssignStmt) {
 	}
 }
 
+func (st *bufState) clone() *bufState {
+	return &bufState{
+		pass:         st.pass,
+		localBufs:    maps.Clone(st.localBufs),
+		freedBufs:    maps.Clone(st.freedBufs),
+		deferredFree: maps.Clone(st.deferredFree),
+		closedHandle: maps.Clone(st.closedHandle),
+		bufOwner:     maps.Clone(st.bufOwner),
+		sliceOfBuf:   maps.Clone(st.sliceOfBuf),
+		inFlight:     maps.Clone(st.inFlight),
+	}
+}
+
+func (st *bufState) mergeFrom(other *bufState) {
+	maps.Copy(st.localBufs, other.localBufs)
+	maps.Copy(st.freedBufs, other.freedBufs)
+	maps.Copy(st.deferredFree, other.deferredFree)
+	maps.Copy(st.closedHandle, other.closedHandle)
+	maps.Copy(st.bufOwner, other.bufOwner)
+	maps.Copy(st.sliceOfBuf, other.sliceOfBuf)
+	maps.Copy(st.inFlight, other.inFlight)
+}
+
+func blockTerminates(blk *ast.BlockStmt) bool {
+	if blk == nil {
+		return false
+	}
+	return stmtsTerminate(blk.List)
+}
+
+func stmtsTerminate(stmts []ast.Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	return stmtTerminates(stmts[len(stmts)-1])
+}
+
+func stmtTerminates(stmt ast.Stmt) bool {
+	switch s := stmt.(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.BranchStmt:
+		return s.Tok == token.BREAK || s.Tok == token.CONTINUE || s.Tok == token.GOTO
+	case *ast.BlockStmt:
+		return blockTerminates(s)
+	case *ast.IfStmt:
+		return s.Else != nil && blockTerminates(s.Body) && stmtTerminates(s.Else)
+	case *ast.ExprStmt:
+		if call, ok := s.X.(*ast.CallExpr); ok {
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "panic" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (st *bufState) recordBinding(lhs *types.Var, rhs ast.Expr) {
 	if isGussetBuffer(lhs.Type()) {
 		st.localBufs[lhs] = true
+		delete(st.freedBufs, lhs)
+		delete(st.inFlight, lhs)
 		if call, ok := rhs.(*ast.CallExpr); ok {
 			if recv, method := st.methodCall(call); recv != nil && isGussetHandle(recv.Type()) {
 				switch method {

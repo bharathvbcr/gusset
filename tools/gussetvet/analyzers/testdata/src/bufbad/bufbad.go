@@ -43,6 +43,31 @@ func SafeSubmitThenWaitThenWrite(ctx context.Context, h *gusset.Handle) error {
 	return nil
 }
 
+func SafeEarlyReturnAndSwitchFree(h *gusset.Handle) (byte, error) {
+	b, err := h.NewBuffer(64)
+	if err != nil {
+		return 0, err
+	}
+	raw := b.Bytes()
+	if len(raw) < 2 {
+		_ = b.Free()
+		return 0, nil
+	}
+	switch raw[0] {
+	case 1:
+		v := raw[1]
+		_ = b.Free()
+		return v, nil
+	case 2:
+		v := raw[1]
+		_ = b.Free()
+		return v, nil
+	default:
+		_ = b.Free()
+		return 0, nil
+	}
+}
+
 func BadUseAfterFree(h *gusset.Handle) byte {
 	b, _ := h.NewBuffer(64)
 	s := b.Bytes()
