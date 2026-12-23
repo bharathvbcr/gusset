@@ -176,7 +176,7 @@ var buildTag = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
 // entries.
 func parseTags(s string) ([]string, error) {
 	var tags []string
-	for _, t := range strings.Split(s, ",") {
+	for t := range strings.SplitSeq(s, ",") {
 		if t == "" {
 			continue
 		}
