@@ -82,6 +82,10 @@ func (s *handleState) newBuffer(n int) (*Buffer, error) {
 	return s.allocBuffer(n)
 }
 
+// bufAllocFn is ffi.BufAlloc, replaceable in internal tests to exercise
+// ErrPanic / ErrPoisoned latching without destabilizing the Rust handle.
+var bufAllocFn = ffi.BufAlloc
+
 // reserveBudget claims n bytes of the handle's buffer budget, if one is set.
 func (s *handleState) reserveBudget(n int64) bool {
 	if n < 0 {
@@ -146,13 +150,13 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
-	id, slice, err := ffi.BufAlloc(s.ptr, n)
+	id, slice, err := bufAllocFn(s.ptr, n)
 	s.cgoMu.RUnlock()
 
 	if err != nil {
 		s.releaseBudget(charge)
-		if errors.Is(err, ErrPoisoned) {
-			s.poisoned.Store(true)
+		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
+			s.latchPoisoned()
 		}
 		return nil, err
 	}
