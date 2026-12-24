@@ -1,0 +1,519 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-24T05:23:02Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/baselines .
+# gusset-bench-commit: 6e56289152f8efe72a27503a838505f0648f2a61
+# gusset-bench-commit-modified: 18
+# gusset-bench-arms: BaselinesSerial/PureGo BaselinesSerial/RawCgo BaselinesSerial/SemCgo BaselinesSerial/Gusset BaselinesSerial/IsolateIPC BaselinesSerial/WasmWazero BaselinesSerial/GrpcSidecar BaselinesParallel/PureGo BaselinesParallel/RawCgo BaselinesParallel/SemCgo BaselinesParallel/Gusset BaselinesParallel/IsolateIPC BaselinesParallel/WasmWazero BaselinesParallel/GrpcSidecar
+# gusset-bench-benchtime: 200ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.26
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesSerial/PureGo/noop-4         	100000000	         2.346 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/noop-4         	100000000	         2.354 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/noop-4         	100000000	         2.323 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/noop-4         	100000000	         2.322 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/noop-4         	100000000	         2.359 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/noop-4         	100000000	         2.349 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000it-1us-4   	  191301	      1267 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000it-1us-4   	  189568	      1257 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000it-1us-4   	  191750	      1250 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000it-1us-4   	  179620	      1300 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000it-1us-4   	  191694	      1257 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000it-1us-4   	  191334	      1280 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/10000it-12us-4 	   19006	     12896 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/10000it-12us-4 	   18901	     12792 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/10000it-12us-4 	   18874	     12631 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/10000it-12us-4 	   18770	     13023 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/10000it-12us-4 	   19155	     12692 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/10000it-12us-4 	   18136	     12726 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/100000it-138us-4         	    1876	    128356 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/100000it-138us-4         	    1816	    126353 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/100000it-138us-4         	    1893	    125937 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/100000it-138us-4         	    1783	    125740 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/100000it-138us-4         	    1887	    125748 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/100000it-138us-4         	    1813	    125547 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000000it-1246us-4       	     188	   1261500 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000000it-1246us-4       	     188	   1267462 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000000it-1246us-4       	     189	   1261524 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000000it-1246us-4       	     187	   1290482 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000000it-1246us-4       	     186	   1280377 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/PureGo/1000000it-1246us-4       	     184	   1273034 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	9.100s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesSerial/RawCgo/noop-4         	 3875800	        57.93 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/noop-4         	 4171372	        57.62 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/noop-4         	 4141822	        58.13 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/noop-4         	 4190061	        58.14 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/noop-4         	 4170530	        57.72 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/noop-4         	 4138795	        58.95 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000it-1us-4   	  178400	      1333 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000it-1us-4   	  172794	      1320 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000it-1us-4   	  184011	      1325 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000it-1us-4   	  174278	      1315 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000it-1us-4   	  185612	      1332 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000it-1us-4   	  178982	      1322 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/10000it-12us-4 	   18768	     12796 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/10000it-12us-4 	   18931	     12747 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/10000it-12us-4 	   18882	     12680 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/10000it-12us-4 	   18910	     13089 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/10000it-12us-4 	   18910	     12783 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/10000it-12us-4 	   18795	     12936 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/100000it-138us-4         	    1910	    132494 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/100000it-138us-4         	    1903	    133319 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/100000it-138us-4         	    1896	    133969 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/100000it-138us-4         	    1905	    136875 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/100000it-138us-4         	    1911	    132968 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/100000it-138us-4         	    1911	    135730 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000000it-1227us-4       	     188	   1272859 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000000it-1227us-4       	     188	   1292008 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000000it-1227us-4       	     188	   1268456 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000000it-1227us-4       	     188	   1286117 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000000it-1227us-4       	     188	   1269655 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/RawCgo/1000000it-1227us-4       	     188	   1281089 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	9.631s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesSerial/SemCgo/noop-4         	 1861084	       120.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/noop-4         	 2013801	       120.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/noop-4         	 2004590	       118.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/noop-4         	 1990196	       118.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/noop-4         	 1980990	       120.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/noop-4         	 2013379	       118.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000it-1us-4   	  175005	      1375 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000it-1us-4   	  176685	      1375 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000it-1us-4   	  173995	      1376 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000it-1us-4   	  174928	      1408 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000it-1us-4   	  170793	      1385 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000it-1us-4   	  173822	      1372 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/10000it-12us-4 	   18495	     12704 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/10000it-12us-4 	   18777	     12850 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/10000it-12us-4 	   18546	     12859 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/10000it-12us-4 	   18531	     12715 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/10000it-12us-4 	   18825	     12953 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/10000it-12us-4 	   18684	     12734 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/100000it-137us-4         	    1804	    131586 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/100000it-137us-4         	    1922	    131862 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/100000it-137us-4         	    1885	    133768 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/100000it-137us-4         	    1876	    134414 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/100000it-137us-4         	    1884	    128184 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/100000it-137us-4         	    1903	    131473 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000000it-1226us-4       	     188	   1271846 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000000it-1226us-4       	     189	   1278852 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000000it-1226us-4       	     188	   1273764 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000000it-1226us-4       	     186	   1280568 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000000it-1226us-4       	     188	   1279398 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBaselinesSerial/SemCgo/1000000it-1226us-4       	     186	   1276462 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	9.950s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesSerial/Gusset/noop-4         	   77260	      3367 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/noop-4         	   73216	      3424 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/noop-4         	   62289	      3322 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/noop-4         	   58593	      3958 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/noop-4         	   75151	      3627 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/noop-4         	   65353	      3395 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000it-1us-4   	   52561	      4558 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000it-1us-4   	   47779	      4986 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000it-1us-4   	   48516	      4582 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000it-1us-4   	   53133	      4432 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000it-1us-4   	   54711	      4564 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000it-1us-4   	   51541	      5209 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/10000it-12us-4 	   13108	     17747 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/10000it-12us-4 	   13437	     18789 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/10000it-12us-4 	   13191	     17620 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/10000it-12us-4 	   10000	     23981 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/10000it-12us-4 	   12274	     18281 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/10000it-12us-4 	   12542	     18006 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/100000it-124us-4         	    1472	    155734 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/100000it-124us-4         	    1588	    165594 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/100000it-124us-4         	    1518	    163011 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/100000it-124us-4         	    1423	    165780 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/100000it-124us-4         	    1423	    157145 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/100000it-124us-4         	    1527	    159992 ns/op	       8 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000000it-1230us-4       	     165	   1461470 ns/op	       9 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000000it-1230us-4       	     165	   1482202 ns/op	       9 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000000it-1230us-4       	     165	   1479885 ns/op	       9 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000000it-1230us-4       	     162	   1477237 ns/op	       9 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000000it-1230us-4       	     160	   1558861 ns/op	       9 B/op	       1 allocs/op
+BenchmarkBaselinesSerial/Gusset/1000000it-1230us-4       	     158	   1518412 ns/op	       9 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	10.467s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesSerial/IsolateIPC/noop-4         	     828	    275539 ns/op	     370 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/noop-4         	     825	    262281 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/noop-4         	     823	    265961 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/noop-4         	     891	    252388 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/noop-4         	     878	    265221 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/noop-4         	     854	    265778 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000it-1us-4   	     882	    287382 ns/op	     370 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000it-1us-4   	     825	    263689 ns/op	     370 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000it-1us-4   	     854	    263432 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000it-1us-4   	     780	    267666 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000it-1us-4   	     853	    264232 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000it-1us-4   	     829	    256383 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/10000it-12us-4 	     762	    280351 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/10000it-12us-4 	     782	    299337 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/10000it-12us-4 	     780	    301543 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/10000it-12us-4 	     726	    293040 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/10000it-12us-4 	     798	    310444 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/10000it-12us-4 	     859	    276951 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/100000it-123us-4         	     457	    489629 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/100000it-123us-4         	     492	    492655 ns/op	     370 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/100000it-123us-4         	     513	    461489 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/100000it-123us-4         	     528	    465877 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/100000it-123us-4         	     452	    449960 ns/op	     371 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/100000it-123us-4         	     510	    455263 ns/op	     368 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000000it-1232us-4       	     139	   1767985 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000000it-1232us-4       	     138	   1733541 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000000it-1232us-4       	     136	   1721329 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000000it-1232us-4       	     140	   1701281 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000000it-1232us-4       	     135	   1762205 ns/op	     369 B/op	       9 allocs/op
+BenchmarkBaselinesSerial/IsolateIPC/1000000it-1232us-4       	     136	   1732210 ns/op	     369 B/op	       9 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	9.737s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesSerial/WasmWazero/noop-4         	 1587804	       150.4 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/noop-4         	 1569304	       150.7 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/noop-4         	 1625514	       148.8 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/noop-4         	 1597572	       151.9 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/noop-4         	 1600928	       156.7 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/noop-4         	 1551861	       151.1 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000it-1us-4   	  160827	      1481 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000it-1us-4   	  163975	      1483 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000it-1us-4   	  159585	      1470 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000it-1us-4   	  160142	      1467 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000it-1us-4   	  164480	      1466 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000it-1us-4   	  161812	      1486 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/10000it-12us-4 	   18012	     13071 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/10000it-12us-4 	   17691	     13322 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/10000it-12us-4 	   18236	     13229 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/10000it-12us-4 	   18140	     13110 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/10000it-12us-4 	   18180	     13239 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/10000it-12us-4 	   17793	     13093 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/100000it-138us-4         	    1832	    129865 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/100000it-138us-4         	    1740	    129679 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/100000it-138us-4         	    1855	    131004 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/100000it-138us-4         	    1850	    129155 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/100000it-138us-4         	    1852	    131372 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/100000it-138us-4         	    1800	    130926 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000000it-1249us-4       	     180	   1297026 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000000it-1249us-4       	     183	   1300872 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000000it-1249us-4       	     182	   1355096 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000000it-1249us-4       	     183	   1307539 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000000it-1249us-4       	     183	   1306223 ns/op	      16 B/op	       2 allocs/op
+BenchmarkBaselinesSerial/WasmWazero/1000000it-1249us-4       	     182	   1303077 ns/op	      16 B/op	       2 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	10.258s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesSerial/GrpcSidecar/noop-4         	     890	    228663 ns/op	    5172 B/op	      98 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/noop-4         	    1065	    231794 ns/op	    5165 B/op	      98 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/noop-4         	     990	    242307 ns/op	    5169 B/op	      98 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/noop-4         	     925	    228440 ns/op	    5164 B/op	      98 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/noop-4         	     932	    231539 ns/op	    5171 B/op	      98 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/noop-4         	    1054	    236410 ns/op	    5167 B/op	      98 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000it-1us-4   	    1074	    241016 ns/op	    5262 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000it-1us-4   	    1105	    223097 ns/op	    5262 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000it-1us-4   	    1102	    239048 ns/op	    5260 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000it-1us-4   	    1198	    236529 ns/op	    5262 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000it-1us-4   	    1080	    238478 ns/op	    5260 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000it-1us-4   	     951	    236211 ns/op	    5261 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/10000it-12us-4 	     814	    251249 ns/op	    5262 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/10000it-12us-4 	     914	    251411 ns/op	    5261 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/10000it-12us-4 	     896	    246264 ns/op	    5263 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/10000it-12us-4 	     902	    260629 ns/op	    5264 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/10000it-12us-4 	     858	    239098 ns/op	    5263 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/10000it-12us-4 	     816	    247843 ns/op	    5262 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/100000it-132us-4         	     644	    400390 ns/op	    5268 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/100000it-132us-4         	     705	    389337 ns/op	    5264 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/100000it-132us-4         	     652	    409221 ns/op	    5265 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/100000it-132us-4         	     681	    381075 ns/op	    5264 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/100000it-132us-4         	     684	    381376 ns/op	    5264 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/100000it-132us-4         	     662	    410873 ns/op	    5263 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000000it-1246us-4       	     144	   1640697 ns/op	    5299 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000000it-1246us-4       	     144	   1645406 ns/op	    5281 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000000it-1246us-4       	     142	   1652257 ns/op	    5282 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000000it-1246us-4       	     142	   1638107 ns/op	    5285 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000000it-1246us-4       	     146	   1595841 ns/op	    5282 B/op	     103 allocs/op
+BenchmarkBaselinesSerial/GrpcSidecar/1000000it-1246us-4       	     144	   1612268 ns/op	    5283 B/op	     103 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	9.683s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesParallel/PureGo/noop-4         	406025416	         0.5915 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/noop-4         	409629480	         0.5910 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/noop-4         	408128913	         0.5864 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/noop-4         	406773544	         0.5873 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/noop-4         	379648756	         0.6035 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/noop-4         	408704638	         0.5913 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000it-1us-4   	  750080	       316.3 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000it-1us-4   	  729982	       316.4 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000it-1us-4   	  736568	       335.6 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000it-1us-4   	  752469	       320.3 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000it-1us-4   	  749907	       316.4 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000it-1us-4   	  733072	       316.3 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/10000it-12us-4 	   75691	      3175 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/10000it-12us-4 	   75469	      3169 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/10000it-12us-4 	   75066	      3169 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/10000it-12us-4 	   74781	      3170 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/10000it-12us-4 	   75393	      3197 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/10000it-12us-4 	   74395	      3168 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/100000it-123us-4         	    7356	     31676 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/100000it-123us-4         	    7308	     31848 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/100000it-123us-4         	    7170	     31662 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/100000it-123us-4         	    7480	     31655 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/100000it-123us-4         	    7267	     31623 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/100000it-123us-4         	    7392	     31678 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000000it-1239us-4       	     730	    316089 ns/op	         0 Δthreads	       1 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000000it-1239us-4       	     754	    315631 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000000it-1239us-4       	     758	    318562 ns/op	         0 Δthreads	       1 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000000it-1239us-4       	     748	    321005 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000000it-1239us-4       	     733	    315554 ns/op	         0 Δthreads	       1 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/PureGo/1000000it-1239us-4       	     753	    314611 ns/op	         0 Δthreads	       2 B/op	       0 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	8.347s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesParallel/RawCgo/noop-4         	15043164	        18.09 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/noop-4         	13165234	        17.39 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/noop-4         	16183558	        17.63 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/noop-4         	16611114	        18.13 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/noop-4         	16853974	        16.94 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/noop-4         	14764824	        16.47 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000it-1us-4   	  695440	       404.0 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000it-1us-4   	  493116	       407.6 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000it-1us-4   	  633506	       438.7 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000it-1us-4   	  666219	       412.7 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000it-1us-4   	  656006	       420.2 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000it-1us-4   	  709388	       410.7 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/10000it-12us-4 	   61430	      4128 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/10000it-12us-4 	   59294	      3884 ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/10000it-12us-4 	   69940	      4033 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/10000it-12us-4 	   56767	      4192 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/10000it-12us-4 	   62928	      4157 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/10000it-12us-4 	   66529	      4040 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/100000it-122us-4         	    7492	     35287 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/100000it-122us-4         	    7252	     37654 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/100000it-122us-4         	    7192	     37519 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/100000it-122us-4         	    7180	     35785 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/100000it-122us-4         	    6228	     37932 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/100000it-122us-4         	    6663	     37153 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000000it-1245us-4       	     706	    328992 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000000it-1245us-4       	     606	    330827 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000000it-1245us-4       	     738	    330466 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000000it-1245us-4       	     684	    327892 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000000it-1245us-4       	     672	    330789 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/RawCgo/1000000it-1245us-4       	     606	    343995 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	8.483s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesParallel/SemCgo/noop-4         	 1295200	       190.0 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/noop-4         	 1293146	       186.8 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/noop-4         	 1259139	       194.1 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/noop-4         	 1284596	       198.3 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/noop-4         	 1240548	       181.3 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/noop-4         	 1227962	       199.1 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000it-1us-4   	  546598	       531.0 ns/op	         1.000 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000it-1us-4   	  461394	       540.6 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000it-1us-4   	  448825	       520.8 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000it-1us-4   	  447256	       503.6 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000it-1us-4   	  411645	       512.2 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000it-1us-4   	  485905	       571.1 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/10000it-12us-4 	   52678	      4156 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/10000it-12us-4 	   53865	      4232 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/10000it-12us-4 	   61500	      4439 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/10000it-12us-4 	   49220	      4301 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/10000it-12us-4 	   58339	      4435 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/10000it-12us-4 	   58776	      4058 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/100000it-135us-4         	    6607	     37193 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/100000it-135us-4         	    6303	     37596 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/100000it-135us-4         	    6996	     37769 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/100000it-135us-4         	    6466	     35915 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/100000it-135us-4         	    6734	     38188 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/100000it-135us-4         	    6502	     36962 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000000it-1228us-4       	     691	    328508 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000000it-1228us-4       	     724	    326269 ns/op	         0 Δthreads	       1 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000000it-1228us-4       	     718	    331322 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000000it-1228us-4       	     632	    328294 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000000it-1228us-4       	     697	    344549 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+BenchmarkBaselinesParallel/SemCgo/1000000it-1228us-4       	     620	    324931 ns/op	         0 Δthreads	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	9.732s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesParallel/Gusset/noop-4         	   90667	      3016 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/noop-4         	   87398	      2886 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/noop-4         	   81603	      2779 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/noop-4         	   80136	      2921 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/noop-4         	   89757	      2804 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/noop-4         	   90384	      2765 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000it-1us-4   	   89512	      2655 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000it-1us-4   	   92017	      2582 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000it-1us-4   	   97646	      2604 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000it-1us-4   	   87585	      2539 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000it-1us-4   	   99732	      2517 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000it-1us-4   	   83530	      2488 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/10000it-12us-4 	   46908	      5310 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/10000it-12us-4 	   45159	      5455 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/10000it-12us-4 	   43962	      5559 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/10000it-12us-4 	   39818	      5355 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/10000it-12us-4 	   43773	      5224 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/10000it-12us-4 	   45907	      5383 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/100000it-125us-4         	    4114	     52533 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/100000it-125us-4         	    4239	     55123 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/100000it-125us-4         	    4405	     55103 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/100000it-125us-4         	    4234	     55123 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/100000it-125us-4         	    3796	     55327 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/100000it-125us-4         	    4050	     54878 ns/op	         0 Δthreads	       8 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000000it-1230us-4       	     664	    367087 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000000it-1230us-4       	     640	    363690 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000000it-1230us-4       	     631	    359905 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000000it-1230us-4       	     651	    365144 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000000it-1230us-4       	     657	    359529 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+BenchmarkBaselinesParallel/Gusset/1000000it-1230us-4       	     657	    369110 ns/op	         0 Δthreads	       9 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	8.649s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesParallel/IsolateIPC/noop-4         	    2611	     82790 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/noop-4         	    2664	     81958 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/noop-4         	    2538	     82465 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/noop-4         	    2828	     83006 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/noop-4         	    2607	     87639 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/noop-4         	    2912	     83783 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000it-1us-4   	    2568	     87025 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000it-1us-4   	    2607	     83990 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000it-1us-4   	    2970	     84669 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000it-1us-4   	    2546	     82415 ns/op	         0 Δthreads	     372 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000it-1us-4   	    2530	     85971 ns/op	         0 Δthreads	     372 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000it-1us-4   	    2797	     83142 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/10000it-12us-4 	    2643	     89468 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/10000it-12us-4 	    2332	     93917 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/10000it-12us-4 	    2634	     90783 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/10000it-12us-4 	    2462	     91740 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/10000it-12us-4 	    2236	     92598 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/10000it-12us-4 	    2498	     91686 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/100000it-122us-4         	    1621	    138240 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/100000it-122us-4         	    1746	    134591 ns/op	         0 Δthreads	     371 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/100000it-122us-4         	    1532	    139244 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/100000it-122us-4         	    1713	    133221 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/100000it-122us-4         	    1598	    138564 ns/op	         0 Δthreads	     372 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/100000it-122us-4         	    1596	    141291 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000000it-1234us-4       	     447	    486554 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000000it-1234us-4       	     456	    496234 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000000it-1234us-4       	     511	    502376 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000000it-1234us-4       	     438	    484948 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000000it-1234us-4       	     460	    499838 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+BenchmarkBaselinesParallel/IsolateIPC/1000000it-1234us-4       	     416	    499521 ns/op	         0 Δthreads	     370 B/op	       9 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	9.512s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesParallel/WasmWazero/noop-4         	  847692	       249.0 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/noop-4         	  861564	       257.3 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/noop-4         	  936613	       256.0 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/noop-4         	  880141	       254.1 ns/op	         1.000 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/noop-4         	  932332	       252.6 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/noop-4         	  911991	       268.8 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000it-1us-4   	  343080	       610.7 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000it-1us-4   	  463333	       479.0 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000it-1us-4   	  505338	       498.5 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000it-1us-4   	  431636	       626.6 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000it-1us-4   	  360814	       642.4 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000it-1us-4   	  501061	       538.4 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/10000it-12us-4 	   66458	      3332 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/10000it-12us-4 	   60259	      3366 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/10000it-12us-4 	   69632	      3370 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/10000it-12us-4 	   72314	      3580 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/10000it-12us-4 	   65599	      3353 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/10000it-12us-4 	   68269	      3341 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/100000it-123us-4         	    6960	     32541 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/100000it-123us-4         	    6903	     32720 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/100000it-123us-4         	    6798	     32642 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/100000it-123us-4         	    7398	     32387 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/100000it-123us-4         	    6750	     32581 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/100000it-123us-4         	    6169	     32562 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000000it-1231us-4       	     718	    323824 ns/op	         0 Δthreads	      18 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000000it-1231us-4       	     664	    327033 ns/op	         0 Δthreads	      18 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000000it-1231us-4       	     667	    326604 ns/op	         0 Δthreads	      16 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000000it-1231us-4       	     727	    323412 ns/op	         0 Δthreads	      17 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000000it-1231us-4       	     741	    325358 ns/op	         0 Δthreads	      18 B/op	       2 allocs/op
+BenchmarkBaselinesParallel/WasmWazero/1000000it-1231us-4       	     739	    324754 ns/op	         0 Δthreads	      17 B/op	       2 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	8.508s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesParallel/GrpcSidecar/noop-4         	    2682	     81299 ns/op	         0 Δthreads	    5107 B/op	      95 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/noop-4         	    2695	     81696 ns/op	         1.000 Δthreads	    5106 B/op	      95 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/noop-4         	    2680	     79634 ns/op	         0 Δthreads	    5104 B/op	      95 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/noop-4         	    3090	     81746 ns/op	         0 Δthreads	    5103 B/op	      95 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/noop-4         	    2733	     81803 ns/op	         0 Δthreads	    5104 B/op	      95 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/noop-4         	    2382	     86991 ns/op	         0 Δthreads	    5104 B/op	      95 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000it-1us-4   	    2770	     86209 ns/op	         0 Δthreads	    5198 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000it-1us-4   	    2812	     80466 ns/op	         0 Δthreads	    5198 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000it-1us-4   	    2713	     85208 ns/op	         0 Δthreads	    5198 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000it-1us-4   	    2713	     86989 ns/op	         0 Δthreads	    5197 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000it-1us-4   	    2670	     81042 ns/op	         0 Δthreads	    5199 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000it-1us-4   	    2776	     84083 ns/op	         0 Δthreads	    5199 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/10000it-12us-4 	    2617	     87919 ns/op	         0 Δthreads	    5199 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/10000it-12us-4 	    2404	     95919 ns/op	         0 Δthreads	    5199 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/10000it-12us-4 	    2503	     88973 ns/op	         0 Δthreads	    5199 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/10000it-12us-4 	    2599	     90711 ns/op	         0 Δthreads	    5198 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/10000it-12us-4 	    2494	     91784 ns/op	         0 Δthreads	    5200 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/10000it-12us-4 	    2628	     85660 ns/op	         0 Δthreads	    5198 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/100000it-123us-4         	    1720	    142482 ns/op	         0 Δthreads	    5204 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/100000it-123us-4         	    1702	    142869 ns/op	         0 Δthreads	    5206 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/100000it-123us-4         	    1634	    142661 ns/op	         0 Δthreads	    5202 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/100000it-123us-4         	    1725	    141867 ns/op	         0 Δthreads	    5204 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/100000it-123us-4         	    1678	    145648 ns/op	         0 Δthreads	    5203 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/100000it-123us-4         	    1640	    144725 ns/op	         0 Δthreads	    5204 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000000it-1245us-4       	     394	    566936 ns/op	         0 Δthreads	    5211 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000000it-1245us-4       	     424	    532956 ns/op	         0 Δthreads	    5213 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000000it-1245us-4       	     460	    516839 ns/op	         0 Δthreads	    5214 B/op	     101 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000000it-1245us-4       	     459	    548210 ns/op	         0 Δthreads	    5216 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000000it-1245us-4       	     422	    519402 ns/op	         0 Δthreads	    5209 B/op	     100 allocs/op
+BenchmarkBaselinesParallel/GrpcSidecar/1000000it-1245us-4       	     441	    519529 ns/op	         0 Δthreads	    5210 B/op	     100 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	8.611s

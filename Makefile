@@ -285,20 +285,19 @@ bench-scaling: linked-target-dir
 		'ThreadScaling/Gusset'
 
 # Ecosystem transport baselines: PureGo, RawCgo, SemCgo, Gusset, IsolateIPC,
-# PuregoFFI, WasmWazero, and GrpcSidecar on the identical rs_spin workload.
+# WasmWazero, and GrpcSidecar on the identical rs_spin workload.
 #
 # Lives in an isolated module (bench/baselines/go.mod) and Rust workspace
-# (bench/baselines/rs/Cargo.toml) so wazero, purego, and gRPC never enter the
-# root module or bench/seed/go. Every transport arm runs in its own process
-# through bench/record.sh, and thread-pressure arms write one file per
-# transport so Go OS threads created by one runtime never contaminate another.
+# (bench/baselines/rs/Cargo.toml) so wazero and gRPC never enter the root
+# module or bench/seed/go. Every transport arm runs in its own process through
+# bench/record.sh, and thread-pressure arms write one file per transport so Go
+# OS threads created by one runtime never contaminate another.
 BASELINES_BENCHTIME ?= 500ms
 BASELINES_COUNT ?= 6
-BASELINES_TRANSPORTS := PureGo RawCgo SemCgo Gusset IsolateIPC PuregoFFI WasmWazero GrpcSidecar
+BASELINES_TRANSPORTS := PureGo RawCgo SemCgo Gusset IsolateIPC WasmWazero GrpcSidecar
 bench-baselines: linked-target-dir
 	cargo build --locked --release
 	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
-	cargo build --locked --release --manifest-path bench/baselines/rs/Cargo.toml -p spin-cdylib
 	rustup target add wasm32-unknown-unknown
 	cargo build --locked --release --manifest-path bench/baselines/rs/Cargo.toml -p spin-cdylib --target wasm32-unknown-unknown
 	cargo build --locked --release --manifest-path bench/baselines/rs/Cargo.toml -p grpc-spin-server
@@ -307,15 +306,14 @@ bench-baselines: linked-target-dir
 	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh \
 		bench/results/baselines/transport-$(CROSS_SUFFIX) $(BASELINES_BENCHTIME) $(BASELINES_COUNT) \
 		BaselinesSerial/PureGo BaselinesSerial/RawCgo BaselinesSerial/SemCgo BaselinesSerial/Gusset \
-		BaselinesSerial/IsolateIPC BaselinesSerial/PuregoFFI BaselinesSerial/WasmWazero BaselinesSerial/GrpcSidecar \
+		BaselinesSerial/IsolateIPC BaselinesSerial/WasmWazero BaselinesSerial/GrpcSidecar \
 		BaselinesParallel/PureGo BaselinesParallel/RawCgo BaselinesParallel/SemCgo BaselinesParallel/Gusset \
-		BaselinesParallel/IsolateIPC BaselinesParallel/PuregoFFI BaselinesParallel/WasmWazero BaselinesParallel/GrpcSidecar
+		BaselinesParallel/IsolateIPC BaselinesParallel/WasmWazero BaselinesParallel/GrpcSidecar
 	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-purego-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/PureGo'
 	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-rawcgo-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/RawCgo'
 	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-semcgo-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/SemCgo'
 	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-gusset-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/Gusset'
 	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-isolateipc-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/IsolateIPC'
-	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-puregoffi-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/PuregoFFI'
 	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-wasmwazero-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/WasmWazero'
 	RECORD_DIR=bench/baselines RECORD_PKG=. bench/record.sh bench/results/baselines/threads-grpcsidecar-$(CROSS_SUFFIX) 3x 1 'BaselinesThreadPressure/GrpcSidecar'
 

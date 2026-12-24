@@ -1,5 +1,5 @@
-//! Fixed-cost CPU spin loop compiled as both a native `cdylib` (for `purego`
-//! dynamic FFI) and a `wasm32-unknown-unknown` module (for `wazero`).
+//! Fixed-cost CPU spin loop compiled as a `wasm32-unknown-unknown` `cdylib`
+//! module (for `wazero`).
 //!
 //! Keep this loop byte-identical to `bench/seed/rs/src/lib.rs` (`rs_spin`) and
 //! `crates/gusset/src/pool/mod.rs` (diagnostic mode 11) so measured differences

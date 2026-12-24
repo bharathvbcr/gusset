@@ -1,0 +1,22 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-24T05:23:23Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/baselines .
+# gusset-bench-commit: 6e56289152f8efe72a27503a838505f0648f2a61
+# gusset-bench-commit-modified: 18
+# gusset-bench-arms: BaselinesThreadPressure/PureGo
+# gusset-bench-benchtime: 3x
+# gusset-bench-count: 1
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.75
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench/baselines
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkBaselinesThreadPressure/PureGo/conc512-4         	       3	1637892557 ns/op	         1.000 peakDthreads	        20.38 peakRSSmib	         8.000 peakThreads	  356205 B/op	    1545 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench/baselines	6.648s

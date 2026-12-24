@@ -3,12 +3,11 @@ module github.com/bharathvbcr/gusset/bench/baselines
 go 1.27.5
 
 // Isolated benchmark module for ecosystem transport baselines (PureGo, RawCgo,
-// SemCgo, Gusset, IsolateIPC, PuregoFFI, WasmWazero, GrpcSidecar). Third-party
-// runtime dependencies live strictly here so the root module and bench/seed/go
-// stay free of benchmark-only dependencies.
+// SemCgo, Gusset, IsolateIPC, WasmWazero, GrpcSidecar). Third-party runtime
+// dependencies live strictly here so the root module and bench/seed/go stay
+// free of benchmark-only dependencies.
 require (
 	github.com/bharathvbcr/gusset v0.0.0
-	github.com/ebitengine/purego v0.8.4
 	github.com/tetratelabs/wazero v1.9.0
 	google.golang.org/grpc v1.71.1
 )

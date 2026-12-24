@@ -29,7 +29,6 @@ var baselineTransports = []baselineTransport{
 	{key: "PureGo", label: "Pure Go", slug: "purego", col: "#1a7f37"},
 	{key: "RawCgo", label: "Raw cgo", slug: "rawcgo", col: "#cf222e"},
 	{key: "SemCgo", label: "Sem cgo", slug: "semcgo", col: "#e16f24"},
-	{key: "PuregoFFI", label: "purego FFI", slug: "puregoffi", col: "#9a6700"},
 	{key: "Gusset", label: "Gusset", slug: "gusset", col: "#0969da"},
 	{key: "WasmWazero", label: "Wasm (wazero)", slug: "wasmwazero", col: "#8250df"},
 	{key: "IsolateIPC", label: "Isolate IPC", slug: "isolateipc", col: "#bf3989"},
@@ -67,7 +66,7 @@ func loadBaselinesFrom(dir string) (*baselinesData, bool) {
 	tm := tf.ByName
 
 	works := discoverWorksByPrefix(tm, "BenchmarkBaselinesSerial/RawCgo/")
-	// 16 independent processes across eight runtimes on virtualized hosts can
+	// 14 independent processes across seven runtimes on virtualized hosts can
 	// see slightly wider turbo/steal drift than a 4-arm bare-metal run.
 	if err := checkCalibrationAgreementTol(tm, 0.20); err != nil {
 		fatal(err)
@@ -148,9 +147,9 @@ func baselineRepetitions(tm map[string][]benchfile.Sample, works []workPoint) (l
 	return lo, hi
 }
 
-// baselinesChart plots serial median latency (log scale) across all eight
+// baselinesChart plots serial median latency (log scale) across all seven
 // transports against work per call, with a right-hand legend outside the plot
-// area so none of the eight lines are obscured.
+// area so none of the seven lines are obscured.
 func baselinesChart(b *baselinesData) string {
 	c := newChart(860, 460,
 		"Ecosystem transport latency per call, on identical rs_spin work",
@@ -233,7 +232,7 @@ func renderBaselinesTables(b *baselinesData) string {
 	if b.repsLo != b.repsHi {
 		reps = fmt.Sprintf("%d to %d", b.repsLo, b.repsHi)
 	}
-	out.WriteString(fmt.Sprintf("\n**Serial latency per call across all eight transports** (`%s`, %s repetitions per arm, identical `rs_spin` loop).\n\n",
+	out.WriteString(fmt.Sprintf("\n**Serial latency per call across all seven transports** (`%s`, %s repetitions per arm, identical `rs_spin` loop).\n\n",
 		b.hostLabel, reps))
 
 	// Serial table header

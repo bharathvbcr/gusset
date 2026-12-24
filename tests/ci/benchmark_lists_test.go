@@ -81,9 +81,9 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/esc:BenchmarkNoEscape":           "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":              "escape-analysis demonstration; see BenchmarkNoEscape.",
 
-	"bench/baselines:BenchmarkBaselinesSerial":                  "ecosystem transport comparison in its own isolated module (bench/baselines/go.mod) with wazero, purego, and gRPC; recorded by `make bench-baselines`.",
+	"bench/baselines:BenchmarkBaselinesSerial":                  "ecosystem transport comparison in its own isolated module (bench/baselines/go.mod) with wazero and gRPC; recorded by `make bench-baselines`.",
 	"bench/baselines:BenchmarkBaselinesParallel":                "ecosystem transport comparison; recorded by `make bench-baselines`.",
-	"bench/baselines:BenchmarkBaselinesThreadPressure":          "measures 512-concurrency OS threads across eight runtimes, one transport per process; recorded by `make bench-baselines`.",
+	"bench/baselines:BenchmarkBaselinesThreadPressure":          "measures 512-concurrency OS threads across seven runtimes, one transport per process; recorded by `make bench-baselines`.",
 	"examples/uniffi_bindgen_go:BenchmarkYieldResumeStream":     "requires the gusset_uniffi_engine build tag and the compiled umbrella archive in examples/uniffi_bindgen_go/rust/target/release; run via make test-uniffi-link or go test -tags gusset_uniffi_engine.",
 	"examples/uniffi_bindgen_go:BenchmarkSingleShotCallBuffer":  "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
 	"examples/uniffi_bindgen_go:BenchmarkHostCallbackRoundTrip": "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",

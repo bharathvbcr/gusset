@@ -32,7 +32,7 @@ func spinPayload(iters uint32) []byte {
 	return p
 }
 
-// workSizes spans a noop to ~1 ms of identical rs_spin work across all eight
+// workSizes spans a noop to ~1 ms of identical rs_spin work across all seven
 // transports.
 var workSizes = []uint32{0, 1_000, 10_000, 100_000, 1_000_000}
 
@@ -138,7 +138,7 @@ func poolSize() int {
 	return n
 }
 
-// TestAllTransportsAgreeOnSpin verifies that all eight transports execute the
+// TestAllTransportsAgreeOnSpin verifies that all seven transports execute the
 // exact same rs_spin arithmetic and return identical uint64 outputs.
 func TestAllTransportsAgreeOnSpin(t *testing.T) {
 	ctx := context.Background()
@@ -154,12 +154,6 @@ func TestAllTransportsAgreeOnSpin(t *testing.T) {
 		t.Fatalf("openIsolateProc: %v", err)
 	}
 	defer iso.Close()
-
-	pffi, err := openPuregoFFI()
-	if err != nil {
-		t.Fatalf("openPuregoFFI: %v", err)
-	}
-	defer pffi.Close()
 
 	wasm, err := openWasmWazero(ctx, 2)
 	if err != nil {
@@ -196,10 +190,6 @@ func TestAllTransportsAgreeOnSpin(t *testing.T) {
 			t.Errorf("IsolateIPC(%d) = %#x, want %#x", iters, got, want)
 		}
 
-		if got := pffi.Spin(uint64(iters)); got != want {
-			t.Errorf("PuregoFFI(%d) = %#x, want %#x", iters, got, want)
-		}
-
 		wGot, err := wasm.Spin(ctx, uint64(iters))
 		if err != nil {
 			t.Fatalf("WasmWazero(%d): %v", iters, err)
@@ -219,7 +209,7 @@ func TestAllTransportsAgreeOnSpin(t *testing.T) {
 }
 
 // BenchmarkBaselinesSerial measures fixed single-caller latency and allocations
-// across all eight transports on the identical rs_spin workload.
+// across all seven transports on the identical rs_spin workload.
 func BenchmarkBaselinesSerial(b *testing.B) {
 	names := labelsFor(workSizes)
 	for i, iters := range workSizes {
@@ -298,22 +288,6 @@ func BenchmarkBaselinesSerial(b *testing.B) {
 			}
 		})
 
-		b.Run("PuregoFFI/"+name, func(b *testing.B) {
-			pffi, err := openPuregoFFI()
-			if err != nil {
-				b.Fatalf("openPuregoFFI: %v", err)
-			}
-			defer pffi.Close()
-			runtime.KeepAlive(pffi.Spin(uint64(iters)))
-			b.ReportAllocs()
-			b.ResetTimer()
-			var acc uint64
-			for i := 0; i < b.N; i++ {
-				acc += pffi.Spin(uint64(iters))
-			}
-			runtime.KeepAlive(acc)
-		})
-
 		b.Run("WasmWazero/"+name, func(b *testing.B) {
 			ctx := context.Background()
 			wasm, err := openWasmWazero(ctx, 1)
@@ -363,7 +337,7 @@ func BenchmarkBaselinesSerial(b *testing.B) {
 }
 
 // BenchmarkBaselinesParallel measures throughput under GOMAXPROCS concurrent
-// callers across all eight transports, reporting Δthreads and allocations.
+// callers across all seven transports, reporting Δthreads and allocations.
 func BenchmarkBaselinesParallel(b *testing.B) {
 	names := labelsFor(workSizes)
 	for i, iters := range workSizes {
@@ -464,27 +438,6 @@ func BenchmarkBaselinesParallel(b *testing.B) {
 						return
 					}
 				}
-			})
-			b.StopTimer()
-			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
-		})
-
-		b.Run("PuregoFFI/"+name, func(b *testing.B) {
-			pffi, err := openPuregoFFI()
-			if err != nil {
-				b.Fatalf("openPuregoFFI: %v", err)
-			}
-			defer pffi.Close()
-			runtime.KeepAlive(pffi.Spin(uint64(iters)))
-			before := gusset.Threads()
-			b.ReportAllocs()
-			b.ResetTimer()
-			b.RunParallel(func(pb *testing.PB) {
-				var acc uint64
-				for pb.Next() {
-					acc += pffi.Spin(uint64(iters))
-				}
-				runtime.KeepAlive(acc)
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
@@ -669,7 +622,7 @@ func runThreadPressure(b *testing.B, transport string, call func() error) {
 }
 
 // BenchmarkBaselinesThreadPressure dispatches 512 concurrent calls of
-// 10_000_000 iterations (~7 ms of work) across each of the eight transports.
+// 10_000_000 iterations (~7 ms of work) across each of the seven transports.
 // Must be run one transport per process (`make bench-baselines`) because Go
 // never destroys an M once created.
 func BenchmarkBaselinesThreadPressure(b *testing.B) {
@@ -731,19 +684,6 @@ func BenchmarkBaselinesThreadPressure(b *testing.B) {
 		runThreadPressure(b, "IsolateIPC", func() error {
 			_, err := p.Call(ctx, payload)
 			return err
-		})
-	})
-
-	b.Run("PuregoFFI/"+sub, func(b *testing.B) {
-		pffi, err := openPuregoFFI()
-		if err != nil {
-			b.Fatalf("openPuregoFFI: %v", err)
-		}
-		defer pffi.Close()
-		runtime.KeepAlive(pffi.Spin(iters))
-		runThreadPressure(b, "PuregoFFI", func() error {
-			runtime.KeepAlive(pffi.Spin(iters))
-			return nil
 		})
 	})
 
