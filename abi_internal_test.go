@@ -3,6 +3,7 @@ package gusset
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -211,9 +212,11 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	h, _, _ := rawRingHandle(t)
 
 	t.Run("unknown flag bits", func(t *testing.T) {
-		header := ffi.CallHeader{Flags: ffi.FlagDiagnosticEngine | 1<<31}
-		_, err := ffi.Submit(h, header, []byte{0}, 0)
-		wantBadArg(t, "Submit with an unknown flag bit", err, "unknown CallHeader flag")
+		for _, bit := range []uint32{3, 7, 16, 31} {
+			header := ffi.CallHeader{Flags: ffi.FlagDiagnosticEngine | (1 << bit)}
+			_, err := ffi.Submit(h, header, []byte{0}, 0)
+			wantBadArg(t, fmt.Sprintf("Submit with unknown flag bit %d", bit), err, "unknown CallHeader flag")
+		}
 	})
 
 	t.Run("buffer length zero", func(t *testing.T) {

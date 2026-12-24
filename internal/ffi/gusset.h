@@ -68,6 +68,9 @@ extern "C" {
  * allocating a registry buffer as usual. Hosts that leave this bit clear may
  * pass uninitialized *out_ptr and *out_len, which gusset_take never reads. */
 #define GUSSET_FLAG_TAKE_COPY_OUT 4u
+/* Bits 8..15: W3C Trace Context 8-bit trace-flags byte (bit 8 is sampled, 0x01). */
+#define GUSSET_FLAG_TRACE_FLAGS_SHIFT 8u
+#define GUSSET_FLAG_TRACE_FLAGS_MASK (255u << 8)
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 104u
 #define GUSSET_INLINE_RECORD_MAX 120u
