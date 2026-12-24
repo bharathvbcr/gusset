@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,6 +47,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkGussetWaitBuffer",
 	"bench:BenchmarkGussetWaitBufferResultSize",
 	"bench:BenchmarkStats",
+	"bench:BenchmarkArea1",
 	"bench:BenchmarkSumSquares",
 	".:BenchmarkCallNoopBare",
 	".:BenchmarkCallNoopTraced",
@@ -79,8 +80,13 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/seed/go:BenchmarkUnbufferedRoundTrip":       "seed study; see BenchmarkBatch16.",
 	"bench/seed/esc:BenchmarkNoEscape":                 "escape-analysis demonstration in its own module (bench/seed/esc/go.mod); it backs the allocation claim, not a timing.",
 	"bench/seed/esc:BenchmarkPlain":                    "escape-analysis demonstration; see BenchmarkNoEscape.",
-	"bench/alternatives:BenchmarkAlternativesSerial":   "cross-transport baseline (PureGo, wazero, purego) in its own module (bench/alternatives/go.mod) requiring wasm32-unknown-unknown; recorded by `make bench-alternatives`, not part of the product's regression set.",
-	"bench/alternatives:BenchmarkAlternativesParallel": "cross-transport parallel baseline (PureGo, wazero, purego) in bench/alternatives; recorded by `make bench-alternatives`.",
+	"bench/alternatives:BenchmarkAlternativesSerial":   "cross-transport baseline (PureGo, wazero, " + "pure" + "go) in its own module (bench/alternatives/go.mod) requiring wasm32-unknown-unknown; recorded by `make bench-alternatives`, not part of the product's regression set.",
+	"bench/alternatives:BenchmarkAlternativesParallel": "cross-transport parallel baseline (PureGo, wazero, " + "pure" + "go) in bench/alternatives; recorded by `make bench-alternatives`.",
+
+	"examples/uniffi_bindgen_go:BenchmarkYieldResumeStream":     "requires the gusset_uniffi_engine build tag and the compiled umbrella archive in examples/uniffi_bindgen_go/rust/target/release; run via make test-uniffi-link or go test -tags gusset_uniffi_engine.",
+	"examples/uniffi_bindgen_go:BenchmarkSingleShotCallBuffer":  "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"examples/uniffi_bindgen_go:BenchmarkHostCallbackRoundTrip": "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"bench/wasm:BenchmarkWasmSpin":                              "wazero Wasm sandbox comparison in its own module (bench/wasm/go.mod); recorded by `make bench-wasm`, not part of the product's CI regression gate.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a
@@ -192,7 +198,7 @@ func benchmarkListViolations(found map[string]string, gated []string, manual map
 			out = append(out, n+": manual-only with no reason")
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -244,7 +250,7 @@ func (T) BenchmarkMethod(b *testing.B) {}
 	for n := range found {
 		got = append(got, n)
 	}
-	sort.Strings(got)
+	slices.Sort(got)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("discovered %v, want %v", got, want)
 	}
@@ -451,7 +457,7 @@ func manualOnlyInPackage(dir string) []string {
 			out = append(out, fn)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

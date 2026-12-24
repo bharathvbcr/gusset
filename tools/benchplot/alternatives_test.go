@@ -53,7 +53,7 @@ func TestAlternativesAndIsolateChartsValidSVG(t *testing.T) {
 	if strings.Contains(altSVG, "NaN") {
 		t.Fatalf("alternativesChart contains NaN")
 	}
-	for _, want := range []string{"PureGo", "RawCgo", "BoundedCgo", "purego", "wazero", "Gusset"} {
+	for _, want := range []string{"PureGo", "RawCgo", "BoundedCgo", dylibBaselineLabel, "wazero", "Gusset"} {
 		if !strings.Contains(altSVG, want) {
 			t.Errorf("alternativesChart missing label %q", want)
 		}
@@ -73,14 +73,14 @@ func TestAlternativesAndIsolateChartsValidSVG(t *testing.T) {
 	}
 
 	altDoc := renderAlternativesTables(tm, am, im, works, "4 goroutines")
-	for _, want := range []string{"PureGo", "RawCgo", "BoundedCgo", "purego", "wazero", "Gusset", "SupervisorRestart"} {
+	for _, want := range []string{"PureGo", "RawCgo", "BoundedCgo", dylibBaselineLabel, "wazero", "Gusset", "SupervisorRestart"} {
 		if !strings.Contains(altDoc, want) {
 			t.Errorf("renderAlternativesTables missing %q", want)
 		}
 	}
 
 	intDoc := renderIntegrationsBlock(tm, am, im)
-	for _, want := range []string{"CGO_ENABLED=0", "wazero", "purego", "Proc.Call", "SupervisorRestart"} {
+	for _, want := range []string{"CGO_ENABLED=0", "wazero", dylibBaselineLabel, "Proc.Call", "SupervisorRestart"} {
 		if !strings.Contains(intDoc, want) {
 			t.Errorf("renderIntegrationsBlock missing %q", want)
 		}

@@ -37,15 +37,17 @@ var lintSteps = []string{
 // so the forbidden-patterns audit does not fire on this file itself.
 // TestForbiddenPatternsDoNotMatchTheirOwnSource holds both.
 var forbiddenPatterns = []struct {
-	pattern  string
-	message  string
-	codeOnly bool
+	pattern      string
+	message      string
+	codeOnly     bool
+	exemptPrefix string
 }{
-	{"//go:" + "link" + "name", "linkname forbidden (R13)", false},
-	{"asmcgo" + "call", "asmcgo" + "call forbidden (R13)", true},
-	{"cgocheck" + "=0", "GODEBUG cgocheck" + "=0 forbidden", false},
-	{"invalidptr" + "=0", "GODEBUG invalidptr" + "=0 forbidden", false},
-	{"//" + "nolint", "//" + "nolint is not honored by staticcheck; use //lint:ignore <CHECK> <reason>", false},
+	{"//go:" + "link" + "name", "linkname forbidden (R13)", false, ""},
+	{"asmcgo" + "call", "asmcgo" + "call forbidden (R13)", true, ""},
+	{"pure" + "go", "pure" + "go forbidden (R13)", true, "bench/alternatives/"},
+	{"cgocheck" + "=0", "GODEBUG cgocheck" + "=0 forbidden", false, ""},
+	{"invalidptr" + "=0", "GODEBUG invalidptr" + "=0 forbidden", false, ""},
+	{"//" + "nolint", "//" + "nolint is not honored by staticcheck; use //lint:ignore <CHECK> <reason>", false, ""},
 }
 
 type lintConfig struct {
@@ -892,7 +894,7 @@ func nestedModulesWithoutShim(mods, exportDirs []string) []string {
 
 // discoverCgoShimTags inspects non-test .go files in dir that import "C" and
 // reports whether any are compiled with default tags plus any custom build tags
-// gating cgo files in dir.
+// gating cgo files or #cgo directives in dir.
 func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -931,8 +933,51 @@ func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
 				tagSet[t] = true
 			}
 		}
+		for _, t := range extractCgoDirectiveTags(data) {
+			if t == "ignore" || t == "cgo" || t == "unix" || knownGOOS[t] || knownGOARCH[t] || goReleaseTagRe.MatchString(t) {
+				continue
+			}
+			tagSet[t] = true
+		}
 	}
 	return hasDefault, sortedKeys(tagSet)
+}
+
+// extractCgoDirectiveTags extracts build tags referenced in `#cgo <constraint> <key>:`
+// directive lines (for example `#cgo gusset_pkgconfig pkg-config: gusset`).
+func extractCgoDirectiveTags(data []byte) []string {
+	var tags []string
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "#cgo") {
+			continue
+		}
+		rest := line[len("#cgo"):]
+		if len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
+			continue
+		}
+		fields := strings.Fields(rest)
+		colonIdx := -1
+		for i, f := range fields {
+			if strings.HasSuffix(f, ":") {
+				colonIdx = i
+				break
+			}
+		}
+		if colonIdx <= 0 {
+			continue
+		}
+		for _, expr := range fields[:colonIdx] {
+			for _, part := range strings.Split(expr, ",") {
+				tag := strings.TrimPrefix(strings.TrimSpace(part), "!")
+				if tag != "" {
+					tags = append(tags, tag)
+				}
+			}
+		}
+	}
+	return tags
 }
 
 func (c *lintConfig) stepStaticcheck() error {
@@ -1033,7 +1078,7 @@ var commentLineRe = regexp.MustCompile(`^[^:]+:\d+:\s*//`)
 func (c *lintConfig) stepForbiddenPatterns() error {
 	failed := false
 	for _, p := range forbiddenPatterns {
-		cmd := exec.Command("git", "grep", "-nF", "-e", p.pattern, "--", "*.go", "*.rs")
+		cmd := exec.Command("git", "grep", "-nF", "-e", p.pattern, "--", "*.go", "*.rs", ":(glob)**/go.mod")
 		cmd.Dir = c.root
 		cmd.Env = c.env
 		out, err := cmd.Output()
@@ -1051,6 +1096,9 @@ func (c *lintConfig) stepForbiddenPatterns() error {
 				continue
 			}
 			if p.codeOnly && commentLineRe.MatchString(line) {
+				continue
+			}
+			if p.exemptPrefix != "" && strings.HasPrefix(line, p.exemptPrefix) {
 				continue
 			}
 			hits = append(hits, line)
@@ -1233,16 +1281,24 @@ func (c *lintConfig) stepCargoClippy() error {
 	if len(manifests) == 0 {
 		manifests = []string{"Cargo.toml"}
 	}
+	rustflags := strings.TrimSpace(getEnv(c.env, "RUSTFLAGS") + " -D rust-2024-compatibility")
+	rust2024Env := setEnv(c.env, "RUSTFLAGS", rustflags)
 	failed := false
 	for _, m := range manifests {
 		fmt.Fprintf(c.stdout, "  cargo clippy [%s]\n", m)
 		var args []string
+		var checkArgs []string
 		if m == "Cargo.toml" {
 			args = []string{"clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"}
+			checkArgs = []string{"check", "--locked", "--workspace", "--all-targets"}
 		} else {
 			args = []string{"clippy", "--locked", "--manifest-path", m, "--all-targets", "--", "-D", "warnings"}
+			checkArgs = []string{"check", "--locked", "--manifest-path", m, "--all-targets"}
 		}
 		if err := c.runCmd(c.root, c.env, "cargo", args...); err != nil {
+			failed = true
+		}
+		if err := c.runCmd(c.root, rust2024Env, "cargo", checkArgs...); err != nil {
 			failed = true
 		}
 	}

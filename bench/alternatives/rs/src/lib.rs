@@ -4,7 +4,7 @@
 /// Compiled both as a native `cdylib` (for `purego`) and as a
 /// `wasm32-unknown-unknown` module (for `wazero`), so every transport baseline
 /// runs the exact same loop.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn rs_spin(iters: u64) -> u64 {
     let mut acc: u64 = 0;
     for i in 0..iters {

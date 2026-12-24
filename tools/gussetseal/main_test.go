@@ -77,9 +77,76 @@ func TestSealLeavesOnlyThePrefixGlobal(t *testing.T) {
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("no archive written: %v", err)
 	}
-	if err := verifyObject(strings.TrimSuffix(out, ".a")+".o", "ea_"); err != nil {
+	obj := extractSingleMember(t, out)
+	if err := verifyObject(obj, "ea_"); err != nil {
 		t.Fatalf("sealed object does not verify: %v", err)
 	}
+}
+
+// extractSingleMember writes the sole object member of archive into a fresh
+// temp file and returns its path, so tests can inspect the sealed object now
+// that seal() cleans up its own staging directory.
+func extractSingleMember(t *testing.T, archive string) string {
+	t.Helper()
+	members, err := archiveMembers(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 1 {
+		t.Fatalf("%s holds %d members, want 1", archive, len(members))
+	}
+	obj := filepath.Join(t.TempDir(), "member.o")
+	if err := os.WriteFile(obj, members[0].data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return obj
+}
+
+func TestSealLeavesNoSideFiles(t *testing.T) {
+	sealable(t)
+
+	t.Run("success path", func(t *testing.T) {
+		dir := t.TempDir()
+		in := archive(t, dir, engineC)
+		outDir := mkdirAll(t, dir, "out")
+		out := filepath.Join(outDir, "libengine.a")
+		if err := seal(in, "ea_", out); err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "libengine.a" {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("unexpected files in output dir after success: %v, want only [libengine.a]", names)
+		}
+	})
+
+	t.Run("error path", func(t *testing.T) {
+		dir := t.TempDir()
+		// Archive with no ea_* exports fails verifyObject after producing the staged .o/.exports.
+		in := archive(t, dir, `static int helper(int x) { return x; } int (*keep)(int) = 0;`)
+		outDir := mkdirAll(t, dir, "out")
+		out := filepath.Join(outDir, "libengine.a")
+		if err := seal(in, "ea_", out); err == nil {
+			t.Fatal("seal succeeded on archive with no ea_* exports")
+		}
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("leftover files in output dir after error: %v, want none", names)
+		}
+	})
 }
 
 func TestVerifyRejectsAnUnsealedObject(t *testing.T) {
@@ -145,7 +212,7 @@ func TestCommonSymbolsDoNotCrossTheSeal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seal: %v", err)
 		}
-		f, ferr := elf.Open(filepath.Join(dir, "sealed.o"))
+		f, ferr := elf.Open(extractSingleMember(t, out))
 		if ferr != nil {
 			t.Fatal(ferr)
 		}
