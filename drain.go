@@ -115,19 +115,6 @@ func drainPipe(s *handleState) {
 			continue
 		}
 
-		// Abandoned non-inline ticket: discard directly in Rust in one FFI call
-		// without allocating a take buffer or calling BufFree, while still
-		// latching handle poisoning on FFI_PANIC (I2).
-		if s.abandonedCount.Load() > 0 && s.isAbandoned(ticket) {
-			takeErr := ffi.TakeDiscard(s.ptr, ticket)
-			if takeErr != nil && errors.Is(takeErr, ErrPanic) {
-				s.poisoned.Store(true)
-			}
-			s.cgoMu.RUnlock()
-			handOff(ticket, callResult{err: takeErr}, 0)
-			continue
-		}
-
 		// Retrieve result from Rust
 		bufID, outBytes, takeErr := ffi.Take(s.ptr, ticket)
 		var res callResult

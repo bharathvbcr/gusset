@@ -6,7 +6,6 @@ use crate::pool::PoolError;
 use std::cell::UnsafeCell;
 use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::thread::{self, ThreadId};
 
@@ -196,33 +195,16 @@ impl<const MAX_ENTRIES: usize> PanicLocationTable<MAX_ENTRIES> {
 static PANIC_LOCATIONS: Mutex<PanicLocationTable<MAX_PANIC_LOCATIONS>> =
     Mutex::new(PanicLocationTable::new());
 
-/// Fast-path count of entries currently stored in [`PANIC_LOCATIONS`].
-///
-/// Updated exclusively while holding [`PANIC_LOCATIONS`], so when no unclaimed
-/// panics exist the normal (non-panicking) path returns `None` from
-/// [`take_panic_location`] with a single atomic load and no mutex acquisition,
-/// without using `thread_local!` (R7).
-static PANIC_LOCATION_COUNT: AtomicUsize = AtomicUsize::new(0);
-
 fn record_panic_location(id: ThreadId, loc: PanicLocation) {
     let mut table = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
     table.record(id, loc);
-    PANIC_LOCATION_COUNT.store(table.len(), Ordering::Release);
 }
 
 /// Takes the last recorded panic location on the current thread.
-///
-/// On the normal (non-panicking) path this checks [`PANIC_LOCATION_COUNT`] and
-/// returns `None` without acquiring [`PANIC_LOCATIONS`].
 pub fn take_panic_location() -> Option<PanicLocation> {
-    if PANIC_LOCATION_COUNT.load(Ordering::Acquire) == 0 {
-        return None;
-    }
     let id = thread::current().id();
     let mut table = PANIC_LOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let loc = table.take(id)?;
-    PANIC_LOCATION_COUNT.store(table.len(), Ordering::Release);
-    Some(loc)
+    table.take(id)
 }
 
 /// Installs the Gusset global panic hook once (R2).
@@ -267,7 +249,10 @@ pub fn install_panic_hook() {
 
 /// Number of panic locations currently remembered. Test and diagnostic use.
 pub fn panic_location_count() -> usize {
-    PANIC_LOCATION_COUNT.load(Ordering::Acquire)
+    PANIC_LOCATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
 }
 
 const MAX_PANIC_PAYLOAD_BYTES: usize = 32 * 1024;
@@ -918,43 +903,6 @@ mod tests {
                 .any(|l| l.contains("gusset: ffi void entry point panicked: ordinary void panic")),
             "expected void panic diagnostic in log ring, got: {logs:?}"
         );
-    }
-
-    #[test]
-    fn panic_location_fast_path_tracks_set_overwrite_and_take() {
-        // Normal path returns None without leaving an entry behind.
-        let _ = take_panic_location();
-        assert!(take_panic_location().is_none());
-
-        // Set, overwrite (must not double-count), and take.
-        let id = thread::current().id();
-        let first = PanicLocation {
-            file: "first.rs",
-            line: 10,
-        };
-        let second = PanicLocation {
-            file: "second.rs",
-            line: 20,
-        };
-        let before = panic_location_count();
-        record_panic_location(id, first);
-        let after_first = panic_location_count();
-        assert!(after_first >= 1);
-        record_panic_location(id, second);
-        let got = take_panic_location();
-        assert!(got.is_some());
-        if let Some(loc) = got {
-            assert_eq!(loc.file, "second.rs");
-            assert_eq!(loc.line, 20);
-        }
-        assert!(take_panic_location().is_none());
-        // Count stays in sync with the underlying table.
-        let table_len = PANIC_LOCATIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len();
-        assert!(table_len <= MAX_PANIC_LOCATIONS);
-        let _ = (before, after_first);
     }
 
     #[test]

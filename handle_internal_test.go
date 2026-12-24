@@ -1087,9 +1087,8 @@ func TestWaitCtxDoneRacePreservesPanic(t *testing.T) {
 	}
 }
 
-// An abandoned non-inline ticket whose job panics is discarded via
-// ffi.TakeDiscard in drainPipe, which must still latch s.poisoned so later
-// calls fail with ErrPoisoned (I2).
+// An abandoned non-inline ticket whose job panics must still latch s.poisoned
+// in drainPipe so later calls fail with ErrPoisoned (I2).
 func TestAbandonedNonInlinePanicLatchesPoisoned(t *testing.T) {
 	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 	if err != nil {
@@ -1105,8 +1104,7 @@ func TestAbandonedNonInlinePanicLatchesPoisoned(t *testing.T) {
 	}
 
 	// Abandon via Discard (which does not cancel the job) so the worker
-	// deterministically reaches mode 1 and panics, and drainPipe takes the
-	// ffi.TakeDiscard path when the panic lands.
+	// deterministically reaches mode 1 and panics.
 	if err := h.Discard(ticket); err != nil {
 		t.Fatalf("Discard: %v", err)
 	}

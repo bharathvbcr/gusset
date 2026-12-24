@@ -581,17 +581,9 @@ pub unsafe extern "C" fn gusset_submit(
 
 /// 7. Takes a completed job result (moves out exactly once).
 ///
-/// When `out_buf_id`, `out_ptr`, and `out_len` are all null, runs in discard
-/// mode: `JobResult::Ok` is dropped without allocating a buffer and
-/// `JobResult::Buffer` is freed directly in Rust, while errors and `FFI_PANIC`
-/// are still reported (and poison the handle). Passing only some of those three
-/// pointers as null is refused with `FFI_BAD_ARG`.
-///
 /// # Safety
 ///
-/// `handle` must be a valid handle pointer. Either all three of `out_buf_id`,
-/// `out_ptr`, and `out_len` must be valid writable pointers, or all three must
-/// be null (discard mode).
+/// `handle`, `out_buf_id`, `out_ptr`, and `out_len` must be valid writable pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_take(
     handle: *mut Handle,
@@ -601,12 +593,7 @@ pub unsafe extern "C" fn gusset_take(
     out_len: *mut usize,
     status: *mut FfiStatus,
 ) -> i32 {
-    if handle.is_null() {
-        // SAFETY: FFI caller guarantees `status` is null or valid for writing an `FfiStatus`.
-        return unsafe { refuse_arg(status, "null argument passed to take") };
-    }
-    let discard = out_buf_id.is_null() && out_ptr.is_null() && out_len.is_null();
-    if !discard && (out_buf_id.is_null() || out_ptr.is_null() || out_len.is_null()) {
+    if handle.is_null() || out_buf_id.is_null() || out_ptr.is_null() || out_len.is_null() {
         // SAFETY: FFI caller guarantees `status` is null or valid for writing an `FfiStatus`.
         return unsafe { refuse_arg(status, "null argument passed to take") };
     }
@@ -615,8 +602,7 @@ pub unsafe extern "C" fn gusset_take(
     // the FFI contract.
     let h = unsafe { &*handle };
 
-    // SAFETY: `status` is null or valid for writing an `FfiStatus`, and either
-    // `discard` is true (all three out-pointers null and never written) or
+    // SAFETY: `status` is null or valid for writing an `FfiStatus`, and
     // `out_buf_id`, `out_ptr`, and `out_len` were checked non-null and are
     // valid writable out-pointers per the FFI contract.
     let res = unsafe {
@@ -626,39 +612,30 @@ pub unsafe extern "C" fn gusset_take(
             let job_result = h.take(ticket).map_err(FfiError::from)?;
             match job_result {
                 JobResult::Ok(data) => {
-                    if !discard {
-                        if data.is_empty() {
-                            ptr::write(out_buf_id, 0);
-                            ptr::write(out_ptr, ptr::null_mut());
-                            ptr::write(out_len, 0);
-                        } else {
-                            let len = data.len();
-                            // Not buf_alloc: that refuses a poisoned handle, and this
-                            // result already exists — a sibling's panic must not
-                            // turn it into an error (I2 refuses new work only).
-                            let (buf_id, buf_ptr) =
-                                h.buf_from_bytes(&data).map_err(FfiError::from)?;
-                            ptr::write(out_buf_id, buf_id);
-                            ptr::write(out_ptr, buf_ptr);
-                            ptr::write(out_len, len);
-                        }
+                    if data.is_empty() {
+                        ptr::write(out_buf_id, 0);
+                        ptr::write(out_ptr, ptr::null_mut());
+                        ptr::write(out_len, 0);
+                    } else {
+                        let len = data.len();
+                        // Not buf_alloc: that refuses a poisoned handle, and this
+                        // result already exists — a sibling's panic must not
+                        // turn it into an error (I2 refuses new work only).
+                        let (buf_id, buf_ptr) = h.buf_from_bytes(&data).map_err(FfiError::from)?;
+                        ptr::write(out_buf_id, buf_id);
+                        ptr::write(out_ptr, buf_ptr);
+                        ptr::write(out_len, len);
                     }
                     Ok(())
                 }
                 JobResult::Buffer(buf_id) => {
-                    if discard {
-                        // Discard mode: free the Rust buffer directly without returning
-                        // a view, avoiding a second FFI call to gusset_buf_free.
-                        let _ = h.buf_free(buf_id);
-                    } else {
-                        let (buf_ptr, len) = h.buf_get(buf_id).map_err(FfiError::from)?;
-                        // High bit: "this id is the result's own buffer; Go frees it once
-                        // the waiter has consumed it" (R16). Ids stay below 1 << 63, so
-                        // the flag loses nothing and Go strips it with &^.
-                        ptr::write(out_buf_id, buf_id | crate::pool::TAKE_OWNED_FLAG);
-                        ptr::write(out_ptr, buf_ptr);
-                        ptr::write(out_len, len);
-                    }
+                    let (buf_ptr, len) = h.buf_get(buf_id).map_err(FfiError::from)?;
+                    // High bit: "this id is the result's own buffer; Go frees it once
+                    // the waiter has consumed it" (R16). Ids stay below 1 << 63, so
+                    // the flag loses nothing and Go strips it with &^.
+                    ptr::write(out_buf_id, buf_id | crate::pool::TAKE_OWNED_FLAG);
+                    ptr::write(out_ptr, buf_ptr);
+                    ptr::write(out_len, len);
                     Ok(())
                 }
                 // No location: an engine error has none the runtime knows, and
@@ -1740,224 +1717,6 @@ mod argument_refusal_tests {
         let rc = unsafe { gusset_take(raw, u64::MAX, &mut id, &mut p, &mut n, &mut st) };
         let msg = take_msg(&mut st);
         assert_eq!(rc, FFI_ERR, "an unknown ticket: {msg}");
-
-        assert!(handle.close().is_ok());
-        close_fd(r);
-    }
-
-    /// Passing some—but not all—of `gusset_take`'s three out pointers as null
-    /// is a caller bug (`FFI_BAD_ARG`), not discard mode.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn take_refuses_partial_null_out_pointers_as_bad_arg() {
-        let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
-            Ok(h) => h,
-            Err(e) => panic!("open failed: {e}"),
-        };
-        let raw = Arc::as_ptr(&handle) as *mut Handle;
-
-        let (mut id, mut p, mut n) = (0u64, ptr::null_mut(), 0usize);
-        let cases: [(&str, *mut u64, *mut *mut u8, *mut usize); 6] = [
-            ("only out_buf_id null", ptr::null_mut(), &mut p, &mut n),
-            ("only out_ptr null", &mut id, ptr::null_mut(), &mut n),
-            ("only out_len null", &mut id, &mut p, ptr::null_mut()),
-            (
-                "only out_buf_id non-null",
-                &mut id,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            ),
-            (
-                "only out_ptr non-null",
-                ptr::null_mut(),
-                &mut p,
-                ptr::null_mut(),
-            ),
-            (
-                "only out_len non-null",
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut n,
-            ),
-        ];
-
-        for (label, id_ptr, ptr_ptr, len_ptr) in cases {
-            let mut st = FfiStatus::ok();
-            // SAFETY: `raw` is live; non-null out pointers refer to valid locals.
-            let rc = unsafe { gusset_take(raw, 1, id_ptr, ptr_ptr, len_ptr, &mut st) };
-            let code = st.code;
-            let msg = take_msg(&mut st);
-            assert_eq!(rc, FFI_BAD_ARG, "{label}: returned code (msg: {msg})");
-            assert_eq!(code, FFI_BAD_ARG, "{label}: status code (msg: {msg})");
-            assert!(
-                !handle.is_poisoned(),
-                "{label}: refused partial-null poisoned the handle"
-            );
-        }
-
-        assert!(handle.close().is_ok());
-        close_fd(r);
-    }
-
-    /// Reads one 8-byte bare completion ticket from `r`.
-    fn read_ticket(r: i32) -> u64 {
-        let mut buf = [0u8; 8];
-        let mut read = 0usize;
-        while read < 8 {
-            // SAFETY: `buf[read..]` is writable.
-            let n =
-                unsafe { libc::read(r, buf[read..].as_mut_ptr().cast::<libc::c_void>(), 8 - read) };
-            assert!(n > 0, "pipe read failed or closed early: {n}");
-            read += n as usize;
-        }
-        u64::from_ne_bytes(buf)
-    }
-
-    /// All-null out pointers put `gusset_take` in discard mode: `JobResult::Ok`
-    /// is dropped without allocating a buffer, `JobResult::Buffer` is freed in
-    /// Rust, and `JobResult::Panic` still returns `FFI_PANIC` and poisons the
-    /// handle.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn take_discard_mode_handles_ok_buffer_and_panic() {
-        let (r, w) = pipe();
-        let handle = match Handle::open(1, w) {
-            Ok(h) => h,
-            Err(e) => panic!("open failed: {e}"),
-        };
-        let raw = Arc::as_ptr(&handle) as *mut Handle;
-        // Diagnostic engine without GUSSET_FLAG_INLINE_COMPLETION so every
-        // result stays stored for gusset_take.
-        let header = CallHeader {
-            flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
-            ..CallHeader::default()
-        };
-
-        // 1. Small JobResult::Ok (64 bytes, <= 4 KiB) discarded in one call.
-        let small = [0u8; 64];
-        let mut ticket = 0u64;
-        let mut st = FfiStatus::ok();
-        // SAFETY: `raw` is live; pointers are valid locals.
-        let rc = unsafe {
-            gusset_submit(
-                raw,
-                &header,
-                small.as_ptr(),
-                small.len(),
-                0,
-                &mut ticket,
-                &mut st,
-            )
-        };
-        assert_eq!(rc, FFI_OK, "submit small: {}", take_msg(&mut st));
-        assert_eq!(read_ticket(r), ticket);
-
-        let mut st = FfiStatus::ok();
-        // SAFETY: all-null out pointers select discard mode.
-        let rc = unsafe {
-            gusset_take(
-                raw,
-                ticket,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut st,
-            )
-        };
-        assert_eq!(rc, FFI_OK, "discard small ok: {}", take_msg(&mut st));
-
-        // Second take must fail: the result was consumed.
-        let mut st = FfiStatus::ok();
-        // SAFETY: all-null out pointers select discard mode.
-        let rc = unsafe {
-            gusset_take(
-                raw,
-                ticket,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut st,
-            )
-        };
-        assert_eq!(rc, FFI_ERR, "second discard: {}", take_msg(&mut st));
-
-        // 2. Large JobResult::Buffer (64 KiB echo via Buffer input, promoted to
-        // JobResult::Buffer on the worker) is freed directly in Rust.
-        let (mut in_id, mut in_ptr) = (0u64, ptr::null_mut());
-        let mut st = FfiStatus::ok();
-        // SAFETY: `raw` is live.
-        let rc = unsafe { gusset_buf_alloc(raw, 64 * 1024, &mut in_id, &mut in_ptr, &mut st) };
-        assert_eq!(rc, FFI_OK, "buf_alloc: {}", take_msg(&mut st));
-        let mut ticket = 0u64;
-        let mut st = FfiStatus::ok();
-        // SAFETY: `raw` is live; `in_id` is a valid buffer with byte 0 == 0 (echo).
-        let rc =
-            unsafe { gusset_submit(raw, &header, ptr::null(), 0, in_id, &mut ticket, &mut st) };
-        assert_eq!(rc, FFI_OK, "submit large: {}", take_msg(&mut st));
-        assert_eq!(read_ticket(r), ticket);
-        assert!(handle.buf_free(in_id).is_ok());
-
-        let before_discard = crate::alloc::get_alloc_stats().live_bytes;
-        let mut st = FfiStatus::ok();
-        // SAFETY: all-null out pointers select discard mode.
-        let rc = unsafe {
-            gusset_take(
-                raw,
-                ticket,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut st,
-            )
-        };
-        assert_eq!(rc, FFI_OK, "discard large buffer: {}", take_msg(&mut st));
-        let after_discard = crate::alloc::get_alloc_stats().live_bytes;
-        assert!(
-            after_discard < before_discard,
-            "discard mode must free JobResult::Buffer (before={before_discard}, after={after_discard})"
-        );
-
-        // 3. JobResult::Panic in discard mode still reports FFI_PANIC and
-        // poisons the handle (I2).
-        let panic_in = [1u8];
-        let mut ticket = 0u64;
-        let mut st = FfiStatus::ok();
-        // SAFETY: `raw` is live.
-        let rc = unsafe {
-            gusset_submit(
-                raw,
-                &header,
-                panic_in.as_ptr(),
-                panic_in.len(),
-                0,
-                &mut ticket,
-                &mut st,
-            )
-        };
-        assert_eq!(rc, FFI_OK, "submit panic: {}", take_msg(&mut st));
-        assert_eq!(read_ticket(r), ticket);
-
-        let mut st = FfiStatus::ok();
-        // SAFETY: all-null out pointers select discard mode.
-        let rc = unsafe {
-            gusset_take(
-                raw,
-                ticket,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut st,
-            )
-        };
-        let code = st.code;
-        let msg = take_msg(&mut st);
-        assert_eq!(rc, FFI_PANIC, "discard panic code (msg: {msg})");
-        assert_eq!(code, FFI_PANIC, "discard panic status code (msg: {msg})");
-        assert!(
-            handle.is_poisoned(),
-            "discarding a panicked ticket must still poison the handle"
-        );
 
         assert!(handle.close().is_ok());
         close_fd(r);

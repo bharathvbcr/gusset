@@ -420,13 +420,6 @@ func (s *handleState) clearAbandonedLocked() {
 	}
 }
 
-func (s *handleState) isAbandoned(ticket uint64) bool {
-	s.mu.Lock()
-	_, gone := s.abandoned[ticket]
-	s.mu.Unlock()
-	return gone
-}
-
 func (s *handleState) releaseInFlightIDLocked(ticket uint64) {
 	if len(s.inFlightIDs) == 0 {
 		return
