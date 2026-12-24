@@ -63,7 +63,10 @@ fn constants_agree_across_rust_c_and_go() {
         FFI_BAD_ARG, FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_OK, FFI_PANIC,
         FFI_POISONED, FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE,
     };
-    use gusset::header::{GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
+    use gusset::header::{
+        GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TRACE_FLAGS_MASK,
+        GUSSET_FLAG_TRACE_FLAGS_SHIFT,
+    };
     use gusset::pool::{
         ring, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, MAX_BUFFER_BYTES,
         MAX_INLINE_INPUT, MAX_POOL_SIZE, TAKE_OWNED_FLAG,
@@ -91,6 +94,14 @@ fn constants_agree_across_rust_c_and_go() {
         (
             "GUSSET_FLAG_INLINE_COMPLETION",
             GUSSET_FLAG_INLINE_COMPLETION as u64,
+        ),
+        (
+            "GUSSET_FLAG_TRACE_FLAGS_SHIFT",
+            GUSSET_FLAG_TRACE_FLAGS_SHIFT as u64,
+        ),
+        (
+            "GUSSET_FLAG_TRACE_FLAGS_MASK",
+            GUSSET_FLAG_TRACE_FLAGS_MASK as u64,
         ),
         ("GUSSET_INLINE_RECORD_FLAG", INLINE_RECORD_FLAG),
         ("GUSSET_INLINE_RESULT_MAX", INLINE_RESULT_MAX as u64),
