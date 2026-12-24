@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/callctx"
 )
 
 // closeBudget matches the in-process Close join budget (DECISIONS
@@ -154,8 +155,11 @@ type Proc struct {
 	// stall is the supervisor's liveness bound, 0 when there is none.
 	// stallArmed is true while a judgement timer is pending, so a ticket
 	// that is dropped and re-abandoned cannot stack a second one.
+	// stallTimer holds the active timer so Close, retirement, and reader exit
+	// stop it immediately rather than leaking it until expiry.
 	stall      time.Duration
 	stallArmed bool
+	stallTimer *time.Timer
 
 	// stdinOnce makes the retirement close and poisonStream's close the same
 	// close. A second Close on an *os.File errors and does not close the
@@ -364,6 +368,7 @@ func (p *Proc) read(initial *bufio.Reader) {
 	<-p.procExited
 
 	p.mu.Lock()
+	p.stopStallLocked()
 	waitErr := p.waitErr
 	if !p.closed {
 		p.dead = workerExitError(cause, waitErr)
@@ -632,13 +637,18 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 	}
 	// Stamped after the permit wait, so time queued here is not handed to
 	// the worker as time the job may still run (R9, I3).
-	req.TimeoutNS = relativeTimeout(ctx)
+	req.TimeoutNS = callctx.RelativeTimeoutNS(ctx)
 
 	p.mu.Lock()
 	if err := p.refusalLocked(); err != nil {
 		p.mu.Unlock()
 		<-p.sem
 		return 0, true, err
+	}
+	if p.next >= supervisorIDCeiling-1 {
+		p.mu.Unlock()
+		<-p.sem
+		return 0, true, errTicketSpace
 	}
 	p.next++
 	req.ID = p.next
@@ -787,6 +797,7 @@ func (p *Proc) poisonStream() {
 // buffer-1 and the send does not block; a second call is a no-op. The caller
 // holds p.mu.
 func (p *Proc) notifyRetireLocked(cause string) {
+	p.stopStallLocked()
 	if p.retire == nil || p.retireSent {
 		return
 	}
@@ -798,6 +809,16 @@ func (p *Proc) notifyRetireLocked(cause string) {
 	case p.retire <- struct{}{}:
 	default:
 	}
+}
+
+// stopStallLocked stops and clears any armed stall timer. The caller holds
+// p.mu. Timer.Stop does not block on I/O or channel sends.
+func (p *Proc) stopStallLocked() {
+	if p.stallTimer != nil {
+		p.stallTimer.Stop()
+		p.stallTimer = nil
+	}
+	p.stallArmed = false
 }
 
 // judgeStallLocked is the liveness rule, beside the reader and not in it. It
@@ -820,11 +841,17 @@ func (p *Proc) judgeStallLocked() {
 // armStallLocked starts one stall window. The caller holds p.mu and has
 // checked that the generation is stalled and not yet signalled.
 func (p *Proc) armStallLocked() {
+	p.stopStallLocked()
 	p.stallArmed = true
 	seen := p.frames.Load()
-	time.AfterFunc(p.stall, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(p.stall, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		if p.stallTimer != timer {
+			return
+		}
+		p.stallTimer = nil
 		p.stallArmed = false
 		if p.closed || p.dead != nil || p.retireSent || !p.stalledLocked() {
 			return
@@ -835,6 +862,7 @@ func (p *Proc) armStallLocked() {
 		}
 		p.notifyRetireLocked("unresponsive")
 	})
+	p.stallTimer = timer
 }
 
 // stalledLocked reports whether cancelled tickets hold every permit.
@@ -1018,6 +1046,7 @@ func (p *Proc) close(budget time.Duration) error {
 		return p.closeErr
 	}
 	p.closed = true
+	p.stopStallLocked()
 	for id, t := range p.tickets {
 		if t.res != nil {
 			// Stored and never collected; a closed Proc returns ErrClosed to
@@ -1056,57 +1085,24 @@ func (p *Proc) close(budget time.Duration) error {
 
 func readContext(ctx context.Context, req *request) error {
 	if sc, ok := ctx.Value(gusset.SpanContextKey).(gusset.TraceCarrier); ok && sc != nil {
-		// `sc != nil` is true for an interface holding a typed nil. gusset's
-		// readTraceCarrier recovers the same panic; it is unexported, and a
-		// second public entry point is not part of this contract, so the
-		// recover is duplicated here. A reflect nil check would refuse a
-		// carrier whose methods are nil-safe.
-		var trace [24]byte
-		var traceFlags byte
-		err := func() (err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("gusset: trace carrier %T panicked: %v", sc, r)
-				}
-			}()
-			tid, sid := sc.TraceID(), sc.SpanID()
-			copy(trace[:16], tid[:])
-			copy(trace[16:], sid[:])
-			if fc, ok := sc.(gusset.TraceFlagsCarrier); ok {
-				traceFlags = fc.TraceFlags()
-			} else if s, ok := sc.(interface{ IsSampled() bool }); ok && s.IsSampled() {
-				traceFlags = 0x01
-			}
-			return nil
-		}()
+		tid, sid, traceFlags, err := callctx.ReadTraceCarrier(sc)
 		if err != nil {
 			return err
 		}
+		var trace [24]byte
+		copy(trace[:16], tid[:])
+		copy(trace[16:], sid[:])
 		req.Trace = &trace
 		req.TraceFlags = traceFlags
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
-		op, ok := v.(uint32)
-		if !ok {
-			return fmt.Errorf("isolate: opcode context value must be uint32 (gusset.ContextWithOpcode), got %T", v)
+		op, err := callctx.ParseOpcode(v)
+		if err != nil {
+			return err
 		}
 		req.Opcode = &op
 	}
 	return nil
-}
-
-func relativeTimeout(ctx context.Context) uint64 {
-	if ctx.Err() != nil {
-		return 1
-	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return 0
-	}
-	if remaining := time.Until(deadline); remaining > 0 {
-		return uint64(remaining.Nanoseconds())
-	}
-	return 1
 }
 
 // replaceEnv drops every entry of key and appends key=value. The worker's

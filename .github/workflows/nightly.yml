@@ -29,65 +29,17 @@ env:
 jobs:
   miri:
     name: Miri Undefined Behavior Check
-    runs-on: ubuntu-latest
     # Without a bound the job ran into GitHub's 6 h default and was cancelled
     # (2026-10-15, 2026-10-23) before the seed sweep below ever ran. Passing runs
     # took 3.5 to 5 h, 3 h 30 m of it in one_cut_evicts_what_line_by_line_eviction_does,
     # which now runs 20 rounds under Miri. A run that still needs 4 h has
     # regressed, and the report job names it as cancelled.
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust Nightly
-        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
-        with:
-          toolchain: ${{ env.RUST_NIGHTLY }}
-          components: miri
-
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27.5'
-          cache: false
-
-      # This previously ran `cargo miri test -p gusset --lib alloc header` against a
-      # library that contained no unit tests whatsoever, so Miri reported success
-      # having executed nothing. The pure modules now carry real tests
-      # (crates/gusset/src/header.rs and src/ffi/alloc.rs).
-      #
-      # Only --lib is checked: Miri cannot run the FFI exports or the worker threads,
-      # and pretending otherwise is how a green job comes to mean nothing.
-      - name: Confirm the lib actually has tests for Miri to run
-        run: |
-          set -euo pipefail
-          count=$(cargo test --locked -p gusset --lib -- --list 2>/dev/null | grep -c ': test$' || true)
-          echo "lib unit tests: $count"
-          if [ "$count" -eq 0 ]; then
-            echo "::error::no lib unit tests; a Miri run over nothing is not a check"
-            exit 1
-          fi
-
-      - name: Run Miri on pure modules
-        env:
-          # Instant::now() is a host clock read, which Miri refuses under isolation.
-          MIRIFLAGS: -Zmiri-disable-isolation
-        # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
-        # or the worker threads — so tests being skipped or dropped could otherwise
-        # leave Miri green. cigate test-filtered counts the tests that actually
-        # passed and fails below the required floor of 61, whatever the exit code.
-        run: go run ./tools/ci/cigate test-filtered -min-passed 61 -- cargo miri test -p gusset --lib
-
-      # The ring's reader/publisher handshake is a Dekker pair; one seed can
-      # schedule past a missing fence. park_handshake_never_loses_a_wake failed
-      # on several of 32 seeds with the fence weakened to Acquire, and passed
-      # all 32 on the real code — so the seed sweep is the check, not one run.
-      - name: Miri seed sweep over the ring handshake
-        env:
-          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..32
-        run: go run ./tools/ci/cigate test-filtered -- cargo miri test -p gusset --lib pool::ring
+    uses: ./.github/workflows/miri-reusable.yml
+    with:
+      rust_nightly: nightly-2026-12-18
+      timeout_minutes: 240
+      min_passed: 69
+      seed_range: '0..32'
 
   sanitizer:
     name: AddressSanitizer

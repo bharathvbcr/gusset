@@ -159,6 +159,18 @@ cp "$UMB/Cargo.toml" "$UMB/Cargo.toml.orig"
 [ -f "$UMB/target/release/libgusset.a" ] || fail "umbrella did not produce libgusset.a ([lib] name = \"gusset\")"
 echo "step 5 snippet compiled"
 
+step "R2: umbrella crate refuses CARGO_PROFILE_RELEASE_PANIC=abort at compile time"
+expect_fail "umbrella crate with CARGO_PROFILE_RELEASE_PANIC=abort" \
+	bash -c "cd '$UMB' && CARGO_TARGET_DIR='$UMB/target' CARGO_PROFILE_RELEASE_PANIC=abort cargo check --release"
+grep -F '(R2)' "$W/expect_fail.out" >/dev/null || {
+	cat "$W/expect_fail.out" >&2
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but not with the R2 compile_error!"
+}
+grep -F "requires panic = 'unwind'" "$W/expect_fail.out" >/dev/null || {
+	cat "$W/expect_fail.out" >&2
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but did not name panic = 'unwind'"
+}
+
 step "step 5: a snippet with a bad type fails to compile"
 BAD="$W/adopter/umbrella-bad"
 mkdir -p "$BAD/src"
@@ -358,13 +370,14 @@ step "gussetvet from the install, on the adopter's shim"
 "$PA/bin/gussetvet" -h >/dev/null || fail "gussetvet -h did not exit 0"
 EXPORTS="$W/adopter/engine-exports.txt"
 [ ! -e "$APP/exports.txt" ] || fail "the toy app holds an exports.txt, so gussetvet has a default list to find"
+# Auto-discovers C symbols from the preamble with no -exports flag.
+(cd "$APP" && "$PA/bin/gussetvet" ./...)
+"$PA/bin/gussetvet" "$APP"
+# Explicit -exports override still works, including with -tags gusset_pkgconfig.
 "$PA/bin/gussetvet" -exports "$EXPORTS" "$APP"
-# Option A builds with -tags gusset_pkgconfig; vet the files that build compiles.
 "$PA/bin/gussetvet" -tags gusset_pkgconfig -exports "$EXPORTS" "$APP"
 : >"$W/empty-exports.txt"
 expect_fail "an empty export list" "$PA/bin/gussetvet" -exports "$W/empty-exports.txt" "$APP"
-expect_fail "gussetvet with no export list in an adopter repo" "$PA/bin/gussetvet" "$APP"
-grep -F "exports.txt" "$W/expect_fail.out" >/dev/null || { cat "$W/expect_fail.out" >&2; fail "gussetvet refused, but not over the missing exports.txt"; }
 
 # --- install.sh ---------------------------------------------------------------
 
