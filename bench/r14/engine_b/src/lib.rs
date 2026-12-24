@@ -14,7 +14,7 @@ static HOOK_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Returns twice the length of an `n`-character string built on the heap, or -2
 /// when `n < 0`, which panics with a `u32` payload and is caught here.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn eb_call(n: i64) -> i64 {
     catch_unwind(AssertUnwindSafe(|| {
         if n < 0 {
@@ -29,7 +29,7 @@ pub extern "C" fn eb_call(n: i64) -> i64 {
 /// Installs a counting panic hook in engine B's copy of std. If B shared std
 /// with anything else, this hook would also count — or be replaced by — the
 /// other copy's panics.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn eb_set_counting_hook() {
     std::panic::set_hook(Box::new(|_| {
         HOOK_HITS.fetch_add(1, Ordering::Relaxed);
@@ -37,7 +37,7 @@ pub extern "C" fn eb_set_counting_hook() {
 }
 
 /// Panics engine B's hook has seen.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn eb_hook_hits() -> u64 {
     HOOK_HITS.load(Ordering::Relaxed)
 }
@@ -47,21 +47,21 @@ static HELD_B: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new()
 thread_local!(static TLS_B: std::cell::Cell<i64> = const { std::cell::Cell::new(0) });
 
 /// Allocates and keeps `bytes` through engine B's global allocator.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn eb_hold(bytes: u64) {
     let mut held = HELD_B.lock().unwrap_or_else(|p| p.into_inner());
     held.push(vec![1u8; bytes as usize]);
 }
 
 /// Frees everything `eb_hold` kept.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn eb_release() {
     HELD_B.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 /// Increments and returns this OS thread's counter in engine B's copy of std,
 /// or -1 if that copy believes the thread is still unwinding.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn eb_tls_next() -> i64 {
     if std::thread::panicking() {
         return -1;

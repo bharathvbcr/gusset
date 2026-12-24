@@ -18,5 +18,12 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 # Renamed, because this crate's lib is itself called `gusset`.
 gusset_core = { package = "gusset", path = "../../../crates/gusset" }
+uniffi = { package = "gusset-uniffi-macros", path = "../../../crates/gusset-uniffi-macros" }
 
 [workspace]
+
+# This manifest is its own workspace, so the root release profile does not reach
+# it. R2 needs unwinding, and overflow must panic into the FFI guard.
+[profile.release]
+panic = "unwind"
+overflow-checks = true
