@@ -411,7 +411,7 @@ func TestGussetUniFFI_ContextDeadlineAlreadyExpiredWinsOverZeroDelay(t *testing.
 
 	// With delay=0 both select cases are immediately ready; every call must
 	// still observe ctx.Err() rather than succeeding ~50% of the time.
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		_, err := client.ExecuteSlowJob(ctx, 0)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("iteration %d: expected context.DeadlineExceeded, got %v", i, err)
@@ -562,7 +562,7 @@ func TestGussetUniFFI_HighConcurrency(t *testing.T) {
 
 	errCh := make(chan error, concurrency)
 
-	for i := 0; i < concurrency; i++ {
+	for i := range concurrency {
 		go func(id int) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -841,13 +841,13 @@ func TestAdversarial_ExtremeConcurrency_RealGusset(t *testing.T) {
 
 	errCh := make(chan error, numGoroutines*opsPerGoroutine)
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		go func(gid int) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 
-			for op := 0; op < opsPerGoroutine; op++ {
+			for op := range opsPerGoroutine {
 				switch op % 3 {
 				case 0:
 					// Sync Call echo
@@ -919,7 +919,7 @@ func TestAdversarial_ContextCancellationUnderHeavyContention(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(workers)
 
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		go func(id int) {
 			defer wg.Done()
 
@@ -948,7 +948,7 @@ func TestAdversarial_ContextCancellationUnderHeavyContention(t *testing.T) {
 
 // 6. Panic Firewall & Poison Recovery Stress under High Churn.
 func TestAdversarial_PanicFirewallAndPoisonRecoveryStress(t *testing.T) {
-	for cycle := 0; cycle < 5; cycle++ {
+	for cycle := range 5 {
 		h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("cycle %d: Open failed: %v", cycle, err)

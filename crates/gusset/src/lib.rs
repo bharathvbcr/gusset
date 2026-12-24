@@ -57,22 +57,22 @@ pub mod pool;
 
 // Convenient re-exports
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
-pub use alloc::{get_alloc_stats, AllocStats, BufferAlloc, Counting, ALLOCATOR_API, BUFFER_ALIGN};
+pub use alloc::{ALLOCATOR_API, AllocStats, BUFFER_ALIGN, BufferAlloc, Counting, get_alloc_stats};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use continuation::{
-    component_opcode, dispatch_framed, encode_turn_output, Continuation, ContinuationStore,
-    TurnOutput,
+    Continuation, ContinuationStore, TurnOutput, component_opcode, dispatch_framed,
+    encode_turn_output,
 };
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use ffi::guard::{guard_ffi_init, guard_ffi_void};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
-pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+pub use ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
-pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
+pub use ffi::{AbiLayout, GUSSET_ABI_VERSION, gusset_abi_layout};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use header::{CallHeader, CancelReason, JobContext};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use pool::{
-    clear_engine_handlers, register_engine, register_typed_engine, set_engine_handler,
-    set_typed_engine_handler, Handle, JobError, JobOutput,
+    Handle, JobError, JobOutput, clear_engine_handlers, register_engine, register_typed_engine,
+    set_engine_handler, set_typed_engine_handler,
 };

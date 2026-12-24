@@ -6,10 +6,8 @@ import (
 	"io"
 	"os"
 	"runtime"
-	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -74,7 +72,7 @@ type ticketReader struct {
 	// readMode selects readOnce's behaviour on EAGAIN (see readSpin etc.).
 	readMode int
 
-	// Completion ring (gusset_handle_ring); ring.Owner is nil without one.
+	// Completion ring (gusset_handle_ring); !ring.Attached() without one.
 	ring ffi.Ring
 	// head is the next ring position to consume; only this reader moves it.
 	head uint64
@@ -101,14 +99,13 @@ const (
 )
 
 // attachRing switches the reader to the shared-memory ring.
-func (tr *ticketReader) attachRing(r ffi.Ring) {
-	if r.Owner == nil || r.Shared == nil || r.Slots == nil || r.Capacity == 0 || r.Capacity&(r.Capacity-1) != 0 {
-		tr.ring = ffi.Ring{}
-		tr.mask = 0
-		return
+func (tr *ticketReader) attachRing(r ffi.Ring) error {
+	if err := ffi.ValidateRing(r); err != nil {
+		return err
 	}
 	tr.ring = r
 	tr.mask = r.Capacity - 1
+	return nil
 }
 
 func newTicketReader(f *os.File) *ticketReader {
@@ -139,7 +136,7 @@ type completionRec struct {
 // following call. inline is false for a bare ticket, whose outcome is collected
 // with gusset_take.
 func (tr *ticketReader) next() (completionRec, error) {
-	if tr.ring.Owner == nil {
+	if !tr.ring.Attached() {
 		return tr.nextPipe()
 	}
 	for {
@@ -161,11 +158,15 @@ func (tr *ticketReader) next() (completionRec, error) {
 			tr.completed()
 			return rec, nil
 		}
+		if tr.tokensOwed > 0 {
+			tr.reconcileFailedWakes()
+		}
 		// Bytes are in the pipe, or about to be: take what is there without
 		// blocking. Tokens must not pile up unread, or the pipe would fill.
 		if tr.overflowPending() || tr.tokensOwed > 0 {
 			before := tr.end
 			if err := tr.fillMode(readNow); err != nil {
+				tr.tokensOwed = 0
 				return completionRec{}, err
 			}
 			if tr.end != before {
@@ -178,60 +179,33 @@ func (tr *ticketReader) next() (completionRec, error) {
 	}
 }
 
-// ringSlot is the slot at the reader's position.
-func (tr *ticketReader) ringSlot() unsafe.Pointer {
-	return unsafe.Add(tr.ring.Slots, uintptr(tr.head&tr.mask)*ffi.RingSlotBytes)
-}
-
 // ringReady reports whether the slot at the reader's position is published.
 func (tr *ticketReader) ringReady() bool {
-	return atomic.LoadUint64((*uint64)(tr.ringSlot())) == tr.head+1
+	return tr.ring.Ready(tr.head, tr.mask)
 }
 
 // popRing takes the published slot at the reader's position and hands it
 // back to the producers.
 func (tr *ticketReader) popRing() (completionRec, error) {
-	slot := tr.ringSlot()
-	rec := unsafe.Add(slot, ffi.RingSlotOffRecord)
-	w := atomic.LoadUint64((*uint64)(rec))
-	var out completionRec
-	out.inline = w&ffi.InlineRecordFlag != 0
-	if out.inline {
-		out.isErr = w&ffi.InlineErrorFlag != 0
-		word1 := atomic.LoadUint64((*uint64)(unsafe.Add(rec, 8)))
-		var n uint64
-		if out.isErr {
-			out.domainCode = uint32(word1 >> 32)
-			n = word1 & 0xFFFFFFFF
-		} else {
-			n = word1
-		}
-		if n > uint64(ffi.InlineResultMax) {
-			return completionRec{}, fmt.Errorf("gusset: corrupt ring record (length %d)", n)
-		}
-		// Ordered after the acquire load of the sequence in ringReady.
-		copy(tr.ringData[:n], unsafe.Slice((*byte)(unsafe.Add(rec, inlineHeaderBytes)), n))
-		out.data = tr.ringData[:n]
-		w &^= ffi.InlineRecordFlag | ffi.InlineErrorFlag
-	} else if w&ffi.InlineErrorFlag != 0 {
-		return completionRec{}, fmt.Errorf("gusset: corrupt ring record (bare ticket with error flag)")
+	rec, err := tr.ring.Pop(tr.head, tr.mask, tr.ringData[:])
+	if err != nil {
+		return completionRec{}, err
 	}
-	if w == 0 {
-		// Tickets start at 1 and a ring slot never carries a wake token, so a
-		// zero id is a corrupt slot, not a completion.
-		return completionRec{}, fmt.Errorf("gusset: corrupt ring record (ticket 0)")
-	}
-	out.ticket = w
-	atomic.StoreUint64((*uint64)(slot), tr.head+tr.ring.Capacity)
 	tr.head++
 	tr.completed()
-	return out, nil
+	return completionRec{
+		ticket:     rec.Ticket,
+		data:       rec.Data,
+		domainCode: rec.DomainCode,
+		inline:     rec.Inline,
+		isErr:      rec.IsErr,
+	}, nil
 }
 
 // overflowPending reports records the workers sent through the pipe that
 // this reader has not read yet.
 func (tr *ticketReader) overflowPending() bool {
-	ov := atomic.LoadUint64((*uint64)(unsafe.Add(tr.ring.Shared, ffi.RingOffOverflow)))
+	ov := tr.ring.Overflow()
 	return int64(ov-tr.overflowSeen) > 0
 }
 
@@ -250,20 +224,47 @@ func (tr *ticketReader) waitRing() error {
 			tr.pollPause()
 		}
 	}
-	waiting := (*uint32)(unsafe.Add(tr.ring.Shared, ffi.RingOffWaiting))
-	// atomic.SwapUint32 emits SWPALW on ARM64 (AcqRel), enforcing sequential
-	// consistency before reading the ring slot sequence in ringReady.
-	atomic.SwapUint32(waiting, 1)
+	// OrWaiting sets bit 0 (waiting flag) with sequential consistency
+	// before reading the ring slot sequence in ringReady, without clobbering
+	// any failed-wake count recorded by Rust in bits 1..31.
+	tr.ring.OrWaiting(1)
 	var err error
 	if !tr.ringReady() && !tr.overflowPending() {
 		err = tr.fillMode(readPark)
 	}
-	// A 0 here means a worker took the flag and owes a token (possibly
-	// already read into the buffer, which then pays it off).
-	if atomic.SwapUint32(waiting, 0) == 0 {
+	// Bit 0 == 0 means a worker took the flag and owes a token (possibly
+	// already read into the buffer, which then pays it off). Bits 1..31 hold
+	// the count of wake-token pipe writes that failed and will never arrive.
+	prev := tr.ring.SwapWaiting(0)
+	if prev&1 == 0 {
 		tr.tokensOwed++
 	}
+	if failed := int(prev >> 1); failed > 0 {
+		tr.tokensOwed -= failed
+		if tr.tokensOwed < 0 {
+			tr.tokensOwed = 0
+		}
+	}
+	if err != nil {
+		tr.tokensOwed = 0
+	}
 	return err
+}
+
+// reconcileFailedWakes drains any failed wake-token writes recorded in bits
+// 1..31 of RingShared.waiting after waitRing returned, preventing permanent
+// tokensOwed drift and continuous fillMode(readNow) polling.
+func (tr *ticketReader) reconcileFailedWakes() {
+	if tr.ring.Waiting()>>1 == 0 {
+		return
+	}
+	prev := tr.ring.SwapWaiting(0)
+	if failed := int(prev >> 1); failed > 0 {
+		tr.tokensOwed -= failed
+		if tr.tokensOwed < 0 {
+			tr.tokensOwed = 0
+		}
+	}
 }
 
 // parseBuffered parses one whole record from bytes already read, without

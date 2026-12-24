@@ -458,19 +458,14 @@ func newFakeRing(capacity uint64, w *os.File) *fzFakeRing {
 	}
 	fr.shared[0] = capacity
 	fr.shared[1] = uint64(ffi.RingSlotBytes)
-	for i := uint64(0); i < capacity; i++ {
+	for i := range capacity {
 		fr.slots[i*uint64(ffi.RingSlotBytes/8)] = i
 	}
 	return fr
 }
 
 func (fr *fzFakeRing) ring() ffi.Ring {
-	return ffi.Ring{
-		Owner:    unsafe.Pointer(&fr.shared[0]), // only ever compared with nil here
-		Shared:   unsafe.Pointer(&fr.shared[0]),
-		Slots:    unsafe.Pointer(&fr.slots[0]),
-		Capacity: fr.capacity,
-	}
+	return ffi.NewTestRing(fr.shared, fr.slots, fr.capacity)
 }
 
 func (fr *fzFakeRing) waiting() *uint32 {
@@ -559,10 +554,12 @@ func FuzzTicketReaderFakeRing(f *testing.F) {
 		defer r.Close()
 		fr := newFakeRing(capacity, w)
 		tr := newTicketReader(r)
-		tr.attachRing(fr.ring())
+		if err := tr.attachRing(fr.ring()); err != nil {
+			t.Fatal(err)
+		}
 
 		var wg sync.WaitGroup
-		for p := 0; p < nprod; p++ {
+		for p := range nprod {
 			wg.Add(1)
 			go func(p int) {
 				defer wg.Done()
@@ -624,14 +621,14 @@ func FuzzTicketReaderFakeRing(f *testing.F) {
 // race-clean.
 func ringStallState(tr *ticketReader, want map[uint64][]byte) string {
 	var b strings.Builder
-	waiting := atomic.LoadUint32((*uint32)(unsafe.Add(tr.ring.Shared, ffi.RingOffWaiting)))
-	overflow := atomic.LoadUint64((*uint64)(unsafe.Add(tr.ring.Shared, ffi.RingOffOverflow)))
+	waiting := tr.ring.Waiting()
+	overflow := tr.ring.Overflow()
 	fmt.Fprintf(&b, "ring: capacity %d, waiting %d, overflow %d\n", tr.ring.Capacity, waiting, overflow)
 	for i := uint64(0); i < tr.ring.Capacity; i++ {
-		seq := atomic.LoadUint64((*uint64)(unsafe.Add(tr.ring.Slots, uintptr(i)*ffi.RingSlotBytes)))
+		seq := tr.ring.SlotSequence(i)
 		fmt.Fprintf(&b, "  slot %d: sequence %d\n", i, seq)
 	}
-	headSeq := atomic.LoadUint64((*uint64)(tr.ringSlot()))
+	headSeq := tr.ring.SlotSequence(tr.head & tr.mask)
 	// start and end are written by a reader that may still be running (fillMode
 	// does end -= start, then start = 0), so read each once and never slice
 	// with a pair that cannot be a window of buf: a panic here would replace
@@ -675,7 +672,9 @@ func FuzzTicketReaderRustRing(f *testing.F) {
 		}
 		h, ring, r := rawRingHandle(t)
 		tr := newTicketReader(r)
-		tr.attachRing(ring)
+		if err := tr.attachRing(ring); err != nil {
+			t.Fatal(err)
+		}
 
 		want := map[uint64][]byte{}
 		consumeOne := func() {
@@ -816,15 +815,10 @@ func fakeRing(capacity uint64) (ffi.Ring, []uint64, []uint64) {
 	slots := make([]uint64, capacity*uint64(ffi.RingSlotBytes)/8)
 	shared[ffi.RingOffCapacity/8] = capacity
 	shared[ffi.RingOffSlotBytes/8] = uint64(ffi.RingSlotBytes)
-	for i := uint64(0); i < capacity; i++ {
+	for i := range capacity {
 		slots[i*uint64(ffi.RingSlotBytes)/8] = i
 	}
-	return ffi.Ring{
-		Owner:    unsafe.Pointer(&shared[0]), // never released in tests
-		Shared:   unsafe.Pointer(&shared[0]),
-		Slots:    unsafe.Pointer(&slots[0]),
-		Capacity: capacity,
-	}, shared, slots
+	return ffi.NewTestRing(shared, slots, capacity), shared, slots
 }
 
 // Arbitrary record words in a published ring slot: the reader returns the
@@ -842,13 +836,15 @@ func FuzzRingSlotDecode(f *testing.F) {
 		slots[rec+1] = n
 		payload := make([]byte, ffi.InlineResultMax)
 		copy(payload, data)
-		for i := 0; i < ffi.InlineResultMax/8; i++ {
+		for i := range ffi.InlineResultMax / 8 {
 			slots[rec+2+uint64(i)] = binary.NativeEndian.Uint64(payload[i*8:])
 		}
 		slots[0] = 1 // published for position 0
 
 		tr := &ticketReader{}
-		tr.attachRing(ring)
+		if err := tr.attachRing(ring); err != nil {
+			t.Fatal(err)
+		}
 		crec, err := tr.next()
 		isInline := w0&ffi.InlineRecordFlag != 0
 		isErr := isInline && w0&ffi.InlineErrorFlag != 0

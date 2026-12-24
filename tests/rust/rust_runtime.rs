@@ -19,7 +19,7 @@ use gusset::pool::{Handle, MAX_POOL_SIZE};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{make_pipe, read_ticket_within, still_the_same_pipe, Must};
+use common::{Must, make_pipe, read_ticket_within, still_the_same_pipe};
 
 /// Pool size came straight from a caller argument with no ceiling. Each worker is an
 /// OS thread with an 8 MiB stack, so `WithPoolSize(1 << 20)` was a request for a
@@ -206,13 +206,14 @@ fn log_ring_evicts_oldest_and_stays_bounded() {
     // whole foreign line logged by another test in this binary. It is skipped
     // when the front line is a `line-` line, which the loop above already
     // judges as a whole one, and when our first retained line is `line-0`.
-    if let Some(front) = text.lines().next() {
-        if !front.starts_with("line-") && first_ours > 0 {
-            assert!(
-                !format!("line-{}", first_ours - 1).ends_with(front),
-                "eviction must drop whole lines, found fragment at the front: {front:?}"
-            );
-        }
+    if let Some(front) = text.lines().next()
+        && !front.starts_with("line-")
+        && first_ours > 0
+    {
+        assert!(
+            !format!("line-{}", first_ours - 1).ends_with(front),
+            "eviction must drop whole lines, found fragment at the front: {front:?}"
+        );
     }
 }
 
@@ -334,7 +335,7 @@ fn a_worker_holding_the_last_reference_closes_the_handle_cleanly() {
 /// silently treated as empty input.
 #[test]
 fn submit_validates_inline_input_before_building_a_slice() {
-    use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_OK};
+    use gusset::ffi::status::{FFI_BAD_ARG, FFI_OK, FfiStatus};
     use gusset::ffi::{gusset_buf_alloc, gusset_buf_free, gusset_status_free, gusset_submit};
 
     let (r, w) = make_pipe();
@@ -529,7 +530,7 @@ fn a_stalled_completion_counts_as_in_flight_and_is_delivered_after_recovery() {
 /// sits above a guard page.
 #[test]
 fn workers_get_a_guard_paged_sigaltstack_of_at_least_the_floor() {
-    use gusset::pool::sys::{install_sigaltstack, sigaltstack_size, SIGALTSTACK_MIN};
+    use gusset::pool::sys::{SIGALTSTACK_MIN, install_sigaltstack, sigaltstack_size};
     assert!(sigaltstack_size() >= SIGALTSTACK_MIN);
     let res = std::thread::spawn(|| {
         let guard = install_sigaltstack();

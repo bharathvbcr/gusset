@@ -17,7 +17,7 @@ use gusset::pool::{Handle, JobOutput, JobResult};
 
 #[path = "../../../tests/rust/common/mod.rs"]
 mod common;
-use common::{make_pipe, read_ticket, Must};
+use common::{Must, make_pipe, read_ticket};
 
 /// Opcodes of their own, so registration cannot disturb a parallel test in this
 /// binary the way a global `set_engine_handler` would.
@@ -243,8 +243,8 @@ fn one_buffer_is_returned_as_an_output_at_most_once() {
 /// result while the first engine was still reading it.
 #[test]
 fn a_buffer_in_use_as_another_units_input_is_refused_as_an_output() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     let release = Arc::new(AtomicBool::new(false));

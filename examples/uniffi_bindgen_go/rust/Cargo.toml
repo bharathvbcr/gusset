@@ -1,10 +1,10 @@
 [package]
 name = "uniffi-gusset-example"
 version = "0.1.0"
-edition = "2021"
-license = "MIT OR Apache-2.0"
+edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT OR Apache-2.0"
 
 # The umbrella crate of docs/adoption.md step 1: the staticlib holds Gusset and
 # this engine, so a Go binary links one Rust archive (R14). cgo links

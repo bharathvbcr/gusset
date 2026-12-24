@@ -20,17 +20,17 @@ pub mod sys;
 mod worker;
 
 pub use completion::{INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
-pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED, DIAG_MODE_TYPED_ERROR};
+pub use diagnostic::{DIAG_MODE_ALLOCATED, DIAG_MODE_TYPED_ERROR, diagnostic_dispatch};
 pub use engine::{
-    clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    register_typed_engine, set_engine_handler, set_typed_engine_handler, EngineFn,
+    EngineFn, clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
+    register_typed_engine, set_engine_handler, set_typed_engine_handler,
 };
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
 
 use crate::continuation::ContinuationStore;
 use crate::ffi::guard::{drop_panic_payload, install_panic_hook};
-use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
+use crate::header::{CallHeader, CancelReason, GUSSET_FLAGS_KNOWN, JobContext};
 use buffers::BufferSlot;
 use completion::size_completion_pipe;
 use lifecycle::LIVE_HANDLES;

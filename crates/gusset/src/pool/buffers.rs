@@ -2,11 +2,11 @@
 
 use super::sys::{self, RawBuffer};
 use super::{
-    lock_recover, reserve_id, Handle, JobError, JobResult, PoolError, MAX_BUFFER_BYTES,
-    MAX_INLINE_INPUT, NEXT_BUFFER_ID,
+    Handle, JobError, JobResult, MAX_BUFFER_BYTES, MAX_INLINE_INPUT, NEXT_BUFFER_ID, PoolError,
+    lock_recover, reserve_id,
 };
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Registry entry for one Rust-owned buffer.
 pub(super) struct BufferSlot {

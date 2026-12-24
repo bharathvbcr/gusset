@@ -21,8 +21,8 @@ use crate::alloc::BufferAlloc;
 use crate::header::JobContext;
 use crate::pool::{JobOutput, MAX_INLINE_INPUT};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Default maximum number of live continuations permitted per handle.
@@ -67,11 +67,7 @@ pub const fn component_opcode(namespace: &str) -> u32 {
         hash = hash.wrapping_mul(0x0100_0193);
         i += 1;
     }
-    if hash == 0 {
-        1
-    } else {
-        hash
-    }
+    if hash == 0 { 1 } else { hash }
 }
 
 /// Output of a single yield-resume turn.
@@ -412,8 +408,8 @@ where
 mod tests {
     use super::*;
     use crate::header::CallHeader;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {
@@ -499,15 +495,17 @@ mod tests {
         assert!(store.is_empty());
 
         // Inserting after close_and_clear is refused.
-        assert!(store
-            .insert(
-                Box::new(CountingCont {
-                    _drop: DropCounter(Arc::clone(&drops)),
-                    step: 4,
-                }),
-                None,
-            )
-            .is_err());
+        assert!(
+            store
+                .insert(
+                    Box::new(CountingCont {
+                        _drop: DropCounter(Arc::clone(&drops)),
+                        step: 4,
+                    }),
+                    None,
+                )
+                .is_err()
+        );
     }
 
     #[test]

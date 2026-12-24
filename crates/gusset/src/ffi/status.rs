@@ -43,13 +43,19 @@ assert_eq_align!(FfiStatus, usize);
 impl FfiStatus {
     /// Constructs an empty OK status.
     pub fn ok() -> Self {
+        Self::null_msg(FFI_OK, ptr::null(), 0, 0)
+    }
+
+    /// Constructs a status with a null message pointer, preserving `code` and
+    /// source location without allocating on the heap.
+    pub(crate) fn null_msg(code: i32, file: *const u8, file_len: usize, line: u32) -> Self {
         Self {
-            code: FFI_OK,
+            code,
             msg: ptr::null_mut(),
             msg_len: 0,
-            file: ptr::null(),
-            file_len: 0,
-            line: 0,
+            file,
+            file_len,
+            line,
             domain_code: 0,
         }
     }
@@ -70,13 +76,8 @@ impl FfiStatus {
     ) -> Self {
         if msg.is_empty() {
             Self {
-                code,
-                msg: ptr::null_mut(),
-                msg_len: 0,
-                file,
-                file_len,
-                line,
                 domain_code,
+                ..Self::null_msg(code, file, file_len, line)
             }
         } else {
             let boxed = msg.to_vec().into_boxed_slice();

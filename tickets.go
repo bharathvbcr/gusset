@@ -57,6 +57,14 @@ func (s *handleState) notifyUncollectedLocked() {
 	}
 }
 
+// passOnUncollected wakes the next submitter parked on maxUncollected when the
+// one that took the signal leaves without being admitted.
+func (s *handleState) passOnUncollected() {
+	s.mu.Lock()
+	s.notifyUncollectedLocked()
+	s.mu.Unlock()
+}
+
 // collectLocked ends a waiter's claim on a ticket whose outcome it holds: it
 // removes the waiter's pending entry, pops the take buffer id and returns the
 // permit, all in one critical section.
