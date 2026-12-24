@@ -31,7 +31,7 @@ func loadGolden(t *testing.T) []goldenVector {
 		t.Fatalf("read golden vectors: %v", err)
 	}
 	var out []goldenVector
-	for _, line := range strings.Split(string(raw), "\n") {
+	for line := range strings.SplitSeq(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue

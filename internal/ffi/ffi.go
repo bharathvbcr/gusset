@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 //go:generate go run gen.go
 
 package ffi
@@ -267,6 +269,14 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagTraceFlagsShift is the bit offset of the 8-bit W3C trace-flags byte in
+// CallHeader.flags. See GUSSET_FLAG_TRACE_FLAGS_SHIFT in gusset.h.
+const FlagTraceFlagsShift uint32 = C.GUSSET_FLAG_TRACE_FLAGS_SHIFT
+
+// FlagTraceFlagsMask is the mask of the 8-bit W3C trace-flags byte in
+// CallHeader.flags (bits 8..15). See GUSSET_FLAG_TRACE_FLAGS_MASK in gusset.h.
+const FlagTraceFlagsMask uint32 = C.GUSSET_FLAG_TRACE_FLAGS_MASK
+
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
@@ -432,7 +442,9 @@ func Init() error {
 	msg := "initialization failed"
 	buf := make([]byte, initLogBytes)
 	n := drainLogs(buf)
-	if n > len(buf) {
+	if n < 0 {
+		n = 0
+	} else if n > len(buf) {
 		n = len(buf)
 	}
 	if line := lastLogLine(buf[:n]); line != "" {
@@ -528,29 +540,39 @@ func ValidateRing(r Ring) error {
 	return nil
 }
 
+var (
+	cHandleRing = func(h unsafe.Pointer) (Ring, error) {
+		var st C.FfiStatus
+		var owner *C.GussetRing
+		var shared, slots *C.uint8_t
+		var capacity C.uint64_t
+		code := C.gusset_handle_ring((*C.GussetHandle)(h), &owner, &shared, &slots, &capacity, &st)
+		if code != C.FFI_OK {
+			return Ring{}, statusToError(&st)
+		}
+		return Ring{
+			Owner:    unsafe.Pointer(owner),
+			Shared:   unsafe.Pointer(shared),
+			Slots:    unsafe.Pointer(slots),
+			Capacity: uint64(capacity),
+		}, nil
+	}
+	ringRelease = RingRelease
+)
+
 // HandleRing attaches a completion ring to the handle.
 func HandleRing(h unsafe.Pointer) (Ring, error) {
-	var st C.FfiStatus
-	var owner *C.GussetRing
-	var shared, slots *C.uint8_t
-	var capacity C.uint64_t
-	code := C.gusset_handle_ring((*C.GussetHandle)(h), &owner, &shared, &slots, &capacity, &st)
-	if code != C.FFI_OK {
-		return Ring{}, statusToError(&st)
+	r, err := cHandleRing(h)
+	if err != nil {
+		return Ring{}, err
 	}
-	ring := Ring{
-		Owner:    unsafe.Pointer(owner),
-		Shared:   unsafe.Pointer(shared),
-		Slots:    unsafe.Pointer(slots),
-		Capacity: uint64(capacity),
-	}
-	if err := ValidateRing(ring); err != nil {
-		if ring.Owner != nil {
-			RingRelease(ring.Owner)
+	if err := ValidateRing(r); err != nil {
+		if r.Owner != nil {
+			ringRelease(r.Owner)
 		}
 		return Ring{}, err
 	}
-	return ring, nil
+	return r, nil
 }
 
 // RingRelease drops the reference HandleRing returned. Nothing may read the
@@ -611,8 +633,7 @@ func takeSlice(outPtr unsafe.Pointer, outLen uint64) ([]byte, error) {
 	return unsafe.Slice((*byte)(outPtr), int(outLen)), nil
 }
 
-// Take retrieves a job result.
-func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
+var cTake = func(h unsafe.Pointer, ticket uint64) (uint64, unsafe.Pointer, uint64, error) {
 	var bufID C.uint64_t
 	var outPtr *C.uint8_t
 	var outLen C.size_t
@@ -627,18 +648,27 @@ func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
 		&st,
 	)
 	if code != C.FFI_OK {
-		return 0, nil, statusToError(&st)
+		return 0, nil, 0, statusToError(&st)
+	}
+	return uint64(bufID), unsafe.Pointer(outPtr), uint64(outLen), nil
+}
+
+// Take retrieves a job result.
+func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
+	bufID, outPtr, outLen, err := cTake(h, ticket)
+	if err != nil {
+		return 0, nil, err
 	}
 
-	slice, err := takeSlice(unsafe.Pointer(outPtr), uint64(outLen))
+	slice, err := takeSlice(outPtr, outLen)
 	if err != nil {
-		if id := uint64(bufID) &^ TakeOwnedFlag; id != 0 {
+		if id := bufID &^ TakeOwnedFlag; h != nil && id != 0 {
 			_ = BufFree(h, id)
 		}
 		return 0, nil, err
 	}
 
-	return uint64(bufID), slice, nil
+	return bufID, slice, nil
 }
 
 // Cancel cancels a task by ticket. A nil error does not mean the ticket was
@@ -665,13 +695,21 @@ func GetAllocStats() AllocStats {
 	}
 }
 
+var cDrainLogs = func(buf []byte) uint64 {
+	var written C.size_t
+	C.gusset_drain_logs((*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &written)
+	return uint64(written)
+}
+
 // DrainLogs drains logs from the internal buffer.
 func DrainLogs(buf []byte) int {
 	if len(buf) == 0 {
 		return 0
 	}
-	var written C.size_t
-	C.gusset_drain_logs((*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &written)
+	written := cDrainLogs(buf)
+	if written > uint64(len(buf)) {
+		return len(buf)
+	}
 	return int(written)
 }
 
@@ -687,11 +725,7 @@ func bufAllocSlice(ptr unsafe.Pointer, length int) ([]byte, error) {
 	return unsafe.Slice((*byte)(ptr), length), nil
 }
 
-// BufAlloc allocates a 64-byte aligned buffer in Rust memory.
-func BufAlloc(h unsafe.Pointer, length int) (uint64, []byte, error) {
-	if length <= 0 {
-		return 0, nil, &Error{Code: FFI_BAD_ARG, Msg: "buffer size must be greater than zero"}
-	}
+var cBufAlloc = func(h unsafe.Pointer, length int) (uint64, unsafe.Pointer, error) {
 	var id C.uint64_t
 	var ptr *C.uint8_t
 	var st C.FfiStatus
@@ -700,15 +734,32 @@ func BufAlloc(h unsafe.Pointer, length int) (uint64, []byte, error) {
 	if code != C.FFI_OK {
 		return 0, nil, statusToError(&st)
 	}
+	return uint64(id), unsafe.Pointer(ptr), nil
+}
 
-	slice, err := bufAllocSlice(unsafe.Pointer(ptr), length)
+// BufAlloc allocates a 64-byte aligned buffer in Rust memory.
+func BufAlloc(h unsafe.Pointer, length int) (uint64, []byte, error) {
+	if length <= 0 {
+		return 0, nil, &Error{
+			Code: FFI_BAD_ARG,
+			Msg:  "buffer size must be greater than zero",
+		}
+	}
+
+	id, ptr, err := cBufAlloc(h, length)
 	if err != nil {
-		if id != 0 {
-			_ = BufFree(h, uint64(id))
+		return 0, nil, err
+	}
+
+	slice, err := bufAllocSlice(ptr, length)
+	if err != nil {
+		if h != nil && id != 0 {
+			_ = BufFree(h, id)
 		}
 		return 0, nil, err
 	}
-	return uint64(id), slice, nil
+
+	return id, slice, nil
 }
 
 // BufFree frees a Rust-owned buffer by id.

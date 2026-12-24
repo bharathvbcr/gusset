@@ -150,7 +150,7 @@ func TestAttachRing_RejectsInvalidRingsWithoutUnderflow(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tr := &ticketReader{}
+			tr := pipeReaderWith(t, bareTicket(13))
 			err := tr.attachRing(tc.ring)
 			if err == nil {
 				t.Fatalf("attachRing accepted %s", tc.name)
@@ -158,8 +158,12 @@ func TestAttachRing_RejectsInvalidRingsWithoutUnderflow(t *testing.T) {
 			if !errors.Is(err, ErrGeneric) {
 				t.Fatalf("want ErrGeneric, got %v", err)
 			}
-			if tr.ring.Owner != nil || tr.mask != 0 {
-				t.Fatalf("failed attachRing mutated reader state: owner=%v mask=%#x", tr.ring.Owner, tr.mask)
+			if tr.ring != (ffi.Ring{}) || tr.mask != 0 {
+				t.Fatalf("failed attachRing mutated reader state: ring=%+v mask=%#x", tr.ring, tr.mask)
+			}
+			tk, _, inline, err := tr.next()
+			if err != nil || tk != 13 || inline {
+				t.Fatalf("expected fallback to pipe reader, got (%d, %v, %v)", tk, inline, err)
 			}
 		})
 	}

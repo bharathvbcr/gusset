@@ -10,8 +10,8 @@ We take the security and integrity of this boundary seriously.
 
 | Version | Supported |
 | :--- | :--- |
-| `v0.0.3` | :white_check_mark: |
-| `< v0.0.3` | :x: |
+| `v0.1.0` | :white_check_mark: | <!-- x-release-please-version -->
+| `< v0.1.0` | :x: | <!-- x-release-please-version -->
 
 Only the latest release is supported. There are no backport branches: a fix lands on `main` and ships in the next release, so the remedy for an older version is to upgrade. v0.0.2 and earlier contain the `WaitBuffer` write-after-free fixed in v0.0.3 (`CHANGELOG.md`, `[0.0.3]`, Security).
 
@@ -63,7 +63,7 @@ From `.github/workflows/`. Linux means GitHub's Ubuntu runners on glibc unless a
 | `soak` | Linux, macOS | every Soak test: the OS-thread cap and an empty `goroutineleak` profile after drain |
 | `memlimit` | Linux | allocator stats and `AdviseMemoryLimit` under `GOMEMLIMIT=256MiB` |
 | `allocator-api` | Linux, macOS | the Rust 1.100 allocator surface (always compiled in): clippy, Rust release suite, the allocator suite in a debug build, the Go suite, and `go test -race` interop stress |
-| `go-floor`, `rust-floor` | Linux | `go test ./...` on Go 1.27.0; clippy, `cargo test` and `go test ./...` on Rust 1.100 (the manifest floor) |
+| `go-floor`, `rust-floor` | Linux | `go test ./...` on Go 1.27.5 with `GOTOOLCHAIN=local`; clippy, `cargo test` and `go test ./...` on Rust 1.100 (the manifest floor) |
 | `r14`, `r14-musl` | Linux x86-64 and arm64, macOS arm64 and x86-64 (Rosetta), musl | the sealed second-staticlib harness. Its binaries run under `-race`, `cgocheck2`, Go `-asan` and with Gusset and both engines built `-Zsanitizer=address`; the two ASan scenarios run on Linux glibc only |
 | `musl` | Linux musl (Alpine) | the Go tests against a musl build, and the worker stack size read-back |
 | `cross` | Linux | `cargo check` for every supported target |
@@ -83,6 +83,5 @@ The adopter walkthrough (`adopter.yml`, Linux and macOS) also runs on every push
 | `hammer-heap` | the hammer with glibc heap checks (`GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.perturb=165`), then with Gusset built `-Zsanitizer=address` linked into a `go test -asan` binary |
 | `cargo-fuzz` | five libFuzzer targets over the Rust boundary, built with cargo-fuzz's default AddressSanitizer: four for 300 s each, and `ffi_exports` (the raw C exports) as five 60 s processes |
 | `go-fuzz` | every Go native fuzz target for 240 s |
-| `step5-snippet` | the adopter walkthrough on the pinned nightly Rust, requiring the step 5 Allocator snippet to compile |
 
 **Weekly** (`tip.yml`, Linux): `go test ./...` and the Soak tests on a Go toolchain built from tip.

@@ -103,6 +103,8 @@ const (
 // attachRing switches the reader to the shared-memory ring.
 func (tr *ticketReader) attachRing(r ffi.Ring) error {
 	if err := ffi.ValidateRing(r); err != nil {
+		tr.ring = ffi.Ring{}
+		tr.mask = 0
 		return err
 	}
 	tr.ring = r
