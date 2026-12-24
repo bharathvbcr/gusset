@@ -12,7 +12,7 @@
 
 #[test]
 fn every_byte_is_counted_exactly_once() {
-    use gusset::{get_alloc_stats, BufferAlloc, Counting};
+    use gusset::{BufferAlloc, Counting, get_alloc_stats};
     use std::alloc::{Global, System};
 
     #[global_allocator]

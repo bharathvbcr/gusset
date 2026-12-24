@@ -7,7 +7,7 @@
 // for per-copy thread-local storage, and the host pins its OS thread to call it.
 #![allow(clippy::disallowed_macros)]
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static HOOK_HITS: AtomicU64 = AtomicU64::new(0);

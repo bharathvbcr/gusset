@@ -13,12 +13,12 @@
 //! opening pipes or writing to stderr.
 
 use std::alloc::System;
-use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gusset::ffi::guard::{ffi_guard_code, install_panic_hook, FfiError};
+use gusset::ffi::guard::{FfiError, ffi_guard_code, install_panic_hook};
 use gusset::ffi::gusset_status_free;
-use gusset::{get_alloc_stats, Counting, FfiStatus, FFI_PANIC};
+use gusset::{Counting, FFI_PANIC, FfiStatus, get_alloc_stats};
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting::new(System);

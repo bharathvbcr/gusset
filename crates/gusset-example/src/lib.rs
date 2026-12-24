@@ -6,7 +6,7 @@
 #![deny(missing_docs)]
 
 use gusset::BufferAlloc;
-use gusset::{set_engine_handler, JobContext, JobOutput};
+use gusset::{JobContext, JobOutput, set_engine_handler};
 
 /// Whether opcode 13 (output built in `BufferAlloc` memory) is compiled in.
 ///

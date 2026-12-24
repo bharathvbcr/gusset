@@ -198,7 +198,7 @@ func Explore(initial Model, opts ExploreOptions) ExploreResult {
 		n := st.NumActors()
 		allDone := true
 		anyEnabled := false
-		for id := 0; id < n; id++ {
+		for id := range n {
 			if !st.Done(id) {
 				allDone = false
 			}
@@ -217,7 +217,7 @@ func Explore(initial Model, opts ExploreOptions) ExploreResult {
 			return
 		}
 
-		for id := 0; id < n; id++ {
+		for id := range n {
 			if stop {
 				return
 			}

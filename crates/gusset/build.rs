@@ -14,12 +14,12 @@ fn main() {
     // CARGO_PROFILE_RELEASE_PANIC=abort or `[profile.release] panic = "abort"`) into
     // CARGO_CFG_PANIC; crates/gusset/src/lib.rs holds the authoritative
     // `#[cfg(not(panic = "unwind"))]` compile_error! gate.
-    if let Ok(panic_strategy) = env::var("CARGO_CFG_PANIC") {
-        if panic_strategy != "unwind" {
-            panic!(
-                "gusset requires panic = 'unwind'. Found panic = '{panic_strategy}', which disables the panic firewall (R2)."
-            );
-        }
+    if let Ok(panic_strategy) = env::var("CARGO_CFG_PANIC")
+        && panic_strategy != "unwind"
+    {
+        panic!(
+            "gusset requires panic = 'unwind'. Found panic = '{panic_strategy}', which disables the panic firewall (R2)."
+        );
     }
 
     println!("cargo::rustc-check-cfg=cfg(loom)");
