@@ -274,12 +274,12 @@ mod codegen {
             }
             validate_rust_ident(&self.gusset_crate, "gusset_crate")?;
 
-            if let Some(g) = &self.global_engine {
-                if g.trim().is_empty() {
-                    return Err(Error::Config(
-                        "global_engine expression must not be empty".to_string(),
-                    ));
-                }
+            if let Some(g) = &self.global_engine
+                && g.trim().is_empty()
+            {
+                return Err(Error::Config(
+                    "global_engine expression must not be empty".to_string(),
+                ));
             }
             if self.global_engine.is_none() && self.engines.is_empty() {
                 return Err(Error::Config(
@@ -338,12 +338,12 @@ mod codegen {
                 Some(s) => Some(s.clone()),
                 None => env::var("CARGO_CFG_PANIC").ok(),
             };
-            if let Some(s) = strategy {
-                if s != "unwind" {
-                    return Err(Error::Validation(format!(
-                        "R2 violation: gusset requires panic = \"unwind\", found panic = \"{s}\" (which disables the panic firewall)"
-                    )));
-                }
+            if let Some(s) = strategy
+                && s != "unwind"
+            {
+                return Err(Error::Validation(format!(
+                    "R2 violation: gusset requires panic = \"unwind\", found panic = \"{s}\" (which disables the panic firewall)"
+                )));
             }
             Ok(())
         }
@@ -617,20 +617,20 @@ mod codegen {
     /// Writes `data` to `path` atomically (temp file + rename), skipping the write
     /// if `path` already has identical bytes.
     pub(crate) fn write_if_changed(path: &Path, data: &[u8]) -> Result<(), Error> {
-        if let Ok(existing) = fs::read(path) {
-            if existing == data {
-                return Ok(());
-            }
+        if let Ok(existing) = fs::read(path)
+            && existing == data
+        {
+            return Ok(());
         }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    Error::Io(format!(
-                        "failed to create parent directory {}: {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                Error::Io(format!(
+                    "failed to create parent directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
         }
         let dir = path
             .parent()
@@ -681,7 +681,7 @@ mod codegen {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use codegen::{validate_umbrella_manifest, Builder, Error, GeneratedFiles};
+pub use codegen::{Builder, Error, GeneratedFiles, validate_umbrella_manifest};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use codegen::{validate_go_package, write_if_changed};

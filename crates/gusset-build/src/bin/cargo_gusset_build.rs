@@ -13,7 +13,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
-use gusset_build::{archive_hash, ltostrip, validate_umbrella_manifest, Error};
+use gusset_build::{Error, archive_hash, ltostrip, validate_umbrella_manifest};
 
 struct Cli {
     manifest_path: PathBuf,
@@ -140,10 +140,10 @@ fn resolve_target_dir(cli: &Cli) -> PathBuf {
     if let Some(td) = &cli.target_dir {
         return td.clone();
     }
-    if let Ok(env_td) = env::var("CARGO_TARGET_DIR") {
-        if !env_td.is_empty() {
-            return PathBuf::from(env_td);
-        }
+    if let Ok(env_td) = env::var("CARGO_TARGET_DIR")
+        && !env_td.is_empty()
+    {
+        return PathBuf::from(env_td);
     }
     let manifest_dir = cli
         .manifest_path

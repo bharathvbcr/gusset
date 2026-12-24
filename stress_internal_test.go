@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
-	"os/exec"
 	"runtime"
 	"runtime/metrics"
 	"strconv"
@@ -19,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/gusset/internal/procstat"
 )
 
 // The hammer suite drives every boundary path at once — Call, Submit/Wait,
@@ -238,7 +239,7 @@ func (hm *hammer) replace(s *hammerSlot, old *Handle, r *rand.Rand) {
 	errs := make(chan error, closers)
 	g := hm.guard(old)
 	g.Lock()
-	for i := 0; i < closers; i++ {
+	for range closers {
 		go func() { errs <- old.Close() }()
 	}
 	first := <-errs
@@ -296,8 +297,8 @@ func payload(r *rand.Rand, n int) []byte {
 // correctly returned `09 0k` (nightly 39575563846 and 39754401724).
 func abandonInput(r *rand.Rand) (in, body []byte) {
 	body = payload(r, 1+r.IntN(6000))
-	if len(body) > inlineResultBytes-3 {
-		body = body[:inlineResultBytes-3]
+	if len(body) > MaxInlineBytes-3 {
+		body = body[:MaxInlineBytes-3]
 	}
 	in = append([]byte{9, byte(1 + r.IntN(4))}, body...)
 	return in, body
@@ -383,7 +384,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 
 	switch op {
 	case opEcho:
-		in := payload(r, r.IntN(inlineResultBytes+1))
+		in := payload(r, r.IntN(MaxInlineBytes+1))
 		out, err := h.Call(ctx, in)
 		if err != nil {
 			hm.check(h, op, err, short)
@@ -410,7 +411,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 		hm.verify(op, out, []byte{5, 0})
 
 	case opSubmitWait:
-		in := payload(r, r.IntN(inlineResultBytes+1))
+		in := payload(r, r.IntN(MaxInlineBytes+1))
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
 			hm.check(h, op, err, short)
@@ -431,7 +432,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 		}
 
 	case opWaitBuffer:
-		in := payload(r, r.IntN(inlineResultBytes+1))
+		in := payload(r, r.IntN(MaxInlineBytes+1))
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
 			hm.check(h, op, err, short)
@@ -458,7 +459,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 		}
 
 	case opCallBuffer:
-		n := inlineResultBytes + 1 + r.IntN(128<<10)
+		n := MaxInlineBytes + 1 + r.IntN(128<<10)
 		in, err := h.NewBuffer(n)
 		if err != nil {
 			hm.check(h, op, err, short)
@@ -554,7 +555,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 			hm.failf("wait on unknown ticket: %v", err)
 		}
 		res := make(chan error, 2)
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			go func() {
 				out, err := h.Wait(ctx, tk)
 				if err == nil && !bytes.Equal(out, in[2:]) {
@@ -564,7 +565,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 			}()
 		}
 		var okN int
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			err := <-res
 			switch {
 			case err == nil:
@@ -640,7 +641,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	defer slog.SetDefault(prevLog)
 
 	settle := func() {
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			runtime.GC()
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -667,7 +668,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	})
 	hm := &hammer{t: t}
 	const slots, lanes = 4, 12
-	for i := 0; i < slots; i++ {
+	for i := range slots {
 		s := &hammerSlot{}
 		h, err := hm.open(rand.New(rand.NewPCG(seed, uint64(i))))
 		if err != nil {
@@ -683,7 +684,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for si, s := range hm.slots {
-		for l := 0; l < lanes; l++ {
+		for l := range lanes {
 			wg.Add(1)
 			go func(r *rand.Rand) {
 				defer wg.Done()
@@ -711,9 +712,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 			}
 		}(rand.New(rand.NewPCG(seed, uint64(9000+si))))
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		tick := time.NewTicker(2 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -729,7 +728,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 
 	time.Sleep(dur)
 	close(stop)
@@ -967,12 +966,12 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 	var inputsMu sync.Mutex
 	var inputs []*Buffer
 	worker := func(r *rand.Rand) {
-		for i := 0; i < perPhase; i++ {
+		for range perPhase {
 			switch k := r.IntN(100); {
 			case k < 55: // Call: inline record, or a take copied onto the Go heap
 				n := r.IntN(64)
 				if r.IntN(8) == 0 {
-					n = 64 + r.IntN(inlineResultBytes-64)
+					n = 64 + r.IntN(MaxInlineBytes-64)
 				}
 				in := make([]byte, n+1)
 				for j := 1; j < len(in); j++ {
@@ -1112,9 +1111,9 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 	seed := uint64(time.Now().UnixNano())
 	t.Logf("seed %d, %d ops over %d workers", seed, perPhase*workers*checkpoints, workers)
 	measure(0)
-	for c := 0; c < checkpoints; c++ {
+	for c := range checkpoints {
 		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			wg.Add(1)
 			go func(r *rand.Rand) { defer wg.Done(); worker(r) }(rand.New(rand.NewPCG(seed, uint64(c*workers+w))))
 		}
@@ -1170,46 +1169,10 @@ func generated(b []byte, n int, seed byte) bool {
 type churnSample struct {
 	goroutines int
 	goThreads  int64  // /sched/threads/total:threads (Go's Ms)
-	osTasks    int    // countOSThreads: Go's threads and Rust's workers; -1 unmeasured
+	osTasks    int    // procstat.OSThreads: Go's threads and Rust's workers; -1 unmeasured
 	fds        int    // /proc/self/fd or /dev/fd; -1 unmeasured
 	heapLive   uint64 // /memory/classes/heap/objects:bytes after GC
 	rustLive   uint64 // Stats().LiveBytes
-}
-
-func countDir(t *testing.T, dir string) int {
-	t.Helper()
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return -1
-	}
-	return len(ents)
-}
-
-// countOSThreads counts the process's OS threads: /proc/self/task on Linux,
-// one `ps -M` line per thread on darwin, which has no /proc. Reading only
-// /proc made every thread comparison -1 against -1 on macOS, a pass that
-// measured nothing.
-func countOSThreads(t *testing.T) int {
-	t.Helper()
-	if n := countDir(t, "/proc/self/task"); n >= 0 {
-		return n
-	}
-	if runtime.GOOS != "darwin" {
-		return -1
-	}
-	out, err := exec.Command("ps", "-M", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		return -1
-	}
-	return bytes.Count(out, []byte("\n")) - 1 // minus the header
-}
-
-func countFDs(t *testing.T) int {
-	t.Helper()
-	if n := countDir(t, "/proc/self/fd"); n >= 0 {
-		return n
-	}
-	return countDir(t, "/dev/fd")
 }
 
 func takeChurnSample(t *testing.T, gc bool) churnSample {
@@ -1223,15 +1186,15 @@ func takeChurnSample(t *testing.T, gc bool) churnSample {
 	return churnSample{
 		goroutines: runtime.NumGoroutine(),
 		goThreads:  Threads(),
-		osTasks:    countOSThreads(t),
-		fds:        countFDs(t),
+		osTasks:    procstat.OSThreads(),
+		fds:        procstat.OpenFDs(),
 		heapLive:   m[0].Value.Uint64(),
 		rustLive:   Stats().LiveBytes,
 	}
 }
 
 // rustThreads is the OS threads that are not Go Ms: Rust's workers.
-func (a churnSample) rustThreads() int64 { return int64(a.osTasks) - a.goThreads }
+func (a churnSample) rustThreads() int64 { return procstat.NonGoThreads(a.osTasks, a.goThreads) }
 
 func (a churnSample) max(b churnSample) churnSample {
 	a.goroutines = max(a.goroutines, b.goroutines)
@@ -1314,7 +1277,7 @@ func TestChurn_HandlesLeaveNothingBehind(t *testing.T) {
 
 	// Warm up: Go keeps idle Ms, so a cold baseline would read their creation
 	// as a leak.
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		churnOne(t, i, false)
 	}
 	base := takeChurnSample(t, true)
@@ -1504,7 +1467,7 @@ func TestChurn_PoisonedHandlesRecreateLeavingNothingBehind(t *testing.T) {
 
 	// Warm up: Go keeps idle Ms, so a cold baseline would read their creation
 	// as a leak.
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		poisonOne(t, i)
 	}
 	base := takeChurnSample(t, true)

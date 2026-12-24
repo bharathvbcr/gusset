@@ -22,3 +22,6 @@ name = "cargo-gusset-build"
 path = "src/bin/cargo_gusset_build.rs"
 
 [dependencies]
+
+[lints]
+workspace = true

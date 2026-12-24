@@ -8,16 +8,16 @@
 
 #![allow(unsafe_code)]
 
-use gusset::header::{CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
+use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, JobContext};
 use gusset::pool::{
-    clear_engine_handlers, has_engine_handler, register_engine, set_engine_handler, Handle,
-    JobResult,
+    Handle, JobResult, clear_engine_handlers, has_engine_handler, register_engine,
+    set_engine_handler,
 };
 use std::sync::{Arc, Mutex};
 
 #[path = "../../../tests/rust/common/mod.rs"]
 mod common;
-use common::{make_pipe, read_ticket, Must};
+use common::{Must, make_pipe, read_ticket};
 
 /// Serialises the tests in this binary: the registry is one map for the process.
 static REGISTRY: Mutex<()> = Mutex::new(());
@@ -74,7 +74,7 @@ impl Session {
 /// error. That is the "torn state" a panic leaves in the process-global hook.
 fn tearable(
     state: &Arc<Mutex<u32>>,
-) -> impl Fn(&JobContext, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static {
+) -> impl Fn(&JobContext, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static + use<> {
     let state = Arc::clone(state);
     move |_ctx: &JobContext, input: &[u8]| {
         let mut tears = match state.lock() {

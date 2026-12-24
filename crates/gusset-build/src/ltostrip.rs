@@ -119,30 +119,29 @@ pub fn scan(path: &Path) -> Result<Vec<Finding>, Error> {
 /// failed strip never leaves a stale archive behind. Verifies every member and
 /// defined global symbol before atomically renaming into `output`.
 pub fn strip(input: &Path, output: &Path) -> Result<StripResult, Error> {
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                Error::Strip(format!(
-                    "failed to create stage directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
-        }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            Error::Strip(format!(
+                "failed to create stage directory {}: {e}",
+                parent.display()
+            ))
+        })?;
     }
 
     let same_path = match (fs::canonicalize(input), fs::canonicalize(output)) {
         (Ok(a), Ok(b)) => a == b,
         _ => input == output,
     };
-    if !same_path {
-        if let Err(e) = fs::remove_file(output) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(Error::Strip(format!(
-                    "failed to remove previous {}: {e}",
-                    output.display()
-                )));
-            }
-        }
+    if !same_path
+        && let Err(e) = fs::remove_file(output)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(Error::Strip(format!(
+            "failed to remove previous {}: {e}",
+            output.display()
+        )));
     }
 
     let data = fs::read(input)
@@ -296,11 +295,11 @@ fn verify_stripped(
 
 /// Finds an `objcopy` binary that runs on this host, matching `internal/ltostrip.FindTool`.
 pub fn find_objcopy() -> Result<String, Error> {
-    if let Ok(v) = env::var("OBJCOPY") {
-        if !v.is_empty() {
-            probe_tool(&v).map_err(|e| Error::Strip(format!("$OBJCOPY={v} does not run: {e}")))?;
-            return Ok(v);
-        }
+    if let Ok(v) = env::var("OBJCOPY")
+        && !v.is_empty()
+    {
+        probe_tool(&v).map_err(|e| Error::Strip(format!("$OBJCOPY={v} does not run: {e}")))?;
+        return Ok(v);
     }
 
     let mut cands = vec![String::from("llvm-objcopy")];

@@ -49,6 +49,8 @@ jobs:
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: '1.100.1'
+          # llvm-tools: `make install` strips the archive's LTO sections with its
+          # rust-objcopy, and darwin has no other objcopy.
           components: llvm-tools
 
       - name: Set up Go

@@ -1,10 +1,12 @@
 // Command gussetseal seals a Rust staticlib so it can share a Go binary with
 // libgusset.a and with other sealed engines (R14, docs/rfc-r14.md).
 //
-//	gussetseal -prefix PREFIX -o OUT.a IN.a   seal IN.a into OUT.a
-//	gussetseal -prefix PREFIX -verify OBJ.o   check an already-sealed object
-//	gussetseal -strip-lto -o OUT.a IN.a       copy IN.a without its LTO IR sections
-//	gussetseal -strip-lto -tree DIR           the same, in place, for every .a under DIR
+//	gussetseal -prefix PREFIX [-linker MODE] -o OUT.a IN.a   seal IN.a into OUT.a
+//	gussetseal -prefix PREFIX -verify OBJ.o                  check an already-sealed object
+//	gussetseal -strip-lto -o OUT.a IN.a                      copy IN.a without its LTO IR sections
+//	gussetseal -strip-lto -tree DIR                          the same, in place, for every .a under DIR
+//	gussetseal -check-lto IN.a                               verify IN.a carries zero disallowed LTO IR sections
+//	gussetseal -stage -o DIR/libgusset.a IN.a                stage IN.a into a clean DIR without LTO IR, verify DIR, and print sha256
 //
 // -strip-lto is unrelated to sealing. Go 1.26.11 and 1.27.4 refuse a library
 // with LLVM bitcode sections in a local -L directory (GO-2026-6853), and a
@@ -40,16 +42,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
+	"github.com/bharathvbcr/gusset/tools/internal/cliexit"
 )
 
 // toolTimeout bounds each external tool. A fat-LTO archive partially links in a
@@ -61,51 +66,103 @@ const toolTimeout = 10 * time.Minute
 const maxReported = 20
 
 func main() {
-	prefix := flag.String("prefix", "", "the engine's C ABI prefix; the only names left global (required)")
-	out := flag.String("o", "", "output archive (seal mode)")
-	verify := flag.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
-	stripLTO := flag.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
-	checkLTO := flag.Bool("check-lto", false, "verify an archive carries zero disallowed LTO IR sections")
-	tree := flag.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
-	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: gussetseal -prefix PREFIX -o OUT.a IN.a")
-		fmt.Fprintln(os.Stderr, "       gussetseal -prefix PREFIX -verify OBJ.o")
-		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -o OUT.a IN.a")
-		fmt.Fprintln(os.Stderr, "       gussetseal -strip-lto -tree DIR")
-		fmt.Fprintln(os.Stderr, "       gussetseal -check-lto IN.a")
-		flag.PrintDefaults()
-	}
-	flag.Parse()
-	if *checkLTO {
-		os.Exit(checkLTOMain(flag.Args()))
-	}
-	if *stripLTO {
-		os.Exit(stripLTOMain(*out, *tree, flag.Args()))
-	}
-	if *tree != "" {
-		flag.Usage()
-		os.Exit(2)
-	}
-	if flag.NArg() != 1 || (*verify == (*out != "")) {
-		flag.Usage()
-		os.Exit(2)
-	}
+	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	var err error
-	if *verify {
-		err = verifyObject(flag.Arg(0), *prefix)
-	} else {
-		err = seal(flag.Arg(0), *prefix, *out)
+func writeUsage(fs *flag.FlagSet, w io.Writer) {
+	fs.SetOutput(w)
+	fmt.Fprintln(w, "usage: gussetseal -prefix PREFIX [-linker MODE] -o OUT.a IN.a")
+	fmt.Fprintln(w, "       gussetseal -prefix PREFIX -verify OBJ.o")
+	fmt.Fprintln(w, "       gussetseal -strip-lto -o OUT.a IN.a")
+	fmt.Fprintln(w, "       gussetseal -strip-lto -tree DIR")
+	fmt.Fprintln(w, "       gussetseal -check-lto IN.a")
+	fmt.Fprintln(w, "       gussetseal -stage -o DIR/libgusset.a IN.a")
+	fs.PrintDefaults()
+}
+
+func realMain(args []string, stdout, stderr io.Writer) int {
+	fs := cliexit.NewFlagSet("gussetseal")
+	prefix := fs.String("prefix", "", "the engine's C ABI prefix; the only names left global (required)")
+	out := fs.String("o", "", "output archive (seal, -strip-lto, or -stage mode)")
+	verify := fs.Bool("verify", false, "verify an already-sealed object instead of sealing an archive")
+	stripLTO := fs.Bool("strip-lto", false, "remove LTO IR sections (LLVM bitcode) from an archive instead of sealing it")
+	checkLTO := fs.Bool("check-lto", false, "verify an archive carries zero disallowed LTO IR sections")
+	tree := fs.String("tree", "", "with -strip-lto: strip, in place, every .a under this directory")
+	stage := fs.Bool("stage", false, "stage an archive into a clean directory without LTO IR, verify it, and print its sha256")
+	linker := fs.String("linker", "auto", "linker driver for sealing: auto, gnu, lld, rust-lld, ld64")
+	usage := func(w io.Writer) { writeUsage(fs, w) }
+
+	help, err := cliexit.ParseFlags(fs, args, stdout, usage)
+	if help {
+		return cliexit.Clean
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gussetseal: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "gussetseal: %v\n", err)
+		usage(stderr)
+		return cliexit.Code(err)
+	}
+
+	prefixSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "prefix" {
+			prefixSet = true
+		}
+	})
+
+	if *checkLTO {
+		if *stage || *stripLTO || *verify || *tree != "" || *out != "" || prefixSet {
+			fmt.Fprintln(stderr, "gussetseal: -check-lto cannot be combined with -stage, -strip-lto, -verify, -tree, -o or -prefix")
+			usage(stderr)
+			return cliexit.Usage
+		}
+		return checkLTOMainIO(fs.Args(), stdout, stderr, usage)
+	}
+	if *stage {
+		if *stripLTO || *verify || *tree != "" || prefixSet {
+			fmt.Fprintln(stderr, "gussetseal: -stage cannot be combined with -strip-lto, -verify, -tree or -prefix")
+			usage(stderr)
+			return cliexit.Usage
+		}
+		return stageMain(*out, fs.Args(), stdout, stderr, usage)
+	}
+	if *stripLTO {
+		if *verify || prefixSet || *prefix != "" {
+			fmt.Fprintln(stderr, "gussetseal: -strip-lto cannot be combined with -verify or -prefix")
+			usage(stderr)
+			return cliexit.Usage
+		}
+		return stripLTOMainIO(*out, *tree, fs.Args(), stdout, stderr, usage)
+	}
+	if *tree != "" {
+		fmt.Fprintln(stderr, "gussetseal: -tree requires -strip-lto")
+		usage(stderr)
+		return cliexit.Usage
+	}
+	if fs.NArg() != 1 || (*verify == (*out != "")) {
+		usage(stderr)
+		return cliexit.Usage
+	}
+	if err := checkPrefix(*prefix); err != nil {
+		fmt.Fprintf(stderr, "gussetseal: %v\n", err)
+		usage(stderr)
+		return cliexit.Usage
+	}
+
+	if *verify {
+		err = verifyObject(fs.Arg(0), *prefix)
+	} else {
+		err = sealWithLinker(fs.Arg(0), *prefix, *out, *linker)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "gussetseal: %v\n", err)
+		return cliexit.Code(err)
 	}
 	if *verify {
-		fmt.Printf("gussetseal: %s is sealed: only %s* is global\n", flag.Arg(0), *prefix)
+		fmt.Fprintf(stdout, "gussetseal: %s is sealed: only %s* is global\n", fs.Arg(0), *prefix)
 	} else {
-		fmt.Printf("gussetseal: sealed %s into %s: only %s* is global\n", flag.Arg(0), *out, *prefix)
+		fmt.Fprintf(stdout, "gussetseal: sealed %s into %s: only %s* is global\n", fs.Arg(0), *out, *prefix)
 	}
+	return cliexit.Clean
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -128,12 +185,7 @@ var reservedPrefixes = []string{"gusset", "rust_", "__rust", "_R", "_ZN"}
 var imageShared = []string{"___asan_globals_registered"}
 
 func isImageShared(name string) bool {
-	for _, n := range imageShared {
-		if name == n {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(imageShared, name)
 }
 
 func checkPrefix(prefix string) error {
@@ -148,24 +200,155 @@ func checkPrefix(prefix string) error {
 	return nil
 }
 
+// validateELFSymbol rejects ELF COMDAT group signatures and common symbol names
+// that could inject options, response files, or malformed --redefine-sym pairs
+// into objcopy.
+func validateELFSymbol(name string) error {
+	if name == "" {
+		return errors.New("empty ELF symbol name")
+	}
+	if strings.HasPrefix(name, "@") || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("ELF symbol name %q starts with an unsafe character", name)
+	}
+	for _, r := range name {
+		if r == '\x00' || r == '=' || unicode.IsSpace(r) {
+			return fmt.Errorf("ELF symbol name %q contains disallowed character %q", name, r)
+		}
+	}
+	return nil
+}
+
+// darwinLinkArgs builds the compiler driver arguments for partially linking an
+// archive on darwin. It uses -Xlinker pairs instead of -Wl,... so commas in
+// archive or export-list paths are never split into extra linker flags.
+func darwinLinkArgs(arch, obj, archive, list string) ([]string, error) {
+	if arch == "" || strings.HasPrefix(arch, "-") || strings.HasPrefix(arch, "@") {
+		return nil, fmt.Errorf("invalid darwin architecture %q", arch)
+	}
+	for _, r := range arch {
+		if r == '\x00' || unicode.IsSpace(r) {
+			return nil, fmt.Errorf("invalid darwin architecture %q", arch)
+		}
+	}
+	absObj, err := ltostrip.ToolPath(obj)
+	if err != nil {
+		return nil, err
+	}
+	absArchive, err := ltostrip.ToolPath(archive)
+	if err != nil {
+		return nil, err
+	}
+	absList, err := ltostrip.ToolPath(list)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"-arch", arch, "-r", "-nostdlib", "-o", absObj,
+		"-Xlinker", "-force_load", "-Xlinker", absArchive,
+		"-Xlinker", "-exported_symbols_list", "-Xlinker", absList,
+	}, nil
+}
+
+// linuxObjcopyArgs builds the objcopy arguments for localizing symbols and
+// renaming COMDAT groups and common symbols on Linux.
+func linuxObjcopyArgs(prefix string, groups, commons []string, obj string) ([]string, error) {
+	absObj, err := ltostrip.ToolPath(obj)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{
+		"--wildcard",
+		"--keep-global-symbol=" + prefix + "*",
+	}
+	for _, g := range groups {
+		if err := validateELFSymbol(g); err != nil {
+			return nil, fmt.Errorf("invalid COMDAT group signature: %w", err)
+		}
+		if !engineOwned(g, prefix) {
+			args = append(args, "--redefine-sym="+g+"="+g+"."+prefix)
+		}
+	}
+	// A common has no section, so objcopy cannot localize it, and the final
+	// link merges same-named commons across engines. Each one is renamed to
+	// a name only this engine has, and kept global so it still has storage;
+	// the image-wide protocol commons are left to merge on purpose.
+	for _, c := range commons {
+		if err := validateELFSymbol(c); err != nil {
+			return nil, fmt.Errorf("invalid common symbol name: %w", err)
+		}
+		switch {
+		case isImageShared(c):
+			args = append(args, "--keep-global-symbol="+c)
+		case !engineOwned(c, prefix):
+			args = append(args, "--redefine-sym="+c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
+		}
+	}
+	args = append(args, "--", absObj)
+	return args, nil
+}
+
 func seal(archive, prefix, out string) error {
+	return sealWithLinker(archive, prefix, out, "auto")
+}
+
+func sealWithLinker(archive, prefix, out, linker string) (retErr error) {
 	if err := checkPrefix(prefix); err != nil {
 		return err
 	}
 	if !strings.HasSuffix(out, ".a") {
 		return fmt.Errorf("output %q must end in .a", out)
 	}
-	if _, err := os.Stat(archive); err != nil {
+	inInfo, err := os.Stat(archive)
+	if err != nil {
 		return err
 	}
-	obj := strings.TrimSuffix(out, ".a") + ".o"
+	outInfo, err := os.Stat(out)
+	switch {
+	case err == nil:
+		if !os.SameFile(inInfo, outInfo) {
+			// A failed seal must leave nothing to link, not a previous build's
+			// archive.
+			if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("cannot remove existing %s: %w", out, err)
+			}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+
+	tmpDir, err := os.MkdirTemp(filepath.Dir(out), ".gussetseal-*")
+	if err != nil {
+		return fmt.Errorf("cannot create staging directory next to %s: %w", out, err)
+	}
+	defer func() {
+		if err := os.RemoveAll(tmpDir); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("cleanup %s: %w", tmpDir, err))
+		}
+	}()
+
+	// Every path below reaches a tool: absolute, so none is read as an option or
+	// a response file.
+	if archive, err = ltostrip.ToolPath(archive); err != nil {
+		return err
+	}
+	if tmpDir, err = ltostrip.ToolPath(tmpDir); err != nil {
+		return err
+	}
+	base := strings.TrimSuffix(filepath.Base(out), ".a")
+	obj := filepath.Join(tmpDir, base+".o")
+	tmpOut := filepath.Join(tmpDir, filepath.Base(out))
 
 	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
 	defer cancel()
 
+	tool, err := resolveLinker(ctx, linker)
+	if err != nil {
+		return err
+	}
+
 	switch runtime.GOOS {
 	case "darwin":
-		list := strings.TrimSuffix(out, ".a") + ".exports"
+		list := filepath.Join(tmpDir, base+".exports")
 		if err := os.WriteFile(list, []byte("_"+prefix+"*\n"), 0o644); err != nil {
 			return err
 		}
@@ -176,64 +359,136 @@ func seal(archive, prefix, out string) error {
 		// The compiler driver rather than bare ld, so ld64 gets -platform_version,
 		// and -arch from the archive itself: left to default, the driver assumes
 		// the host's, and an x86_64 archive sealed on arm64 comes out empty.
-		if err := run(ctx, env("CC", "cc"), "-arch", arch, "-r", "-nostdlib", "-o", obj,
-			"-Wl,-force_load,"+archive, "-Wl,-exported_symbols_list,"+list); err != nil {
+		args, err := darwinLinkArgs(arch, obj, archive, list)
+		if err != nil {
+			return err
+		}
+		if err := run(ctx, tool, args...); err != nil {
 			return err
 		}
 	case "linux":
-		if err := run(ctx, env("LD", "ld"), "-r", "--whole-archive", archive, "-o", obj); err != nil {
+		if err := run(ctx, tool, "-r", "--whole-archive", archive, "--no-whole-archive", "-o", obj); err != nil {
 			return err
 		}
 		groups, commons, err := elfSharedNames(obj)
 		if err != nil {
 			return err
 		}
-		args := []string{"--wildcard", "--keep-global-symbol=" + prefix + "*",
-			// A fat-LTO staticlib inherits .llvmbc/.llvmcmd from the prebuilt std
-			// rlibs. ld -r concatenates them into one invalid bitcode blob, which
-			// binutils' ar aborts on when the LLVMgold plugin is installed.
-			"--remove-section=.llvmbc", "--remove-section=.llvmcmd"}
-		for _, g := range groups {
-			if !engineOwned(g, prefix) {
-				args = append(args, "--redefine-sym", g+"="+g+"."+prefix)
-			}
+		args, err := linuxObjcopyArgs(prefix, groups, commons, obj)
+		if err != nil {
+			return err
 		}
-		// A common has no section, so objcopy cannot localize it, and the final
-		// link merges same-named commons across engines. Each one is renamed to
-		// a name only this engine has, and kept global so it still has storage;
-		// the image-wide protocol commons are left to merge on purpose.
-		for _, c := range commons {
-			switch {
-			case isImageShared(c):
-				args = append(args, "--keep-global-symbol="+c)
-			case !engineOwned(c, prefix):
-				args = append(args, "--redefine-sym", c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
-			}
-		}
-		if err := run(ctx, env("OBJCOPY", "objcopy"), append(args, obj)...); err != nil {
+		if err := run(ctx, env("OBJCOPY", "objcopy"), args...); err != nil {
 			return err
 		}
 	default:
 		return fmt.Errorf("no sealing recipe for %s; R14 allows only the single unsealed archive there", runtime.GOOS)
 	}
 
+	// Strip every disallowed LTO IR section through internal/ltostrip on both
+	// ELF and Mach-O so sealing and staging enforce identical rules.
+	if _, err := ltostrip.StripObject(ctx, obj, obj); err != nil {
+		return fmt.Errorf("stripping LTO sections from %s: %w", obj, err)
+	}
+
 	if err := verifyObject(obj, prefix); err != nil {
 		return fmt.Errorf("sealed object failed verification, %s not written: %w", out, err)
 	}
-	if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := run(ctx, env("AR", "ar"), "rcs", out, obj); err != nil {
+	if err := run(ctx, env("AR", "ar"), "rcs", tmpOut, obj); err != nil {
 		return err
 	}
 	// Verify what ships, not only what was verified: the archive must hold
 	// exactly the object that passed, byte for byte, plus only the padding
 	// Apple's ar writes.
-	if err := archiveHoldsExactly(out, obj); err != nil {
-		os.Remove(out)
-		return fmt.Errorf("%s does not hold the verified object, removed: %w", out, err)
+	if err := archiveHoldsExactly(tmpOut, obj); err != nil {
+		return fmt.Errorf("staged archive does not hold the verified object, %s not written: %w", out, err)
+	}
+	if err := os.Chmod(tmpOut, 0o644); err != nil {
+		return fmt.Errorf("cannot chmod %s: %w", tmpOut, err)
+	}
+	if err := os.Rename(tmpOut, out); err != nil {
+		return fmt.Errorf("cannot replace %s: %w", out, err)
 	}
 	return nil
+}
+
+// resolveLinker maps -linker (auto, gnu, lld, rust-lld, ld64) to the host
+// linker or compiler driver binary for partial linking.
+func resolveLinker(ctx context.Context, mode string) (string, error) {
+	if mode == "" {
+		mode = "auto"
+	}
+	switch mode {
+	case "auto", "gnu", "lld", "rust-lld", "ld64":
+	default:
+		return "", fmt.Errorf("unknown -linker %q; want auto, gnu, lld, rust-lld, or ld64", mode)
+	}
+
+	switch runtime.GOOS {
+	case "darwin":
+		switch mode {
+		case "auto", "ld64":
+			return env("CC", "cc"), nil
+		default:
+			return "", fmt.Errorf("linker %q is not supported on darwin (use auto or ld64)", mode)
+		}
+	case "linux":
+		switch mode {
+		case "auto":
+			return env("LD", "ld"), nil
+		case "gnu":
+			if p, err := exec.LookPath("ld.bfd"); err == nil {
+				return p, nil
+			}
+			return exec.LookPath("ld")
+		case "lld":
+			if p, err := exec.LookPath("ld.lld"); err == nil {
+				return p, nil
+			}
+			if p := rustLLD(ctx); p != "" {
+				return p, nil
+			}
+			return "", errors.New("linker \"lld\" requested, but neither ld.lld on PATH nor <sysroot>/lib/rustlib/<host>/bin/gcc-ld/ld.lld was found")
+		case "rust-lld":
+			if p := rustLLD(ctx); p != "" {
+				return p, nil
+			}
+			return "", errors.New("linker \"rust-lld\" requested, but <sysroot>/lib/rustlib/<host>/bin/gcc-ld/ld.lld was not found")
+		case "ld64":
+			return "", errors.New("linker \"ld64\" is only supported on darwin")
+		}
+	default:
+		return "", fmt.Errorf("no sealing recipe for %s; R14 allows only the single unsealed archive there", runtime.GOOS)
+	}
+	return "", fmt.Errorf("unsupported -linker %q on %s", mode, runtime.GOOS)
+}
+
+// rustLLD returns <sysroot>/lib/rustlib/<host>/bin/gcc-ld/ld.lld, or "" when
+// rustc cannot say or the binary is absent.
+func rustLLD(ctx context.Context) string {
+	rustc := env("RUSTC", "rustc")
+	sysroot, err := exec.CommandContext(ctx, rustc, "--print", "sysroot").Output()
+	if err != nil {
+		return ""
+	}
+	verbose, err := exec.CommandContext(ctx, rustc, "-vV").Output()
+	if err != nil {
+		return ""
+	}
+	var host string
+	for _, line := range strings.Split(string(verbose), "\n") {
+		if h, ok := strings.CutPrefix(line, "host: "); ok {
+			host = strings.TrimSpace(h)
+		}
+	}
+	if host == "" {
+		return ""
+	}
+	p := filepath.Join(strings.TrimSpace(string(sysroot)), "lib", "rustlib", host, "bin", "gcc-ld", "ld.lld")
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
 }
 
 // archiveHoldsExactly fails unless archive's only member, symbol tables aside,
@@ -307,13 +562,19 @@ func engineOwned(sig, prefix string) bool {
 }
 
 // verifyObject fails unless obj exports at least one PREFIX* name and nothing
-// else, and (ELF) every COMDAT group it carries is named for this engine alone.
+// else, carries no disallowed LTO sections, and (ELF) every COMDAT group it
+// carries is named for this engine alone.
 func verifyObject(obj, prefix string) error {
 	if err := checkPrefix(prefix); err != nil {
 		return err
 	}
-	var exported, leaked, shared []string
-	if f, err := elf.Open(obj); err == nil {
+	data, err := os.ReadFile(obj)
+	if err != nil {
+		return err
+	}
+	var exported, leaked, shared, lto []string
+	var ltoErr error
+	if f, err := elf.NewFile(bytes.NewReader(data)); err == nil {
 		defer f.Close()
 		syms, err := f.Symbols()
 		if err != nil {
@@ -345,7 +606,8 @@ func verifyObject(obj, prefix string) error {
 				shared = append(shared, g)
 			}
 		}
-	} else if f, merr := macho.Open(obj); merr == nil {
+		lto, ltoErr = ltostrip.ObjectSections(data)
+	} else if f, merr := macho.NewFile(bytes.NewReader(data)); merr == nil {
 		defer f.Close()
 		if f.Symtab == nil {
 			return fmt.Errorf("%s: no symbol table", obj)
@@ -369,11 +631,18 @@ func verifyObject(obj, prefix string) error {
 				leaked = append(leaked, name)
 			}
 		}
+		lto, ltoErr = ltostrip.ObjectSections(data)
 	} else {
 		return fmt.Errorf("%s is neither ELF (%v) nor Mach-O (%v)", obj, err, merr)
 	}
 
 	var problems []string
+	if ltoErr != nil {
+		problems = append(problems, fmt.Sprintf("LTO section check failed: %v", ltoErr))
+	}
+	if len(lto) > 0 {
+		problems = append(problems, fmt.Sprintf("%d disallowed LTO section(s): %s", len(lto), capped(lto)))
+	}
 	if len(leaked) > 0 {
 		problems = append(problems, fmt.Sprintf("%d global(s) outside %s*: %s", len(leaked), prefix, capped(leaked)))
 	}
@@ -384,7 +653,7 @@ func verifyObject(obj, prefix string) error {
 		problems = append(problems, fmt.Sprintf("no global named %s*: the engine would export nothing", prefix))
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("%s is not sealed: %s", obj, strings.Join(problems, "; "))
+		return cliexit.Findingsf("%s is not sealed: %s", obj, strings.Join(problems, "; "))
 	}
 	return nil
 }
@@ -438,7 +707,7 @@ func groupSignatures(f *elf.File) ([]string, error) {
 }
 
 func capped(names []string) string {
-	sort.Strings(names)
+	slices.Sort(names)
 	if len(names) > maxReported {
 		return strings.Join(names[:maxReported], ", ") + fmt.Sprintf(", … (%d more)", len(names)-maxReported)
 	}

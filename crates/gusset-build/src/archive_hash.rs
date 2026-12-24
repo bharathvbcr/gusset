@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::sha256::sha256_hex;
-use crate::{validate_go_package, write_if_changed, Error};
+use crate::{Error, validate_go_package, write_if_changed};
 
 /// Computes the SHA-256 digest of `staged_archive` and writes a Go source file
 /// declaring `const GussetArchiveHash` to `hash_out`.

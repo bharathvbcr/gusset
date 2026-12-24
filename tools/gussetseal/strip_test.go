@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
@@ -90,5 +96,114 @@ func TestCheckLTOMain(t *testing.T) {
 	}
 	if code := checkLTOMain(nil); code != 2 {
 		t.Fatalf("no args: exit %d, want 2", code)
+	}
+}
+
+func TestStageArchive_StripsCleansVerifiesAndHashes(t *testing.T) {
+	need(t, "cc", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, ltoSource("stage_sym"))
+	inBefore, err := os.ReadFile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stageDir := filepath.Join(dir, "staged")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(stageDir, "libstale.a")
+	if err := os.WriteFile(stale, []byte("stale archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(stageDir, "libgusset.a")
+
+	digest, err := stageArchive(context.Background(), in, out)
+	if err != nil {
+		t.Fatalf("stageArchive: %v", err)
+	}
+	if len(digest) != 64 {
+		t.Fatalf("digest = %q (len %d), want 64 hex chars", digest, len(digest))
+	}
+	if _, err := os.Stat(stale); err == nil {
+		t.Error("stale file in staging directory was not cleaned")
+	}
+	stagedBytes, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := fmt.Sprintf("%x", sha256.Sum256(stagedBytes))
+	if digest != wantDigest {
+		t.Errorf("digest = %s, want %s", digest, wantDigest)
+	}
+	if found, err := ltostrip.Scan(out); err != nil || len(found) != 0 {
+		t.Errorf("staged archive carries LTO sections: %v (err=%v)", found, err)
+	}
+	inAfter, err := os.ReadFile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(inBefore, inAfter) {
+		t.Error("stageArchive mutated its input archive")
+	}
+}
+
+func TestStageArchive_FailedStripLeavesNothingToLink(t *testing.T) {
+	need(t, "cc", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, ltoSource("stage_fail_sym"))
+	stageDir := filepath.Join(dir, "staged")
+	out := filepath.Join(stageDir, "libgusset.a")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, []byte("previous build"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OBJCOPY", filepath.Join(dir, "no-such-objcopy"))
+	if _, err := stageArchive(context.Background(), in, out); err == nil || !strings.Contains(err.Error(), "no-such-objcopy") {
+		t.Fatalf("stageArchive with missing objcopy: err = %v, want error naming no-such-objcopy", err)
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Error("failed stageArchive left a stale archive in the staging directory")
+	}
+}
+
+func TestStageMain_UsageAndSafetyErrors(t *testing.T) {
+	dir := t.TempDir()
+	if code := stageMain("", []string{"in.a"}, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
+		t.Errorf("missing -o: exit %d, want 2", code)
+	}
+	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), nil, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
+		t.Errorf("missing input: exit %d, want 2", code)
+	}
+	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), []string{"a.a", "b.a"}, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
+		t.Errorf("two inputs: exit %d, want 2", code)
+	}
+	// Refusing to stage into the directory containing the input archive.
+	in := filepath.Join(dir, "libin.a")
+	if err := os.WriteFile(in, []byte("nonempty"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageArchive(context.Background(), in, filepath.Join(dir, "libout.a")); err == nil || !strings.Contains(err.Error(), "resides inside staging directory") {
+		t.Errorf("staging into input dir: err = %v, want refusal", err)
+	}
+}
+
+func TestStripLTOMain_DashPrefixedRelativeOutputDir(t *testing.T) {
+	need(t, "cc", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, ltoSource("sym_a"))
+	t.Chdir(dir)
+
+	if err := os.MkdirAll("--inert-opt-dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join("--inert-opt-dir", "out.a")
+	if code := stripLTOMain(out, "", []string{filepath.Base(in)}); code != 0 {
+		t.Fatalf("exit %d, want 0", code)
+	}
+	if found, err := ltostrip.Scan(out); err != nil || len(found) != 0 {
+		t.Fatalf("Scan(%q) = %v, %v; want clean", out, found, err)
 	}
 }
