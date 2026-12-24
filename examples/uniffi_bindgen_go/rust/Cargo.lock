@@ -30,12 +30,16 @@ dependencies = [
 
 [[package]]
 name = "gusset"
-version = "0.0.3"
+version = "0.1.0"
 dependencies = [
  "libc",
  "loom",
  "static_assertions",
 ]
+
+[[package]]
+name = "gusset-uniffi-macros"
+version = "0.1.0"
 
 [[package]]
 name = "lazy_static"
@@ -210,6 +214,7 @@ name = "uniffi-gusset-example"
 version = "0.1.0"
 dependencies = [
  "gusset",
+ "gusset-uniffi-macros",
 ]
 
 [[package]]
