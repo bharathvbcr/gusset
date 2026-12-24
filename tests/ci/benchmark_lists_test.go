@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,6 +47,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkGussetWaitBuffer",
 	"bench:BenchmarkGussetWaitBufferResultSize",
 	"bench:BenchmarkStats",
+	"bench:BenchmarkArea1",
 	"bench:BenchmarkSumSquares",
 	".:BenchmarkCallNoopBare",
 	".:BenchmarkCallNoopTraced",
@@ -83,6 +84,11 @@ var manualOnlyBenchmarks = map[string]string{
 	"bench/alternatives:BenchmarkCrossoverSerial":   "alternative-boundary comparison in its own isolated module (bench/alternatives/go.mod); recorded by `make bench-alternatives` into bench/results/alternatives/.",
 	"bench/alternatives:BenchmarkCrossoverParallel": "alternative-boundary comparison in its own isolated module (bench/alternatives/go.mod); recorded by `make bench-alternatives` into bench/results/alternatives/.",
 	"bench/alternatives:BenchmarkThreadScaling":     "measures threads and RSS per transport in separate OS processes (bench/alternatives/go.mod); recorded by `make bench-alternatives` into bench/results/alternatives/.",
+
+	"examples/uniffi_bindgen_go:BenchmarkYieldResumeStream":     "requires the gusset_uniffi_engine build tag and the compiled umbrella archive in examples/uniffi_bindgen_go/rust/target/release; run via make test-uniffi-link or go test -tags gusset_uniffi_engine.",
+	"examples/uniffi_bindgen_go:BenchmarkSingleShotCallBuffer":  "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"examples/uniffi_bindgen_go:BenchmarkHostCallbackRoundTrip": "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"bench/wasm:BenchmarkWasmSpin":                              "wazero Wasm sandbox comparison in its own module (bench/wasm/go.mod); recorded by `make bench-wasm`, not part of the product's CI regression gate.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a
@@ -194,7 +200,7 @@ func benchmarkListViolations(found map[string]string, gated []string, manual map
 			out = append(out, n+": manual-only with no reason")
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -246,7 +252,7 @@ func (T) BenchmarkMethod(b *testing.B) {}
 	for n := range found {
 		got = append(got, n)
 	}
-	sort.Strings(got)
+	slices.Sort(got)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("discovered %v, want %v", got, want)
 	}
@@ -453,7 +459,7 @@ func manualOnlyInPackage(dir string) []string {
 			out = append(out, fn)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
