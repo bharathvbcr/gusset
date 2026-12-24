@@ -45,6 +45,14 @@ fn engine(_ctx: &gusset::JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         // Every drop re-throws a fresh bomb: a containment that recursed into
         // dropping the second payload would never terminate.
         Some(2) => throw_bomb(3),
+        // Arithmetic overflow that must panic even in `--release` builds
+        // (`overflow-checks = true` in `[profile.release]`) and be contained
+        // by the worker's R2 `catch_unwind` firewall.
+        Some(3) => {
+            let x = std::hint::black_box(u64::MAX);
+            let y = std::hint::black_box(1u64);
+            Ok((x + y).to_le_bytes().to_vec())
+        }
         _ => Ok(input.to_vec()),
     }
 }
@@ -96,6 +104,7 @@ fn assert_bomb_completes(kind: u8) {
     );
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the read end of the pipe created by `make_pipe()` in this test.
     unsafe {
         libc::close(r);
     }
@@ -106,6 +115,43 @@ fn panicking_payload_destructor_does_not_kill_the_worker() {
     set_engine_handler(engine);
     assert_bomb_completes(1);
     assert_bomb_completes(2);
+
+    // Verify integer overflow panics (even in `--release`) and is contained by
+    // the R2 worker panic firewall, poisoning the handle rather than returning
+    // a silently wrapped result.
+    let (r_ov, w_ov) = make_pipe();
+    let ov_handle = match Handle::open(1, w_ov) {
+        Ok(h) => h,
+        Err(e) => panic!("open failed: {}", e),
+    };
+    let ov_ticket = match ov_handle.submit(Default::default(), &[3], 0) {
+        Ok(t) => t,
+        Err(e) => panic!("submit failed: {}", e),
+    };
+    assert_eq!(
+        read_ticket_within(r_ov, Duration::from_secs(5)),
+        Some(ov_ticket),
+        "overflow ticket must complete rather than killing the worker"
+    );
+    match ov_handle.take(ov_ticket) {
+        Ok(JobResult::Panic { msg, .. }) => assert!(
+            msg.contains("overflow"),
+            "expected overflow panic message, got: {msg}"
+        ),
+        other => panic!(
+            "integer overflow must panic and be caught by the R2 firewall (not wrap), got {:?}",
+            other
+        ),
+    }
+    assert!(
+        ov_handle.is_poisoned(),
+        "a caught integer overflow panic must poison the handle (I2)"
+    );
+    assert!(ov_handle.close().is_ok());
+    // SAFETY: `r_ov` is the read end of the pipe created by `make_pipe()` in this test.
+    unsafe {
+        libc::close(r_ov);
+    }
 
     // A healthy handle on the same process still round-trips: containment must not
     // have wedged any process-global state (hook, location list, log ring).
@@ -124,6 +170,7 @@ fn panicking_payload_destructor_does_not_kill_the_worker() {
         other => panic!("expected echo, got {:?}", other),
     }
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the read end of the pipe created by `make_pipe()` in this test.
     unsafe {
         libc::close(r);
     }

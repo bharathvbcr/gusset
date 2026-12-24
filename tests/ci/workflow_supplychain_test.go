@@ -4,7 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -25,7 +25,7 @@ var scriptExempt = map[string]string{
 	"tests/adopter/walkthrough.sh": "builds a generated adopter crate with no lockfile",
 	"bench/record_test.sh":         "runs bench/record.sh against stub go and cargo; its cargo lines are fake ps output and a logging stub, never a build",
 }
-var buildFiles = []string{"../../Makefile", "../../tools/ci/lint.sh", "../../bench/r14/run.sh", "../../bench/record.sh"}
+var buildFiles = []string{"../../Makefile", "../../tools/ci/lint.sh", "../../tools/ci/commit_lint.sh", "../../bench/r14/run.sh", "../../bench/record.sh"}
 
 func readLines(t *testing.T, path string) []string {
 	t.Helper()
@@ -45,6 +45,9 @@ var (
 	// needs.<job>.outputs and steps.<id>.outputs carry whatever an earlier job or
 	// step computed, which can be a branch name, a title or a file's content.
 	untrusted = regexp.MustCompile(`\$\{\{\s*(inputs\.|github\.event\.|github\.head_ref|needs\.[\w-]+\.outputs\.|steps\.[\w-]+\.outputs\.)`)
+	// timeout-minutes: ${{ inputs.<name> }} is evaluated as a number by the
+	// runner, never interpolated into a shell.
+	timeoutInputExpr = regexp.MustCompile(`^timeout-minutes:\s*\$\{\{\s*inputs\.[A-Za-z_][A-Za-z0-9_-]*\s*\}\}$`)
 )
 
 // buildStdExempt lists the commands exempt from --locked because they build
@@ -267,8 +270,9 @@ func untrustedExpressionViolations(name string, lines []string) []string {
 			continue
 		}
 		t := strings.TrimSpace(l)
-		// `if:` is evaluated by the runner, not a shell.
-		if strings.HasPrefix(t, "if:") {
+		// `if:` and `timeout-minutes: ${{ inputs.<name> }}` are evaluated by
+		// the runner, not a shell.
+		if strings.HasPrefix(t, "if:") || timeoutInputExpr.MatchString(t) {
 			continue
 		}
 		// Exempt only a `KEY: ${{ ... }}` mapping entry whose enclosing block is
@@ -777,7 +781,7 @@ func independentStepMismatches(want map[string][]string, lines []string) []strin
 			}
 		}
 	}
-	sort.Strings(problems)
+	slices.Sort(problems)
 	return problems
 }
 
@@ -1021,7 +1025,7 @@ func stepRunBody(step []string) string {
 var goTestCmd = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])go test(?:\s|$)`)
 
 func stepInvokesGoTest(step []string) bool {
-	for _, line := range strings.Split(stepRunBody(step), "\n") {
+	for line := range strings.SplitSeq(stepRunBody(step), "\n") {
 		if goTestCmd.MatchString(stripComment(line)) {
 			return true
 		}
@@ -1079,6 +1083,7 @@ func TestPlantedViolationsAreCaught(t *testing.T) {
 		{"needs output in a run body", untrustedExpressionViolations("x", []string{"        run: echo ${{ needs.build.outputs.ref }}"}), untrustedExpressionViolations("x", []string{"        env:", "          REF: ${{ needs.build.outputs.ref }}"})},
 		{"steps output in a run body", untrustedExpressionViolations("x", []string{"        run: echo ${{ steps.meta.outputs.title }}"}), untrustedExpressionViolations("x", []string{"        env:", "          TITLE: ${{ steps.meta.outputs.title }}"})},
 		{"with: input carrying head_ref", untrustedExpressionViolations("x", []string{"        with:", "          ref: ${{ github.head_ref }}"}), nil},
+		{"timeout-minutes carrying head_ref", untrustedExpressionViolations("x", []string{"    timeout-minutes: ${{ github.head_ref }}"}), untrustedExpressionViolations("x", []string{"    timeout-minutes: ${{ inputs.timeout_minutes }}"})},
 		{"echo hides an unlocked cargo", lockedViolations("x", []string{"        run: cargo test -p gusset && echo ok"}), lockedViolations("x", []string{"        run: cargo test --locked -p gusset && echo ok"})},
 		{"unlocked cargo run", lockedViolations("x", []string{"  cargo run --release"}), nil},
 		{"unlocked cargo bench", lockedViolations("x", []string{"  cargo bench"}), nil},

@@ -1,7 +1,6 @@
 //! Process-wide shutdown, the live-handle registry, and closing a handle (I4).
 
-use super::{Handle, lock_recover, sys};
-use crate::ffi::guard::drop_panic_payload;
+use super::{Handle, join_ignoring_panic, lock_recover, sys};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -147,7 +146,9 @@ impl Handle {
             let mut workers = lock_recover(&self.workers);
             workers.drain(..).collect()
         };
-        self.join_workers(handles, budget)
+        let res = self.join_workers(handles, budget);
+        self.continuations.close_and_clear();
+        res
     }
 
     /// Joins `handles`, skipping this thread, within `budget` when a strong
@@ -181,10 +182,7 @@ impl Handle {
         // never arrives through Drop: it holds the Arc across the call.
         let Some(keeper) = lock_recover(&self.self_weak).upgrade() else {
             for handle in foreign {
-                let res = handle.join();
-                if let Err(payload) = res {
-                    drop_panic_payload(payload);
-                }
+                join_ignoring_panic(handle);
             }
             self.release_pipe();
             return Ok(());
@@ -205,10 +203,7 @@ impl Handle {
                     // close runs under ffi_guard_code inside an extern "C" export: a
                     // payload whose destructor panics must not unwind out of the
                     // joiner into the process.
-                    let res = handle.join();
-                    if let Err(payload) = res {
-                        drop_panic_payload(payload);
-                    }
+                    join_ignoring_panic(handle);
                 }
                 keeper.release_pipe();
                 let _ = tx.send(());
@@ -220,10 +215,7 @@ impl Handle {
                 // alive, and the JoinHandles are still in `slots`.
                 let handles = std::mem::take(&mut *lock_recover(&slots));
                 for handle in handles {
-                    let res = handle.join();
-                    if let Err(payload) = res {
-                        drop_panic_payload(payload);
-                    }
+                    join_ignoring_panic(handle);
                 }
                 self.release_pipe();
                 return Ok(());
@@ -232,9 +224,7 @@ impl Handle {
         match rx.recv_timeout(budget) {
             Ok(()) => {
                 // The joiner already released the pipe and dropped `keeper`.
-                if let Err(payload) = joiner.join() {
-                    drop_panic_payload(payload);
-                }
+                join_ignoring_panic(joiner);
                 Ok(())
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -248,9 +238,7 @@ impl Handle {
                 ))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                if let Err(payload) = joiner.join() {
-                    drop_panic_payload(payload);
-                }
+                join_ignoring_panic(joiner);
                 Err("close: joiner exited before the workers were joined".to_string())
             }
         }

@@ -3,9 +3,12 @@
 //! here; `respawn_and_failed_open_release_threads_and_mappings` re-executes
 //! itself as `pool::tests::...`, so it stays at this level too.
 
+#[cfg(not(loom))]
 mod completion;
+#[cfg(not(loom))]
 mod engine;
 mod respawn;
+#[cfg(not(loom))]
 mod submit;
 pub(super) use respawn::{
     DELAY_AFTER_EXIT, DELAY_BEFORE_CLEAR, DELAY_BEFORE_REMOVE, FAILING_WORKER_MS, injected_delay,
@@ -19,7 +22,7 @@ use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
 // outside this crate's `src`.
 #[path = "../../../../../tests/rust/common/mod.rs"]
 mod common;
-use common::{Must, make_pipe, read_ticket};
+use common::{Must, make_pipe, read_ticket, still_the_same_pipe};
 
 /// Number of further worker spawns to allow before failing, or -1 to disable.
 ///
@@ -72,25 +75,6 @@ pub(super) fn spawn_should_fail() -> bool {
     false
 }
 
-/// True when `fd` is open *and still refers to the same pipe as `read_fd`*.
-///
-/// `fcntl(F_GETFD)` alone is not enough: a descriptor number that Gusset closed
-/// can be handed straight back out by a later `open` in another thread, and the
-/// check would then pass against exactly the bug it exists to catch. Writing a
-/// sentinel and reading it off the far end tests identity, not just liveness.
-fn still_the_same_pipe(write_fd: i32, read_fd: i32) -> bool {
-    let out: [u8; 1] = [0xA5];
-    // SAFETY: writing one byte from a valid stack buffer to a candidate fd.
-    let n = unsafe { libc::write(write_fd, out.as_ptr() as *const libc::c_void, 1) };
-    if n != 1 {
-        return false;
-    }
-    let mut back = [0u8; 1];
-    // SAFETY: reading one byte into a valid stack buffer.
-    let n = unsafe { libc::read(read_fd, back.as_mut_ptr() as *mut libc::c_void, 1) };
-    n == 1 && back[0] == 0xA5
-}
-
 /// An `open` that fails after the `Arc` exists must not close the caller's fd.
 ///
 /// `Handle` used to take the write descriptor in its constructor, so the `Arc`
@@ -100,6 +84,7 @@ fn still_the_same_pipe(write_fd: i32, read_fd: i32) -> bool {
 ///
 /// Miri cannot run pipe(2) or the worker threads, so this is skipped there; the
 /// fd-ownership logic it covers is not the kind Miri checks for.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failed_open_leaves_the_completion_fd_with_the_caller() {
@@ -141,6 +126,7 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
 /// than observed: a second close of one number is invisible (EBADF), or closes
 /// another thread's file once the number is reused, which no deterministic
 /// test can arrange.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn the_completion_descriptor_is_closed_by_exactly_one_close() {
@@ -186,6 +172,7 @@ fn the_completion_descriptor_is_closed_by_exactly_one_close() {
 /// the `dup2` would close that thread's file. A second `libc::close` inside
 /// `close_fd` itself is out of scope here, as in the count test: it is accepted
 /// by design (see `sys::close_fd`).
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
@@ -227,12 +214,7 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
         "{what} left the caller's descriptor O_NONBLOCK: a refused open must not \
              mutate a descriptor it never took"
     );
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     {
         // XNU's F_GETNOSIGPIPE (sys/fcntl.h); libc exports only SO_NOSIGPIPE.
         const F_GETNOSIGPIPE: libc::c_int = 74;
@@ -252,6 +234,7 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
 /// the pool size, so a refused open still changed the blocking mode of a
 /// descriptor whose ownership never transferred, and the caller went on
 /// writing to it with EAGAIN it had not asked for.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn refused_open_does_not_mutate_the_callers_descriptor() {
@@ -280,6 +263,7 @@ fn refused_open_does_not_mutate_the_callers_descriptor() {
 /// Read back from the thread that actually ran the job, through the real pool.
 /// A deep-recursion probe cannot distinguish this from the platform default on
 /// glibc or darwin, which is why R8 previously had no gate outside a musl host.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn worker_stack_is_explicitly_sized_not_inherited() {
@@ -434,6 +418,7 @@ fn kill_workers(handle: &Handle, read_fd: i32, n: usize) {
 /// worker left a submission was accepted, queued, and never run. Covers a
 /// total failure (pool of 1) and a partial one (pool of 3, one of two
 /// replacements spawned before the failure).
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failed_respawn_is_retried_by_the_next_submit() {
@@ -507,6 +492,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
 /// but the counts are process-wide (`/proc/self`) and every other unit
 /// test runs in parallel. It therefore re-executes this test binary for
 /// itself alone and measures there.
+#[cfg(not(loom))]
 #[test]
 #[cfg(target_os = "linux")]
 #[cfg_attr(miri, ignore)]
@@ -660,6 +646,7 @@ fn respawn_and_failed_open_release_threads_and_mappings() {
 /// Miri does not support ("unsupported operation"), and the fd checks it covers
 /// are not the kind Miri checks for. No nightly Miri run reached it before
 /// 2026-10-23, because every run since 10-20 was cancelled earlier.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
@@ -683,10 +670,8 @@ fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
     // A socket: writable, but not the pipe the reader polls.
     let mut sv = [0i32; 2];
     // SAFETY: sv is a valid two-element array.
-    assert_eq!(
-        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
-        0
-    );
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+    assert_eq!(rc, 0);
     let res = Handle::open(1, sv[0]);
     // SAFETY: both ends are this test's.
     unsafe {
@@ -708,6 +693,7 @@ pub(super) const DELIVER_PANIC_TRACE: [u8; 16] = *b"gusset:deliv-pnc";
 /// outer guard, which poisons the handle and still takes the unit out of
 /// flight. Before, the payload was dropped silently: the handle stayed
 /// healthy and the cancel flag stayed registered, so a drain never finished.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
@@ -757,11 +743,51 @@ pub(super) fn sigaltstack_should_fail() -> bool {
     *lock_recover(&ALTSTACK_FAIL_ARMED_BY) == Some(thread::current().id())
 }
 
+/// Two-stage rendezvous for `submit_classified` right before it acquires
+/// `cancel_flags`, scoped to one thread so parallel unit tests never hit it.
+struct BeforeCancelFlagsHook {
+    thread: thread::ThreadId,
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+static BEFORE_CANCEL_FLAGS_HOOK: Mutex<Option<BeforeCancelFlagsHook>> = Mutex::new(None);
+
+fn arm_before_cancel_flags_hook(
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) {
+    *lock_recover(&BEFORE_CANCEL_FLAGS_HOOK) = Some(BeforeCancelFlagsHook {
+        thread: thread::current().id(),
+        reached,
+        release,
+    });
+}
+
+pub(super) fn pause_before_cancel_flags_lock() {
+    let hook = {
+        let mut slot = lock_recover(&BEFORE_CANCEL_FLAGS_HOOK);
+        if slot
+            .as_ref()
+            .is_some_and(|h| h.thread == thread::current().id())
+        {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(hook) = hook {
+        let _ = hook.reached.send(());
+        let _ = hook.release.recv();
+    }
+}
+
 /// I2: a panic after the engine call, in storing or announcing the result,
 /// still completes the ticket. The worker comment promised this ("whatever
 /// unwinds here, the ticket still gets a completion") but the result path ran
 /// outside both guards: the worker died between dequeue and write, and its Go
 /// waiter parked forever on a permit that never came back.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_panic_after_the_engine_still_completes_the_ticket() {
@@ -800,6 +826,7 @@ fn a_panic_after_the_engine_still_completes_the_ticket() {
 /// I5/R8: a worker that cannot install its sigaltstack is a refused open and
 /// a refused respawn, not a running pool that logs once and then aborts the
 /// process on a stack-pressure signal.
+#[cfg(not(loom))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_worker_without_sigaltstack_is_refused() {

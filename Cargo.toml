@@ -2,11 +2,12 @@
 members = [
     "crates/gusset",
     "crates/gusset-example",
+    "crates/gusset-uniffi-macros",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.0.3"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -21,6 +22,7 @@ overflow-checks = true
 
 [profile.release]
 panic = "unwind"
+overflow-checks = true
 codegen-units = 1
 lto = "fat"
 opt-level = 3
@@ -29,3 +31,6 @@ opt-level = 3
 overflow-checks = true
 
 [profile.bench]
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

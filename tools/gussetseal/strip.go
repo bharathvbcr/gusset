@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
@@ -33,4 +38,134 @@ func stripLTOMain(out, tree string, args []string) int {
 	}
 	flag.Usage()
 	return 2
+}
+
+// stageMain runs `gussetseal -stage -o DIR/OUT.a IN.a`: cleans DIR, strips LTO
+// sections from IN.a into DIR/OUT.a, verifies every file in DIR with
+// ltostrip.Scan, and prints the staged archive's SHA-256 digest to stdout.
+func stageMain(out string, args []string) int {
+	if out == "" || len(args) != 1 {
+		flag.Usage()
+		return 2
+	}
+	digest, err := stageArchive(context.Background(), args[0], out)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gussetseal: %v\n", err)
+		return 1
+	}
+	fmt.Println(digest)
+	return 0
+}
+
+// stageArchive copies in into a clean staging directory at filepath.Dir(out),
+// strips disallowed LTO sections, verifies the staging directory with
+// ltostrip.Scan, and returns the 64-character lowercase hex SHA-256 digest of
+// the staged archive. It never modifies in.
+func stageArchive(ctx context.Context, in, out string) (string, error) {
+	info, err := os.Stat(in)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%s is a directory, want an archive file", in)
+	}
+	if info.Size() == 0 {
+		return "", fmt.Errorf("%s is empty", in)
+	}
+
+	dir := filepath.Dir(out)
+	absIn, err := filepath.Abs(in)
+	if err != nil {
+		return "", err
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	absTmp, _ := filepath.Abs(os.TempDir())
+	if dir == "." || absDir == string(filepath.Separator) || (absTmp != "" && absDir == absTmp) {
+		return "", fmt.Errorf("refusing to clean unsafe staging directory %q; place the staged archive in a dedicated subdirectory", dir)
+	}
+	if sameOrInside(absIn, absDir) {
+		return "", fmt.Errorf("input archive %s resides inside staging directory %s; staging requires a separate clean directory", in, dir)
+	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("cannot create staging directory %s: %w", dir, err)
+	}
+	if err := cleanDir(dir); err != nil {
+		return "", fmt.Errorf("cannot clean staging directory %s: %w", dir, err)
+	}
+
+	if _, err := ltostrip.Strip(ctx, in, out); err != nil {
+		return "", fmt.Errorf("staging %s: %w", in, err)
+	}
+
+	if err := verifyStagedDir(dir); err != nil {
+		_ = os.Remove(out)
+		return "", fmt.Errorf("staged directory %s failed verification: %w", dir, err)
+	}
+
+	data, err := os.ReadFile(out)
+	if err != nil {
+		return "", fmt.Errorf("cannot read staged archive %s: %w", out, err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+// sameOrInside reports whether path equals dir or sits underneath dir.
+func sameOrInside(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// cleanDir removes every entry inside dir without removing dir itself.
+func cleanDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyStagedDir walks dir and runs ltostrip.Scan on every regular file,
+// failing if any file cannot be inspected or carries a disallowed LTO section.
+func verifyStagedDir(dir string) error {
+	var scanned int
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		scanned++
+		findings, err := ltostrip.Scan(path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		if len(findings) > 0 {
+			var parts []string
+			for _, f := range findings {
+				parts = append(parts, f.String())
+			}
+			return fmt.Errorf("%s still carries LTO sections: %s", path, strings.Join(parts, ", "))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if scanned == 0 {
+		return errors.New("staging directory is empty")
+	}
+	return nil
 }

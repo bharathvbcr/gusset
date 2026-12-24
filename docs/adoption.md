@@ -63,7 +63,7 @@ crate-type = ["staticlib"]
 # crates.io: pin a release tag, or use `path = ".../gusset/crates/gusset"` for a
 # local checkout, as the known adopters do. `Handle.Discard` (step 4) needs v0.0.3
 # or later.
-gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset", tag = "v0.0.3" }
+gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset", tag = "v0.1.0" } # x-release-please-version
 my-engine  = { path = "../my-engine" }
 
 [profile.release]
@@ -71,8 +71,11 @@ codegen-units = 1
 panic = "unwind"                   # R2: catch_unwind cannot catch an abort
 ```
 
-`panic = "unwind"` is required — `build.rs` fails the build under `abort`, because
-the panic firewall silently becomes a no-op. LTO is **your** choice: `lto = "thin"`
+`panic = "unwind"` is required — `crates/gusset` enforces it with a crate-level
+`#[cfg(not(panic = "unwind"))] compile_error!` gate (alongside `build.rs` for
+`RUSTFLAGS="-C panic=abort"`), so profile-level `panic = "abort"` settings and
+`CARGO_PROFILE_RELEASE_PANIC=abort` both fail at compile time instead of silently
+turning the panic firewall into a no-op. LTO is **your** choice: `lto = "thin"`
 and `lto = "fat"` are both fine, and no Gusset invariant depends on either. Note
 that a `fat`-LTO archive holds LLVM bitcode, which a system `nm` from an older LLVM
 cannot read; use the toolchain's `llvm-nm` if you inspect symbols.
@@ -125,25 +128,27 @@ Registration is a Rust API, so the umbrella crate has to export its own entry po
 for Go to call:
 
 ```rust
-use gusset_core::{set_engine_handler, JobContext};
+use gusset_core::{guard_ffi_void, set_engine_handler, JobContext};
 
 /// # Safety
 /// Call once, before the first submission. Safe to call across FFI.
 #[unsafe(no_mangle)]
 pub extern "C" fn myservice_engine_init() {
-    set_engine_handler(|ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
-        // Cooperative cancellation between work units (I3, R9). `?` converts
-        // the CancelReason into the message Go maps to context.Canceled /
-        // context.DeadlineExceeded. An Err returned after a failed check is
-        // reported as the cancel whatever its text, so your own wording works too.
-        ctx.check()?;
+    guard_ffi_void(|| {
+        set_engine_handler(|ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
+            // Cooperative cancellation between work units (I3, R9). `?` converts
+            // the CancelReason into the message Go maps to context.Canceled /
+            // context.DeadlineExceeded. An Err returned after a failed check is
+            // reported as the cancel whatever its text, so your own wording works too.
+            ctx.check()?;
 
-        // Validate at the boundary. Return Err for bad input; never panic and
-        // never `from_utf8_unchecked`.
-        let text = std::str::from_utf8(input)
-            .map_err(|e| format!("input is not valid UTF-8: {}", e))?;
+            // Validate at the boundary. Return Err for bad input; never panic and
+            // never `from_utf8_unchecked`.
+            let text = std::str::from_utf8(input)
+                .map_err(|e| format!("input is not valid UTF-8: {}", e))?;
 
-        Ok(my_engine::run(text).into_bytes())
+            Ok(my_engine::run(text).into_bytes())
+        });
     });
 }
 ```
@@ -263,7 +268,7 @@ it exports its init (step 2 above). Have the init and the reset share one
 function that installs every engine:
 
 ```rust
-use gusset_core::{clear_engine_handlers, register_engine, set_engine_handler};
+use gusset_core::{clear_engine_handlers, guard_ffi_init, register_engine, set_engine_handler};
 
 fn install_engines() -> Result<(), String> {
     // Fresh state for every engine, built here and not shared across calls.
@@ -274,8 +279,10 @@ fn install_engines() -> Result<(), String> {
 /// Call after Close on a poisoned handle and before the next Open.
 #[unsafe(no_mangle)]
 pub extern "C" fn myservice_reset_engines() -> i32 {
-    clear_engine_handlers(); // the global engine AND every opcode entry
-    if install_engines().is_ok() { 0 } else { 1 }
+    guard_ffi_init(|| {
+        clear_engine_handlers(); // the global engine AND every opcode entry
+        if install_engines().is_ok() { 0 } else { 1 }
+    })
 }
 ```
 
@@ -336,6 +343,42 @@ Four things about the reset:
 `a_recovered_handle_runs_the_torn_engine_until_the_adopter_clears_and_reinstalls`
 shows the case above end to end: the recovered handle runs the torn engine until
 the registry is cleared and reinstalled.
+
+### Foreign exceptions, `C-unwind`, and Go-facing exports
+
+Gusset's panic firewall wraps engine execution in `std::panic::catch_unwind`.
+Under [RFC 2945](https://rust-lang.github.io/rfcs/2945-c-unwind-abi.html),
+`catch_unwind` catches unwinding Rust panics — including Rust panics that unwind
+across internal `extern "C-unwind"` frames inside a worker (verified by
+`tests/rust/rust_c_unwind_boundary.rs`) — but leaves **foreign exceptions**
+(such as uncaught C++ exceptions) unwinding into `catch_unwind` as **undefined
+behavior**.
+
+Adopters linking C++ or `extern "C-unwind"` code into an engine must follow two
+rules:
+
+- **Catch C++ exceptions on the C++ side.** Wrap every C++ entry point called
+  from Rust in `try { ... } catch (...)` and translate failures into error codes
+  or status structs before returning into Rust. Never rely on Gusset's worker
+  `catch_unwind` to catch a C++ exception.
+- **Keep `extern "C"` on Go-facing symbols.** Every Go-facing export in your
+  umbrella crate (such as `myservice_engine_init` and `myservice_reset_engines`,
+  alongside Gusset's 17 `extern "C"` exports) must stay `extern "C"`, never
+  `extern "C-unwind"`. Go and cgo cannot unwind Rust frames; since Rust 1.81,
+  any uncaught Rust panic that reaches `extern "C"` aborts cleanly rather than
+  corrupting the Go stack.
+
+Toolchain notes relevant to adopters on recent Rust releases:
+
+- **[Rust 1.99.0](https://blog.rust-lang.org/2026/10/01/Rust-1.99.0/)**
+  stabilized defining C-variadic `extern "C-unwind"` functions. Those remain
+  internal to Rust/C interoperability inside workers and must not be used for
+  Go-facing cgo exports.
+- **[Rust 1.102.0](https://releases.rs/docs/1.102.0/)** lowered `#[no_mangle]`
+  to `#[symbol_name]` and `#[link_name]`. `tests/rust/exports_match.rs` guards
+  Gusset's 17 `extern "C"` symbols against any symbol-lowering regression;
+  adopters checking their own umbrella archive should inspect it with the
+  toolchain's `llvm-nm` as noted in step 1.
 
 ## 3. Link the archive
 
@@ -444,17 +487,19 @@ on Linux and macOS (`.github/workflows/adopter.yml`).
 
 ### Checking your shim with `gussetvet`
 
-`make install` puts `gussetvet` in `BINDIR`. Point it at the directory holding your
-cgo shim and at the list of C symbols that shim imports:
+`make install` puts `gussetvet` in `BINDIR`. Run it across your module:
 
 ```bash
-gussetvet -exports engine-exports.txt ./internal/engine
+gussetvet ./...
 ```
 
-The list is one symbol per line (`#` comments allowed). It checks that each symbol
-carries `#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper, and that
-nothing in your module calls `C.free` or exports a Go callback. An empty or missing
-list is an error: nothing was checked.
+`gussetvet` walks every package in your module, discovers C function declarations
+from `import "C"` preambles automatically, and checks that each symbol carries
+`#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper (R1), that nothing
+in your module calls `C.free` (R4) or exports a Go callback (`//export`), and
+that local `NewBuffer`/`CallBuffer`/`Submit` calls follow buffer lifetime and
+ticket rules. Pass `-exports engine-exports.txt` if you want to override symbol
+discovery with an explicit list (one symbol per line, `#` comments allowed).
 
 ## 4. Use the handle
 
