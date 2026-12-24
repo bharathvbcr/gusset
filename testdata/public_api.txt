@@ -18,6 +18,8 @@ func (b *Buffer) CopyTo(dst []byte) (int, error)
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
 func (b *Buffer) Pin() (BufferLease, error)
+func (b *Buffer) Read(fn func([]byte) error) error
+func (b *Buffer) Write(fn func([]byte) error) error
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) Close() error
@@ -29,12 +31,14 @@ func (h *Handle) WaitBuffer(ctx context.Context, ticket uint64) (*Buffer, error)
 func (l BufferLease) Bytes() []byte
 func (l BufferLease) Release()
 func AdviseMemoryLimit(total int64) int64
+func AdviseMemoryLimitWithExtra(total int64, extraLiveBytes ...uint64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
 func Open(opts ...Option) (*Handle, error)
 func Shutdown(drain time.Duration) error
 func Stats() AllocStats
 func Threads() int64
+func WithAllowedOpcodes(opcodes ...uint32) Option
 func WithBufferBudget(bytes int64) Option
 func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
@@ -60,14 +64,20 @@ type TraceCarrier interface {
 	TraceID() [16]byte
 	SpanID() [8]byte
 }
+type TraceFlagsCarrier interface {
+	TraceCarrier
+	TraceFlags() byte
+}
 var ErrBadArg
 var ErrBufferBudget
+var ErrBufferInFlight
 var ErrClosed
 var ErrGeneric
 var ErrInputTooLarge
 var ErrNilBuffer
 var ErrNilContext
 var ErrNilHandle
+var ErrOpcodeNotAllowed
 var ErrPanic
 var ErrPoisoned
 var ErrShutdown
