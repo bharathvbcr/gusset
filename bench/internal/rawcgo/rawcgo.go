@@ -3,6 +3,13 @@
 package rawcgo
 
 /*
+#cgo noescape raw_alloc_echo
+#cgo nocallback raw_alloc_echo
+#cgo noescape raw_unmap_buf
+#cgo nocallback raw_unmap_buf
+#cgo noescape raw_echo_into
+#cgo nocallback raw_echo_into
+
 #include <string.h>
 #include <sys/mman.h>
 
