@@ -34,9 +34,9 @@ func TestTier4_MultiWorker_ETLPipeline(t *testing.T) {
 	recordsCh := make(chan []rawRecord, totalRecords/batchSize)
 
 	// Produce batches
-	for b := 0; b < totalRecords/batchSize; b++ {
+	for b := range totalRecords / batchSize {
 		batch := make([]rawRecord, batchSize)
-		for i := 0; i < batchSize; i++ {
+		for i := range batchSize {
 			recID := uint32(b*batchSize + i)
 			data := generateDeterministicBytes(64, byte(recID%251))
 			batch[i] = rawRecord{id: recID, data: data}
@@ -52,7 +52,7 @@ func TestTier4_MultiWorker_ETLPipeline(t *testing.T) {
 	const numWorkers = 4
 	var wg sync.WaitGroup
 
-	for w := 0; w < numWorkers; w++ {
+	for range numWorkers {
 		wg.Go(func() {
 			for batch := range recordsCh {
 				// Pack batch into a 64-byte aligned Rust buffer
@@ -214,7 +214,7 @@ func TestTier4_HighFrequency_StreamProcessor(t *testing.T) {
 	})
 
 	// Feeder loop
-	for i := 0; i < totalEvents; i++ {
+	for i := range totalEvents {
 		payload := make([]byte, 16)
 		payload[0] = 0 // mode 0 echo
 		binary.LittleEndian.PutUint32(payload[1:5], uint32(i))
@@ -256,7 +256,7 @@ func TestTier4_DistributedTracing_MicroserviceSimulation(t *testing.T) {
 	const numConcurrentRequests = 16
 	var wg sync.WaitGroup
 
-	for req := 0; req < numConcurrentRequests; req++ {
+	for req := range numConcurrentRequests {
 		wg.Add(1)
 		go func(requestID int) {
 			defer wg.Done()

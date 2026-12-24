@@ -1,9 +1,9 @@
-use super::{make_pipe, Must, FORCE_TICKET_ONLY};
+use super::{FORCE_TICKET_ONLY, Must, make_pipe};
 use crate::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
-use crate::pool::completion::{size_completion_pipe, write_completion, WriteEnd};
+use crate::pool::completion::{WriteEnd, size_completion_pipe, write_completion};
 use crate::pool::{
-    lock_recover, sys, Handle, IdMap, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX,
-    INLINE_RESULT_MAX,
+    Handle, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, IdMap, JobResult,
+    lock_recover, sys,
 };
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -460,8 +460,8 @@ fn ring_carries_completions_spills_when_full_and_wakes_a_parked_reader() {
 #[cfg_attr(miri, ignore)]
 fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
     use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
-    use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Condvar;
+    use std::sync::atomic::Ordering::SeqCst;
     use std::time::{Duration, Instant};
 
     for &(pool, jobs, submitters) in &[(1usize, 3000u64, 2usize), (2, 6000, 4), (4, 8000, 8)] {

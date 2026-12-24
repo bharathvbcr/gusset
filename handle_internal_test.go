@@ -40,7 +40,7 @@ func TestTicketReaderParsesMixedRecordsAcrossShortReads(t *testing.T) {
 	}
 	var stream []byte
 	var wants []want
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		ticket := uint64(i + 1)
 		if i%3 == 0 {
 			stream = binary.NativeEndian.AppendUint64(stream, ticket)
@@ -131,7 +131,7 @@ func TestBackstop_ABurstOfDroppedHandlesRetainsBoundedThreads(t *testing.T) {
 	const burst = 48
 	// Warm up the Ms an ordinary open/call/close uses, so the baseline holds
 	// them already.
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 		if err != nil {
 			t.Fatal(err)
@@ -146,7 +146,7 @@ func TestBackstop_ABurstOfDroppedHandlesRetainsBoundedThreads(t *testing.T) {
 
 	states := make([]*handleState, 0, burst)
 	func() {
-		for i := 0; i < burst; i++ {
+		for range burst {
 			h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 			if err != nil {
 				t.Fatal(err)
@@ -448,6 +448,8 @@ func TestErrClosed_EveryEntryPointAfterClose(t *testing.T) {
 	wantClosed(t, "NewBuffer", err, is)
 	wantClosed(t, "Discard(outstanding ticket)", h.Discard(outstanding), is)
 	wantClosed(t, "Discard(unknown ticket)", h.Discard(1<<62), is)
+	wantClosed(t, "Cancel(outstanding ticket)", h.Cancel(outstanding), is)
+	wantClosed(t, "Cancel(unknown ticket)", h.Cancel(1<<62), is)
 
 	// Buffer operations after Close are contract, not errors.
 	if b := buf.Bytes(); b != nil {
@@ -1009,7 +1011,7 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 
 	const rounds = 50
 	before := procstat.RequireOpenFDs(t)
-	for i := 0; i < rounds; i++ {
+	for range rounds {
 		h, err := Open(WithPoolSize(1))
 		if err == nil {
 			_ = h.Close()

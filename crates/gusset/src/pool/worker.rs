@@ -3,12 +3,12 @@
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
 use super::{
-    join_ignoring_panic, lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit,
+    Handle, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic, lock_recover, sys,
 };
 use crate::ffi::guard::{extract_panic_payload, take_panic_location};
-use crate::ffi::{log_structured, LogContext, LogLevel};
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::ffi::{LogContext, LogLevel, log_structured};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 
@@ -172,11 +172,11 @@ fn caught_panic(
 /// - Storing the result (`materialize_result` allocates and takes locks): a
 ///   panic there is nothing published yet, so the ticket is completed with a
 ///   panic result instead and the handle is poisoned.
-/// - Publishing (`complete`): a panic here may have stored the result or
-///   written part of the record already, so a second completion could
-///   duplicate the ticket. It is not retried: the handle is poisoned and the
-///   fault logged, which is the loudest signal available once publication
-///   itself is the thing that failed.
+/// - Publishing (`complete_tracked`): a panic before the completion lands in
+///   the ring or pipe leaves `published == false`; the guard poisons the handle
+///   and attempts a fallback bare-ticket `JobResult::Panic` completion so the
+///   Go waiter permit never strands. Once `published == true`, it is not
+///   retried so the ticket is never duplicated.
 ///
 /// The cancel flag is removed whatever happened above, so `gusset_shutdown`'s
 /// drain never waits on a unit that can no longer finish. It is removed only
@@ -188,11 +188,18 @@ fn deliver(
     result: JobResult,
     wants_inline: bool,
     log_ctx: &LogContext,
+    published: &AtomicBool,
     #[cfg(test)] trace: [u8; 16],
 ) {
     let Some(h) = weak.upgrade() else {
         return;
     };
+    // Test-only: a fault in `deliver` before `complete_tracked`, caught by the
+    // outer guard, to verify fallback panic completion when nothing published.
+    #[cfg(test)]
+    if trace == super::tests::DELIVER_PRE_COMPLETE_PANIC_TRACE {
+        panic!("injected pre-complete deliver panic (test)");
+    }
     let stored = catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
         if trace == super::tests::POST_ENGINE_PANIC_TRACE {
@@ -207,18 +214,30 @@ fn deliver(
         }),
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        h.complete(ticket, result, wants_inline, log_ctx)
+        #[cfg(test)]
+        if trace == super::tests::COMPLETE_PANIC_TRACE {
+            panic!("injected complete panic (test)");
+        }
+        h.complete_tracked(ticket, result, wants_inline, log_ctx, published)
     })) {
-        if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
+        let panic_res = caught_panic(weak, payload, |msg| {
+            format!("worker fault publishing completion: {}", msg)
+        });
+        if let JobResult::Panic { ref msg, .. } = panic_res {
             log_structured(
                 LogLevel::Error,
                 &format!(
                     "gusset: panic while publishing the completion for ticket {}: {}; \
-                     the handle is poisoned and the ticket may have no completion",
+                     the handle is poisoned",
                     ticket, msg
                 ),
                 log_ctx,
             );
+        }
+        if !published.load(Ordering::Acquire) {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                h.complete_tracked(ticket, panic_res, false, log_ctx, published)
+            }));
         }
     }
     // Test-only: a fault in `deliver` itself, past both inner guards.
@@ -513,6 +532,7 @@ impl Handle {
                         // and `deliver` itself taking its locks). Whatever it
                         // catches poisons the handle, is logged, and still takes
                         // the unit out of flight.
+                        let published = AtomicBool::new(false);
                         let delivered = catch_unwind(AssertUnwindSafe(|| {
                             deliver(
                                 &weak_clone,
@@ -520,14 +540,16 @@ impl Handle {
                                 result,
                                 wants_inline,
                                 &job_log_ctx,
+                                &published,
                                 #[cfg(test)]
                                 trace,
                             )
                         }));
                         if let Err(payload) = delivered {
-                            if let JobResult::Panic { msg, .. } =
-                                caught_panic(&weak_clone, payload, |msg| msg)
-                            {
+                            let panic_res = caught_panic(&weak_clone, payload, |msg| {
+                                format!("worker fault delivering completion: {}", msg)
+                            });
+                            if let JobResult::Panic { ref msg, .. } = panic_res {
                                 log_structured(
                                     LogLevel::Error,
                                     &format!(
@@ -538,9 +560,20 @@ impl Handle {
                                     &job_log_ctx,
                                 );
                             }
-                            // `deliver` may not have reached its own removal.
                             let upgraded = weak_clone.upgrade();
                             if let Some(h) = upgraded {
+                                if !published.load(Ordering::Acquire) {
+                                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                                        h.complete_tracked(
+                                            ticket,
+                                            panic_res,
+                                            false,
+                                            &job_log_ctx,
+                                            &published,
+                                        )
+                                    }));
+                                }
+                                // `deliver` may not have reached its own removal.
                                 lock_recover(&h.cancel_flags).remove(&ticket);
                             }
                         }

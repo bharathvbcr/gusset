@@ -1,10 +1,10 @@
-use super::{make_pipe, read_ticket, Must, REGISTRY_TEST_LOCK};
+use super::{Must, REGISTRY_TEST_LOCK, make_pipe, read_ticket};
 use crate::header::CallHeader;
 use crate::pool::{
-    clear_engine_handlers, has_engine_handler, lock_recover, register_engine, Handle, JobResult,
+    Handle, JobResult, clear_engine_handlers, has_engine_handler, lock_recover, register_engine,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 /// Opcode 0 never reaches the registry. Registering it must fail, and the

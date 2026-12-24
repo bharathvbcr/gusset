@@ -9,12 +9,13 @@ pub mod status;
 use crate::header::CallHeader;
 use crate::pool::ring::Ring;
 use crate::pool::{Handle, JobResult};
-use alloc::{get_alloc_stats, AllocStats};
+use alloc::{AllocStats, get_alloc_stats};
 use guard::{
-    drop_panic_payload, extract_panic_payload, ffi_guard_code, install_panic_hook, FfiError,
+    FfiError, clear_panic_location, drop_panic_payload, extract_panic_payload, ffi_guard_code,
+    guarded_new_err, install_panic_hook, take_panic_location,
 };
 use static_assertions::{assert_eq_align, assert_eq_size};
-use status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+use status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
 use std::mem::{align_of, size_of};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -246,19 +247,19 @@ fn format_structured_log(ts_ns: u64, level: LogLevel, msg: &str, ctx: &LogContex
     push_json_escaped(&mut out, msg);
     out.push('"');
 
-    if let Some(tid) = ctx.trace_id {
-        if tid != [0u8; 16] {
-            out.push_str(",\"trace_id\":\"");
-            push_hex(&mut out, &tid);
-            out.push('"');
-        }
+    if let Some(tid) = ctx.trace_id
+        && tid != [0u8; 16]
+    {
+        out.push_str(",\"trace_id\":\"");
+        push_hex(&mut out, &tid);
+        out.push('"');
     }
-    if let Some(sid) = ctx.span_id {
-        if sid != [0u8; 8] {
-            out.push_str(",\"span_id\":\"");
-            push_hex(&mut out, &sid);
-            out.push('"');
-        }
+    if let Some(sid) = ctx.span_id
+        && sid != [0u8; 8]
+    {
+        out.push_str(",\"span_id\":\"");
+        push_hex(&mut out, &sid);
+        out.push('"');
     }
     if let Some(hid) = ctx.handle_id {
         out.push_str(",\"handle_id\":");
@@ -368,10 +369,19 @@ unsafe fn poison_checked_outcome(h: &Handle, status: *mut FfiStatus, res: Result
         Err(FFI_PANIC) => poison_on_panic(h, FFI_PANIC),
         Err(_) if h.is_poisoned() => {
             if !status.is_null() {
+                let st = guarded_new_err(FFI_POISONED, b"handle is poisoned", ptr::null(), 0, 0);
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // SAFETY: `status` is non-null and holds the `FfiStatus`
+                    // the guard initialized, which owns its message.
+                    unsafe { (*status).free_msg() }
+                })) {
+                    drop_panic_payload(payload);
+                    clear_panic_location();
+                }
                 // SAFETY: `status` is checked non-null and the caller guarantees
                 // it points to the `FfiStatus` initialized by `ffi_guard_code`.
                 unsafe {
-                    FfiStatus::overwrite(status, FfiStatus::poisoned("handle is poisoned"));
+                    ptr::write(status, st);
                 }
             }
             FFI_POISONED
@@ -387,10 +397,11 @@ unsafe fn poison_checked_outcome(h: &Handle, status: *mut FfiStatus, res: Result
 /// `status` must be null or valid for a write of an `FfiStatus`.
 unsafe fn refuse_arg(status: *mut FfiStatus, msg: &str) -> i32 {
     if !status.is_null() {
+        let st = guarded_new_err(FFI_BAD_ARG, msg.as_bytes(), ptr::null(), 0, 0);
         // SAFETY: `status` is checked non-null and the caller guarantees it is
         // valid for writing an `FfiStatus`.
         unsafe {
-            ptr::write(status, FfiStatus::bad_arg(msg));
+            ptr::write(status, st);
         }
     }
     FFI_BAD_ARG
@@ -403,10 +414,11 @@ unsafe fn refuse_arg(status: *mut FfiStatus, msg: &str) -> i32 {
 /// `status` must be null or valid for a write of an `FfiStatus`.
 unsafe fn refuse_poisoned(status: *mut FfiStatus) -> i32 {
     if !status.is_null() {
+        let st = guarded_new_err(FFI_POISONED, b"handle is poisoned", ptr::null(), 0, 0);
         // SAFETY: `status` is checked non-null and the caller guarantees it is
         // valid for writing an `FfiStatus`.
         unsafe {
-            ptr::write(status, FfiStatus::poisoned("handle is poisoned"));
+            ptr::write(status, st);
         }
     }
     FFI_POISONED
@@ -421,6 +433,27 @@ fn ffi_guard_or<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
             drop_panic_payload(payload);
             fallback
         }
+    }
+}
+
+/// Logs a panic caught in `gusset_init` or `gusset_shutdown` behind a second
+/// `catch_unwind`, clearing the thread's recorded panic location so secondary
+/// panics during payload extraction, formatting, or ring logging cannot unwind
+/// across `extern "C"`.
+fn log_caught_lifecycle_panic(what: &str, payload: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = take_panic_location();
+        let msg = extract_panic_payload(payload);
+        #[cfg(test)]
+        fault::trip_lifecycle_log();
+        log_structured(
+            LogLevel::Error,
+            &format!("gusset: {} panicked: {}", what, msg),
+            &LogContext::default(),
+        );
+    })) {
+        drop_panic_payload(secondary);
+        clear_panic_location();
     }
 }
 
@@ -518,12 +551,7 @@ pub unsafe extern "C" fn gusset_init() -> i32 {
         // goes through extract_panic_payload: dropping it here as `Err(_)` let a
         // payload whose destructor panics unwind out of `extern "C"`.
         Err(payload) => {
-            let msg = extract_panic_payload(payload);
-            log_structured(
-                LogLevel::Error,
-                &format!("gusset: init panicked: {}", msg),
-                &LogContext::default(),
-            );
+            log_caught_lifecycle_panic("init", payload);
             FFI_PANIC
         }
     }
@@ -567,12 +595,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
     })) {
         Ok(code) => code,
         Err(payload) => {
-            let msg = extract_panic_payload(payload);
-            log_structured(
-                LogLevel::Error,
-                &format!("gusset: shutdown panicked: {}", msg),
-                &LogContext::default(),
-            );
+            log_caught_lifecycle_panic("shutdown", payload);
             FFI_PANIC
         }
     }
@@ -1072,11 +1095,7 @@ fn drain_cut(ring: &[u8], cap: usize) -> usize {
     while cut > 0 && ring[cut] & 0xC0 == 0x80 {
         cut -= 1;
     }
-    if cut == 0 {
-        count
-    } else {
-        cut
-    }
+    if cut == 0 { count } else { cut }
 }
 
 /// 13. Allocates 64-byte aligned Rust-owned buffer memory (R16).
@@ -1246,7 +1265,7 @@ mod drain_cut_tests {
 
 #[cfg(test)]
 mod evict_cut_tests {
-    use super::{append_line, evict_cut, LOG_RING_CAPACITY};
+    use super::{LOG_RING_CAPACITY, append_line, evict_cut};
 
     /// Eviction as it was specified: drop the oldest line, newline included,
     /// until `needed` fits; a remainder with no newline is one partial line.
@@ -1436,6 +1455,7 @@ mod fault {
     /// replaced the first's thread, so the first export ran unfaulted. For
     /// `gusset_shutdown` that meant a real shutdown latching the whole binary.
     static ARMED_BY: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+    static ARMED_LIFECYCLE_LOG_BY: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
 
     /// Makes the next guarded export body on this thread panic, once.
     pub(super) fn arm() {
@@ -1453,6 +1473,29 @@ mod fault {
             armed.swap_remove(pos);
             drop(armed);
             panic!("injected fault inside a guarded export");
+        }
+    }
+
+    /// Makes the next lifecycle panic-logging path on this thread panic, once.
+    pub(super) fn arm_lifecycle_log() {
+        let id = thread::current().id();
+        let mut armed = ARMED_LIFECYCLE_LOG_BY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !armed.contains(&id) {
+            armed.push(id);
+        }
+    }
+
+    pub(super) fn trip_lifecycle_log() {
+        let id = thread::current().id();
+        let mut armed = ARMED_LIFECYCLE_LOG_BY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = armed.iter().position(|t| *t == id) {
+            armed.swap_remove(pos);
+            drop(armed);
+            panic!("injected secondary fault during lifecycle panic logging");
         }
     }
 }
@@ -2049,5 +2092,58 @@ mod lifecycle_panic_tests {
                 "expected complete JSON object, got: {l:?}"
             );
         }
+    }
+
+    #[test]
+    fn init_and_shutdown_contain_secondary_panics_and_clear_stale_locations() {
+        install_panic_hook();
+
+        // Primary panic in gusset_init clears its recorded panic location.
+        fault::arm();
+        // SAFETY: no pointer arguments.
+        assert_eq!(unsafe { gusset_init() }, FFI_PANIC);
+        assert!(
+            take_panic_location().is_none(),
+            "gusset_init must not leave a stale panic location"
+        );
+
+        // Secondary panic during gusset_init payload handling is contained and
+        // leaves no stale panic location.
+        fault::arm();
+        fault::arm_lifecycle_log();
+        // SAFETY: no pointer arguments.
+        assert_eq!(unsafe { gusset_init() }, FFI_PANIC);
+        assert!(
+            take_panic_location().is_none(),
+            "secondary panic in gusset_init must not leave a stale panic location"
+        );
+
+        // Primary panic in gusset_shutdown clears its recorded panic location.
+        fault::arm();
+        // SAFETY: no pointer arguments.
+        assert_eq!(unsafe { gusset_shutdown(0) }, FFI_PANIC);
+        assert!(
+            !crate::pool::is_shutting_down(),
+            "injected fault must stop shutdown before latching"
+        );
+        assert!(
+            take_panic_location().is_none(),
+            "gusset_shutdown must not leave a stale panic location"
+        );
+
+        // Secondary panic during gusset_shutdown payload handling is contained
+        // and leaves no stale panic location.
+        fault::arm();
+        fault::arm_lifecycle_log();
+        // SAFETY: no pointer arguments.
+        assert_eq!(unsafe { gusset_shutdown(0) }, FFI_PANIC);
+        assert!(
+            !crate::pool::is_shutting_down(),
+            "injected fault must stop shutdown before latching"
+        );
+        assert!(
+            take_panic_location().is_none(),
+            "secondary panic in gusset_shutdown must not leave a stale panic location"
+        );
     }
 }

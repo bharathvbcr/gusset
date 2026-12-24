@@ -1,6 +1,6 @@
 //! The built-in diagnostic engine behind the panic zoo and pitfall suite.
 
-use super::{sys, JobOutput, MAX_BUFFER_BYTES};
+use super::{JobOutput, MAX_BUFFER_BYTES, sys};
 use crate::header::JobContext;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;

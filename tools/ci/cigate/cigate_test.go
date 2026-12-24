@@ -51,7 +51,7 @@ func TestDiscoverGoModulesAndBuildTagsInRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantMods := []string{".", "bench/r14/host", "bench/seed/esc", "bench/seed/go", "bench/wasm"}
+	wantMods := []string{".", "bench/r14/host", "bench/seed/esc", "bench/seed/go", "bench/wasm", "tools/gussetvet"}
 	if !slices.Equal(mods, wantMods) {
 		t.Fatalf("discoverGoModules = %v, want %v", mods, wantMods)
 	}
@@ -115,7 +115,6 @@ func TestDiscoverStandaloneCargoManifestsInRepo(t *testing.T) {
 		"Cargo.toml",
 		"bench/r14/engine_a/Cargo.toml",
 		"bench/r14/engine_b/Cargo.toml",
-		"bench/seed/rs/Cargo.toml",
 		"bench/wasm/rs/Cargo.toml",
 		"examples/uniffi_bindgen_go/rust/Cargo.toml",
 		"fuzz/Cargo.toml",
