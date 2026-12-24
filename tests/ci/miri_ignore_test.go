@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -364,7 +364,7 @@ func unnecessarilyIgnoredTests(fns []rsFn, osFns, types map[string]bool) []strin
 // testAttrLines counts the lines of code that open with #[test].
 func testAttrLines(code string) int {
 	n := 0
-	for _, line := range strings.Split(code, "\n") {
+	for line := range strings.SplitSeq(code, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "#[test]") {
 			n++
 		}
@@ -442,7 +442,7 @@ func TestLibTestsThatNeedTheOSAreIgnoredUnderMiri(t *testing.T) {
 	for p := range perFile {
 		paths = append(paths, p)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	for _, path := range paths {
 		for _, name := range unignoredOSTests(perFile[path], osFns, types) {
 			t.Errorf("%s: test %s opens a pipe or a Handle (directly or through a helper) but has no #[cfg_attr(miri, ignore)]; the Miri job fails on it", path, name)
