@@ -428,11 +428,34 @@ func TestRefusesAnEmptyExportList(t *testing.T) {
 	}
 }
 
-func TestRefusesAMissingExportList(t *testing.T) {
+func TestAutoDiscoversExportsWhenExportsTxtMissing(t *testing.T) {
 	ffi := writeAdopterFFI(t, "")
 	var stdout, stderr strings.Builder
-	if code := run(ffi, &stdout, &stderr); code == 0 {
-		t.Fatalf("passed with no exports.txt:\n%s", stdout.String())
+	if code := run(ffi, &stdout, &stderr); code != 0 {
+		t.Fatalf("failed with preamble declaration and no exports.txt (exit %d): %s", code, stderr.String())
+	}
+
+	// A directory with neither exports.txt nor C declarations in its preamble
+	// must still be refused so nothing silently passes unchecked.
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/empty\n\ngo 1.26\n")
+	emptyShim := filepath.Join(mod, "shim")
+	if err := os.MkdirAll(emptyShim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, emptyShim, "shim.go", `package shim
+/*
+#include <stdint.h>
+*/
+import "C"
+func Noop() {}
+`)
+	var out2, err2 strings.Builder
+	if code := run(emptyShim, &out2, &err2); code == 0 {
+		t.Fatalf("passed with no exports.txt and no C declarations:\n%s", out2.String())
+	}
+	if !strings.Contains(err2.String(), "no exports found") {
+		t.Errorf("error does not mention missing exports: %s", err2.String())
 	}
 }
 
@@ -457,9 +480,8 @@ func TestHelpExitsZeroWithoutChecking(t *testing.T) {
 
 func TestUsageErrors(t *testing.T) {
 	for name, args := range map[string][]string{
-		"unknown flag":    {"-nope"},
-		"two directories": {"a", "b"},
-		"empty -exports":  {"-exports", "", "x"},
+		"unknown flag":   {"-nope"},
+		"empty -exports": {"-exports", "", "x"},
 		// go build's legacy space-separated -tags; read as one tag it would
 		// match no file and check the default build instead.
 		"-tags with a space": {"-tags", "gusset_pkgconfig other", "x"},
@@ -670,5 +692,409 @@ func Init() { C.myservice_engine_init() }
 	var stdout, stderr strings.Builder
 	if code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr); code != 0 {
 		t.Fatalf("a wrapper in wrap_%s.go: exit %d, want 0; stderr: %s", runtime.GOOS, code, stderr.String())
+	}
+}
+
+func TestMultiDirectoryAndRecursivePatternWalking(t *testing.T) {
+	mod := t.TempDir()
+	write(t, mod, "go.mod", "module example.com/multi\n\ngo 1.27\n")
+
+	// Pure Go package (no import "C") should be skipped for R5/R1 under ./...
+	pureDir := filepath.Join(mod, "pure")
+	if err := os.MkdirAll(pureDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, pureDir, "pure.go", "package pure\nfunc Add(a, b int) int { return a + b }\n")
+
+	// First cgo package: compliant, no exports.txt (auto-discovered from preamble).
+	cgoA := filepath.Join(mod, "pkg", "a")
+	if err := os.MkdirAll(cgoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, cgoA, "a.go", `package a
+/*
+#cgo noescape eng_a_init
+#cgo nocallback eng_a_init
+int eng_a_init(void);
+*/
+import "C"
+func Init() { C.eng_a_init() }
+`)
+
+	// Second cgo package: compliant, no exports.txt.
+	cgoB := filepath.Join(mod, "pkg", "b")
+	if err := os.MkdirAll(cgoB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, cgoB, "b.go", `package b
+/*
+#cgo noescape eng_b_run
+#cgo nocallback eng_b_run
+void eng_b_run(int n);
+*/
+import "C"
+func Run() { C.eng_b_run(1) }
+`)
+
+	// Multi-directory invocation passes.
+	var out1, err1 strings.Builder
+	if code := realMain([]string{cgoA, cgoB}, &out1, &err1); code != 0 {
+		t.Fatalf("multi-dir exit %d, want 0; stderr: %s", code, err1.String())
+	}
+
+	// Recursive ./... pattern passes (from module root and via explicit path/...).
+	var out2, err2 strings.Builder
+	if code := realMain([]string{mod + "/..."}, &out2, &err2); code != 0 {
+		t.Fatalf("mod/... exit %d, want 0; stderr: %s", code, err2.String())
+	}
+
+	t.Chdir(mod)
+	var out3, err3 strings.Builder
+	if code := realMain([]string{"./..."}, &out3, &err3); code != 0 {
+		t.Fatalf("./... exit %d, want 0; stderr: %s", code, err3.String())
+	}
+
+	// Introduce a missing directive in pkg/b; both multi-dir and ./... must catch it.
+	write(t, cgoB, "b.go", `package b
+/*
+#cgo noescape eng_b_run
+void eng_b_run(int n);
+*/
+import "C"
+func Run() { C.eng_b_run(1) }
+`)
+	var out4, err4 strings.Builder
+	if code := realMain([]string{"./..."}, &out4, &err4); code != 1 || !strings.Contains(err4.String(), "#cgo nocallback eng_b_run") {
+		t.Fatalf("./... with violation: exit %d, stderr: %s", code, err4.String())
+	}
+}
+
+func TestDiscoverPreambleExports(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "local.h", `
+#ifndef LOCAL_H
+#define LOCAL_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct { int x; } MyStruct;
+typedef int (*callback_fn)(int);
+/* block comment fake_block(int x); */
+static inline void helper_inline(int x) { (void)x; }
+int32_t from_header_a(const uint8_t* ptr, size_t len);
+void from_header_b(
+    MyStruct* s,
+    int flags
+);
+#ifdef __cplusplus
+}
+#endif
+#endif
+`)
+	write(t, dir, "shim.go", `package shim
+/*
+#cgo noescape from_preamble
+#cgo nocallback from_preamble
+#include <stdint.h>
+#include "local.h"
+// Comment mentioning fake_decl(void);
+static void* local_helper(void) { return 0; }
+extern int from_preamble(void);
+*/
+import "C"
+func f() {}
+`)
+	got, err := discoverPreambleExports(buildContext(nil), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"from_preamble", "from_header_a", "from_header_b"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("discoverPreambleExports = %v, want %v", got, want)
+	}
+}
+
+func TestBufferAndTicketRules(t *testing.T) {
+	t.Run("clean patterns pass", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "clean.go", `package p
+
+import (
+	"bytes"
+	"context"
+
+	"github.com/bharathvbcr/gusset"
+)
+
+func okRoundTrip(ctx context.Context, h *gusset.Handle, n int) ([]byte, error) {
+	in, err := h.NewBuffer(n)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Free()
+	_ = in.Bytes()
+
+	out, err := h.CallBuffer(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	defer out.Free()
+	res := append([]byte(nil), out.Bytes()...)
+
+	// bytes.NewBuffer is stdlib, not gusset.
+	_ = bytes.NewBuffer(res)
+
+	ticket, err := h.Submit(ctx, res)
+	if err != nil {
+		return nil, err
+	}
+	return h.Wait(ctx, ticket)
+}
+
+func factory(h *gusset.Handle, n int) (*gusset.Buffer, error) {
+	b, err := h.NewBuffer(n)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func reassignAfterFree(h *gusset.Handle, n int) error {
+	b, err := h.NewBuffer(n)
+	if err != nil {
+		return err
+	}
+	b.Free()
+	b, err = h.NewBuffer(n)
+	if err != nil {
+		return err
+	}
+	defer b.Free()
+	_ = b.Bytes()
+	return nil
+}
+`)
+		v, err := checkBufferAndTicketUsage(buildContext(nil), []string{dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("clean patterns produced violations:\n%s", strings.Join(v, "\n"))
+		}
+	})
+
+	// 10 seeded single-function negative cases covering R5, R4, NewBuffer without
+	// Free, CallBuffer without Free, Bytes() after Free, and ignored Submit ticket.
+	seeded := []struct {
+		name      string
+		src       string
+		wantMatch string
+	}{
+		{
+			name: "1_R5_missing_noescape",
+			src: `package p
+/*
+#cgo nocallback seeded_fn
+void seeded_fn(void);
+*/
+import "C"
+func f() { C.seeded_fn() }
+`,
+			wantMatch: "#cgo noescape seeded_fn",
+		},
+		{
+			name: "2_R5_missing_nocallback",
+			src: `package p
+/*
+#cgo noescape seeded_fn
+void seeded_fn(void);
+*/
+import "C"
+func f() { C.seeded_fn() }
+`,
+			wantMatch: "#cgo nocallback seeded_fn",
+		},
+		{
+			name: "3_R5_export_callback",
+			src: `package p
+import "C"
+//export seededCallback
+func seededCallback() {}
+`,
+			wantMatch: "R5: //export",
+		},
+		{
+			name: "4_R4_c_free",
+			src: `package p
+import "C"
+import "unsafe"
+func f(p unsafe.Pointer) { C.free(p) }
+`,
+			wantMatch: "R4: C.free",
+		},
+		{
+			name: "5_R4_preamble_free",
+			src: `package p
+/*
+#include <stdlib.h>
+static void drop(void* p) { free(p); }
+*/
+import "C"
+func f() {}
+`,
+			wantMatch: "R4: free() in a cgo preamble",
+		},
+		{
+			name: "6_NewBuffer_without_Free",
+			src: `package p
+import "github.com/bharathvbcr/gusset"
+func f(h *gusset.Handle) error {
+	b, err := h.NewBuffer(8192)
+	if err != nil {
+		return err
+	}
+	_ = b.Bytes()
+	return nil
+}
+`,
+			wantMatch: `NewBuffer result "b" is never freed`,
+		},
+		{
+			name: "7_CallBuffer_without_Free",
+			src: `package p
+import (
+	"context"
+	"github.com/bharathvbcr/gusset"
+)
+func f(ctx context.Context, h *gusset.Handle, in *gusset.Buffer) error {
+	out, err := h.CallBuffer(ctx, in)
+	if err != nil {
+		return err
+	}
+	_ = out.Bytes()
+	return nil
+}
+`,
+			wantMatch: `CallBuffer result "out" is never freed`,
+		},
+		{
+			name: "8_Bytes_after_Free",
+			src: `package p
+import "github.com/bharathvbcr/gusset"
+func f(h *gusset.Handle) error {
+	b, err := h.NewBuffer(8192)
+	if err != nil {
+		return err
+	}
+	b.Free()
+	_ = b.Bytes()
+	return nil
+}
+`,
+			wantMatch: "Buffer.Bytes() called on b after b.Free()",
+		},
+		{
+			name: "9_Submit_ticket_blank_ident",
+			src: `package p
+import (
+	"context"
+	"github.com/bharathvbcr/gusset"
+)
+func f(ctx context.Context, h *gusset.Handle, in []byte) error {
+	_, err := h.Submit(ctx, in)
+	return err
+}
+`,
+			wantMatch: "Submit ticket ignored",
+		},
+		{
+			name: "10_Submit_ticket_bare_call",
+			src: `package p
+import (
+	"context"
+	"github.com/bharathvbcr/gusset"
+)
+func f(ctx context.Context, h *gusset.Handle, in []byte) {
+	h.Submit(ctx, in)
+}
+`,
+			wantMatch: "Submit ticket ignored",
+		},
+	}
+
+	caught := 0
+	for _, tc := range seeded {
+		t.Run(tc.name, func(t *testing.T) {
+			mod := t.TempDir()
+			write(t, mod, "go.mod", "module example.com/seeded\n\ngo 1.27\n")
+			pkgDir := filepath.Join(mod, "p")
+			if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			write(t, pkgDir, "case.go", tc.src)
+
+			var stdout, stderr strings.Builder
+			code := realMain([]string{mod + "/..."}, &stdout, &stderr)
+			if code == 0 {
+				t.Fatalf("seeded case %s passed unexpectedly; stdout:\n%s", tc.name, stdout.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantMatch) {
+				t.Fatalf("seeded case %s stderr missing %q:\n%s", tc.name, tc.wantMatch, stderr.String())
+			}
+			caught++
+		})
+	}
+	if caught < 9 {
+		t.Fatalf("recall %d/%d below 90%% threshold", caught, len(seeded))
+	}
+}
+
+func TestScanModuleFlag(t *testing.T) {
+	mkMod := func(t *testing.T, src string) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/sub\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// Clean nested module passes with -scan-module, and still fails without it
+	// (no exports.txt).
+	cleanDir := mkMod(t, "package main\n\nfunc main() {}\n")
+	var stdout, stderr strings.Builder
+	if code := realMain([]string{"-scan-module", cleanDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("-scan-module on clean module: exit %d, want 0; stderr: %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{cleanDir}, &stdout, &stderr); code == 0 {
+		t.Fatalf("default mode without exports.txt exited 0; want non-zero")
+	}
+
+	// C.free violation is caught by -scan-module.
+	cfreeDir := mkMod(t, "package main\n\nimport \"C\"\nimport \"unsafe\"\n\nfunc f(p unsafe.Pointer) { C.free(p) }\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{"-scan-module", cfreeDir}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "R4: C.free") {
+		t.Fatalf("-scan-module missed C.free: exit %d, stderr: %s", code, stderr.String())
+	}
+
+	// //export callback violation is caught by -scan-module.
+	exportDir := mkMod(t, "package main\n\nimport \"C\"\n\n//export cb\nfunc cb() {}\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{"-scan-module", exportDir}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "R5: //export") {
+		t.Fatalf("-scan-module missed //export: exit %d, stderr: %s", code, stderr.String())
+	}
+
+	// Combining -scan-module with -exports is a usage error (exit 2).
+	stdout.Reset()
+	stderr.Reset()
+	if code := realMain([]string{"-scan-module", "-exports", "x", cleanDir}, &stdout, &stderr); code != 2 {
+		t.Fatalf("-scan-module + -exports: exit %d, want 2", code)
 	}
 }
