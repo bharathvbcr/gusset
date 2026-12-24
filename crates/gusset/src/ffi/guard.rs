@@ -71,9 +71,10 @@ impl<const MAX_FILES: usize> FileInternTable<MAX_FILES> {
         }
         let base = arena.bytes.get() as *const u8;
         for &(start, len) in &self.entries[..self.count] {
-            // SAFETY: `start..start+len` was written as valid UTF-8 from a `&str`
-            // and never mutated again; `arena` is `'static`.
+            // SAFETY: `start..start+len` is within `ARENA_BYTES`, was initialized
+            // from a valid `&str`, and is never mutated again; `arena` is `'static`.
             let slice = unsafe { std::slice::from_raw_parts(base.add(start), len) };
+            // SAFETY: `slice` was copied verbatim from a valid UTF-8 `&str`.
             let existing = unsafe { std::str::from_utf8_unchecked(slice) };
             if existing == file {
                 return existing;
@@ -90,6 +91,8 @@ impl<const MAX_FILES: usize> FileInternTable<MAX_FILES> {
         // SAFETY: `start..end` is within `ARENA_BYTES`, disjoint from all
         // previously handed-out `0..start` slices, and serialized by our mutex.
         let dst = unsafe { (arena.bytes.get() as *mut u8).add(start) };
+        // SAFETY: `file` is readable for `len` bytes, `dst` is writable for `len`
+        // bytes inside the static arena, and the two regions do not overlap.
         unsafe {
             ptr::copy_nonoverlapping(file.as_ptr(), dst, len);
         }
@@ -99,6 +102,7 @@ impl<const MAX_FILES: usize> FileInternTable<MAX_FILES> {
         // SAFETY: `dst..dst+len` now holds an exact copy of valid UTF-8 `file`
         // inside a `'static` arena and will never be mutated again.
         let slice = unsafe { std::slice::from_raw_parts(dst as *const u8, len) };
+        // SAFETY: `slice` was copied verbatim from valid UTF-8 `file`.
         unsafe { std::str::from_utf8_unchecked(slice) }
     }
 }
@@ -315,6 +319,48 @@ pub fn extract_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     msg
 }
 
+/// Executes an FFI initialization or reset closure behind Gusset's panic firewall (I2, R2).
+///
+/// Use this inside adopter `extern "C"` entry points that return an `i32` status code
+/// (such as engine registration or reset functions). Any panic raised by `f` is caught
+/// before it can unwind across the `extern "C"` boundary and abort the host process.
+///
+/// On panic, the payload is extracted and disposed of safely via [`extract_panic_payload`]
+/// (preventing a second abort if the payload's `Drop` implementation itself panics),
+/// recorded to the Gusset diagnostic log ring, and [`FFI_PANIC`] is returned.
+///
+/// On normal completion, the closure's `i32` return value is forwarded unchanged.
+pub fn guard_ffi_init<F: FnOnce() -> i32>(f: F) -> i32 {
+    let _ = take_panic_location();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => {
+            let _ = take_panic_location();
+            let msg = extract_panic_payload(payload);
+            super::log_event(&format!("gusset: ffi init panicked: {}", msg));
+            FFI_PANIC
+        }
+    }
+}
+
+/// Executes a void FFI entry point closure behind Gusset's panic firewall (I2, R2).
+///
+/// Use this inside adopter `extern "C"` entry points that do not return a status code.
+/// Any panic raised by `f` is caught before it can unwind across the `extern "C"`
+/// boundary and abort the host process.
+///
+/// On panic, the payload is extracted and disposed of safely via [`extract_panic_payload`]
+/// (preventing a second abort if the payload's `Drop` implementation itself panics)
+/// and recorded to the Gusset diagnostic log ring.
+pub fn guard_ffi_void<F: FnOnce()>(f: F) {
+    let _ = take_panic_location();
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        let _ = take_panic_location();
+        let msg = extract_panic_payload(payload);
+        super::log_event(&format!("gusset: ffi void entry point panicked: {}", msg));
+    }
+}
+
 fn describe_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         truncate_payload((*s).to_string())
@@ -415,6 +461,8 @@ where
     F: FnOnce() -> Result<R, FfiError>,
 {
     if !status.is_null() {
+        // SAFETY: `status` is checked non-null and the caller guarantees it
+        // points to valid, writable memory for an `FfiStatus`.
         unsafe {
             ptr::write(status, FfiStatus::ok());
         }
@@ -428,6 +476,8 @@ where
     match unwind_result {
         Ok(Ok(val)) => {
             if !status.is_null() {
+                // SAFETY: `status` is non-null, initialized to `FfiStatus::ok()`
+                // above, and uniquely writable for this call per the caller contract.
                 unsafe {
                     (*status).code = FFI_OK;
                 }
@@ -447,6 +497,9 @@ where
                     Some(f) => (f.as_ptr(), f.len()),
                     None => (ptr::null(), 0),
                 };
+                // SAFETY: `status` is non-null and valid for writing an
+                // `FfiStatus`; the previous value written above (`FfiStatus::ok()`)
+                // owns no heap message.
                 unsafe {
                     ptr::write(
                         status,
@@ -484,6 +537,8 @@ where
                         }
                     }
                 };
+                // SAFETY: `status` is non-null and valid for writing an
+                // `FfiStatus`; the previous `FfiStatus::ok()` owns no heap message.
                 unsafe {
                     ptr::write(status, st);
                 }
@@ -505,12 +560,15 @@ mod tests {
         if st.msg.is_null() {
             return String::new();
         }
+        // SAFETY: `st.msg` is checked non-null and points to `st.msg_len` live
+        // bytes allocated by `FfiStatus::new_err` and not yet freed.
         let bytes = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) };
         String::from_utf8_lossy(bytes).into_owned()
     }
 
     #[test]
     fn the_code_survives_a_null_status() {
+        // SAFETY: `ffi_guard_code` explicitly accepts a null `status` pointer.
         let r: Result<(), i32> = unsafe {
             ffi_guard_code(ptr::null_mut(), || {
                 Err(FfiError {
@@ -522,9 +580,11 @@ mod tests {
             })
         };
         assert_eq!(r, Err(FFI_BAD_ARG));
+        // SAFETY: `ffi_guard_code` explicitly accepts a null `status` pointer.
         let r: Result<(), i32> =
             unsafe { ffi_guard_code(ptr::null_mut(), || -> Result<(), FfiError> { panic!("p") }) };
         assert_eq!(r, Err(FFI_PANIC));
+        // SAFETY: `ffi_guard_code` explicitly accepts a null `status` pointer.
         let r = unsafe { ffi_guard_code(ptr::null_mut(), || Ok(7u8)) };
         assert_eq!(r, Ok(7));
     }
@@ -532,22 +592,27 @@ mod tests {
     #[test]
     fn a_status_message_is_freed_once_and_a_second_free_is_a_no_op() {
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let r: Result<(), i32> =
             unsafe { ffi_guard_code(&mut st, || Err(FfiError::from("engine said no"))) };
         assert_eq!(r, Err(FFI_ERR));
         assert_eq!(st.code, FFI_ERR);
         assert_eq!(msg_of(&st), "engine said no");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
         assert!(st.msg.is_null());
         assert_eq!(st.msg_len, 0);
         // Miri reports a double free here if the first call left the pointer.
+        // SAFETY: `st` was cleared to null/0 by the first `gusset_status_free`.
         unsafe { gusset_status_free(&mut st) };
+        // SAFETY: `gusset_status_free` explicitly accepts a null pointer.
         unsafe { gusset_status_free(ptr::null_mut()) };
     }
 
     #[test]
     fn non_string_and_self_destructing_payloads_are_contained() {
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(7u8)
@@ -555,6 +620,7 @@ mod tests {
         };
         assert_eq!(st.code, FFI_PANIC);
         assert_eq!(msg_of(&st), "Unknown Rust panic payload");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
 
         struct Bomb;
@@ -563,26 +629,31 @@ mod tests {
                 panic!("payload destructor");
             }
         }
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(Bomb)
             })
         };
         assert_eq!(st.code, FFI_PANIC);
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
     }
 
     #[test]
     fn an_error_message_is_capped_on_a_char_boundary() {
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 Err(FfiError::from("€".repeat(20_000)))
             })
         };
+        // SAFETY: `ffi_guard_code` populated `st.msg` with `st.msg_len` live bytes.
         let bytes = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) };
         assert!(bytes.len() <= MAX_PANIC_PAYLOAD_BYTES + "... [truncated]".len());
         assert!(std::str::from_utf8(bytes).is_ok());
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
     }
 
@@ -598,31 +669,39 @@ mod tests {
         }
 
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let _: Result<(), i32> =
             unsafe { ffi_guard_code(&mut st, || Err(FfiError::from("engine said no"))) };
         assert_eq!(st.code, FFI_ERR);
         assert_no_location(&st, "engine error");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
 
         let mut st = FfiStatus::bad_arg("handle is null");
         assert_no_location(&st, "bad_arg");
+        // SAFETY: `st` was constructed by `FfiStatus::bad_arg`.
         unsafe { gusset_status_free(&mut st) };
 
         let mut st = FfiStatus::poisoned("handle is poisoned");
         assert_no_location(&st, "poisoned");
+        // SAFETY: `st` was constructed by `FfiStatus::poisoned`.
         unsafe { gusset_status_free(&mut st) };
 
         // The panic path still reports where it happened: this file.
         install_panic_hook();
         let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let _: Result<(), i32> =
             unsafe { ffi_guard_code(&mut st, || -> Result<(), FfiError> { panic!("located") }) };
         assert_eq!(st.code, FFI_PANIC);
         assert!(!st.file.is_null(), "a caught panic must keep its location");
+        // SAFETY: `st.file` was asserted non-null and points to a `'static`
+        // interned UTF-8 string of length `st.file_len`.
         let file = unsafe { std::slice::from_raw_parts(st.file, st.file_len) };
         let file = String::from_utf8_lossy(file);
         assert!(file.ends_with("ffi/guard.rs"), "panic location: {file}");
         assert!(st.line > 0);
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
     }
 
@@ -631,6 +710,7 @@ mod tests {
         let mut st = FfiStatus::ok();
 
         // 1. Box<str>
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(Box::<str>::from("boxed str payload"))
@@ -638,9 +718,11 @@ mod tests {
         };
         assert_eq!(st.code, FFI_PANIC);
         assert_eq!(msg_of(&st), "boxed str payload");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
 
         // 2. i32
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(42i32)
@@ -648,6 +730,7 @@ mod tests {
         };
         assert_eq!(st.code, FFI_PANIC);
         assert_eq!(msg_of(&st), "panic payload (i32): 42");
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
 
         // 3. Double-panic destructor bomb with non-string secondary payload
@@ -663,13 +746,178 @@ mod tests {
                 std::panic::panic_any(InnerBomb);
             }
         }
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
         let _: Result<(), i32> = unsafe {
             ffi_guard_code(&mut st, || -> Result<(), FfiError> {
                 std::panic::panic_any(RecursiveBomb)
             })
         };
         assert_eq!(st.code, FFI_PANIC);
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
         unsafe { gusset_status_free(&mut st) };
+    }
+
+    /// Integer overflow must panic even under `--release` (`overflow-checks = true`
+    /// in `[profile.release]`) and stay contained by the R2 panic firewall.
+    #[test]
+    fn integer_overflow_panics_and_is_contained_by_firewall() {
+        let mut st = FfiStatus::ok();
+        // SAFETY: `&mut st` is a valid, writable stack `FfiStatus`.
+        let res = unsafe {
+            ffi_guard_code(&mut st, || -> Result<u64, FfiError> {
+                let x = std::hint::black_box(u64::MAX);
+                let y = std::hint::black_box(1u64);
+                Ok(x + y)
+            })
+        };
+        assert_eq!(
+            res,
+            Err(FFI_PANIC),
+            "integer overflow must panic and be caught by ffi_guard_code (not wrap silently)"
+        );
+        assert_eq!(st.code, FFI_PANIC);
+        let msg = msg_of(&st);
+        assert!(
+            msg.contains("overflow"),
+            "expected overflow panic message, got: {msg}"
+        );
+        // SAFETY: `st` was initialized by `ffi_guard_code` above.
+        unsafe { gusset_status_free(&mut st) };
+    }
+
+    fn drain_all_logs() -> String {
+        let mut drained = Vec::new();
+        loop {
+            let mut buf = vec![0u8; 65536];
+            let mut written = 0usize;
+            // SAFETY: `buf` is writable for `buf.len()` bytes and `written` is a valid out pointer.
+            unsafe { crate::ffi::gusset_drain_logs(buf.as_mut_ptr(), buf.len(), &mut written) };
+            if written == 0 {
+                break;
+            }
+            drained.extend_from_slice(&buf[..written]);
+        }
+        String::from_utf8_lossy(&drained).into_owned()
+    }
+
+    #[test]
+    fn guard_ffi_init_forwards_return_code_and_contains_panics() {
+        assert_eq!(guard_ffi_init(|| FFI_OK), FFI_OK);
+        assert_eq!(guard_ffi_init(|| -1), -1);
+        assert_eq!(guard_ffi_init(|| 42), 42);
+
+        let _drain = crate::ffi::LOG_RING_DRAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = drain_all_logs();
+
+        let rc = guard_ffi_init(|| -> i32 {
+            panic!("ordinary init panic");
+        });
+        assert_eq!(rc, FFI_PANIC);
+
+        let logs = drain_all_logs();
+        assert!(
+            logs.lines()
+                .any(|l| l.contains("gusset: ffi init panicked: ordinary init panic")),
+            "expected init panic diagnostic in log ring, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn guard_ffi_init_contains_drop_bomb_and_nested_bombs() {
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("drop bomb destructor panic");
+            }
+        }
+
+        struct RecursiveBomb;
+        impl Drop for RecursiveBomb {
+            fn drop(&mut self) {
+                struct InnerBomb;
+                impl Drop for InnerBomb {
+                    fn drop(&mut self) {
+                        panic!("inner bomb destructor panic");
+                    }
+                }
+                std::panic::panic_any(InnerBomb);
+            }
+        }
+
+        let _drain = crate::ffi::LOG_RING_DRAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = drain_all_logs();
+
+        let rc = guard_ffi_init(|| -> i32 {
+            std::panic::panic_any(DropBomb);
+        });
+        assert_eq!(rc, FFI_PANIC);
+
+        let rc = guard_ffi_init(|| -> i32 {
+            std::panic::panic_any(RecursiveBomb);
+        });
+        assert_eq!(rc, FFI_PANIC);
+
+        let logs = drain_all_logs();
+        assert!(
+            logs.lines()
+                .any(|l| l.contains("gusset: ffi init panicked: ")),
+            "expected DropBomb diagnostic in log ring, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn guard_ffi_void_runs_closure_and_contains_panics_and_drop_bombs() {
+        let mut ran = false;
+        guard_ffi_void(|| {
+            ran = true;
+        });
+        assert!(ran);
+
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("void drop bomb destructor panic");
+            }
+        }
+
+        struct RecursiveBomb;
+        impl Drop for RecursiveBomb {
+            fn drop(&mut self) {
+                struct InnerBomb;
+                impl Drop for InnerBomb {
+                    fn drop(&mut self) {
+                        panic!("void inner bomb destructor panic");
+                    }
+                }
+                std::panic::panic_any(InnerBomb);
+            }
+        }
+
+        let _drain = crate::ffi::LOG_RING_DRAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = drain_all_logs();
+
+        guard_ffi_void(|| {
+            panic!("ordinary void panic");
+        });
+        guard_ffi_void(|| {
+            std::panic::panic_any(DropBomb);
+        });
+        guard_ffi_void(|| {
+            std::panic::panic_any(RecursiveBomb);
+        });
+
+        let logs = drain_all_logs();
+        assert!(
+            logs.lines()
+                .any(|l| l.contains("gusset: ffi void entry point panicked: ordinary void panic")),
+            "expected void panic diagnostic in log ring, got: {logs:?}"
+        );
     }
 
     #[test]

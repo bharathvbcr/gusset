@@ -20,6 +20,9 @@ links = "gusset"
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[lints]
+workspace = true
+
 [features]
 tracing = ["dep:tracing"]
 

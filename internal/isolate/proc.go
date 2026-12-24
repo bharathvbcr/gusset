@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/callctx"
 )
 
 // closeBudget matches the in-process Close join budget (DECISIONS
@@ -638,7 +637,7 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 	}
 	// Stamped after the permit wait, so time queued here is not handed to
 	// the worker as time the job may still run (R9, I3).
-	req.TimeoutNS = relativeTimeout(ctx)
+	req.TimeoutNS = callctx.RelativeTimeoutNS(ctx)
 
 	p.mu.Lock()
 	if err := p.refusalLocked(); err != nil {
@@ -1086,83 +1085,24 @@ func (p *Proc) close(budget time.Duration) error {
 
 func readContext(ctx context.Context, req *request) error {
 	if sc, ok := ctx.Value(gusset.SpanContextKey).(gusset.TraceCarrier); ok && sc != nil {
-		// `sc != nil` is true for an interface holding a typed nil. gusset's
-		// readTraceCarrier recovers the same panic; it is unexported, and a
-		// second public entry point is not part of this contract, so the
-		// recover is duplicated here. A reflect nil check would refuse a
-		// carrier whose methods are nil-safe.
-		var trace [24]byte
-		var traceFlags byte
-		err := func() (err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("gusset: trace carrier %T panicked: %v", sc, r)
-				}
-			}()
-			tid, sid := sc.TraceID(), sc.SpanID()
-			copy(trace[:16], tid[:])
-			copy(trace[16:], sid[:])
-			if fc, ok := sc.(gusset.TraceFlagsCarrier); ok {
-				traceFlags = fc.TraceFlags()
-			} else if s, ok := sc.(interface{ IsSampled() bool }); ok && s.IsSampled() {
-				traceFlags = 0x01
-			}
-			return nil
-		}()
+		tid, sid, traceFlags, err := callctx.ReadTraceCarrier(sc)
 		if err != nil {
 			return err
 		}
+		var trace [24]byte
+		copy(trace[:16], tid[:])
+		copy(trace[16:], sid[:])
 		req.Trace = &trace
 		req.TraceFlags = traceFlags
 	}
 	if v := ctx.Value(gusset.OpcodeContextKey); v != nil {
-		op, err := opcodeFromContext(v)
+		op, err := callctx.ParseOpcode(v)
 		if err != nil {
 			return err
 		}
 		req.Opcode = &op
 	}
 	return nil
-}
-
-// opcodeFromContext mirrors gusset.opcodeFromContext so out-of-process Submit
-// accepts the same integer kinds and named integer types as in-process Handle.
-func opcodeFromContext(opVal any) (uint32, error) {
-	const reject = "gusset: opcode does not fit in uint32"
-	if v, ok := opVal.(uint32); ok { // ContextWithOpcode's type: no reflection
-		return v, nil
-	}
-	rv := reflect.ValueOf(opVal)
-	switch rv.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n := rv.Int()
-		if n < 0 || n > math.MaxUint32 {
-			return 0, errors.New(reject)
-		}
-		return uint32(n), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		n := rv.Uint()
-		if n > math.MaxUint32 {
-			return 0, errors.New(reject)
-		}
-		return uint32(n), nil
-	default:
-		return 0, fmt.Errorf("gusset: opcode context value must be an integer, got %T", opVal)
-	}
-}
-
-func relativeTimeout(ctx context.Context) uint64 {
-	if ctx.Err() != nil {
-		return 1
-	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return 0
-	}
-	if remaining := time.Until(deadline); remaining > 0 {
-		return uint64(remaining.Nanoseconds())
-	}
-	return 1
 }
 
 // replaceEnv drops every entry of key and appends key=value. The worker's
