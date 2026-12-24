@@ -30,8 +30,8 @@ jobs:
         run: |
           uname -a
           getconf PAGESIZE
-          cat /proc/sys/vm/mmap_rnd_bits /proc/sys/kernel/randomize_va_space
-          grep -m1 -i features /proc/cpuinfo
+          sudo cat /proc/sys/vm/mmap_rnd_bits /proc/sys/kernel/randomize_va_space
+          grep -m1 -i features /proc/cpuinfo || true
           tail -n 3 /proc/self/maps
           command -v gdb || true
       - name: Build
@@ -48,7 +48,7 @@ jobs:
           cat "$RUNNER_TEMP/lib.path"
       - name: Crash counts by ASLR setting
         run: |
-          set -u
+          set +e -u
           lib=$(cat "$RUNNER_TEMP/lib.path")
           count() { # label, command...
             label=$1; shift; ok=0; bad=0; last=
@@ -58,7 +58,7 @@ jobs:
             echo "$label: ok=$ok failed=$bad last_status=${last:-0}"
             head -c 600 "$RUNNER_TEMP/out"; echo
           }
-          orig=$(cat /proc/sys/vm/mmap_rnd_bits)
+          orig=$(sudo cat /proc/sys/vm/mmap_rnd_bits)
           for bits in "$orig" 32 30 28 24 18; do
             sudo sysctl -w "vm.mmap_rnd_bits=$bits" || continue
             count "hello bits=$bits" "$RUNNER_TEMP/hello.bin"
@@ -70,7 +70,7 @@ jobs:
       - name: Where it crashes
         if: always()
         run: |
-          set -u
+          set +e -u
           command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null
           lib=$(cat "$RUNNER_TEMP/lib.path")
           for off in off on; do
