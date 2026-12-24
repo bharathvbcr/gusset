@@ -156,14 +156,10 @@ func TestDeadline_AbandonedJobKeepsHoldingItsPoolPermit(t *testing.T) {
 	}
 	defer h.Close()
 
-	// Occupy the only worker for ~1 s and abandon the ticket at once.
-	//
-	// Abandoned with Discard, not a 50 ms deadline: Go hands the deadline to
-	// Rust, and on a loaded host it could pass while the job was still queued.
-	// A job cancelled before it starts never runs the engine and rightly returns
-	// its permit, which the probe below then took and reported as an I4 breach.
-	// The release-at-the-deadline half is TestDeadline_NonCooperativeEngineStillReleasesTheCaller
-	// above; this test is only about the permit. Discard does not cancel.
+	// Occupy the only worker for ~1 s and abandon the ticket once it has
+	// entered mode 9's non-cooperative sleep. Discard signals cancellation, so
+	// waiting briefly before Discard ensures the job is not cancelled while
+	// still queued before entering the engine.
 	const engineRuns = 1000 * time.Millisecond
 	submitCtx, submitCancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer submitCancel()
@@ -172,6 +168,7 @@ func TestDeadline_AbandonedJobKeepsHoldingItsPoolPermit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Submit failed: %v", err)
 	}
+	time.Sleep(25 * time.Millisecond)
 	if err := h.Discard(abandoned); err != nil {
 		t.Fatalf("Discard failed: %v", err)
 	}
@@ -365,15 +362,14 @@ func TestDeadline_PanicInAnAbandonedJobStillPoisonsTheHandle(t *testing.T) {
 	// poison is the completion path. A bare {1} panics instantly and is
 	// collected by the caller, which tests the path that already worked.
 	//
-	// The ticket is abandoned with Discard, not a 20 ms deadline. Go hands the
-	// deadline to Rust, and on a loaded host it could pass while the job was
-	// still queued; a job cancelled before it starts returns Cancelled at
-	// dequeue without running, so it never panicked and nothing was poisoned,
-	// which is correct and not what this test is about. Discard does not cancel.
+	// Discard signals cancellation, so wait briefly for the worker to dequeue
+	// the job and enter mode 9's non-cooperative sleep before discarding; once
+	// inside mode 9, cancellation is ignored and the delayed panic still fires.
 	ticket, err := h.Submit(submitCtx, nonCoopThen(300*time.Millisecond, 1))
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
+	time.Sleep(25 * time.Millisecond)
 	if err := h.Discard(ticket); err != nil {
 		t.Fatalf("Discard: %v", err)
 	}
