@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -34,7 +35,7 @@ func TestTeardown_UnconsumedTakeBuffersReclaimedOnClose(t *testing.T) {
 	mode16Input := []byte{16, 0x00, 0x20, 0x00, 0x00, 42}
 
 	const jobs = 6
-	for i := 0; i < jobs; i++ {
+	for i := range jobs {
 		_, err := h.Submit(ctx, mode16Input)
 		if err != nil {
 			t.Fatalf("Submit %d failed: %v", i, err)
@@ -82,7 +83,7 @@ func TestTeardown_LargeBatchTakeBuffersReclaimedOnClose(t *testing.T) {
 		return []byte{16, 0x00, 0x20, 0x00, 0x00, seed}
 	}
 
-	for i := 0; i < jobCount; i++ {
+	for i := range jobCount {
 		tk, err := h.Submit(ctx, mode16Input(byte(i)))
 		if err != nil {
 			t.Fatalf("Submit %d failed: %v", i, err)
@@ -130,7 +131,7 @@ func TestTeardown_InFlightLargeTakeBuffersReclaimedOnClose(t *testing.T) {
 	ctx := context.Background()
 	mode16Input := []byte{16, 0x00, 0x20, 0x00, 0x00, 0x55}
 
-	for i := 0; i < jobCount; i++ {
+	for i := range jobCount {
 		_, err := h.Submit(ctx, mode16Input)
 		if err != nil && !errors.Is(err, gusset.ErrClosed) {
 			t.Fatalf("Submit %d failed: %v", i, err)
@@ -190,7 +191,7 @@ func TestTeardown_ConcurrentSubmitAndCloseTakeBufferReclamation(t *testing.T) {
 
 	mode16Input := []byte{16, 0x00, 0x20, 0x00, 0x00, 0x42}
 
-	for i := 0; i < goroutines; i++ {
+	for i := range goroutines {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -292,9 +293,7 @@ func TestTeardown_ConcurrentSubmitAndCloseTakeBufferReclamation(t *testing.T) {
 
 	churnStop := make(chan struct{})
 	var churnWg sync.WaitGroup
-	churnWg.Add(1)
-	go func() {
-		defer churnWg.Done()
+	churnWg.Go(func() {
 		ticker := time.NewTicker(40 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -315,7 +314,7 @@ func TestTeardown_ConcurrentSubmitAndCloseTakeBufferReclamation(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 
 	time.Sleep(runDuration)
 
@@ -371,7 +370,7 @@ func TestUncollected_MaxUncollectedBackpressureAndLimit(t *testing.T) {
 	in := []byte{0, 10, 20, 30} // Mode 0 Echo
 
 	var initialTickets []uint64
-	for i := 0; i < maxUncollected; i++ {
+	for i := range maxUncollected {
 		ticket, err := h.Submit(ctx, in)
 		if err != nil {
 			t.Fatalf("Initial Submit %d failed: %v", i, err)
@@ -408,10 +407,8 @@ func TestUncollected_MaxUncollectedBackpressureAndLimit(t *testing.T) {
 	var blockedAndAbortedCount atomic.Int64
 	var unexpectedSuccessCount atomic.Int64
 
-	for i := 0; i < asyncJobs; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range asyncJobs {
+		wg.Go(func() {
 			subCtx, subCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 			defer subCancel()
 
@@ -423,7 +420,7 @@ func TestUncollected_MaxUncollectedBackpressureAndLimit(t *testing.T) {
 			} else {
 				unexpectedSuccessCount.Add(1)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -715,7 +712,7 @@ func TestUncollected_DeadlineTurnsTheBlockAtTheCeilingIntoErrTooManyUncollected(
 	defer h.Close()
 
 	in := []byte{0, 1, 2, 3} // mode 0 echo
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, err := h.Submit(context.Background(), in); err != nil {
 			t.Fatalf("Submit %d under the ceiling failed: %v", i, err)
 		}

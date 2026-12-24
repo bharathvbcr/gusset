@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,14 +45,19 @@ func genTree(t *testing.T) (root, pkg string) {
 		}
 		writeFile(t, filepath.Join(pkg, name), data)
 	}
-	// gen.go invokes tools/gussetseal -stage (which imports internal/ltostrip),
-	// so the tree carries the real packages (not test doubles) under the
-	// repository's own module path.
-	strip, err := os.ReadFile(filepath.Join("..", "ltostrip", "ltostrip.go"))
-	if err != nil {
-		t.Fatal(err)
+	// gen.go invokes tools/gussetseal -stage, so the tree carries it and what it
+	// imports, the real packages (not test doubles), under the repository's own
+	// module path.
+	for _, dep := range []string{
+		filepath.Join("internal", "ltostrip", "ltostrip.go"),
+		filepath.Join("tools", "internal", "cliexit", "cliexit.go"),
+	} {
+		data, err := os.ReadFile(filepath.Join("..", "..", dep))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(root, dep), data)
 	}
-	writeFile(t, filepath.Join(root, "internal", "ltostrip", "ltostrip.go"), strip)
 	sealEntries, err := os.ReadDir(filepath.Join("..", "..", "tools", "gussetseal"))
 	if err != nil {
 		t.Fatal(err)
@@ -168,11 +174,11 @@ func linkDirs(t *testing.T) []string {
 	}
 	const directive = "#cgo !gusset_pkgconfig LDFLAGS:"
 	var dirs []string
-	for _, line := range strings.Split(string(src), "\n") {
+	for line := range strings.SplitSeq(string(src), "\n") {
 		if !strings.HasPrefix(line, directive) {
 			continue
 		}
-		for _, f := range strings.Fields(strings.TrimPrefix(line, directive)) {
+		for f := range strings.FieldsSeq(strings.TrimPrefix(line, directive)) {
 			dir, ok := strings.CutPrefix(f, "-L")
 			if !ok {
 				continue
@@ -276,8 +282,7 @@ func TestGen_NoArchiveFailsAndWritesNothing(t *testing.T) {
 					t.Errorf("output does not name CARGO_TARGET_DIR %s:\n%s", dir, out)
 				}
 			}
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) {
+			if _, ok := errors.AsType[*exec.ExitError](err); !ok {
 				t.Fatalf("gen.go with no archive: got err=%v, want a non-zero exit\n%s", err, out)
 			}
 			for _, rel := range builtPaths {
@@ -314,29 +319,29 @@ func TestGen_StagesAStrippedArchiveAndHashesIt(t *testing.T) {
 
 	// Fill the search path from the back, so each step puts a new archive in
 	// front of the last one.
-	for i := len(builtPaths) - 1; i >= 0; i-- {
-		built := filepath.Join(pkg, builtPaths[i])
+	for i, builtPath := range slices.Backward(builtPaths) {
+		built := filepath.Join(pkg, builtPath)
 		symbol := fmt.Sprintf("built_%d", i)
 		ltoArchive(t, built, symbol)
 		builtBytes := readOrNil(t, built)
 
 		if out, err := runGen(t, pkg); err != nil {
-			t.Fatalf("gen.go with %s present: %v\n%s", builtPaths[i], err, out)
+			t.Fatalf("gen.go with %s present: %v\n%s", builtPath, err, out)
 		}
 		data := readOrNil(t, staged)
 		if !bytes.Contains(data, []byte(symbol)) {
-			t.Fatalf("with %s first on the search path, the staged archive does not hold its symbol %s", builtPaths[i], symbol)
+			t.Fatalf("with %s first on the search path, the staged archive does not hold its symbol %s", builtPath, symbol)
 		}
 		if found, err := ltostrip.Scan(staged); err != nil || len(found) != 0 {
 			t.Fatalf("the staged archive still carries LTO sections: %v (err=%v)", found, err)
 		}
 		if !bytes.Equal(readOrNil(t, built), builtBytes) {
-			t.Fatalf("gen.go modified the archive cargo built, %s", builtPaths[i])
+			t.Fatalf("gen.go modified the archive cargo built, %s", builtPath)
 		}
 		got := readOrNil(t, filepath.Join(pkg, generatedHash))
 		wantHash := fmt.Sprintf("%x", sha256.Sum256(data))
 		if !bytes.Contains(got, []byte(`const ArchiveHash = "`+wantHash+`"`)) {
-			t.Fatalf("with %s first on the search path, %s does not hold the staged file's hash %s:\n%s", builtPaths[i], generatedHash, wantHash, got)
+			t.Fatalf("with %s first on the search path, %s does not hold the staged file's hash %s:\n%s", builtPath, generatedHash, wantHash, got)
 		}
 		if formatted, err := format.Source(got); err != nil || !bytes.Equal(formatted, got) {
 			t.Fatalf("%s is not gofmt output (err=%v):\n%s", generatedHash, err, got)

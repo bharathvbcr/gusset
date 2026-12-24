@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "ffibench"
+name = "wasm_spin"
 version = "0.1.0"
