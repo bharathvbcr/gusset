@@ -2,8 +2,8 @@
 
 use crate::continuation::ContinuationStore;
 use static_assertions::{assert_eq_align, assert_eq_size};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// 40-byte call header passed from Go to Rust across FFI.
@@ -195,10 +195,10 @@ impl JobContext {
         if self.cancel_flag.load(Ordering::Acquire) {
             return Err(CancelReason::Explicit);
         }
-        if let Some(dl) = self.deadline {
-            if Instant::now() >= dl {
-                return Err(CancelReason::DeadlineExceeded);
-            }
+        if let Some(dl) = self.deadline
+            && Instant::now() >= dl
+        {
+            return Err(CancelReason::DeadlineExceeded);
         }
         Ok(())
     }

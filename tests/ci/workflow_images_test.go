@@ -32,8 +32,8 @@ var (
 
 // splitComment separates a trailing ` # comment` from a YAML value.
 func splitComment(s string) (value, comment string) {
-	if i := strings.Index(s, " #"); i >= 0 {
-		return strings.TrimSpace(s[:i]), strings.TrimSpace(s[i+2:])
+	if before, after, ok := strings.Cut(s, " #"); ok {
+		return strings.TrimSpace(before), strings.TrimSpace(after)
 	}
 	return strings.TrimSpace(s), ""
 }
@@ -239,8 +239,8 @@ func apkAddsRustup(f []string) bool {
 func stepTitle(step []string) string {
 	for _, l := range step {
 		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "- "))
-		if strings.HasPrefix(t, "name:") {
-			return strings.TrimSpace(strings.TrimPrefix(t, "name:"))
+		if after, ok := strings.CutPrefix(t, "name:"); ok {
+			return strings.TrimSpace(after)
 		}
 	}
 	return strings.TrimSpace(step[0])

@@ -1,0 +1,111 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-18T20:32:35Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: . ./internal/isolate
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 13
+# gusset-bench-arms: CrossoverSerial/IsolateIPC CrossoverParallel/IsolateIPC
+# gusset-bench-benchtime: 500ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.26
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/internal/isolate
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    2046	    318756 ns/op	    1119 B/op	      13 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    1749	    309535 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    2076	    317875 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    1803	    304545 ns/op	    1119 B/op	      13 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    2083	    305732 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/noop-4         	    2062	    296454 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    1801	    317260 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    1794	    305554 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    1944	    312605 ns/op	    1119 B/op	      13 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    1806	    333268 ns/op	    1121 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    1910	    344621 ns/op	    1119 B/op	      13 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000it-4       	    1852	    330056 ns/op	    1121 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    1873	    313133 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    1836	    308153 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    1648	    342295 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    1819	    312574 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    1965	    317561 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1450it-4       	    1830	    330817 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    1681	    363229 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    1748	    360294 ns/op	    1121 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    1777	    360337 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    1581	    356489 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    1782	    354646 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/10000it-4      	    1674	    346421 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    1617	    366774 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    1539	    365989 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    1646	    375143 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    1600	    367698 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    1600	    390195 ns/op	    1121 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/14500it-4      	    1418	    379738 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	     986	    531951 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    1020	    545827 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    1206	    533424 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	     973	    539332 ns/op	    1122 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    1114	    575709 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/100000it-4     	    1119	    539539 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     338	   1837365 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     324	   1811719 ns/op	    1125 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     325	   1872389 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     322	   1863932 ns/op	    1120 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     324	   1874804 ns/op	    1122 B/op	      14 allocs/op
+BenchmarkCrossoverSerial/IsolateIPC/1000000it-4    	     331	   1870118 ns/op	    1123 B/op	      14 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/internal/isolate	30.467s
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/internal/isolate
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    5203	    112595 ns/op	         1.000 Δthreads	    1124 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    5160	    109029 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    5282	    106465 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    6034	    101114 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    5936	    104029 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/noop-4         	    5708	    107222 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    5686	    106864 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    4596	    114757 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    4696	    107750 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    5158	    101310 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    5095	    102976 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000it-4       	    5102	    101202 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    5360	    106997 ns/op	         1.000 Δthreads	    1124 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    5804	    106363 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    5316	    111563 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    5601	    105553 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    5384	    108603 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1450it-4       	    5803	    111715 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    4878	    113922 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    5061	    122627 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    5230	    111439 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    4654	    112694 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    4675	    116147 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/10000it-4      	    5330	    113326 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    5344	    113060 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    4933	    122832 ns/op	         0 Δthreads	    1123 B/op	      13 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    4413	    119551 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    5137	    113978 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    4459	    118480 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/14500it-4      	    4820	    114980 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    3518	    164516 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    3673	    160901 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    3402	    168801 ns/op	         0 Δthreads	    1124 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    3366	    170086 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    3211	    167634 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/100000it-4     	    3558	    172044 ns/op	         0 Δthreads	    1122 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	     994	    550318 ns/op	         0 Δthreads	    1122 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    1110	    545279 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    1146	    540878 ns/op	         0 Δthreads	    1122 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	     975	    544451 ns/op	         0 Δthreads	    1123 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    1074	    536885 ns/op	         0 Δthreads	    1122 B/op	      14 allocs/op
+BenchmarkCrossoverParallel/IsolateIPC/1000000it-4    	    1110	    544981 ns/op	         0 Δthreads	    1122 B/op	      14 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/internal/isolate	29.815s

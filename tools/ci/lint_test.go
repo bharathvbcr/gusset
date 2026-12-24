@@ -380,6 +380,17 @@ func TestLintDiscoversNestedGoModulesAndCargoManifests(t *testing.T) {
 		t.Errorf("expected nested module sub in output:\n%s", out)
 	}
 
+	// So must an idiom the modernize analyzers replace, with nothing else wrong.
+	out, err = lint(t, map[string]string{
+		"go.mod":     "module example.com/root\n\ngo 1.27\n",
+		"root.go":    "package root\n\nfunc Ok() {}\n",
+		"sub/go.mod": "module example.com/sub\n\ngo 1.27\n",
+		"sub/old.go": "package sub\n\nfunc Old(f func(int)) {\n\tfor i := 0; i < 3; i++ {\n\t\tf(i)\n\t}\n}\n",
+	}, nil, "go-vet")
+	if err == nil || !strings.Contains(out, "go-vet FAIL") || !strings.Contains(out, "can be modernized using range over int") {
+		t.Fatalf("legacy loop in nested Go module sub/ was not caught:\n%s", out)
+	}
+
 	// A nested standalone Cargo manifest must be checked by cargo-deny with --config deny.toml.
 	versions, err := os.ReadFile("versions.env")
 	if err != nil {

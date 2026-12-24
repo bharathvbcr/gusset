@@ -28,7 +28,7 @@ import (
 func BenchmarkBufferAllocParallel(b *testing.B) {
 	workers := runtime.GOMAXPROCS(0)
 	handles := make(chan *gusset.Handle, workers)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
 		if err != nil {
 			b.Fatalf("Open failed: %v", err)

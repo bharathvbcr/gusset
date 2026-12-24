@@ -54,6 +54,10 @@ const opSlow = 9
 
 const workerPool = 2
 
+// workerPoolEnv optionally overrides workerPool for crossover benchmarks so
+// IsolateIPC matches the host's GOMAXPROCS pool size without altering any test.
+const workerPoolEnv = "GUSSET_ISOLATE_WORKER_POOL"
+
 // Fault bytes: the worker's own process dies the way an uncatchable fault
 // kills it — SIGKILL as the OOM killer or a driver reset delivers it, SIGABRT
 // as Rust's abort() raises it. No diagnostic mode reaches either, and none
@@ -165,12 +169,18 @@ func workerMain() int {
 	if mode == "stray" {
 		fmt.Fprint(os.Stdout, "INFO engine ready\n")
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(workerPool), gusset.WithDiagnosticEngine())
+	pool := workerPool
+	if v := os.Getenv(workerPoolEnv); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= gusset.MaxPoolSize {
+			pool = n
+		}
+	}
+	h, err := gusset.Open(gusset.WithPoolSize(pool), gusset.WithDiagnosticEngine())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "worker open:", err)
 		return 1
 	}
-	serveErr := Serve(os.Stdin, out, faulty{h}, workerPool)
+	serveErr := Serve(os.Stdin, out, faulty{h}, pool)
 	closeErr := h.Close()
 	if err := errors.Join(serveErr, closeErr); err != nil {
 		fmt.Fprintln(os.Stderr, "worker:", err)
@@ -504,7 +514,7 @@ func TestParity_SecondWaiterIsBusy(t *testing.T) {
 		// at once, and the other owns the ticket and gets the result.
 		results := make(chan error, 2)
 		gate := make(chan struct{})
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			go func() {
 				<-gate
 				_, err := c.Wait(bg(t), ticket)
@@ -896,6 +906,109 @@ func TestReadFrame_RefusesOversizeBeforeAllocating(t *testing.T) {
 	}
 }
 
+func TestWriteFrame_EnforcesLimitThroughBoundedWriter(t *testing.T) {
+	// Measure exact marshaled length of a small request.
+	req := request{Op: opSubmit, ID: 7, In: []byte("hello")}
+	var exact bytes.Buffer
+	if err := writeFrame(&exact, &req, maxRequestFrame); err != nil {
+		t.Fatalf("baseline writeFrame = %v", err)
+	}
+	exactBodyLen := int(binary.BigEndian.Uint32(exact.Bytes()[:4]))
+
+	// Exact limit succeeds and round-trips cleanly (no trailing newline left in body).
+	var okBuf bytes.Buffer
+	if err := writeFrame(&okBuf, &req, exactBodyLen); err != nil {
+		t.Fatalf("writeFrame at exact limit %d = %v; want nil", exactBodyLen, err)
+	}
+	var decoded request
+	if err := readFrame(bufio.NewReader(&okBuf), exactBodyLen, &decoded); err != nil {
+		t.Fatalf("readFrame round-trip = %v", err)
+	}
+	if decoded.Op != req.Op || decoded.ID != req.ID || !bytes.Equal(decoded.In, req.In) {
+		t.Fatalf("round-trip = %+v; want %+v", decoded, req)
+	}
+
+	// One byte below exact length fails without writing anything to w.
+	var overBuf bytes.Buffer
+	err := writeFrame(&overBuf, &req, exactBodyLen-1)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("writeFrame over limit = %v; want limit refusal", err)
+	}
+	if overBuf.Len() != 0 {
+		t.Fatalf("writeFrame wrote %d bytes to w on limit error; want 0", overBuf.Len())
+	}
+
+	// Negative limit is refused before writing anything.
+	err = writeFrame(&overBuf, &req, -1)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("writeFrame with negative limit = %v; want limit refusal", err)
+	}
+	if overBuf.Len() != 0 {
+		t.Fatalf("writeFrame wrote %d bytes on negative limit; want 0", overBuf.Len())
+	}
+
+	// boundedFrameWriter itself refuses chunked writes past limit without growing buf.
+	bw := boundedFrameWriter{limit: 8}
+	if n, err := bw.Write([]byte("1234")); err != nil || n != 4 {
+		t.Fatalf("first chunk = %d, %v; want 4, nil", n, err)
+	}
+	if n, err := bw.Write([]byte("56789")); err == nil || !strings.Contains(err.Error(), "exceeds") || n != 0 {
+		t.Fatalf("oversize chunk = %d, %v; want 0, limit error", n, err)
+	}
+	if bw.buf.Len() != 4 {
+		t.Fatalf("boundedFrameWriter buffered %d bytes after refusal; want 4", bw.buf.Len())
+	}
+	// Exact limit plus a single trailing '\n' is accepted (for json.Encoder.Encode).
+	if n, err := bw.Write([]byte("5678\n")); err != nil || n != 5 {
+		t.Fatalf("exact+newline chunk = %d, %v; want 5, nil", n, err)
+	}
+}
+
+// finalChunkErrReader returns the final bytes of data alongside a non-nil error.
+type finalChunkErrReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *finalChunkErrReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		r.done = true
+		return n, r.err
+	}
+	return n, nil
+}
+
+func TestReadFrame_PropagatesFinalChunkReadError(t *testing.T) {
+	var raw bytes.Buffer
+	wantReq := request{Op: opSubmit, ID: 42, In: []byte("payload")}
+	if err := writeFrame(&raw, &wantReq, maxRequestFrame); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("pipe reset on final chunk")
+	r := bufio.NewReaderSize(&finalChunkErrReader{data: raw.Bytes(), err: boom}, 16)
+	var got request
+	err := readFrame(r, maxRequestFrame, &got)
+	if !errors.Is(err, boom) {
+		t.Fatalf("readFrame = %v; want %v", err, boom)
+	}
+	var fe *frameError
+	if !errors.As(err, &fe) {
+		t.Fatalf("readFrame error %T is not *frameError", err)
+	}
+	if !bytes.Equal(fe.consumed, raw.Bytes()) {
+		t.Fatalf("frameError.consumed = %q; want %q", fe.consumed, raw.Bytes())
+	}
+	if got.ID != 0 || got.Op != "" {
+		t.Fatalf("readFrame unmarshaled into v despite read error: %+v", got)
+	}
+}
+
 func TestServe_FailsLoudOnProtocolErrors(t *testing.T) {
 	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
 	if err != nil {
@@ -1032,7 +1145,7 @@ func TestProc_StrayStdoutCannotCorruptTheProtocol(t *testing.T) {
 	p := startWorkerMode(t, "stray")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		out, err := p.Call(ctx, []byte{0, byte(i)})
 		if err != nil || !bytes.Equal(out, []byte{0, byte(i)}) {
 			t.Fatalf("Call %d = %v, %v", i, out, err)
