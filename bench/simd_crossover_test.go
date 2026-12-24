@@ -1,5 +1,7 @@
 //go:build goexperiment.simd
 
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
+
 package bench_test
 
 // Go 1.27's portable SIMD (GOEXPERIMENT=simd) versus a Gusset round trip, on
@@ -13,14 +15,16 @@ package bench_test
 // (sum of squares of bytes), which the Rust side vectorizes by checking
 // cancellation per 4 KiB chunk.
 //
-// Run:
+// Run (verify parity first, then record via bench/record.sh):
 //
-//	GOEXPERIMENT=simd go test ./bench -run 'SIMD' -bench 'SumSquares' -benchtime=1s
+//	GOEXPERIMENT=simd go test ./bench -run '^TestSIMDSumSquaresMatchesScalarAndRust$' -count=1
+//	GOEXPERIMENT=simd RECORD_DIR=. RECORD_PKG=./bench bench/record.sh OUT.txt 1s 6 '^BenchmarkSumSquares$'
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"simd"
 	"testing"
 	"unsafe"
@@ -95,7 +99,7 @@ func TestSIMDSumSquaresMatchesScalarAndRust(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.Close()
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.NewChaCha8([32]byte{1})
 	for _, n := range []int{0, 1, 3, 4, 63, 64, 65, 1000, 4095, 70_000, 1 << 20} {
 		in := make([]byte, n)
 		rng.Read(in)
@@ -117,6 +121,42 @@ func TestSIMDSumSquaresMatchesScalarAndRust(t *testing.T) {
 		if got := rustSumSquares(t, h, in); got != want {
 			t.Fatalf("n=%d: rust %d != scalar %d", n, got, want)
 		}
+	}
+}
+
+func decodeSumSquares(out []byte) (uint64, error) {
+	if len(out) != 8 {
+		return 0, fmt.Errorf("sum_squares output length %d, want 8", len(out))
+	}
+	return binary.LittleEndian.Uint64(out), nil
+}
+
+func verifySumSquaresOut(out []byte, want uint64) (uint64, error) {
+	got, err := decodeSumSquares(out)
+	if err != nil {
+		return 0, err
+	}
+	if got != want {
+		return 0, fmt.Errorf("sum_squares mismatch: got %d, want %d", got, want)
+	}
+	return got, nil
+}
+
+func TestVerifySumSquaresOut(t *testing.T) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], 42)
+	got, err := verifySumSquaresOut(buf[:], 42)
+	if err != nil {
+		t.Fatalf("valid checksum rejected: %v", err)
+	}
+	if got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+	if _, err := verifySumSquaresOut(buf[:], 43); err == nil {
+		t.Fatal("mismatched uint64 checksum was accepted")
+	}
+	if _, err := verifySumSquaresOut(buf[:4], 42); err == nil {
+		t.Fatal("short output slice was accepted")
 	}
 }
 
@@ -146,9 +186,9 @@ func rustSumSquares(tb testing.TB, h *gusset.Handle, in []byte) uint64 {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	var v uint64
-	for i := 7; i >= 0; i-- {
-		v = v<<8 | uint64(out[i])
+	v, err := decodeSumSquares(out)
+	if err != nil {
+		tb.Fatal(err)
 	}
 	return v
 }
@@ -165,33 +205,84 @@ func BenchmarkSumSquares(b *testing.B) {
 
 	for _, n := range []int{256, 4000, 64 << 10, 1 << 20} {
 		in := make([]byte, n)
-		rand.New(rand.NewSource(2)).Read(in)
+		rand.NewChaCha8([32]byte{2}).Read(in)
+		want := sumSquaresScalar(in)
 
 		b.Run(fmt.Sprintf("%dB/GoScalar", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
 			for i := 0; i < b.N; i++ {
-				sink += sumSquaresScalar(in)
+				got := sumSquaresScalar(in)
+				if got != want {
+					b.Fatalf("scalar sum mismatch: got %d, want %d", got, want)
+				}
+				sink += got
 			}
 		})
 		b.Run(fmt.Sprintf("%dB/GoSIMD", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
 			for i := 0; i < b.N; i++ {
-				sink += sumSquaresSIMD(in)
+				got := sumSquaresSIMD(in)
+				if got != want {
+					b.Fatalf("simd sum mismatch: got %d, want %d", got, want)
+				}
+				sink += got
 			}
 		})
-		b.Run(fmt.Sprintf("%dB/Gusset", n), func(b *testing.B) {
-			b.SetBytes(int64(n))
-			if n+1 <= 4096 {
+		if n+1 <= 4096 {
+			b.Run(fmt.Sprintf("%dB/Gusset", n), func(b *testing.B) {
+				b.SetBytes(int64(n))
 				payload := append([]byte{10}, in...)
+				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					if _, err := h.Call(ctx, payload); err != nil {
+					out, err := h.Call(ctx, payload)
+					if err != nil {
 						b.Fatal(err)
 					}
+					got, err := verifySumSquaresOut(out, want)
+					if err != nil {
+						b.Fatal(err)
+					}
+					sink += got
 				}
-				return
+			})
+			continue
+		}
+
+		// Symmetric copy-included arm: input bytes start in Go memory and are
+		// copied into a reusable Rust Buffer on every iteration, matching the
+		// input ownership of GoScalar and GoSIMD.
+		b.Run(fmt.Sprintf("%dB/GussetCopy", n), func(b *testing.B) {
+			b.SetBytes(int64(n))
+			buf, err := h.NewBuffer(n + 1)
+			if err != nil {
+				b.Fatal(err)
 			}
-			// Filled once: the Buffer is the zero-copy input path, so the
-			// measurement is the round trip plus the Rust kernel.
+			defer buf.Free()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				bb := buf.Bytes()
+				bb[0] = 10
+				copy(bb[1:], in)
+				t, err := h.Submit(ctx, buf)
+				if err != nil {
+					b.Fatal(err)
+				}
+				out, err := h.Wait(ctx, t)
+				if err != nil {
+					b.Fatal(err)
+				}
+				got, err := verifySumSquaresOut(out, want)
+				if err != nil {
+					b.Fatal(err)
+				}
+				sink += got
+			}
+		})
+
+		// Zero-copy arm: input bytes already live in a pre-filled Rust Buffer,
+		// so the measurement is the round trip plus the Rust kernel.
+		b.Run(fmt.Sprintf("%dB/GussetZeroCopy", n), func(b *testing.B) {
+			b.SetBytes(int64(n))
 			buf, err := h.NewBuffer(n + 1)
 			if err != nil {
 				b.Fatal(err)
@@ -206,9 +297,15 @@ func BenchmarkSumSquares(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if _, err := h.Wait(ctx, t); err != nil {
+				out, err := h.Wait(ctx, t)
+				if err != nil {
 					b.Fatal(err)
 				}
+				got, err := verifySumSquaresOut(out, want)
+				if err != nil {
+					b.Fatal(err)
+				}
+				sink += got
 			}
 		})
 	}

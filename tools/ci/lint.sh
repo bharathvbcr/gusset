@@ -158,7 +158,7 @@ step_govulncheck() {
 
 # Forbidden-pattern audit (R13 and the GODEBUG ban).
 #
-# Scoped to tracked Go and Rust sources: grepping the whole tree matched the
+# Scoped to tracked *.go, *.rs, and go.mod files: grepping the whole tree matched the
 # rules as written in AGENTS.md and docs/PLAN.md, and failed on every commit. A
 # gate that can never pass trains people to ignore a red job.
 #
@@ -181,7 +181,7 @@ step_forbidden_patterns() {
 	# looked like a clean tree. Anything above 1 is now a FAIL.
 	check() {
 		rc=0
-		hits=$(git grep -nF -e "$1" -- '*.go' '*.rs') || rc=$?
+		hits=$(git grep -nF -e "$1" -- '*.go' '*.rs' ':(glob)**/go.mod') || rc=$?
 		if [ "$rc" -gt 1 ]; then
 			echo "::error::the forbidden-pattern audit could not search for '$1' (git grep exit $rc); it did not run"
 			fail=1
@@ -198,6 +198,7 @@ step_forbidden_patterns() {
 	}
 	check '//go:linkname' 'linkname forbidden (R13)'
 	check 'asmcgocall' 'asmcgocall forbidden (R13)' code-only
+	check 'purego' 'purego forbidden (R13)' code-only
 	check 'cgocheck=0' 'GODEBUG cgocheck=0 forbidden'
 	check 'invalidptr=0' 'GODEBUG invalidptr=0 forbidden'
 	# //nolint is golangci-lint syntax; staticcheck ignores it, so the
@@ -217,6 +218,18 @@ step_forbidden_patterns() {
 # Each must yield exactly one x.y.z: an input this cannot read is a FAIL, not a
 # match nobody checked.
 #
+# vp_semver_le <a> <b>: true when x.y.z triple <a> <= <b>.
+vp_semver_le() {
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		split(a, x, "."); split(b, y, ".");
+		for (i = 1; i <= 3; i++) {
+			if (x[i] + 0 < y[i] + 0) exit 0;
+			if (x[i] + 0 > y[i] + 0) exit 1;
+		}
+		exit 0;
+	}'
+}
+
 # vp_check <what> <values>: <values> is what the input said, one per line.
 vp_check() {
 	vp_n=$(printf '%s' "$2" | grep -c '')
@@ -229,7 +242,7 @@ vp_check() {
 		return 1
 	fi
 	if [ -n "$vp_want" ] && [ "$2" != "$vp_want" ]; then
-		echo "::error::version-parity: $1 says $2, Cargo.toml says $vp_want"
+		echo "::error::version-parity: $1 says $2, expected $vp_want"
 		return 1
 	fi
 	echo "  $1: $2"
@@ -242,13 +255,42 @@ step_version_parity() {
 			return 1
 		fi
 	done
+	vp_release_tag=0
+	if [ "${GITHUB_REF_TYPE:-}" = "tag" ] || [ "${GUSSET_RELEASE_TAG:-0}" = "1" ]; then
+		vp_release_tag=1
+	fi
 	vp_want=""
 	vp_cargo=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
-	vp_check "Cargo.toml [workspace.package] version" "$vp_cargo" || return 1
-	vp_want=$vp_cargo
+	vp_cargo_n=$(printf '%s' "$vp_cargo" | grep -c '')
+	if [ "$vp_cargo_n" -ne 1 ]; then
+		echo "::error::version-parity: Cargo.toml [workspace.package] version: found $vp_cargo_n values, want exactly one"
+		return 1
+	fi
+	vp_is_dev=0
+	if printf '%s\n' "$vp_cargo" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-dev$'; then
+		if [ "$vp_release_tag" -eq 1 ]; then
+			echo "::error::version-parity: release tag cannot use pre-release version '$vp_cargo'"
+			return 1
+		fi
+		vp_is_dev=1
+		echo "  Cargo.toml [workspace.package] version: $vp_cargo (pre-release dev branch)"
+	else
+		vp_check "Cargo.toml [workspace.package] version" "$vp_cargo" || return 1
+		vp_want=$vp_cargo
+	fi
 	fail=0
-	vp_check "CHANGELOG.md newest release heading" \
-		"$(grep -E '^## \[[0-9]' CHANGELOG.md | head -n 1 | sed 's/^## \[\([^]]*\)\].*/\1/')" || fail=1
+	vp_changelog=$(grep -E '^## \[[0-9]' CHANGELOG.md | head -n 1 | sed 's/^## \[\([^]]*\)\].*/\1/')
+	if [ "$vp_is_dev" -eq 1 ]; then
+		vp_check "CHANGELOG.md newest release heading" "$vp_changelog" || return 1
+		vp_cargo_base=${vp_cargo%-dev}
+		if ! vp_semver_le "$vp_changelog" "$vp_cargo_base"; then
+			echo "::error::version-parity: CHANGELOG.md newest release ($vp_changelog) is ahead of Cargo.toml ($vp_cargo)"
+			return 1
+		fi
+		vp_want=$vp_changelog
+	else
+		vp_check "CHANGELOG.md newest release heading" "$vp_changelog" || fail=1
+	fi
 	# shellcheck disable=SC2016
 	vp_check "SECURITY.md supported row" \
 		"$(sed -n 's/^| *`v\([^`]*\)` *| *:white_check_mark: *|.*/\1/p' SECURITY.md)" || fail=1
