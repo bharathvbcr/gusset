@@ -1,0 +1,87 @@
+name: Probe arm64 TSan startup
+
+# Temporary: measures why every TSan binary dies with SIGSEGV on
+# ubuntu-24.04-arm before libtest prints a line. Removed before this branch
+# becomes a pull request.
+on:
+  push:
+    branches: [fix/nightly-arm64-tsan]
+    paths: [.github/workflows/probe-arm64-tsan.yml]
+
+permissions:
+  contents: read
+
+env:
+  RUST_NIGHTLY: nightly-2026-12-18
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: rust-src, llvm-tools
+      - name: Host facts
+        run: |
+          uname -a
+          getconf PAGESIZE
+          cat /proc/sys/vm/mmap_rnd_bits /proc/sys/kernel/randomize_va_space
+          grep -m1 -i features /proc/cpuinfo
+          tail -n 3 /proc/self/maps
+          command -v gdb || true
+      - name: Build
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          set -euo pipefail
+          cargo new --vcs none "$RUNNER_TEMP/hello"
+          (cd "$RUNNER_TEMP/hello" && cargo build -Zbuild-std --target aarch64-unknown-linux-gnu)
+          cp "$(find "$RUNNER_TEMP/hello/target" -type f -name hello -perm -u+x | head -1)" "$RUNNER_TEMP/hello.bin"
+          cargo test --locked -p gusset -Zbuild-std --target aarch64-unknown-linux-gnu \
+            --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          jq -r 'select(.executable != null) | .executable' "$RUNNER_TEMP/build.json" | tail -1 > "$RUNNER_TEMP/lib.path"
+          cat "$RUNNER_TEMP/lib.path"
+      - name: Crash counts by ASLR setting
+        run: |
+          set -u
+          lib=$(cat "$RUNNER_TEMP/lib.path")
+          count() { # label, command...
+            label=$1; shift; ok=0; bad=0; last=
+            for _ in $(seq 20); do
+              if "$@" > "$RUNNER_TEMP/out" 2>&1; then ok=$((ok+1)); else last=$?; bad=$((bad+1)); fi
+            done
+            echo "$label: ok=$ok failed=$bad last_status=${last:-0}"
+            head -c 600 "$RUNNER_TEMP/out"; echo
+          }
+          orig=$(cat /proc/sys/vm/mmap_rnd_bits)
+          for bits in "$orig" 32 30 28 24 18; do
+            sudo sysctl -w "vm.mmap_rnd_bits=$bits" || continue
+            count "hello bits=$bits" "$RUNNER_TEMP/hello.bin"
+            count "lib --list bits=$bits" "$lib" --list
+          done
+          sudo sysctl -w "vm.mmap_rnd_bits=$orig"
+          count "hello setarch -R" setarch -R "$RUNNER_TEMP/hello.bin"
+          count "lib --list setarch -R" setarch -R "$lib" --list
+      - name: Where it crashes
+        if: always()
+        run: |
+          set -u
+          command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null
+          lib=$(cat "$RUNNER_TEMP/lib.path")
+          for off in off on; do
+            for b in "$RUNNER_TEMP/hello.bin" "$lib"; do
+              echo "== $b disable-randomization $off"
+              gdb -batch -ex "set disable-randomization $off" -ex run -ex bt -ex 'info registers pc sp' \
+                -ex 'x/4i $pc' -ex 'info proc mappings' --args "$b" --list 2>&1 | tail -n 70
+            done
+          done
+      - name: Lib suite without ASLR
+        if: always()
+        run: |
+          setarch -R "$(cat "$RUNNER_TEMP/lib.path")" \
+            --skip pool::tests::respawn_and_failed_open_release_threads_and_mappings 2>&1 | tail -n 60
