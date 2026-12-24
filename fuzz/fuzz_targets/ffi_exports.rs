@@ -18,6 +18,7 @@
 //! life and the loop opens a fresh one after all scoped threads have joined, so
 //! a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
+// libfuzzer_sys::fuzz_target! expands to Result::expect, which root clippy.toml forbids in FFI code.
 #![allow(unsafe_code, clippy::disallowed_methods)]
 
 use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};

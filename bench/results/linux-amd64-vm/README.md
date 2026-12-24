@@ -273,7 +273,7 @@ At 1 MiB on this host, median throughput is **1.74 GB/s** for Go scalar, **3.15 
 ## Reproduce
 
 ```sh
-make build && cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+make build && cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
 RECORD_DIR=. RECORD_PKG=./bench bench/record.sh OUT.txt 1s 8 'GussetCallNoop$' …
 bench/record.sh bench/results/linux-amd64-vm/transport-after.txt 1s 6 \
   CrossoverSerial/RawCgo CrossoverSerial/Gusset CrossoverParallel/RawCgo CrossoverParallel/Gusset

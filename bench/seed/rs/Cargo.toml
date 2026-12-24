@@ -2,12 +2,13 @@
 name = "ffibench"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
 rust-version = "1.100"
+publish = false
+license.workspace = true
+
 [lib]
 crate-type = ["staticlib"]
-[profile.release]
-panic = "unwind"
-opt-level = 3
 
-[workspace]
+# Not the workspace lints: this crate reproduces the seed document's code as
+# written, unsafe blocks without SAFETY comments included.
+[lints]

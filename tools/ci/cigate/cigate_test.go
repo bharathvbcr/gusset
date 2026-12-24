@@ -115,7 +115,6 @@ func TestDiscoverStandaloneCargoManifestsInRepo(t *testing.T) {
 		"Cargo.toml",
 		"bench/r14/engine_a/Cargo.toml",
 		"bench/r14/engine_b/Cargo.toml",
-		"bench/seed/rs/Cargo.toml",
 		"bench/wasm/rs/Cargo.toml",
 		"examples/uniffi_bindgen_go/rust/Cargo.toml",
 		"fuzz/Cargo.toml",
