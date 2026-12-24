@@ -57,7 +57,7 @@ func TestMultiTargetAndModuleWideR5(t *testing.T) {
 			"c/c.go": bare("c", "eng_c"),
 		})
 		code, out := vet(root, "a")
-		if code != 1 || !strings.Contains(out, "missing '#cgo noescape eng_c'") {
+		if code != 3 || !strings.Contains(out, "missing '#cgo noescape eng_c'") {
 			t.Fatalf("exit %d, unannotated call in an unnamed package not reported:\n%s", code, out)
 		}
 	})
@@ -68,7 +68,7 @@ func TestMultiTargetAndModuleWideR5(t *testing.T) {
 			"b/b.go": bare("b", "eng_b"), "b/exports.txt": "eng_b\n",
 		})
 		code, out := vet(root, "a", "b")
-		if n := strings.Count(out, "missing '#cgo noescape eng_b'"); code != 1 || n != 1 {
+		if n := strings.Count(out, "missing '#cgo noescape eng_b'"); code != 3 || n != 1 {
 			t.Fatalf("exit %d, violation reported %d times, want once:\n%s", code, n, out)
 		}
 	})
@@ -82,7 +82,7 @@ func TestMultiTargetAndModuleWideR5(t *testing.T) {
 			t.Fatalf("libc call reported against an inferred list:\n%s", out)
 		}
 		write(t, filepath.Join(root, "a"), "exports.txt", "eng_a\n")
-		if code, out := vet(root, "a"); code != 1 || !strings.Contains(out, "unlisted C.floor") {
+		if code, out := vet(root, "a"); code != 3 || !strings.Contains(out, "unlisted C.floor") {
 			t.Fatalf("exit %d, call missing from exports.txt not reported:\n%s", code, out)
 		}
 	})

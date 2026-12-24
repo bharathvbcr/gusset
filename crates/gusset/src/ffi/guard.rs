@@ -1,13 +1,13 @@
 //! Panic firewall and FFI boundary guard (R1, R2, R3).
 #![allow(unsafe_code)]
 
-use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
+use super::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FfiStatus};
 use crate::pool::PoolError;
 use std::cell::UnsafeCell;
 use std::hash::{Hash, Hasher};
-use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::thread::{self, ThreadId};
 
@@ -216,6 +216,15 @@ unsafe impl<K: Send> Sync for PanicSlot<K> {}
 struct PanicLocationTable<K, const N: usize> {
     slots: [PanicSlot<K>; N],
     next_seq: AtomicU64,
+    /// One past the highest slot index ever written; never lowered.
+    ///
+    /// Every FFI call and every worker job clears its thread's location, so
+    /// [`take_raw`](Self::take_raw) must not walk `N` slots to find nothing.
+    /// It scans `..used`, which is empty until something panics. The writer
+    /// raises it before publishing its slot, and only the recording thread
+    /// looks its key up, so `Relaxed` is enough: a thread always sees its own
+    /// write.
+    used: AtomicUsize,
 }
 
 impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
@@ -223,6 +232,7 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
         Self {
             slots: [const { PanicSlot::new() }; N],
             next_seq: AtomicU64::new(1),
+            used: AtomicUsize::new(0),
         }
     }
 
@@ -232,13 +242,14 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
 
     fn try_write_slot(
         &self,
-        slot: &PanicSlot<K>,
+        idx: usize,
         expected_state: u8,
         key: K,
         tag: u64,
         file: &str,
         line: u32,
     ) -> bool {
+        let slot = &self.slots[idx];
         if slot
             .state
             .compare_exchange(
@@ -260,6 +271,7 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
         }
         slot.key_tag.store(tag, Ordering::Relaxed);
         slot.seq.store(self.next_seq(), Ordering::Relaxed);
+        self.used.fetch_max(idx + 1, Ordering::Relaxed);
         slot.state.store(SLOT_READY, Ordering::Release);
         true
     }
@@ -295,8 +307,7 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
                     // SAFETY: we exclusively own `slot.data` in `SLOT_READING`.
                     let matched = unsafe { (*slot.data.get()).key == Some(key) };
                     if matched {
-                        // SAFETY: we still exclusively own `slot.data` in `SLOT_READING`
-                        // until `slot.state` is released back to `SLOT_READY` below.
+                        // SAFETY: we still exclusively own `slot.data` in `SLOT_READING`.
                         unsafe {
                             let data = &mut *slot.data.get();
                             data.line = line;
@@ -316,13 +327,13 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
         }
 
         if let Some(idx) = first_empty {
-            if self.try_write_slot(&self.slots[idx], SLOT_EMPTY, key, tag, file, line) {
+            if self.try_write_slot(idx, SLOT_EMPTY, key, tag, file, line) {
                 return;
             }
             // Another thread claimed `idx`; try any remaining empty slot once.
-            for slot in &self.slots {
+            for (idx, slot) in self.slots.iter().enumerate() {
                 if slot.state.load(Ordering::Relaxed) == SLOT_EMPTY
-                    && self.try_write_slot(slot, SLOT_EMPTY, key, tag, file, line)
+                    && self.try_write_slot(idx, SLOT_EMPTY, key, tag, file, line)
                 {
                     return;
                 }
@@ -330,14 +341,18 @@ impl<K: Copy + Eq + Hash, const N: usize> PanicLocationTable<K, N> {
         }
 
         if let Some((idx, _)) = oldest {
-            let _ = self.try_write_slot(&self.slots[idx], SLOT_READY, key, tag, file, line);
+            let _ = self.try_write_slot(idx, SLOT_READY, key, tag, file, line);
         }
     }
 
     /// Takes and removes the recorded raw location for `key` without allocating.
     fn take_raw(&self, key: K) -> Option<([u8; MAX_PANIC_FILE_BYTES], usize, u32)> {
+        let used = self.used.load(Ordering::Relaxed);
+        if used == 0 {
+            return None;
+        }
         let tag = key_tag(&key);
-        for slot in &self.slots {
+        for slot in &self.slots[..used] {
             if slot.state.load(Ordering::Acquire) != SLOT_READY {
                 continue;
             }
@@ -1215,6 +1230,32 @@ mod tests {
         }
     }
 
+    /// Every FFI call and every job clears its thread's location first, so the
+    /// lookup must cost nothing until something panics. Walking all 256 slots
+    /// each time made every call about 10% slower (R15).
+    #[test]
+    fn a_lookup_scans_only_slots_that_have_been_used() {
+        let table: PanicLocationTable<u64, 4> = PanicLocationTable::new();
+        assert!(table.take_raw(1).is_none());
+        assert_eq!(table.used.load(Ordering::Relaxed), 0);
+
+        // A recorded and taken location frees its slot for the next one.
+        for k in 1u64..=20 {
+            table.record(k, "a.rs", k as u32);
+            assert!(table.take_raw(k).is_some());
+        }
+        assert_eq!(table.used.load(Ordering::Relaxed), 1);
+
+        // Three live at once: all are found, whichever order they are taken in.
+        for k in 1u64..=3 {
+            table.record(k, "a.rs", k as u32);
+        }
+        assert_eq!(table.used.load(Ordering::Relaxed), 3);
+        for k in [3u64, 1, 2] {
+            assert!(table.take_raw(k).is_some(), "key {k} not found");
+        }
+    }
+
     #[test]
     fn guarded_status_falls_back_to_null_message_and_frees_safely() {
         install_panic_hook();
@@ -1236,9 +1277,9 @@ mod tests {
             "secondary panic location must be cleared"
         );
         // Safe to pass to gusset_status_free multiple times (R4).
-        // SAFETY: `st` is a valid stack `FfiStatus` with a null message.
+        // SAFETY: `st` was initialized above by this test.
         unsafe { gusset_status_free(&mut st) };
-        // SAFETY: `st` remains a valid stack `FfiStatus` with a null message.
+        // SAFETY: a second free is a no-op: the first cleared `st`.
         unsafe { gusset_status_free(&mut st) };
 
         // 2. Panicking Drop payload thrown by builder is also contained.
@@ -1261,7 +1302,7 @@ mod tests {
             take_panic_location().is_none(),
             "drop bomb panic location must be cleared"
         );
-        // SAFETY: `st` is a valid stack `FfiStatus` with a null message.
+        // SAFETY: `st` was initialized above and is freed exactly once here.
         unsafe { gusset_status_free(&mut st) };
     }
 

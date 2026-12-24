@@ -13,11 +13,14 @@ and after. `benchplot` refuses a file without one, and refuses a recording whose
 arms disagree about how long the same Rust loop takes. This page lists what that
 leaves out at the end.
 
-Two hosts are recorded, and charts from different hosts are not comparable:
+Three hosts are recorded, and charts from different hosts are not comparable:
 
 - **darwin/arm64** — Apple M5 Pro, 18 cores. The suite and the crossover and
   thread-pressure files are Go 1.27.2, Rust 1.99.0; the concurrency sweep is
   Go 1.27.1, Rust 1.98.0.
+- **Linux x86-64** — 4 vCPU Xeon @ 2.30 GHz, Go 1.27.0, Rust 1.100.1. The
+  crossover, concurrency and thread-pressure files under
+  `bench/results/crossover/linux-amd64/`, with three extra baselines.
 - **linux/amd64 VM** — 4 vCPU Xeon, Go 1.27.1, Rust 1.98.1. Its "before" files
   are the original `main`; its "after" files are the spin-then-park completion
   path. Compare a before bar with its after bar, never a VM bar with a darwin one.
@@ -44,6 +47,11 @@ read it.
 
 ![Serial and parallel cost against work size](img/crossover.svg)
 
+On Linux x86-64 the sweep also has a pure-Go arm, raw cgo behind a channel
+semaphore (SemCgo), and an out-of-process arm (IsolateIPC):
+
+![Serial and parallel cost against work size on Linux x86-64](img/crossover-linux-amd64.svg)
+
 The same crossover sweep on the 4-vCPU Linux VM (`bench/results/linux-amd64-vm/transport-after.txt`,
 certified via `bench/record.sh` and passing the 10% arm calibration tolerance):
 
@@ -57,6 +65,12 @@ concurrency, Gusset's tracks the pool.
 ![OS threads on darwin](img/threads.svg)
 
 ![Peak resident memory on darwin](img/memory.svg)
+
+On Linux x86-64, with the SemCgo arm:
+
+![OS threads on Linux x86-64](img/threads-linux-amd64.svg)
+
+![Peak resident memory on Linux x86-64](img/memory-linux-amd64.svg)
 
 The same sweep on the Linux VM. The thread bound is there too, and its cost in
 wall time is the next chart.
@@ -89,13 +103,15 @@ samples per level, is the better evidence for the before/after comparison.
 
 ![Peak threads at 512 in flight](img/thread-pressure.svg)
 
+![Peak threads at 512 in flight, with SemCgo, on Linux x86-64](img/thread-pressure-linux-amd64.svg)
+
 ## Every benchmark in the tree
 
 | Benchmark | Where it is defined | Chart |
 | --- | --- | --- |
 | `GussetCallNoop`, `GussetCallParallel`, `GussetSubmitWait`, `GussetBufferLarge`, `GussetBufferLargeZeroCopy`, `ChannelHop` | `bench/bench_test.go` | darwin suite, VM suite. `GussetCallNoop` at GOMAXPROCS 2-8 across three builds: tables only, see below |
-| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin), crossover (VM) |
-| `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
+| `CrossoverSerial`, `CrossoverParallel` | `bench/seed/go/crossover_test.go` | crossover (darwin), crossover (Linux x86-64), crossover (VM) |
+| `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin, Linux x86-64); threads, memory, wall time (VM) |
 | `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
 | `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: not charted |
 | `SumSquares` (Go scalar, Go SIMD, GussetCopy, GussetZeroCopy) | `bench/simd_crossover_test.go` | generated tables in `docs/choosing.md` and `bench/results/linux-amd64-vm/README.md` (`simd-sse2.txt`, `simd-native.txt`, `simd-ring-multiversion.txt`) |
@@ -130,6 +146,10 @@ tables rather than gallery SVGs. `simd-sse2.txt`, `simd-native.txt`,
 `bench/record.sh` and rendered as generated tables with 95% confidence intervals
 in [`docs/choosing.md`](choosing.md) and
 [`bench/results/linux-amd64-vm/README.md`](../bench/results/linux-amd64-vm/README.md).
+
+`transport-pair-go1.27.0-rust1.100.1.txt` there is a certified raw-cgo-and-Gusset
+run, recorded 22 minutes before the five-transport one that is charted. It is kept
+as a second sample and not drawn.
 
 **Never recorded.** `CallNoopBare`/`CallNoopTraced`, the `esc` pair and the r14
 host have no committed output at all.

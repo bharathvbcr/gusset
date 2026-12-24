@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // header is the per-section preamble benchstat prints above each unit's rows.
@@ -167,5 +168,23 @@ func TestResultsFile(t *testing.T) {
 	}
 	if _, err := resultsFile(dir, []string{filepath.Join(dir, "missing.txt")}); err == nil {
 		t.Error("a results file that does not exist was accepted")
+	}
+}
+
+func TestRunBenchstatTimeout(t *testing.T) {
+	binDir := t.TempDir()
+	stub := filepath.Join(binDir, "benchstat")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexec sleep 10\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	old := benchstatTimeout
+	benchstatTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { benchstatTimeout = old })
+
+	_, err := runBenchstat("unused.txt")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("runBenchstat on hanging binary: err = %v, want timeout error", err)
 	}
 }
