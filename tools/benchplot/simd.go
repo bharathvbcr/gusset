@@ -1,8 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
@@ -31,6 +34,112 @@ func loadSIMDFiles() (multi, native, sse2 *benchfile.File) {
 	native = mustLoadFile(filepath.Join(vmResultsDir, "simd-native.txt"))
 	sse2 = mustLoadFile(filepath.Join(vmResultsDir, "simd-sse2.txt"))
 	return multi, native, sse2
+}
+
+func loadSIMDCopyInFile() *benchfile.File {
+	copyInPath := mustOne(vmResultsDir, "simd-copyin-*.txt")
+	return mustLoadFile(copyInPath)
+}
+
+// discoverSIMDSizes extracts the ascending byte sizes recorded in a
+// BenchmarkSumSquares results file.
+func discoverSIMDSizes(m map[string][]benchfile.Sample) []simdSize {
+	const pre = "BenchmarkSumSquares/"
+	seen := map[int]bool{}
+	var out []simdSize
+	for name := range m {
+		if !strings.HasPrefix(name, pre) {
+			continue
+		}
+		rest := strings.TrimPrefix(name, pre)
+		sizePart, _, ok := strings.Cut(rest, "/")
+		if !ok || !strings.HasSuffix(sizePart, "B") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(sizePart, "B"))
+		if err != nil || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, simdSize{bytes: n, label: fmtBytesLabel(n)})
+	}
+	slices.SortFunc(out, func(a, b simdSize) int { return cmp.Compare(a.bytes, b.bytes) })
+	if len(out) == 0 {
+		fatal(fmt.Errorf("no BenchmarkSumSquares rows found in SIMD results file"))
+	}
+	return out
+}
+
+func fmtBytesLabel(n int) string {
+	switch {
+	case n >= 1<<20 && n%(1<<20) == 0:
+		return fmt.Sprintf("%d MiB", n/(1<<20))
+	case n >= 1<<10 && n%(1<<10) == 0:
+		return fmt.Sprintf("%d KiB", n/(1<<10))
+	case n >= 1000 && n%1000 == 0:
+		return fmt.Sprintf("%d KB", n/1000)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func hasSIMDArm(m map[string][]benchfile.Sample, sizes []simdSize, arm string) bool {
+	for _, s := range sizes {
+		if _, ok := m[fmt.Sprintf("BenchmarkSumSquares/%dB/%s", s.bytes, arm)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// renderSIMDTable renders one BenchmarkSumSquares results file as a Markdown
+// table with median + min–max spread and a provenance caption. When the file
+// includes GussetCopyIn, both zero-copy buffer reuse and per-call copy-in
+// columns are emitted.
+func renderSIMDTable(f *benchfile.File, heading, gussetLabel string) string {
+	m := f.ByName
+	sizes := discoverSIMDSizes(m)
+	hasCopyIn := hasSIMDArm(m, sizes, "GussetCopyIn")
+
+	var b strings.Builder
+	b.WriteString("\n" + heading + "\n\n")
+	if hasCopyIn {
+		b.WriteString(fmt.Sprintf("| Input | Go scalar | Go SIMD | %s | Gusset → Rust (copy-in) |\n", gussetLabel))
+		b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+	} else {
+		b.WriteString(fmt.Sprintf("| Input | Go scalar | Go SIMD | %s |\n", gussetLabel))
+		b.WriteString("| --- | ---: | ---: | ---: |\n")
+	}
+
+	var flagged []highSpreadNote
+	checkFlag := func(name string, st sampleStats) string {
+		if st.isHighSpread() {
+			flagged = append(flagged, highSpreadNote{name: name, stats: st})
+		}
+		return fmtDurSpread(st)
+	}
+
+	for _, sz := range sizes {
+		scalarName := fmt.Sprintf("BenchmarkSumSquares/%dB/GoScalar", sz.bytes)
+		simdName := fmt.Sprintf("BenchmarkSumSquares/%dB/GoSIMD", sz.bytes)
+		gusName := fmt.Sprintf("BenchmarkSumSquares/%dB/Gusset", sz.bytes)
+
+		sc := checkFlag(scalarName, mustStats(m, scalarName, "ns/op"))
+		si := checkFlag(simdName, mustStats(m, simdName, "ns/op"))
+		gu := checkFlag(gusName, mustStats(m, gusName, "ns/op"))
+		if hasCopyIn {
+			ciName := fmt.Sprintf("BenchmarkSumSquares/%dB/GussetCopyIn", sz.bytes)
+			ci := checkFlag(ciName, mustStats(m, ciName, "ns/op"))
+			b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n", sz.label, sc, si, gu, ci))
+		} else {
+			b.WriteString(fmt.Sprintf("| %s | %s | %s | %s |\n", sz.label, sc, si, gu))
+		}
+	}
+	b.WriteString("\n" + formatCaption(extractProvenance(f)))
+	if len(flagged) > 0 {
+		b.WriteString(renderHighSpreadNote(flagged))
+	}
+	return b.String()
 }
 
 // renderSIMDBlock renders the generated SIMD comparison tables (with 95% CIs)
@@ -64,6 +173,9 @@ func renderSIMDBlock(multi, native, sse2 *benchfile.File) string {
 			b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n",
 				sz.label, goScalar, goSIMD, gusCopy, gusZero))
 		}
+	}
+	if multi.Path != "" {
+		b.WriteString("\n" + formatCaption(extractProvenance(multi)))
 	}
 
 	// Derive 1 MiB throughput directly from the committed medians.
@@ -105,6 +217,9 @@ func renderSIMDBlock(multi, native, sse2 *benchfile.File) string {
 				mustDurCI(nm, prefix+mode.bench, "ns/op"),
 				mustDurCI(mm, prefix+mode.bench, "ns/op")))
 		}
+	}
+	if sse2.Path != "" && native.Path != "" && multi.Path != "" {
+		b.WriteString("\n" + formatCaption(extractProvenance(sse2), extractProvenance(native), extractProvenance(multi)))
 	}
 
 	return b.String()

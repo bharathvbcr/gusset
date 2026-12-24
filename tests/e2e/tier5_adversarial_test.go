@@ -40,13 +40,13 @@ func TestTier5_Adversarial_AsyncCancellation_RingSaturationStorm(t *testing.T) {
 	var throttledCount atomic.Int64
 
 	var wg sync.WaitGroup
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
 			rng := rand.New(rand.NewPCG(uint64(gid)*7919+1, 1))
 
-			for i := 0; i < iterationsPerGoroutine; i++ {
+			for i := range iterationsPerGoroutine {
 				var ctx context.Context
 				var cancel context.CancelFunc
 
@@ -266,7 +266,7 @@ func closeRaceNamedError(err error) bool {
 // handle held must be back at the baseline once everything has returned.
 func TestTier5_Adversarial_HandleCloseRaces_InFlightTickets(t *testing.T) {
 	var echoes, otherOK, namedErrors int
-	for iteration := 0; iteration < 8; iteration++ {
+	for iteration := range 8 {
 		baselineLive := livebytes.Quiesce(t)
 		h, err := gusset.Open(
 			gusset.WithPoolSize(4),
@@ -291,7 +291,7 @@ func TestTier5_Adversarial_HandleCloseRaces_InFlightTickets(t *testing.T) {
 			mu.Unlock()
 		}
 
-		for c := 0; c < numCallers; c++ {
+		for c := range numCallers {
 			wg.Add(1)
 			go func(cid int) {
 				defer wg.Done()
@@ -509,11 +509,11 @@ func TestTier5_Adversarial_BufferBudget_ExtremeBoundaryAndRaces(t *testing.T) {
 	var budgetRejections atomic.Int64
 
 	var wg sync.WaitGroup
-	for r := 0; r < numRacers; r++ {
+	for r := range numRacers {
 		wg.Add(1)
 		go func(racerID int) {
 			defer wg.Done()
-			for round := 0; round < roundsPerRacer; round++ {
+			for round := range roundsPerRacer {
 				buf, err := h.NewBuffer(16 * 1024)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
@@ -570,7 +570,7 @@ func TestTier5_Adversarial_PanicFirewall_DeepStressAndDropBombs(t *testing.T) {
 	var siblingOps atomic.Int64
 	var siblingWg sync.WaitGroup
 
-	for s := 0; s < 4; s++ {
+	for s := range 4 {
 		siblingWg.Add(1)
 		go func(sid int) {
 			defer siblingWg.Done()
@@ -833,11 +833,11 @@ func TestTier5_Adversarial_ConcurrentGarbageCollectionStress(t *testing.T) {
 	const buffersPerGoroutine = 50
 
 	var wg sync.WaitGroup
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			for i := 0; i < buffersPerGoroutine; i++ {
+			for i := range buffersPerGoroutine {
 				buf, err := h.NewBuffer(1024)
 				if err != nil {
 					t.Errorf("goroutine %d: NewBuffer error: %v", gid, err)
@@ -915,11 +915,11 @@ func TestTier5_Adversarial_MassiveConcurrentWorkersAndOpcodeRouting(t *testing.T
 	var invalidOps atomic.Int64
 
 	var wg sync.WaitGroup
-	for w := 0; w < numWorkers; w++ {
+	for w := range numWorkers {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
-			for i := 0; i < opsPerWorker; i++ {
+			for i := range opsPerWorker {
 				if (wid+i)%4 == 0 {
 					// Invalid opcode: must return error without poisoning handle
 					ctxInvalid := gusset.ContextWithOpcode(ctx, 99990+uint32(wid%10))

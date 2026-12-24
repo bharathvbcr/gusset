@@ -31,7 +31,7 @@ func TestCallAllocatesOnlyItsResult(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 	in := []byte{0}
-	for i := 0; i < 100; i++ { // warm the free list and the maps
+	for range 100 { // warm the free list and the maps
 		if _, err := h.Call(ctx, in); err != nil {
 			t.Fatal(err)
 		}
@@ -86,12 +86,12 @@ func TestReusedWaitChansNeverCrossDeliver(t *testing.T) {
 	var wg sync.WaitGroup
 	var ok, expired atomic.Int64
 	errs := make(chan error, 32)
-	for g := 0; g < 32; g++ {
+	for g := range 32 {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
 			rng := rand.New(rand.NewPCG(uint64(g), 1))
-			for i := 0; i < 400; i++ {
+			for i := range 400 {
 				// Mode 0 echoes its input, so the payload identifies the call.
 				in := make([]byte, 1+rng.IntN(40))
 				for j := range in {
@@ -199,7 +199,7 @@ func TestWaitDeadlineBranchesRecycleTheirChannel(t *testing.T) {
 	const rounds = 50
 	for _, raced := range []bool{true, false} {
 		racedHits := 0
-		for round := 0; round < rounds; round++ {
+		for range rounds {
 			s := fakeWaitState(ticket)
 			ctx, cancel := context.WithCancel(context.Background())
 			type out struct {
@@ -355,7 +355,7 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 		var guard sync.RWMutex // Bytes views are valid only until Close
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
-		for g := 0; g < 12; g++ {
+		for g := range 12 {
 			wg.Add(1)
 			go func(seed uint64) {
 				defer wg.Done()
@@ -720,7 +720,7 @@ func TestSerialCall_HandsOffWithoutScheduling(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 	in := []byte{0}
-	for i := 0; i < 200; i++ { // past the first-call and refresh paths
+	for range 200 { // past the first-call and refresh paths
 		if _, err := h.Call(ctx, in); err != nil {
 			t.Fatal(err)
 		}
@@ -728,7 +728,7 @@ func TestSerialCall_HandsOffWithoutScheduling(t *testing.T) {
 
 	const calls = 4000
 	before := schedTransitions(t)
-	for i := 0; i < calls; i++ {
+	for range calls {
 		if _, err := h.Call(ctx, in); err != nil {
 			t.Fatal(err)
 		}
@@ -888,7 +888,7 @@ func TestPollResult_Gates(t *testing.T) {
 	newState := func(procs int, inFlight int) *handleState {
 		s := &handleState{sem: make(chan struct{}, 4)}
 		s.quietProcs.Store(quietAt(procs))
-		for i := 0; i < inFlight; i++ {
+		for range inFlight {
 			s.sem <- struct{}{}
 		}
 		return s
@@ -950,7 +950,7 @@ func TestPollResult_Gates(t *testing.T) {
 // failed under cgocheck2 on a loaded host (258 us past a cancelled context).
 func minElapsed(n int, f func()) time.Duration {
 	best := time.Duration(1<<63 - 1)
-	for i := 0; i < n; i++ {
+	for range n {
 		start := time.Now()
 		f()
 		if d := time.Since(start); d < best {

@@ -85,7 +85,7 @@ func TestZeroCopyEgress_WaitBufferAddCleanupFreesOnGC(t *testing.T) {
 
 	// Create and abandon 10 buffers in an inner function
 	abandonBuffers := func() {
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			ticket, err := h.Submit(ctx, []byte{0, 1, 2, 3})
 			if err != nil {
 				t.Fatalf("Submit %d failed: %v", i, err)
@@ -295,11 +295,11 @@ func TestZeroCopyEgress_ConcurrentStress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				payload := []byte{0, byte(gid), byte(i)}
 				ticket, err := h.Submit(ctx, payload)
 				if err != nil {
@@ -492,7 +492,7 @@ func TestPitfall_WaitBufferDoesNotCopyTakeAllocation(t *testing.T) {
 
 	const runs = 8
 	var totalDelta uint64
-	for i := 0; i < runs; i++ {
+	for i := range runs {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		before := ms.TotalAlloc
@@ -610,7 +610,7 @@ func TestZeroCopyEgress_LargeWaitBufferAddCleanupFreesOnGC(t *testing.T) {
 
 	var peak uint64
 	abandonBuffers := func() {
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			ticket, err := h.Submit(ctx, allocatedInput(size, byte(i)))
 			if err != nil {
 				t.Fatalf("Submit %d failed: %v", i, err)
@@ -660,7 +660,7 @@ func TestZeroCopyEgress_InlineWaitBufferResultIsNotRustMemory(t *testing.T) {
 	baseline := livebytes.Quiesce(t)
 
 	held := make([]*gusset.Buffer, 0, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		in := make([]byte, small)
 		ticket, err := h.Submit(ctx, in) // in[0] == 0: echo
 		if err != nil {
@@ -848,7 +848,7 @@ func TestInlineCompletionBoundaryRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	keep := append([]byte(nil), first...)
-	for i := 0; i < 64; i++ {
+	for range 64 {
 		if _, err := h.Call(ctx, []byte{0, 0xFF, 0xFF, 0xFF}); err != nil {
 			t.Fatal(err)
 		}
@@ -859,11 +859,11 @@ func TestInlineCompletionBoundaryRoundTrips(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 64)
-	for g := 0; g < 64; g++ {
+	for g := range 64 {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
-			for i := 0; i < 200; i++ {
+			for i := range 200 {
 				n := sizes[(g+i)%len(sizes)]
 				in := echo(n)
 				if n > 1 {

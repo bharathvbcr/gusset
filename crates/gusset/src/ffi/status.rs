@@ -40,27 +40,26 @@ assert_eq_align!(FfiStatus, usize);
 impl FfiStatus {
     /// Constructs an empty OK status.
     pub fn ok() -> Self {
+        Self::null_msg(FFI_OK, ptr::null(), 0, 0)
+    }
+
+    /// Constructs a status with a null message pointer, preserving `code` and
+    /// source location without allocating on the heap.
+    pub(crate) fn null_msg(code: i32, file: *const u8, file_len: usize, line: u32) -> Self {
         Self {
-            code: FFI_OK,
+            code,
             msg: ptr::null_mut(),
             msg_len: 0,
-            file: ptr::null(),
-            file_len: 0,
-            line: 0,
+            file,
+            file_len,
+            line,
         }
     }
 
     /// Constructs an error status with an allocated message buffer.
     pub fn new_err(code: i32, msg: &[u8], file: *const u8, file_len: usize, line: u32) -> Self {
         if msg.is_empty() {
-            Self {
-                code,
-                msg: ptr::null_mut(),
-                msg_len: 0,
-                file,
-                file_len,
-                line,
-            }
+            Self::null_msg(code, file, file_len, line)
         } else {
             let boxed = msg.to_vec().into_boxed_slice();
             let msg_len = boxed.len();
@@ -102,6 +101,10 @@ impl FfiStatus {
     /// `status` must be non-null and point to a valid, initialised `FfiStatus`
     /// whose message, if any, was allocated by [`FfiStatus::new_err`].
     pub unsafe fn overwrite(status: *mut FfiStatus, new: FfiStatus) {
+        // SAFETY: Caller guarantees `status` is non-null and points to a valid,
+        // initialized `FfiStatus` whose message (if any) was allocated by
+        // `FfiStatus::new_err`, so releasing the existing message and overwriting
+        // the slot with `new` is sound.
         unsafe {
             (*status).free_msg();
             ptr::write(status, new);
@@ -118,6 +121,10 @@ impl FfiStatus {
     /// stack pointer.
     pub unsafe fn free_msg(&mut self) {
         if !self.msg.is_null() && self.msg_len > 0 {
+            // SAFETY: `self.msg` is non-null with `self.msg_len > 0`, and the
+            // caller guarantees this allocation was created via
+            // `Box::into_raw(boxed_slice)` in `FfiStatus::new_err` and has not
+            // yet been freed.
             unsafe {
                 let slice_ptr = ptr::slice_from_raw_parts_mut(self.msg, self.msg_len);
                 drop(Box::from_raw(slice_ptr));

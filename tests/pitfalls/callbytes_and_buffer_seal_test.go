@@ -19,7 +19,7 @@ import (
 // Buffer.View against Handle.Close under -race and GOGC=1 never causes a data
 // race, use-after-free, or torn read.
 func TestPitfall_BufferViewRacesClose(t *testing.T) {
-	for iter := 0; iter < 50; iter++ {
+	for iter := range 50 {
 		h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("iter %d: Open failed: %v", iter, err)
@@ -49,14 +49,14 @@ func TestPitfall_BufferViewRacesClose(t *testing.T) {
 		var closedErrs atomic.Int64
 
 		const readers = 4
-		for r := 0; r < readers; r++ {
+		for range readers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for !start.Load() {
 					runtime.Gosched()
 				}
-				for j := 0; j < 100; j++ {
+				for range 100 {
 					err := buf.View(func(b []byte) error {
 						if len(b) != size {
 							t.Errorf("iter %d: unexpected len %d, want %d", iter, len(b), size)

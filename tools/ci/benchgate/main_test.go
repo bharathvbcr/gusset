@@ -67,6 +67,13 @@ func TestBoundsRejectsMalformed(t *testing.T) {
 			t.Errorf("-max %q accepted", v)
 		}
 	}
+	b := bounds{}
+	if err := b.Set("ChannelHop=0"); err != nil {
+		t.Fatalf("first -max rejected: %v", err)
+	}
+	if err := b.Set("ChannelHop=1"); err == nil || !strings.Contains(err.Error(), "duplicate bound") {
+		t.Errorf("duplicate -max accepted or wrong error: %v", err)
+	}
 }
 
 // Shapes are copied from a real `benchstat -format csv old new`.
@@ -141,8 +148,8 @@ func TestRunExitCodes(t *testing.T) {
 	if code := run(args(good), &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
 		t.Errorf("clean file exit %d", code)
 	}
-	if code := run(args(bad), &bytes.Buffer{}, &bytes.Buffer{}); code != 1 {
-		t.Errorf("allocating file exit %d, want 1", code)
+	if code := run(args(bad), &bytes.Buffer{}, &bytes.Buffer{}); code != 3 {
+		t.Errorf("allocating file exit %d, want 3", code)
 	}
 	if code := run(args(filepath.Join(dir, "missing")), &bytes.Buffer{}, &bytes.Buffer{}); code != 1 {
 		t.Errorf("missing file exit %d, want 1", code)
@@ -275,8 +282,8 @@ func TestRegressAllowOneSidedFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stderr bytes.Buffer
-	if code := run([]string{"regress", "-threshold", "10", path}, &bytes.Buffer{}, &stderr); code != 1 || !strings.Contains(stderr.String(), "RenamedAway-18") {
-		t.Fatalf("default allow-list exit want 1 naming the row, got %d\n%s", code, stderr.String())
+	if code := run([]string{"regress", "-threshold", "10", path}, &bytes.Buffer{}, &stderr); code != 3 || !strings.Contains(stderr.String(), "RenamedAway-18") {
+		t.Fatalf("default allow-list exit want 3 naming the row, got %d\n%s", code, stderr.String())
 	}
 	stderr.Reset()
 	if code := run([]string{"regress", "-threshold", "10", "-allow-one-sided", "RenamedAway-18", path}, &bytes.Buffer{}, &stderr); code != 0 {

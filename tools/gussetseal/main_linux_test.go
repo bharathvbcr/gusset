@@ -53,7 +53,7 @@ func TestPersonalityComdatIsRenamedPerEngine(t *testing.T) {
 	if err := seal(in, "ea_", out); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
-	f, err := elf.Open(filepath.Join(dir, "sealed.o"))
+	f, err := elf.Open(extractSingleMember(t, out))
 	if err != nil {
 		t.Fatal(err)
 	}

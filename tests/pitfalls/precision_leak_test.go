@@ -89,13 +89,13 @@ func TestPrecisionZeroLeak_ProlongedSingleHandleSoak(t *testing.T) {
 	perWorker := totalOps / numWorkers
 	var wg sync.WaitGroup
 
-	for w := 0; w < numWorkers; w++ {
+	for w := range numWorkers {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(wid)+1, 0xCAFEBABE))
 
-			for i := 0; i < perWorker; i++ {
+			for i := range perWorker {
 				k := r.IntN(100)
 				switch {
 				case k < 40:
@@ -240,7 +240,7 @@ func TestPrecisionZeroLeak_HeavyMultiHandleSoakChurn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Warmup Open failed: %v", err)
 	}
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		_, _ = wH.Call(context.Background(), []byte{0, 1, 2})
 	}
 	_ = wH.Close()
@@ -257,7 +257,7 @@ func TestPrecisionZeroLeak_HeavyMultiHandleSoakChurn(t *testing.T) {
 
 	ctx := context.Background()
 
-	for w := 0; w < concurrentWorkers; w++ {
+	for w := range concurrentWorkers {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
@@ -280,7 +280,7 @@ func TestPrecisionZeroLeak_HeavyMultiHandleSoakChurn(t *testing.T) {
 
 				// Exercise the handle with mixed concurrent operations
 				opsInHandle := 10 + r.IntN(20)
-				for i := 0; i < opsInHandle; i++ {
+				for i := range opsInHandle {
 					op := r.IntN(4)
 					switch op {
 					case 0:
@@ -430,7 +430,7 @@ func TestPrecisionZeroLeak_UnconsumedLargeTicketsTeardownZeroLeak(t *testing.T) 
 	ctx := context.Background()
 
 	// Run 20 iterations of opening handle, submitting large unconsumed jobs, and closing
-	for cycle := 0; cycle < 20; cycle++ {
+	for cycle := range 20 {
 		h, err := gusset.Open(
 			gusset.WithPoolSize(8),
 			gusset.WithDiagnosticEngine(),
@@ -441,13 +441,13 @@ func TestPrecisionZeroLeak_UnconsumedLargeTicketsTeardownZeroLeak(t *testing.T) 
 		}
 
 		var wg sync.WaitGroup
-		for w := 0; w < 8; w++ {
+		for w := range 8 {
 			wg.Add(1)
 			go func(wid int) {
 				defer wg.Done()
 				mode16 := make([]byte, 6)
 				mode16[0] = 16
-				for i := 0; i < 30; i++ {
+				for i := range 30 {
 					sz := 6000 + (i * 100)
 					binary.LittleEndian.PutUint32(mode16[1:5], uint32(sz))
 					mode16[5] = byte(wid)
@@ -495,13 +495,13 @@ func TestPrecisionZeroLeak_RapidContextCancellationBufferZeroLeak(t *testing.T) 
 	const opsPerG = 500
 	var wg sync.WaitGroup
 
-	for g := 0; g < goroutines; g++ {
+	for g := range goroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(gid), 0x5555))
 
-			for i := 0; i < opsPerG; i++ {
+			for i := range opsPerG {
 				// Rapid timeout between 0 (pre-cancelled) and 100 microseconds
 				timeout := time.Duration(r.IntN(100)) * time.Microsecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -582,14 +582,14 @@ func TestPrecisionZeroLeak_BufferBudgetThrashingZeroLeak(t *testing.T) {
 
 	var wg sync.WaitGroup
 	const threads = 16
-	for th := 0; th < threads; th++ {
+	for th := range threads {
 		wg.Add(1)
 		go func(tid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(tid), 0x9999))
 			ctx := context.Background()
 
-			for i := 0; i < 200; i++ {
+			for range 200 {
 				// Allocate sizes that rapidly saturate and exceed 64 KiB
 				sz := 8*1024 + r.IntN(16*1024)
 				buf, err := h.NewBuffer(sz)

@@ -77,10 +77,11 @@ extract() {
 
 CARGO_TOML="$(extract toml '[lib]')"
 ENGINE_RS="$(extract rust 'myservice_engine_init')"
+RESET_RS="$(extract rust 'myservice_reset_engines')"
 SHIM_GO="$(extract go 'registerEngine')"
 STEP5_RS="$(extract rust 'BufferAlloc, JobOutput')"
 step "no Rust block in the document names the crate 'gusset' after step 1 renamed it"
-for block in "$ENGINE_RS" "$STEP5_RS"; do
+for block in "$ENGINE_RS" "$RESET_RS" "$STEP5_RS"; do
 	if printf '%s\n' "$block" | grep -E '(^|[^_A-Za-z])gusset::' >/dev/null; then
 		printf '%s\n' "$block" | grep -nE '(^|[^_A-Za-z])gusset::' >&2
 		fail "a Rust block uses gusset:: but step 1 names the dependency gusset_core"
@@ -104,7 +105,7 @@ cat >"$W/adopter/my-engine/Cargo.toml" <<'EOF'
 [package]
 name = "my-engine"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 # Standalone: a WORKDIR inside another Cargo workspace must not adopt this crate.
 [workspace]
@@ -130,9 +131,37 @@ printf '\n[workspace]\n' >>"$UMB/Cargo.toml"
 	printf '%s\n' "$ENGINE_RS"
 	cat <<'EOF'
 
+mod reset;
 mod step5;
 EOF
 } >"$UMB/src/lib.rs"
+# The recovery reset snippet is a fragment: give it the State/engine helpers it calls.
+{
+	printf '%s\n' "$RESET_RS"
+	cat <<'EOF'
+
+const OP_SEARCH: u32 = 1;
+
+struct State;
+impl State {
+    fn new() -> Self {
+        Self
+    }
+}
+
+fn global_engine(
+    _state: State,
+) -> impl Fn(&gusset_core::JobContext, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static {
+    |_ctx, input| Ok(input.to_vec())
+}
+
+fn search_engine(
+    _state: State,
+) -> impl Fn(&gusset_core::JobContext, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static {
+    |_ctx, input| Ok(input.to_vec())
+}
+EOF
+} >"$UMB/src/reset.rs"
 # Step 5 is a fragment: give it the two helpers it calls and a function to live in.
 {
 	cat <<'EOF'
@@ -159,11 +188,23 @@ cp "$UMB/Cargo.toml" "$UMB/Cargo.toml.orig"
 [ -f "$UMB/target/release/libgusset.a" ] || fail "umbrella did not produce libgusset.a ([lib] name = \"gusset\")"
 echo "step 5 snippet compiled"
 
+step "R2: umbrella crate refuses CARGO_PROFILE_RELEASE_PANIC=abort at compile time"
+expect_fail "umbrella crate with CARGO_PROFILE_RELEASE_PANIC=abort" \
+	bash -c "cd '$UMB' && CARGO_TARGET_DIR='$UMB/target' CARGO_PROFILE_RELEASE_PANIC=abort cargo check --release"
+grep -F '(R2)' "$W/expect_fail.out" >/dev/null || {
+	cat "$W/expect_fail.out" >&2
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but not with the R2 compile_error!"
+}
+grep -F "requires panic = 'unwind'" "$W/expect_fail.out" >/dev/null || {
+	cat "$W/expect_fail.out" >&2
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but did not name panic = 'unwind'"
+}
+
 step "step 5: a snippet with a bad type fails to compile"
 BAD="$W/adopter/umbrella-bad"
 mkdir -p "$BAD/src"
 cp "$UMB/Cargo.toml" "$BAD/"
-cp "$UMB/src/lib.rs" "$BAD/src/lib.rs"
+cp "$UMB/src/lib.rs" "$UMB/src/reset.rs" "$BAD/src/"
 grep -q '^mod step5;$' "$BAD/src/lib.rs" || fail "could not force the step 5 module into the negative compile"
 {
 	cat <<'EOF'
@@ -358,13 +399,14 @@ step "gussetvet from the install, on the adopter's shim"
 "$PA/bin/gussetvet" -h >/dev/null || fail "gussetvet -h did not exit 0"
 EXPORTS="$W/adopter/engine-exports.txt"
 [ ! -e "$APP/exports.txt" ] || fail "the toy app holds an exports.txt, so gussetvet has a default list to find"
+# Auto-discovers C symbols from the preamble with no -exports flag.
+(cd "$APP" && "$PA/bin/gussetvet" ./...)
+"$PA/bin/gussetvet" "$APP"
+# Explicit -exports override still works, including with -tags gusset_pkgconfig.
 "$PA/bin/gussetvet" -exports "$EXPORTS" "$APP"
-# Option A builds with -tags gusset_pkgconfig; vet the files that build compiles.
 "$PA/bin/gussetvet" -tags gusset_pkgconfig -exports "$EXPORTS" "$APP"
 : >"$W/empty-exports.txt"
 expect_fail "an empty export list" "$PA/bin/gussetvet" -exports "$W/empty-exports.txt" "$APP"
-expect_fail "gussetvet with no export list in an adopter repo" "$PA/bin/gussetvet" "$APP"
-grep -F "exports.txt" "$W/expect_fail.out" >/dev/null || { cat "$W/expect_fail.out" >&2; fail "gussetvet refused, but not over the missing exports.txt"; }
 
 # --- install.sh ---------------------------------------------------------------
 
