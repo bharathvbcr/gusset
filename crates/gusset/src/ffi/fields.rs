@@ -16,13 +16,13 @@
 //! the version word can be checked.
 
 use crate::header::CallHeader;
-use crate::pool::ring::{RingShared, Slot, RECORD_WORDS};
+use crate::pool::ring::{RECORD_WORDS, RingShared, Slot};
 use crate::pool::sync::{AtomicU32, AtomicU64};
 use std::mem::{offset_of, size_of};
 
 use super::alloc::AllocStats;
 use super::status::FfiStatus;
-use super::{AbiLayout, ABI_TYPE_COUNT};
+use super::{ABI_TYPE_COUNT, AbiLayout};
 
 /// Number of named fields across all `#[repr(C)]` structs crossing the boundary,
 /// in struct order `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`,

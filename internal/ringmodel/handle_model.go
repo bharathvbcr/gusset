@@ -2,6 +2,7 @@ package ringmodel
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -225,29 +226,17 @@ func (m *HandleModel) Clone() Model {
 	copy(cp.completionPipe, m.completionPipe)
 
 	cp.pending = make(map[uint64]pendingEntry, len(m.pending))
-	for k, v := range m.pending {
-		cp.pending[k] = v
-	}
+	maps.Copy(cp.pending, m.pending)
 	cp.completed = make(map[uint64]bool, len(m.completed))
-	for k, v := range m.completed {
-		cp.completed[k] = v
-	}
+	maps.Copy(cp.completed, m.completed)
 	cp.semTickets = make(map[uint64]bool, len(m.semTickets))
-	for k, v := range m.semTickets {
-		cp.semTickets[k] = v
-	}
+	maps.Copy(cp.semTickets, m.semTickets)
 	cp.abandoned = make(map[uint64]bool, len(m.abandoned))
-	for k, v := range m.abandoned {
-		cp.abandoned[k] = v
-	}
+	maps.Copy(cp.abandoned, m.abandoned)
 	cp.takeIDs = make(map[uint64]uint64, len(m.takeIDs))
-	for k, v := range m.takeIDs {
-		cp.takeIDs[k] = v
-	}
+	maps.Copy(cp.takeIDs, m.takeIDs)
 	cp.liveTakes = make(map[uint64]bool, len(m.liveTakes))
-	for k, v := range m.liveTakes {
-		cp.liveTakes[k] = v
-	}
+	maps.Copy(cp.liveTakes, m.liveTakes)
 	return &cp
 }
 

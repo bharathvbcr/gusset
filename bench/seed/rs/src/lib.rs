@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::os::raw::c_char;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rs_noop(x: u64) -> u64 {
@@ -28,7 +28,7 @@ pub extern "C" fn rs_spin(iters: u64) -> u64 {
     std::hint::black_box(acc)
 }
 
-/// Batched: sum-and-square each element in place, returns count.
+/// Batched: sum-and-square each element in place, returning the sum.
 ///
 /// # Safety
 /// `ptr` must be valid for reads and writes of `len` contiguous `u64` values.
@@ -49,10 +49,13 @@ pub struct FfiStatus {
     pub error_msg: *mut c_char,
 }
 
-/// The document's guard, verbatim in spirit (`unwrap` on `CString::new`).
+/// The seed document's guard, verbatim in spirit (`unwrap` on `CString::new`).
+///
+/// R3 forbids `CString::new` and `Result::unwrap` in Gusset's FFI code; this
+/// benchmark crate deliberately reproduces that bug for `TestGuardedNUL`.
 ///
 /// # Safety
-/// `out_status` must be a valid, aligned pointer to an `FfiStatus`.
+/// `out_status` must be a valid, aligned, non-null pointer to an `FfiStatus`.
 #[unsafe(no_mangle)]
 #[allow(clippy::disallowed_methods)]
 pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -> u64 {
@@ -94,7 +97,7 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
 /// Frees a C string allocated by `rs_guarded_doc`.
 ///
 /// # Safety
-/// `p` must be null or a pointer previously returned via `CString::into_raw`.
+/// `p` must be null or a pointer previously returned via `CString::into_raw` in this crate.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_free_string(p: *mut c_char) {
     if !p.is_null() {

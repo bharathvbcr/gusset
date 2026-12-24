@@ -1087,12 +1087,16 @@ mod tests {
                 !p_eq.is_null(),
                 "GlobalAlloc::realloc (equal) returned null"
             );
-            assert!(std::slice::from_raw_parts(p_eq, 64)
-                .iter()
-                .all(|&b| b == 0xAB));
-            assert!(std::slice::from_raw_parts(p_eq.add(64), 128)
-                .iter()
-                .all(|&b| b == 0xCD));
+            assert!(
+                std::slice::from_raw_parts(p_eq, 64)
+                    .iter()
+                    .all(|&b| b == 0xAB)
+            );
+            assert!(
+                std::slice::from_raw_parts(p_eq.add(64), 128)
+                    .iter()
+                    .all(|&b| b == 0xCD)
+            );
             let after_eq = get_alloc_stats();
             assert_eq!(after_eq.live_bytes, before.live_bytes + 192);
             assert_eq!(after_eq.alloc_count, before.alloc_count + 3);
@@ -1103,9 +1107,11 @@ mod tests {
                 !p_shrunk.is_null(),
                 "GlobalAlloc::realloc (shrink) returned null"
             );
-            assert!(std::slice::from_raw_parts(p_shrunk, 32)
-                .iter()
-                .all(|&b| b == 0xAB));
+            assert!(
+                std::slice::from_raw_parts(p_shrunk, 32)
+                    .iter()
+                    .all(|&b| b == 0xAB)
+            );
             let after_shrink = get_alloc_stats();
             assert_eq!(after_shrink.live_bytes, before.live_bytes + 32);
             assert_eq!(after_shrink.alloc_count, before.alloc_count + 4);
