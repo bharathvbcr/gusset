@@ -40,7 +40,7 @@ func TestTicketReaderParsesMixedRecordsAcrossShortReads(t *testing.T) {
 	}
 	var stream []byte
 	var wants []want
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		ticket := uint64(i + 1)
 		if i%3 == 0 {
 			stream = binary.NativeEndian.AppendUint64(stream, ticket)
@@ -131,7 +131,7 @@ func TestBackstop_ABurstOfDroppedHandlesRetainsBoundedThreads(t *testing.T) {
 	const burst = 48
 	// Warm up the Ms an ordinary open/call/close uses, so the baseline holds
 	// them already.
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 		if err != nil {
 			t.Fatal(err)
@@ -146,7 +146,7 @@ func TestBackstop_ABurstOfDroppedHandlesRetainsBoundedThreads(t *testing.T) {
 
 	states := make([]*handleState, 0, burst)
 	func() {
-		for i := 0; i < burst; i++ {
+		for range burst {
 			h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 			if err != nil {
 				t.Fatal(err)
@@ -1000,7 +1000,7 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 
 	const rounds = 50
 	before := procstat.RequireOpenFDs(t)
-	for i := 0; i < rounds; i++ {
+	for range rounds {
 		h, err := Open(WithPoolSize(1))
 		if err == nil {
 			_ = h.Close()

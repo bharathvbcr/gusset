@@ -23,10 +23,7 @@ func BenchmarkAdversarialMemLimitGC(b *testing.B) {
 		goChurnBytes = 512 << 10 // 512 KiB Go heap allocation per op
 	)
 
-	ps := poolSize()
-	if ps > 4 {
-		ps = 4
-	}
+	ps := min(poolSize(), 4)
 
 	modes := []struct {
 		name   string
@@ -79,12 +76,9 @@ func BenchmarkAdversarialMemLimitGC(b *testing.B) {
 					}
 					debug.ReadGCStats(&st)
 					if st.NumGC > lastNumGC {
-						newCount := int(st.NumGC - lastNumGC)
-						if newCount > len(st.Pause) {
-							newCount = len(st.Pause)
-						}
+						newCount := min(int(st.NumGC-lastNumGC), len(st.Pause))
 						gcMu.Lock()
-						for k := 0; k < newCount; k++ {
+						for k := range newCount {
 							if k < len(st.PauseEnd) && !st.PauseEnd[k].Before(benchStart) {
 								gcPauses = append(gcPauses, st.Pause[k].Nanoseconds())
 							}
@@ -172,11 +166,8 @@ func BenchmarkAdversarialMemLimitGC(b *testing.B) {
 			finalGC.PauseEnd = make([]time.Time, 256)
 			debug.ReadGCStats(&finalGC)
 			if finalGC.NumGC > lastNumGC {
-				newCount := int(finalGC.NumGC - lastNumGC)
-				if newCount > len(finalGC.Pause) {
-					newCount = len(finalGC.Pause)
-				}
-				for k := 0; k < newCount; k++ {
+				newCount := min(int(finalGC.NumGC-lastNumGC), len(finalGC.Pause))
+				for k := range newCount {
 					if k < len(finalGC.PauseEnd) && !finalGC.PauseEnd[k].Before(benchStart) {
 						gcPauses = append(gcPauses, finalGC.Pause[k].Nanoseconds())
 					}

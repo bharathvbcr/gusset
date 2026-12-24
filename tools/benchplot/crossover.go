@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
@@ -184,8 +185,8 @@ func repetitions(tm map[string][]benchfile.Sample, works []workPoint) (lo, hi in
 // dip at one size must not read as a crossover that the next size contradicts.
 func holdsFrom(arms []crossoverArm, limit float64, ratio func(crossoverArm) float64) int {
 	from := len(arms)
-	for i := len(arms) - 1; i >= 0; i-- {
-		if ratio(arms[i]) > limit {
+	for i, arm := range slices.Backward(arms) {
+		if ratio(arm) > limit {
 			break
 		}
 		from = i

@@ -65,7 +65,7 @@ var pureGoSink atomic.Uint64
 // no FFI boundary at all.
 func pureGoSpin(iters uint64) uint64 {
 	var acc uint64
-	for i := uint64(0); i < iters; i++ {
+	for i := range iters {
 		acc += (i * i) ^ bits.RotateLeft64(acc, 7)
 	}
 	return acc
@@ -328,13 +328,7 @@ func labelsFor(sizes []uint32) []string {
 }
 
 func poolSize() int {
-	n := runtime.GOMAXPROCS(0)
-	if n < 1 {
-		n = 1
-	}
-	if n > gusset.MaxPoolSize {
-		n = gusset.MaxPoolSize
-	}
+	n := min(max(runtime.GOMAXPROCS(0), 1), gusset.MaxPoolSize)
 	return n
 }
 
@@ -703,7 +697,7 @@ func threadPressure(b *testing.B, iters uint32) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			var wg sync.WaitGroup
-			for j := 0; j < threadPressureConcurrency; j++ {
+			for range threadPressureConcurrency {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -734,7 +728,7 @@ func threadPressure(b *testing.B, iters uint32) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			var wg sync.WaitGroup
-			for j := 0; j < threadPressureConcurrency; j++ {
+			for range threadPressureConcurrency {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -778,7 +772,7 @@ func threadPressure(b *testing.B, iters uint32) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			var wg sync.WaitGroup
-			for j := 0; j < threadPressureConcurrency; j++ {
+			for range threadPressureConcurrency {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -839,7 +833,7 @@ func BenchmarkThreadScaling(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				var wg sync.WaitGroup
-				for j := 0; j < conc; j++ {
+				for range conc {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
@@ -875,7 +869,7 @@ func BenchmarkThreadScaling(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				var wg sync.WaitGroup
-				for j := 0; j < conc; j++ {
+				for range conc {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
@@ -924,7 +918,7 @@ func BenchmarkThreadScaling(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				var wg sync.WaitGroup
-				for j := 0; j < conc; j++ {
+				for range conc {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()

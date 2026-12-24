@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/bharathvbcr/gusset"
 )
@@ -147,8 +148,7 @@ func encodeError(err error) *wireError {
 			sentinels = append(sentinels, s.tag)
 		}
 	}
-	var fe *gusset.Error
-	if errors.As(err, &fe) {
+	if fe, ok := errors.AsType[*gusset.Error](err); ok {
 		return &wireError{
 			Code:      fe.Code,
 			Msg:       fe.Msg,
@@ -181,10 +181,8 @@ func (w *wireError) decode() error {
 		if target == nil {
 			return
 		}
-		for _, existing := range matched {
-			if existing == target {
-				return
-			}
+		if slices.Contains(matched, target) {
+			return
 		}
 		matched = append(matched, target)
 	}

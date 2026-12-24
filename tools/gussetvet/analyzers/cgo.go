@@ -348,10 +348,10 @@ func collectTypedCRefs(pass *analysis.Pass, f *ast.File, info *PackageCgoInfo) {
 			// After cmd/cgo rewrites `C.foo(...)`, it emits `_Cfunc_foo(...)` or
 			// `_C2func_foo(...)` (two-result errno form).
 			var cName string
-			if strings.HasPrefix(node.Name, "_Cfunc_") {
-				cName = strings.TrimPrefix(node.Name, "_Cfunc_")
-			} else if strings.HasPrefix(node.Name, "_C2func_") {
-				cName = strings.TrimPrefix(node.Name, "_C2func_")
+			if after, ok := strings.CutPrefix(node.Name, "_Cfunc_"); ok {
+				cName = after
+			} else if after, ok := strings.CutPrefix(node.Name, "_C2func_"); ok {
+				cName = after
 			} else {
 				return true
 			}
@@ -463,10 +463,7 @@ func extractPreambles(file *ast.File, fset *token.FileSet) []preambleBlock {
 		}
 		startLine := fset.Position(doc.List[0].Pos()).Line
 		endLine := fset.Position(doc.List[len(doc.List)-1].End()).Line
-		totalLines := endLine - startLine + 1
-		if totalLines < 1 {
-			totalLines = 1
-		}
+		totalLines := max(endLine-startLine+1, 1)
 		lines := make([]string, totalLines)
 
 		for _, c := range doc.List {
@@ -477,8 +474,8 @@ func extractPreambles(file *ast.File, fset *token.FileSet) []preambleBlock {
 				if idx >= 0 && idx < len(lines) {
 					lines[idx] = strings.TrimPrefix(text, "//")
 				}
-			} else if strings.HasPrefix(text, "/*") {
-				inner := strings.TrimPrefix(text, "/*")
+			} else if after, ok := strings.CutPrefix(text, "/*"); ok {
+				inner := after
 				inner = strings.TrimSuffix(inner, "*/")
 				parts := strings.Split(inner, "\n")
 				for i, part := range parts {

@@ -22,7 +22,7 @@ import (
 // adopters maintained a process-global RWMutex. Scoped Read/Write hold
 // cgoMu.RLock and b.mu across the callback and keep the *Buffer alive.
 func TestPitfall_ScopedBufferReadWriteRacingClose(t *testing.T) {
-	for iter := 0; iter < 20; iter++ {
+	for iter := range 20 {
 		h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("iter %d: Open failed: %v", iter, err)
@@ -49,12 +49,12 @@ func TestPitfall_ScopedBufferReadWriteRacingClose(t *testing.T) {
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 
-		for g := 0; g < 4; g++ {
+		for g := range 4 {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
 				<-start
-				for i := 0; i < 50; i++ {
+				for i := range 50 {
 					var err error
 					if id%2 == 0 {
 						err = buf.Read(func(src []byte) error {
@@ -376,7 +376,7 @@ func TestPitfall_AutoSpillCallOver4KiB(t *testing.T) {
 
 	fits := make([]byte, 4097)
 	fits[0] = 0
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		got, err := budgeted.Call(ctx, fits)
 		if err != nil {
 			t.Fatalf("budgeted Call iter %d failed (budget leak?): %v", i, err)

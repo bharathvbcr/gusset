@@ -247,7 +247,7 @@ func checkABI(r abiReport) error {
 	// compiled from the hand-maintained header. The constants above would agree
 	// with Rust while the header disagreed with both. Size and alignment still
 	// miss an equal-width field swap; the named-field check below is that case.
-	for i := 0; i < ffi.AbiTypeCount; i++ {
+	for i := range ffi.AbiTypeCount {
 		if r.localSizes[i] != layout.Sizes[i] || r.localAlign[i] != layout.Aligns[i] {
 			return fmt.Errorf(
 				"gusset: ABI layout drift for %s: Rust reports size %d align %d, "+
@@ -270,7 +270,7 @@ func checkABI(r abiReport) error {
 			ffi.AbiFieldCount, r.rustCount,
 		)
 	}
-	for i := 0; i < ffi.AbiFieldCount; i++ {
+	for i := range ffi.AbiFieldCount {
 		if r.rustFields[0][i] != r.localFlds[0][i] || r.rustFields[1][i] != r.localFlds[1][i] {
 			return fmt.Errorf(
 				"gusset: ABI field %s drifted: Rust offset %d size %d, "+
@@ -496,12 +496,7 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, allo
 // allowlist. Lock-free and allocation-free on the hot path.
 func opcodeAllowed(allowed []uint32, op uint32) bool {
 	if len(allowed) <= 16 {
-		for _, a := range allowed {
-			if a == op {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(allowed, op)
 	}
 	_, ok := slices.BinarySearch(allowed, op)
 	return ok

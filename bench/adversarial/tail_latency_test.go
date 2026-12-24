@@ -48,7 +48,7 @@ func BenchmarkAdversarialTailLatency(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				var wg sync.WaitGroup
 				wg.Add(conc)
-				for j := 0; j < conc; j++ {
+				for j := range conc {
 					go func(slot int) {
 						defer wg.Done()
 						start := time.Now()

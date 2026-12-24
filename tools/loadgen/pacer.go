@@ -81,17 +81,14 @@ func RunPacer(ctx context.Context, cfg PacerConfig, work WorkFunc, hooks PacerHo
 }
 
 func runClosedLoop(ctx context.Context, cfg PacerConfig, work WorkFunc, hooks PacerHooks) {
-	concurrency := cfg.Concurrency
-	if concurrency < 1 {
-		concurrency = 1
-	}
+	concurrency := max(cfg.Concurrency, 1)
 	runCtx, cancel := context.WithTimeout(ctx, cfg.Duration)
 	defer cancel()
 
 	var seq atomic.Uint64
 	var wg sync.WaitGroup
 	wg.Add(concurrency)
-	for w := 0; w < concurrency; w++ {
+	for w := range concurrency {
 		workerID := w
 		go func() {
 			defer wg.Done()
@@ -132,10 +129,7 @@ func runOpenLoop(ctx context.Context, cfg PacerConfig, work WorkFunc, hooks Pace
 	if maxInflight < 1 {
 		maxInflight = 1024
 	}
-	burstSize := cfg.BurstSize
-	if burstSize < 1 {
-		burstSize = 1
-	}
+	burstSize := max(cfg.BurstSize, 1)
 	if cfg.Schedule != ScheduleBurst {
 		burstSize = 1
 	}
@@ -154,7 +148,7 @@ func runOpenLoop(ctx context.Context, cfg PacerConfig, work WorkFunc, hooks Pace
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		workerID := w
 		go func() {
 			defer wg.Done()

@@ -72,7 +72,7 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 		t.Fatalf("capacity %d, want 2 (pool 1 rounded up)", ring.Capacity)
 	}
 	var want []uint64
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		tk, err := ffi.Submit(h, inlineEcho, []byte{0, byte(i)}, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -112,7 +112,7 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 	if err := tr.attachRing(ring); err != nil {
 		t.Fatal(err)
 	}
-	for round := 0; round < 3; round++ {
+	for round := range 3 {
 		type res struct {
 			t   uint64
 			err error
@@ -180,11 +180,11 @@ func TestPipeOnlyAndRingTransportsAgree(t *testing.T) {
 		ctx := context.Background()
 		var wg sync.WaitGroup
 		errs := make(chan error, 16)
-		for g := 0; g < 16; g++ {
+		for g := range 16 {
 			wg.Add(1)
 			go func(g int) {
 				defer wg.Done()
-				for i := 0; i < 300; i++ {
+				for i := range 300 {
 					n := 1 + (g*31+i)%80 // both sides of the 48-byte inline limit
 					in := bytes.Repeat([]byte{byte(g + 1)}, n)
 					in[0] = 0
@@ -244,7 +244,7 @@ func TestSpinBudgetFollowsRecentCompletionGaps(t *testing.T) {
 	// figure's share (10 us), and one undisturbed attempt must land within
 	// 20 us. A wrong weight misses the window on every attempt.
 	var moved time.Duration
-	for attempt := 0; attempt < 1000; attempt++ {
+	for range 1000 {
 		tr = &ticketReader{}
 		tr.completed()
 		tr.lastTicket = time.Now().Add(-80 * time.Microsecond)
@@ -275,7 +275,7 @@ func TestCloseWhileReaderIsParkedOnTheRing(t *testing.T) {
 	spin := []byte{11, 0, 0, 0, 0}
 	binary.LittleEndian.PutUint32(spin[1:], 2_000_000) // a few ms
 	base := runtime.NumGoroutine()
-	for round := 0; round < 40; round++ {
+	for round := range 40 {
 		h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
 		if err != nil {
 			t.Fatal(err)

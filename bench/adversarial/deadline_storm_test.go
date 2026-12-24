@@ -16,14 +16,8 @@ import (
 // 10 ms) and non-cooperative mode 9 (sleeps without checking ctx.check()).
 // Reports engine-cancel/op, caller-timeout/op, and per-request tail latency.
 func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
-	ps := poolSize()
-	if ps > 8 {
-		ps = 8
-	}
-	conc := ps * 4
-	if conc < 16 {
-		conc = 16
-	}
+	ps := min(poolSize(), 8)
+	conc := max(ps*4, 16)
 
 	// Cooperative mode 5: 20 iterations * 10ms = 200ms full run, well past the
 	// staggered 15ms..45ms deadlines. Submit receives the staggered deadline and
@@ -48,7 +42,7 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			var wg sync.WaitGroup
 			wg.Add(conc)
-			for j := 0; j < conc; j++ {
+			for j := range conc {
 				go func(slot int) {
 					defer wg.Done()
 					timeout := time.Duration(15+(slot%7)*5) * time.Millisecond
@@ -114,7 +108,7 @@ func BenchmarkAdversarialDeadlineStorm(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			var wg sync.WaitGroup
 			wg.Add(conc)
-			for j := 0; j < conc; j++ {
+			for j := range conc {
 				go func(slot int) {
 					defer wg.Done()
 					timeout := time.Duration(10+(slot%4)*5) * time.Millisecond

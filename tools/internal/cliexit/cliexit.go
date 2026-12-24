@@ -149,8 +149,7 @@ func classify(err error) int {
 		}
 		return code
 	}
-	var ce *Error
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*Error](err); ok {
 		return ce.Code
 	}
 	return Failed

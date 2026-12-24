@@ -172,8 +172,8 @@ func checkMixedToolchainHeader(doc string, transport, scaling *benchfile.File) e
 
 	begin, _ := docblock.Markers(docBlockName)
 	header := doc
-	if idx := strings.Index(doc, begin); idx >= 0 {
-		header = doc[:idx]
+	if before, _, ok := strings.Cut(doc, begin); ok {
+		header = before
 	}
 
 	mentionsTransportGo := strings.Contains(header, "Go "+pt.GoVersion) || strings.Contains(header, "Go\n"+pt.GoVersion)

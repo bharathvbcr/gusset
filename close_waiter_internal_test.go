@@ -34,7 +34,7 @@ func TestClose_ReleasesALiveContextWaiterWithErrClosed(t *testing.T) {
 	t.Run("cooperative_mode5", func(t *testing.T) {
 		const reps = 200
 		var viaCancel int
-		for i := 0; i < reps; i++ {
+		for i := range reps {
 			// Four shapes, 50 reps each: the completion ring or the pipe alone, and
 			// Wait or WaitBuffer, which have separate result paths.
 			opts := []Option{WithPoolSize(1), WithDiagnosticEngine()}
@@ -98,7 +98,7 @@ func TestClose_ReleasesALiveContextWaiterWithErrClosed(t *testing.T) {
 	for _, payloadKind := range []string{"inline", "large"} {
 		t.Run("noncooperative_mode9_"+payloadKind, func(t *testing.T) {
 			const reps = 16 // 4 reps per shape (ring/pipe-only x Wait/WaitBuffer)
-			for i := 0; i < reps; i++ {
+			for i := range reps {
 				opts := []Option{WithPoolSize(1), WithDiagnosticEngine()}
 				if i%2 == 1 {
 					opts = append(opts, withPipeOnly())

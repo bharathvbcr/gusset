@@ -27,14 +27,8 @@ func BenchmarkAdversarialPanicFirewall(b *testing.B) {
 		{name: "Mode15DropBomb", payload: []byte{15, 2}},
 	}
 
-	ps := poolSize()
-	if ps > 4 {
-		ps = 4
-	}
-	conc := ps * 2
-	if conc < 8 {
-		conc = 8
-	}
+	ps := min(poolSize(), 4)
+	conc := max(ps*2, 8)
 
 	for _, tc := range modes {
 		b.Run(tc.name, func(b *testing.B) {
@@ -62,7 +56,7 @@ func BenchmarkAdversarialPanicFirewall(b *testing.B) {
 				cycleStart := time.Now()
 				var wg sync.WaitGroup
 				wg.Add(conc)
-				for j := 0; j < conc; j++ {
+				for j := range conc {
 					go func(slot int) {
 						defer wg.Done()
 						req := healthyPayload

@@ -194,20 +194,14 @@ func statusToError(st *C.FfiStatus) error {
 	code := int(st.code)
 	var msg string
 	if st.msg != nil && st.msg_len > 0 {
-		msgLen := st.msg_len
-		if msgLen > 65536 {
-			msgLen = 65536
-		}
+		msgLen := min(st.msg_len, 65536)
 		b := C.GoBytes(unsafe.Pointer(st.msg), C.int(msgLen))
 		msg = string(b)
 	}
 
 	var file string
 	if st.file != nil && st.file_len > 0 {
-		fileLen := st.file_len
-		if fileLen > 4096 {
-			fileLen = 4096
-		}
+		fileLen := min(st.file_len, 4096)
 		b := C.GoBytes(unsafe.Pointer(st.file), C.int(fileLen))
 		file = string(b)
 	}
@@ -412,7 +406,7 @@ func GetAbiLayout() AbiLayout {
 	var cLayout C.AbiLayout
 	C.gusset_abi_layout(&cLayout)
 	out := AbiLayout{Version: uint32(cLayout.version)}
-	for i := 0; i < AbiTypeCount; i++ {
+	for i := range AbiTypeCount {
 		out.Sizes[i] = uint32(cLayout.sizes[i])
 		out.Aligns[i] = uint32(cLayout.aligns[i])
 	}
@@ -703,10 +697,10 @@ func (r *Ring) Release() {
 // Submit submits a task.
 func Submit(h Handle, header CallHeader, input []byte, bufferID uint64) (uint64, error) {
 	var cHeader C.CallHeader
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		cHeader.trace_id[i] = C.uint8_t(header.TraceID[i])
 	}
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		cHeader.span_id[i] = C.uint8_t(header.SpanID[i])
 	}
 	cHeader.timeout_ns = C.uint64_t(header.TimeoutNS)

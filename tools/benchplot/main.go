@@ -15,6 +15,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -287,12 +288,10 @@ func hasTransport(m map[string][]benchfile.Sample, prefix string, works []workPo
 
 // mergeSamples combines sample maps from multiple recording files (e.g.
 // transport-*.txt and isolate-*.txt) without mutating the inputs.
-func mergeSamples(maps ...map[string][]benchfile.Sample) map[string][]benchfile.Sample {
+func mergeSamples(sets ...map[string][]benchfile.Sample) map[string][]benchfile.Sample {
 	out := map[string][]benchfile.Sample{}
-	for _, m := range maps {
-		for k, v := range m {
-			out[k] = v
-		}
+	for _, m := range sets {
+		maps.Copy(out, m)
 	}
 	return out
 }
@@ -865,9 +864,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	// The rest of the certified results: the main suite, the linux VM rounds,
 	// ThreadPressure. See gallery.go.
-	for name, body := range galleryCharts() {
-		files[name] = body
-	}
+	maps.Copy(files, galleryCharts())
 
 	// The adoption guide's tables, from the same medians as the charts beside
 	// them. They used to be typed in by hand: three recordings apart from the

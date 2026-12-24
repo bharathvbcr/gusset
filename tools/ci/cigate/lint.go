@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -667,6 +668,13 @@ func (c *lintConfig) stepGofmt() error {
 	return nil
 }
 
+// modernizeAnalyzers are the go fix analyzers the tree is held to. To repair a
+// finding, run go fix with the same flags; cgo files need the edit by hand.
+var modernizeAnalyzers = []string{
+	"-rangeint", "-minmax", "-testingcontext", "-stringscut", "-errorsastype",
+	"-forvar", "-slicesbackward", "-stringscutprefix", "-slicescontains", "-mapsloop",
+}
+
 func (c *lintConfig) stepGoVet() error {
 	mods, err := discoverGoModules(c.root)
 	if err != nil {
@@ -676,11 +684,23 @@ func (c *lintConfig) stepGoVet() error {
 		mods = []string{"."}
 	}
 	failed := false
+	fixTool := strings.TrimSpace(runCapture(c.root, c.env, "go", "tool", "-n", "fix"))
+	if fixTool == "" {
+		fmt.Fprintln(c.stderr, "go tool -n fix failed; the modernize analyzers did not run")
+		failed = true
+	}
 	for _, mod := range mods {
 		modAbs := filepath.Join(c.root, filepath.FromSlash(mod))
 		fmt.Fprintf(c.stdout, "  go vet [%s] (default)\n", mod)
 		if err := c.runCmd(modAbs, c.env, "go", "vet", "./..."); err != nil {
 			failed = true
+		}
+		if fixTool != "" {
+			fmt.Fprintf(c.stdout, "  go vet [%s] (modernize analyzers)\n", mod)
+			args := append([]string{"vet", "-vettool=" + fixTool}, modernizeAnalyzers...)
+			if err := c.runCmd(modAbs, c.env, "go", append(args, "./...")...); err != nil {
+				failed = true
+			}
 		}
 		tags, err := discoverModuleBuildTags(c.root, mod, mods)
 		if err != nil {
@@ -816,12 +836,7 @@ func runGoList(modDir string, env []string) []goListPkg {
 }
 
 func isTestdataPath(p string) bool {
-	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
-		if seg == "testdata" {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.Split(filepath.ToSlash(p), "/"), "testdata")
 }
 
 func (c *lintConfig) stepGussetvet() error {

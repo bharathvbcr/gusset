@@ -35,7 +35,7 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 
 	t.Run("Exp1_ParkedSemSubmitters", func(t *testing.T) {
 		var latencies []time.Duration
-		for trial := 0; trial < trials; trial++ {
+		for trial := range trials {
 			h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 			if err != nil {
 				t.Fatalf("trial %d: Open: %v", trial, err)
@@ -54,14 +54,14 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 			const parked = 3
 			resCh := make(chan result, parked)
 			started := make(chan struct{}, parked)
-			for j := 0; j < parked; j++ {
+			for range parked {
 				go func() {
 					started <- struct{}{}
 					_, err := h.Submit(live, []byte{0, 1})
 					resCh <- result{err: err, at: time.Now()}
 				}()
 			}
-			for j := 0; j < parked; j++ {
+			for range parked {
 				<-started
 			}
 			// Give parked goroutines a moment to enter the s.sem select.
@@ -72,7 +72,7 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 			go func() { closeDone <- h.Close() }()
 
 			var maxLat time.Duration
-			for j := 0; j < parked; j++ {
+			for j := range parked {
 				r := <-resCh
 				if !errors.Is(r.err, ErrClosed) {
 					t.Errorf("trial %d caller %d: got %v, want ErrClosed", trial, j, r.err)
@@ -95,7 +95,7 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 
 	t.Run("Exp2_WithMaxUncollectedSubmitters", func(t *testing.T) {
 		var latencies []time.Duration
-		for trial := 0; trial < trials; trial++ {
+		for trial := range trials {
 			h, err := Open(WithPoolSize(4), WithMaxUncollected(1), WithDiagnosticEngine())
 			if err != nil {
 				t.Fatalf("trial %d: Open: %v", trial, err)
@@ -135,14 +135,14 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 			const parked = 3
 			resCh := make(chan result, parked)
 			started := make(chan struct{}, parked)
-			for j := 0; j < parked; j++ {
+			for range parked {
 				go func() {
 					started <- struct{}{}
 					_, err := h.Submit(live, []byte{0, 2})
 					resCh <- result{err: err, at: time.Now()}
 				}()
 			}
-			for j := 0; j < parked; j++ {
+			for range parked {
 				<-started
 			}
 			// Give them a moment to reach uncollectedCh. A submitter waiting there
@@ -154,7 +154,7 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 			go func() { closeDone <- h.Close() }()
 
 			var maxLat time.Duration
-			for j := 0; j < parked; j++ {
+			for j := range parked {
 				r := <-resCh
 				if !errors.Is(r.err, ErrClosed) {
 					t.Errorf("trial %d caller %d: got %v, want ErrClosed", trial, j, r.err)
@@ -188,7 +188,7 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var latencies []time.Duration
-				for trial := 0; trial < trials; trial++ {
+				for trial := range trials {
 					h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 					if err != nil {
 						t.Fatalf("trial %d: Open: %v", trial, err)
@@ -279,7 +279,7 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 
 	t.Run("Exp4_DiscardMatchesCancelledWait", func(t *testing.T) {
 		var waitLatencies, discardLatencies []time.Duration
-		for trial := 0; trial < trials; trial++ {
+		for trial := range trials {
 			// Measure cancelled Wait permit release on 300 ms cooperative mode 5 job.
 			h1, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 			if err != nil {
@@ -537,7 +537,7 @@ func TestCloseContext_ConcurrentCloseAndCloseContext(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 4)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -546,7 +546,7 @@ func TestCloseContext_ConcurrentCloseAndCloseContext(t *testing.T) {
 			errs <- h.CloseContext(ctx)
 		}()
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

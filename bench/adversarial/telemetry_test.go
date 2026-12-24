@@ -47,10 +47,7 @@ func percentileAt(sorted []int64, p float64) int64 {
 	if len(sorted) == 0 {
 		return 0
 	}
-	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
-	if idx < 0 {
-		idx = 0
-	}
+	idx := max(int(math.Ceil(p*float64(len(sorted))))-1, 0)
 	if idx >= len(sorted) {
 		idx = len(sorted) - 1
 	}
@@ -69,13 +66,7 @@ func reportLatencyPercentiles(b *testing.B, samples []int64) {
 
 // poolSize returns GOMAXPROCS clamped to [1, gusset.MaxPoolSize].
 func poolSize() int {
-	n := runtime.GOMAXPROCS(0)
-	if n < 1 {
-		n = 1
-	}
-	if n > gusset.MaxPoolSize {
-		n = gusset.MaxPoolSize
-	}
+	n := min(max(runtime.GOMAXPROCS(0), 1), gusset.MaxPoolSize)
 	return n
 }
 

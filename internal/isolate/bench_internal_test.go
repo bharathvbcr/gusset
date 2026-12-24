@@ -175,13 +175,7 @@ func crossoverWorkLabel(iters uint32) string {
 }
 
 func crossoverPoolSize() int {
-	n := runtime.GOMAXPROCS(0)
-	if n < 1 {
-		n = 1
-	}
-	if n > gusset.MaxPoolSize {
-		n = gusset.MaxPoolSize
-	}
+	n := min(max(runtime.GOMAXPROCS(0), 1), gusset.MaxPoolSize)
 	return n
 }
 

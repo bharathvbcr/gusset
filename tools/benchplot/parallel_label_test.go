@@ -30,7 +30,7 @@ func recording(t *testing.T, procs ...string) *benchfile.File {
 		"CrossoverParallel/RawCgo", "CrossoverParallel/Gusset",
 	} {
 		for _, work := range []string{"noop", "1000it-718ns"} {
-			for rep := 0; rep < 2; rep++ {
+			for rep := range 2 {
 				suffix, extra := "18", ""
 				if strings.HasPrefix(arm, "CrossoverParallel") {
 					suffix = procs[rep%len(procs)]

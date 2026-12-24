@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,12 +96,9 @@ func barChartLabeled(title, sub, yLabel string, groups []string, ss []barSeries,
 		}
 	}
 
-	w := 130*len(groups) + 112
-	// Wide enough for the title and a three-entry key to share the header strip,
-	// and for three value labels to sit side by side without touching.
-	if w < 880 {
-		w = 880
-	}
+	// At least wide enough for the title and a three-entry key to share the
+	// header strip, and for three value labels to sit side by side without touching.
+	w := max(130*len(groups)+112, 880)
 	c := newChart(w, 400, title, sub)
 	for _, t := range ticks {
 		c.gridY(frac(math.Max(t, lo)), vf(t), false)
@@ -155,12 +153,12 @@ func (c *chart) legendRow(ss []barSeries) {
 		return
 	}
 	x := float64(c.w - c.padR)
-	for i := len(ss) - 1; i >= 0; i-- {
-		tw := float64(len(ss[i].label)) * 6.8
+	for _, s := range slices.Backward(ss) {
+		tw := float64(len(s.label)) * 6.8
 		x -= tw
-		fmt.Fprintf(&c.b, `<text x="%.1f" y="24" font-size="11.5" fill="%s">%s</text>`, x, colText, esc(ss[i].label))
+		fmt.Fprintf(&c.b, `<text x="%.1f" y="24" font-size="11.5" fill="%s">%s</text>`, x, colText, esc(s.label))
 		x -= 17
-		fmt.Fprintf(&c.b, `<rect x="%.1f" y="15" width="11" height="11" fill="%s" rx="2"/>`, x, ss[i].col)
+		fmt.Fprintf(&c.b, `<rect x="%.1f" y="15" width="11" height="11" fill="%s" rx="2"/>`, x, s.col)
 		x -= 18
 	}
 }

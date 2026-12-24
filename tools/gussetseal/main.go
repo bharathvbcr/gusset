@@ -174,12 +174,7 @@ var reservedPrefixes = []string{"gusset", "rust_", "__rust", "_R", "_ZN"}
 var imageShared = []string{"___asan_globals_registered"}
 
 func isImageShared(name string) bool {
-	for _, n := range imageShared {
-		if name == n {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(imageShared, name)
 }
 
 func checkPrefix(prefix string) error {

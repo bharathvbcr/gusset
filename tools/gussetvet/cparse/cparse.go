@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing/fstest"
@@ -210,13 +211,7 @@ func ParseFile(path string, opts ParseOptions) (*Unit, error) {
 		return nil, err
 	}
 	dir := filepath.Dir(path)
-	hasDir := false
-	for _, d := range opts.IncludeDirs {
-		if d == dir {
-			hasDir = true
-			break
-		}
-	}
+	hasDir := slices.Contains(opts.IncludeDirs, dir)
 	if !hasDir {
 		opts.IncludeDirs = append([]string{dir}, opts.IncludeDirs...)
 	}
@@ -636,8 +631,8 @@ func (h *hybridFS) Open(name string) (fs.File, error) {
 	// Strip virtual search path prefixes added by cc.Config.IncludePaths.
 	rel := clean
 	for _, prefix := range []string{"local/", "sys/", "@/"} {
-		if strings.HasPrefix(rel, prefix) {
-			rel = strings.TrimPrefix(rel, prefix)
+		if after, ok := strings.CutPrefix(rel, prefix); ok {
+			rel = after
 			break
 		}
 	}

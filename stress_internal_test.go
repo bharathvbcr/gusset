@@ -239,7 +239,7 @@ func (hm *hammer) replace(s *hammerSlot, old *Handle, r *rand.Rand) {
 	errs := make(chan error, closers)
 	g := hm.guard(old)
 	g.Lock()
-	for i := 0; i < closers; i++ {
+	for range closers {
 		go func() { errs <- old.Close() }()
 	}
 	first := <-errs
@@ -555,7 +555,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 			hm.failf("wait on unknown ticket: %v", err)
 		}
 		res := make(chan error, 2)
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			go func() {
 				out, err := h.Wait(ctx, tk)
 				if err == nil && !bytes.Equal(out, in[2:]) {
@@ -565,7 +565,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 			}()
 		}
 		var okN int
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			err := <-res
 			switch {
 			case err == nil:
@@ -641,7 +641,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	defer slog.SetDefault(prevLog)
 
 	settle := func() {
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			runtime.GC()
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -668,7 +668,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	})
 	hm := &hammer{t: t}
 	const slots, lanes = 4, 12
-	for i := 0; i < slots; i++ {
+	for i := range slots {
 		s := &hammerSlot{}
 		h, err := hm.open(rand.New(rand.NewPCG(seed, uint64(i))))
 		if err != nil {
@@ -684,7 +684,7 @@ func TestHammer_BoundaryUnderChaos(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for si, s := range hm.slots {
-		for l := 0; l < lanes; l++ {
+		for l := range lanes {
 			wg.Add(1)
 			go func(r *rand.Rand) {
 				defer wg.Done()
@@ -966,7 +966,7 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 	var inputsMu sync.Mutex
 	var inputs []*Buffer
 	worker := func(r *rand.Rand) {
-		for i := 0; i < perPhase; i++ {
+		for range perPhase {
 			switch k := r.IntN(100); {
 			case k < 55: // Call: inline record, or a take copied onto the Go heap
 				n := r.IntN(64)
@@ -1111,9 +1111,9 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 	seed := uint64(time.Now().UnixNano())
 	t.Logf("seed %d, %d ops over %d workers", seed, perPhase*workers*checkpoints, workers)
 	measure(0)
-	for c := 0; c < checkpoints; c++ {
+	for c := range checkpoints {
 		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			wg.Add(1)
 			go func(r *rand.Rand) { defer wg.Done(); worker(r) }(rand.New(rand.NewPCG(seed, uint64(c*workers+w))))
 		}
@@ -1277,7 +1277,7 @@ func TestChurn_HandlesLeaveNothingBehind(t *testing.T) {
 
 	// Warm up: Go keeps idle Ms, so a cold baseline would read their creation
 	// as a leak.
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		churnOne(t, i, false)
 	}
 	base := takeChurnSample(t, true)
@@ -1467,7 +1467,7 @@ func TestChurn_PoisonedHandlesRecreateLeavingNothingBehind(t *testing.T) {
 
 	// Warm up: Go keeps idle Ms, so a cold baseline would read their creation
 	// as a leak.
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		poisonOne(t, i)
 	}
 	base := takeChurnSample(t, true)

@@ -25,10 +25,7 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 		{name: "64MiB", bytes: 64 << 20},
 	}
 
-	ps := poolSize()
-	if ps > 4 {
-		ps = 4
-	}
+	ps := min(poolSize(), 4)
 
 	for _, sz := range sizes {
 		b.Run("RoundTrip/"+sz.name, func(b *testing.B) {
@@ -135,7 +132,7 @@ func BenchmarkAdversarialLargePayload(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				start := time.Now()
-				for c := 0; c < chunks; c++ {
+				for c := range chunks {
 					inBuf, err := h.NewBuffer(chunkSize)
 					if err != nil {
 						b.Fatalf("NewBuffer(%d) failed: %v", chunkSize, err)

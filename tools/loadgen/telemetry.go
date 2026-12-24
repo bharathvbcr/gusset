@@ -268,11 +268,8 @@ func (t *Telemetry) Sample(inflight int64) IntervalSample {
 
 	var intervalMaxPause uint64
 	if ms.NumGC > t.lastNumGC {
-		delta := ms.NumGC - t.lastNumGC
-		if delta > 256 {
-			delta = 256
-		}
-		for i := uint32(0); i < delta; i++ {
+		delta := min(ms.NumGC-t.lastNumGC, 256)
+		for i := range delta {
 			idx := (ms.NumGC - 1 - i) % 256
 			if ms.PauseNs[idx] > intervalMaxPause {
 				intervalMaxPause = ms.PauseNs[idx]

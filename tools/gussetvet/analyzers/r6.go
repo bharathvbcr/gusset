@@ -561,11 +561,11 @@ func cCallName(pass *analysis.Pass, call *ast.CallExpr) string {
 			return fun.Sel.Name
 		}
 	case *ast.Ident:
-		if strings.HasPrefix(fun.Name, "_Cfunc_") {
-			return strings.TrimPrefix(fun.Name, "_Cfunc_")
+		if after, ok := strings.CutPrefix(fun.Name, "_Cfunc_"); ok {
+			return after
 		}
-		if strings.HasPrefix(fun.Name, "_C2func_") {
-			return strings.TrimPrefix(fun.Name, "_C2func_")
+		if after, ok := strings.CutPrefix(fun.Name, "_C2func_"); ok {
+			return after
 		}
 	}
 	return ""

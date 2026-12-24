@@ -7,7 +7,7 @@ import (
 
 func TestHistogram_ExactSmallValues(t *testing.T) {
 	h := NewHistogram()
-	for i := int64(0); i < 256; i++ {
+	for i := range int64(256) {
 		h.Record(i)
 	}
 	if h.Count() != 256 {

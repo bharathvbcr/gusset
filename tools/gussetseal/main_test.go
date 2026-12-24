@@ -632,8 +632,8 @@ func TestSeal_TreatsAtAndDashPrefixedRelativePathsAsFiles(t *testing.T) {
 		{name: "dash-prefixed", in: "--valid-dash.a", out: "--sealed-out.a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if strings.HasPrefix(tc.in, "@") {
-				if err := os.WriteFile(strings.TrimPrefix(tc.in, "@"), []byte("--inert-marker-flag\n"), 0o644); err != nil {
+			if after, ok := strings.CutPrefix(tc.in, "@"); ok {
+				if err := os.WriteFile(after, []byte("--inert-marker-flag\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
