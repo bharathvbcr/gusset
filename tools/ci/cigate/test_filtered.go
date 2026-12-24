@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -123,13 +124,7 @@ type passResult struct {
 func missingRequiredPasses(required patternList, names []string) []*regexp.Regexp {
 	var missing []*regexp.Regexp
 	for _, re := range required {
-		found := false
-		for _, n := range names {
-			if re.MatchString(n) {
-				found = true
-				break
-			}
-		}
+		found := slices.ContainsFunc(names, re.MatchString)
 		if !found {
 			missing = append(missing, re)
 		}
@@ -350,8 +345,7 @@ func countCargoPassed(r io.Reader) (passResult, error) {
 }
 
 func exitCodeOf(err error) int {
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		return ee.ExitCode()
 	}
 	return 1

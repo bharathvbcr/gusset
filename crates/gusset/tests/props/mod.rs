@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 
 use gusset::ffi::guard::extract_panic_payload;
 use gusset::ffi::{gusset_drain_logs, log_event};
-use gusset::header::{CallHeader, JobContext, GUSSET_FLAGS_KNOWN};
-use gusset::pool::ring::{Ring, RING_SLOT_BYTES, RING_SLOT_OFF_RECORD};
-use gusset::pool::{Handle, JobResult, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
+use gusset::header::{CallHeader, GUSSET_FLAGS_KNOWN, JobContext};
+use gusset::pool::ring::{RING_SLOT_BYTES, RING_SLOT_OFF_RECORD, Ring};
+use gusset::pool::{Handle, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, JobResult};
 
 /// Small deterministic PRNG (xorshift64*) for the seeded loops.
 pub struct Rng(pub u64);

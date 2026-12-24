@@ -38,13 +38,13 @@ func TestTier3_ConcurrentBuffers_AsyncSubmit_Cancellation_Budget(t *testing.T) {
 	var budgetExhaustedOps atomic.Int64
 
 	var wg sync.WaitGroup
-	for w := 0; w < numWorkers; w++ {
+	for w := range numWorkers {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
 			rng := rand.New(rand.NewPCG(uint64(workerID)*1000, 1))
 
-			for i := 0; i < opsPerWorker; i++ {
+			for range opsPerWorker {
 				// Allocate buffer between 32 KiB and 256 KiB
 				bufSize := (32 + rng.IntN(225)) * 1024
 				buf, err := h.NewBuffer(bufSize)
@@ -144,7 +144,7 @@ func TestTier3_MultiHandle_ConcurrentChaos(t *testing.T) {
 
 	// Lane 0: Steady echo traffic
 	wg.Go(func() {
-		for i := 0; i < 50; i++ {
+		for i := range 50 {
 			payload := []byte{0, byte(i), byte(i * 2)}
 			res, err := handles[0].Call(ctx, payload)
 			if err != nil {
@@ -157,7 +157,7 @@ func TestTier3_MultiHandle_ConcurrentChaos(t *testing.T) {
 
 	// Lane 1: Vector compute (mode 10)
 	wg.Go(func() {
-		for i := 0; i < 40; i++ {
+		for range 40 {
 			data := make([]byte, 100)
 			for j := range data {
 				data[j] = byte(j % 50)
@@ -179,7 +179,7 @@ func TestTier3_MultiHandle_ConcurrentChaos(t *testing.T) {
 
 	// Lane 2: Chaos handle — induces panic, verifies poisoning, closes, and recreates
 	wg.Go(func() {
-		for cycle := 0; cycle < 5; cycle++ {
+		for range 5 {
 			ch, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 			if err != nil {
 				t.Errorf("Chaos lane Open failed: %v", err)
@@ -228,7 +228,7 @@ func TestTier3_LargeBufferRoundtrip_HighConcurrency(t *testing.T) {
 	const bufferSize = 1024 * 1024 // 1 MiB each
 
 	var wg sync.WaitGroup
-	for c := 0; c < numCallers; c++ {
+	for c := range numCallers {
 		wg.Add(1)
 		go func(callerID int) {
 			defer wg.Done()
@@ -247,7 +247,7 @@ func TestTier3_LargeBufferRoundtrip_HighConcurrency(t *testing.T) {
 
 			// Patterned data with caller stamp
 			seed := byte(callerID * 37)
-			for i := 0; i < bufferSize; i++ {
+			for i := range bufferSize {
 				bytes[i] = byte(i) ^ seed
 			}
 			bytes[0] = 0 // mode 0: echo
@@ -289,7 +289,7 @@ func TestTier3_BurstSubmission_And_AbandonmentStorm(t *testing.T) {
 	const burstSize = 32
 	var wg sync.WaitGroup
 
-	for i := 0; i < burstSize; i++ {
+	for range burstSize {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
 			defer cancel()
@@ -315,7 +315,7 @@ func TestTier3_BurstSubmission_And_AbandonmentStorm(t *testing.T) {
 	ctxSettle, cancelSettle := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelSettle()
 
-	for i := 0; i < poolSize; i++ {
+	for i := range poolSize {
 		res, err := h.Call(ctxSettle, []byte{0, byte(i)})
 		requireNoError(t, err, "settlement Call after abandonment storm")
 		assertBytesEqual(t, res, []byte{0, byte(i)}, "settlement echo")

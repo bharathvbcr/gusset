@@ -114,11 +114,11 @@ func TestStress_MassiveConcurrentChaos(t *testing.T) {
 	var completed atomic.Int64
 	var cancelled atomic.Int64
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			for i := 0; i < iterationsPerGoroutine; i++ {
+			for i := range iterationsPerGoroutine {
 				switch (gid + i) % 4 {
 				case 0:
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -246,7 +246,7 @@ func TestStress_MassiveConcurrentChaos(t *testing.T) {
 // must drain every permit it still owns, and a waiter must not block forever
 // on a handle that has already shut its completion pipe.
 func TestHardening_ConcurrentSubmitClosePermitIntegrity(t *testing.T) {
-	for trial := 0; trial < 10; trial++ {
+	for trial := range 10 {
 		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("trial %d: Open failed: %v", trial, err)
@@ -255,9 +255,9 @@ func TestHardening_ConcurrentSubmitClosePermitIntegrity(t *testing.T) {
 		var wg sync.WaitGroup
 		const submitters = 20
 		hung := atomic.Bool{}
-		for s := 0; s < submitters; s++ {
+		for range submitters {
 			wg.Go(func() {
-				for i := 0; i < 25; i++ {
+				for range 25 {
 					ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 					ticket, submitErr := h.Submit(ctx, []byte{0, 1, 2})
 					if submitErr == nil {
@@ -301,7 +301,7 @@ func TestHardening_ConcurrentSubmitClosePermitIntegrity(t *testing.T) {
 // payloads too small to take that path.
 func TestPitfall_WaitBufferOfLargeResultDoesNotDangleAcrossClose(t *testing.T) {
 	const payload = 8192
-	for trial := 0; trial < 8; trial++ {
+	for trial := range 8 {
 		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("trial %d: Open failed: %v", trial, err)
@@ -312,7 +312,7 @@ func TestPitfall_WaitBufferOfLargeResultDoesNotDangleAcrossClose(t *testing.T) {
 		var badSuccess atomic.Int64
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 
-		for s := 0; s < submitters; s++ {
+		for range submitters {
 			wg.Go(func() {
 				in, err := h.NewBuffer(payload)
 				if err != nil {
@@ -486,7 +486,7 @@ func TestConcurrentChaos_Invariants_I1_to_I6(t *testing.T) {
 	}
 
 	// 1. Concurrent Chaos Worker Swarm
-	for i := 0; i < numWorkers; i++ {
+	for i := range numWorkers {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
@@ -749,7 +749,7 @@ func TestConcurrentChaos_Invariants_I1_to_I6(t *testing.T) {
 // TestConcurrentChaos_ConcurrentCloseRaces tests that rapid concurrent Close() calls
 // against in-flight operations never deadlock and return identical results (Invariant I4).
 func TestConcurrentChaos_ConcurrentCloseRaces(t *testing.T) {
-	for trial := 0; trial < 10; trial++ {
+	for trial := range 10 {
 		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("trial %d: Open failed: %v", trial, err)
@@ -757,7 +757,7 @@ func TestConcurrentChaos_ConcurrentCloseRaces(t *testing.T) {
 
 		var wg sync.WaitGroup
 		const callers = 16
-		for i := 0; i < callers; i++ {
+		for range callers {
 			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 				defer cancel()
@@ -769,7 +769,7 @@ func TestConcurrentChaos_ConcurrentCloseRaces(t *testing.T) {
 		const closers = 4
 		closeResults := make([]error, closers)
 		var closeWg sync.WaitGroup
-		for c := 0; c < closers; c++ {
+		for c := range closers {
 			closeWg.Add(1)
 			go func(idx int) {
 				defer closeWg.Done()
@@ -817,12 +817,12 @@ func TestConcurrentChaos_CooperativeCancellationStorm(t *testing.T) {
 	const iterations = 50
 	var wg sync.WaitGroup
 
-	for c := 0; c < callers; c++ {
+	for c := range callers {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(cid)+500, 11111))
-			for i := 0; i < iterations; i++ {
+			for range iterations {
 				// Random microsecond timeout between 10µs and 500µs
 				timeout := time.Duration(10+r.IntN(490)) * time.Microsecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -837,7 +837,7 @@ func TestConcurrentChaos_CooperativeCancellationStorm(t *testing.T) {
 
 	// Verify permit conservation:
 	// All poolSize permits must be available and functional
-	for i := 0; i < poolSize; i++ {
+	for i := range poolSize {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		res, err := h.Call(ctx, []byte{0, byte(i)})
 		cancel()
@@ -938,11 +938,11 @@ func TestStress_ContainmentUnderLoad(t *testing.T) {
 			// write side. Every gusset call still races Close freely.
 			var guard sync.RWMutex
 			var wg sync.WaitGroup
-			for c := 0; c < callers; c++ {
+			for range callers {
 				seed := rng.Uint64()
 				wg.Go(func() {
 					r := rand.New(rand.NewPCG(seed, 1))
-					for i := 0; i < callsPerCaller; i++ {
+					for range callsPerCaller {
 						runOne(h, &guard, r, fail, &successes, &panics, &poisoned, &closed)
 					}
 				})
