@@ -27,7 +27,7 @@ How an agent works in this repo:
 1. Every change is a merge with green CI on the full matrix; no "will fix in a follow-up" on a red gate.
 2. A new failure mode gets a test in the panic zoo or pitfall suite before the fix lands; the test must fail on `main` first.
 3. Numbers in the README come from `benchstat` output checked into `bench/results/<platform>-<go>-<rust>.txt`, never typed by hand (`make docs` generates via `tools/benchdoc`, `make docs-check` verifies).
-4. Public surface stays at 17 exported Rust functions (the list in the specifications is the whole ABI; `gusset_abi_fields` is the fifteenth, `DECISIONS.md` 2026-09-22; `gusset_handle_ring` and `gusset_ring_release` the sixteenth and seventeenth, `DECISIONS.md` 2026-09-26) and 13 Go entry points (`CallBuffer`, `Shutdown`, `WaitBuffer` logged in `DECISIONS.md` 2026-09-20; `Discard` the thirteenth, `DECISIONS.md` 2026-10-07). Adding another needs a line in `DECISIONS.md` saying why.
+4. Public surface stays at 17 exported Rust functions (the list in the specifications is the whole ABI; `gusset_abi_fields` is the fifteenth, `DECISIONS.md` 2026-09-22; `gusset_handle_ring` and `gusset_ring_release` the sixteenth and seventeenth, `DECISIONS.md` 2026-09-26) and 16 Go entry points (`CallBuffer`, `Shutdown`, `WaitBuffer` logged in `DECISIONS.md` 2026-09-20; `Discard` the thirteenth, `DECISIONS.md` 2026-10-07; `Cancel` and `CloseContext` the fourteenth and fifteenth, `DECISIONS.md` 2026-12-19; `Handle.Stats` the sixteenth, `DECISIONS.md` 2026-12-18). Adding another needs a line in `DECISIONS.md` saying why.
 5. Anything that touches Go runtime internals (`//go:linkname`, `asmcgocall`, private symbols) is refused, whoever asks.
 6. When a Go or Rust release changes boundary behaviour, the fix is a version-gated code path plus a test, not a raised floor.
 7. Prefer deleting a feature over adding a knob; every config option must have a test that exercises both settings.
@@ -229,7 +229,7 @@ gusset/
   crates/gusset/          # runtime crate: ffi/, pool/, alloc/, header/
   crates/gusset-example/  # reference adopter engine exercising all failure modes
   go.mod                  # module github.com/bharathvbcr/gusset
-  gusset.go handle.go stats.go buffer.go  # public API (13 entry points), with
+  gusset.go handle.go stats.go buffer.go  # public API (16 entry points), with
   options.go submit.go wait.go            #   Handle's options, Submit/Call and Wait/Discard
   drain.go ticket_reader.go tickets.go    # completion reader, delivery, ticket bookkeeping
   internal/ffi/           # cgo bridge, hand-maintained gusset.h, exports.txt

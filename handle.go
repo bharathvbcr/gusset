@@ -114,6 +114,15 @@ type handleState struct {
 	// for worker joins or drainDone.
 	stopCh   chan struct{}
 	stopOnce sync.Once
+	// observer receives per-call Go lifecycle timings when non-nil.
+	observer CallObserver
+	// callTimings stores per-ticket Go timestamps (guarded by mu). Allocated
+	// only when observer != nil so unobserved calls never touch it, and kept
+	// off callResult so CallParallel pays 0% extra B/op.
+	callTimings map[uint64]callTiming
+	// completedTotal and errorTotal count delivered completions (guarded by mu).
+	completedTotal uint64
+	errorTotal     uint64
 }
 
 // MaxInlineBytes is the 4 KiB inline copy limit for both ingress and egress (R16).
@@ -267,6 +276,10 @@ func Open(opts ...Option) (*Handle, error) {
 		}(),
 		uncollectedCh: make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
+		observer:      cfg.observer,
+	}
+	if cfg.observer != nil {
+		state.callTimings = make(map[uint64]callTiming)
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -420,6 +433,9 @@ func (s *handleState) finishClose() error {
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
 	s.abandoned = make(map[uint64]struct{})
+	if s.callTimings != nil {
+		clear(s.callTimings)
+	}
 	for ticket := range s.semTickets {
 		delete(s.semTickets, ticket)
 		<-s.sem

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -46,47 +47,11 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 // ID, waiting for the result, and freeing the temporary buffer without creating
 // a *Buffer wrapper or runtime.AddCleanup registration.
 func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) {
-	n := len(in)
-	if n > MaxBufferBytes {
-		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer size exceeds maximum %d bytes", MaxBufferBytes)}
-	}
-	if s.closed.Load() || s.drainExited.Load() {
-		return nil, s.closedErr()
-	}
-	if s.poisoned.Load() {
-		return nil, errHandlePoisoned
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	var charge int64
-	if s.bufBudget > 0 {
-		if !s.reserveBudget(int64(n)) {
-			return nil, ErrBufferBudget
-		}
-		charge = int64(n)
-	}
-	if !s.enterCgo() {
-		s.releaseBudget(charge)
-		return nil, ErrClosed
-	}
-	if s.poisoned.Load() {
-		s.cgoMu.RUnlock()
-		s.releaseBudget(charge)
-		return nil, errHandlePoisoned
-	}
-	bufID, slice, err := bufAllocFn(s.ptr, n)
+	bufID, charge, err := s.spillInput(ctx, in)
 	if err != nil {
-		s.cgoMu.RUnlock()
-		s.releaseBudget(charge)
-		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
-			s.latchPoisoned()
-		}
+		s.emitSubmitError(0, err)
 		return nil, err
 	}
-	copy(slice, in)
-	s.cgoMu.RUnlock()
 
 	ticket, err := s.submitInput(ctx, nil, nil, bufID)
 	if err != nil {
@@ -98,6 +63,52 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 	_ = s.bufFree(bufID)
 	s.releaseBudget(charge)
 	return res, err
+}
+
+// spillInput copies in to a new Rust buffer and returns its id and the budget
+// charge the caller must release after freeing it. On error nothing is held.
+func (s *handleState) spillInput(ctx context.Context, in []byte) (bufID uint64, charge int64, err error) {
+	n := len(in)
+	if n > MaxBufferBytes {
+		return 0, 0, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer size exceeds maximum %d bytes", MaxBufferBytes)}
+	}
+	if s.closed.Load() || s.drainExited.Load() {
+		return 0, 0, s.closedErr()
+	}
+	if s.poisoned.Load() {
+		return 0, 0, errHandlePoisoned
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+
+	if s.bufBudget > 0 {
+		if !s.reserveBudget(int64(n)) {
+			return 0, 0, ErrBufferBudget
+		}
+		charge = int64(n)
+	}
+	if !s.enterCgo() {
+		s.releaseBudget(charge)
+		return 0, 0, ErrClosed
+	}
+	if s.poisoned.Load() {
+		s.cgoMu.RUnlock()
+		s.releaseBudget(charge)
+		return 0, 0, errHandlePoisoned
+	}
+	bufID, slice, err := bufAllocFn(s.ptr, n)
+	if err != nil {
+		s.cgoMu.RUnlock()
+		s.releaseBudget(charge)
+		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
+			s.latchPoisoned()
+		}
+		return 0, 0, err
+	}
+	copy(slice, in)
+	s.cgoMu.RUnlock()
+	return bufID, charge, nil
 }
 
 // CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
@@ -204,7 +215,24 @@ func (s *handleState) submit(ctx context.Context, in any) (uint64, error) {
 // submitInput submits either inline bytes (buf == nil && spillBufID == 0), a
 // caller *Buffer (buf != nil), or an internal auto-spilled Rust buffer ID
 // (spillBufID != 0).
+//
+// A submission that fails is reported to the handle's observer here, once,
+// whichever return of submitCore it came from.
 func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64) (uint64, error) {
+	var semWait time.Duration
+	ticket, err := s.submitCore(ctx, raw, buf, spillBufID, &semWait)
+	if err != nil {
+		s.emitSubmitError(semWait, err)
+	}
+	return ticket, err
+}
+
+// submitCore is submitInput without the failure report. With an observer it
+// adds the time spent waiting for pool permits to semWait. A submitter sent
+// back by the WithMaxUncollected ceiling waits for a permit more than once; its
+// time at the ceiling is not counted.
+func (s *handleState) submitCore(ctx context.Context, raw []byte, buf *Buffer, spillBufID uint64, semWait *time.Duration) (uint64, error) {
+	obs := s.observer != nil
 	// Closed before poisoned: a poisoned handle that was then closed used to
 	// answer ErrPoisoned, sending a caller whose policy is "on poison, close
 	// and reopen" back to close a handle it had already closed.
@@ -284,14 +312,27 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	// the slot is still free, and no later claim may come to wake the next one.
 	woken := false
 	for {
+		var semStart time.Time
+		if obs {
+			semStart = time.Now()
+		}
 		select {
 		case s.sem <- struct{}{}:
+			if obs {
+				*semWait += time.Since(semStart)
+			}
 		case <-ctx.Done():
+			if obs {
+				*semWait += time.Since(semStart)
+			}
 			if woken {
 				s.passOnUncollected()
 			}
 			return 0, ctx.Err()
 		case <-s.stopCh:
+			if obs {
+				*semWait += time.Since(semStart)
+			}
 			if s.closed.Load() || s.drainExited.Load() {
 				return 0, s.closedErr()
 			}
@@ -383,6 +424,10 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	if buf != nil && bufferID != 0 {
 		buf.inFlight.Add(1)
 	}
+	var submittedAt time.Time
+	if obs {
+		submittedAt = time.Now()
+	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {
 		if buf != nil && bufferID != 0 {
@@ -398,6 +443,13 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 
 	s.mu.Lock()
 	s.semTickets[ticket] = struct{}{}
+	if obs {
+		// Not a plain store: deliver may already have set deliveredAt.
+		t := s.callTimings[ticket]
+		t.semWait = *semWait
+		t.submittedAt = submittedAt
+		s.callTimings[ticket] = t
+	}
 	// The reader can deliver this ticket before we get here: the worker ran
 	// between gusset_submit returning and this insert. deliver stored the
 	// result and left the permit, because the ticket was not in semTickets

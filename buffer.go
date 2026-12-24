@@ -86,12 +86,17 @@ func (s *handleState) newBuffer(n int) (*Buffer, error) {
 // ErrPanic / ErrPoisoned latching without destabilizing the Rust handle.
 var bufAllocFn = ffi.BufAlloc
 
-// reserveBudget claims n bytes of the handle's buffer budget, if one is set.
+// reserveBudget adds n bytes to the handle's buffer accounting (HandleStats
+// reports it) and enforces bufBudget if one is set.
 func (s *handleState) reserveBudget(n int64) bool {
 	if n < 0 {
 		return false
 	}
-	if n == 0 || s.bufBudget <= 0 {
+	if n == 0 {
+		return true
+	}
+	if s.bufBudget <= 0 {
+		s.bufBytes.Add(n)
 		return true
 	}
 	for {
@@ -134,13 +139,10 @@ func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 		return nil, errHandlePoisoned
 	}
 
-	var charge int64
-	if s.bufBudget > 0 {
-		if !s.reserveBudget(int64(n)) {
-			return nil, ErrBufferBudget
-		}
-		charge = int64(n)
+	if !s.reserveBudget(int64(n)) {
+		return nil, ErrBufferBudget
 	}
+	charge := int64(n)
 	if !s.enterCgo() {
 		s.releaseBudget(charge)
 		return nil, ErrClosed

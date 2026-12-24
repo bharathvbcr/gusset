@@ -1,5 +1,7 @@
 package gusset
 
+import "time"
+
 // waitChanLocked returns an empty result channel, reused when one is free.
 func (s *handleState) waitChanLocked() chan callResult {
 	if n := len(s.waitChans); n > 0 {
@@ -27,6 +29,29 @@ func (s *handleState) popTakeIDLocked(ticket uint64) uint64 {
 	return id
 }
 
+// noteDeliveredLocked records when a ticket's completion was handed over. It
+// does nothing without an observer. The caller holds mu.
+func (s *handleState) noteDeliveredLocked(ticket uint64, at time.Time) {
+	if s.callTimings == nil {
+		return
+	}
+	tm := s.callTimings[ticket]
+	tm.deliveredAt = at
+	s.callTimings[ticket] = tm
+}
+
+func (s *handleState) popCallTimingLocked(ticket uint64) callTiming {
+	if s.callTimings == nil {
+		return callTiming{}
+	}
+	t, ok := s.callTimings[ticket]
+	if ok {
+		delete(s.callTimings, ticket)
+		t.valid = true
+	}
+	return t
+}
+
 // takeUnclaimedLocked drops every result no waiter has claimed (the completed
 // map) and returns the take buffer ids among them for the caller to free.
 //
@@ -41,6 +66,9 @@ func (s *handleState) takeUnclaimedLocked() []uint64 {
 	for ticket := range s.completed {
 		if id := s.popTakeIDLocked(ticket); id != 0 {
 			ids = append(ids, id)
+		}
+		if s.callTimings != nil {
+			delete(s.callTimings, ticket)
 		}
 	}
 	s.completed = make(map[uint64]callResult)

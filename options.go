@@ -31,6 +31,7 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	observer          CallObserver
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.
@@ -155,5 +156,19 @@ func WithMaxUncollected(n int) Option {
 		c.maxUncollectedErr = nil
 		c.maxUncollected = n
 		c.maxUncollectedSet = true
+	}
+}
+
+// WithCallObserver registers a per-call Go lifecycle observer on the handle.
+// Passing nil clears any previously registered observer and leaves the call hot
+// path unobserved, skipping all Go timestamping and side-table lookups.
+//
+// The observer is invoked outside internal handle locks, so it may safely call
+// [Handle.Stats]. Timings cover Go semaphore wait, submission-to-handoff round
+// trip, and handoff-to-collection wait; Rust worker queue delay and worker
+// execution time are not split.
+func WithCallObserver(obs CallObserver) Option {
+	return func(c *handleConfig) {
+		c.observer = obs
 	}
 }

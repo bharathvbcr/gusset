@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`WithCallObserver` reports each call's permit wait, round trip, collection wait and error class; `Handle.Stats` returns a snapshot of a handle's gauges and counters (`observer.go`, `stats.go`).**
+
 ### Fixed
 
 - **`Submit` no longer holds a pool permit while it waits at the `WithMaxUncollected` ceiling, and closing or poisoning the handle wakes it at once (`submit.go`, `handle.go`, `drain.go`).** A submitter that is told a slot is free and then loses its context passes the wake to the next one.
@@ -12,6 +16,7 @@
 
 ### Changed
 
+- **C ABI: cancelled, expired and shut-down work has its own status codes: `FFI_CANCELLED` 5, `FFI_DEADLINE_EXCEEDED` 6, `FFI_SHUTDOWN` 7, `FFI_SHUTDOWN_INCOMPLETE` 8 (`status.rs`, `gusset.h`).** They used to return `FFI_ERR`. A C host that tested for `FFI_ERR` there must test for the new codes. Go callers see the same sentinel errors, and an engine error that merely reads "cancelled: Explicit" no longer matches `context.Canceled`.
 - **A completion ring that fails validation stops the reader with an error; it used to be ignored in favour of the pipe (`ticket_reader.go`, `drain.go`, `internal/ffi/ffi.go`).** `Open` also refuses a ring with a nil pointer or a capacity that is not a power of two.
 
 ## [0.1.0] - 2026-12-13
