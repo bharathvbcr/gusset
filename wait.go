@@ -228,6 +228,10 @@ func (s *handleState) claimLocked(ticket uint64) (res callResult, takeID uint64,
 	return callResult{}, 0, false, nil
 }
 
+// cancelFn is ffi.Cancel as Handle.Cancel calls it, replaceable in internal
+// tests to return ErrPanic or ErrPoisoned.
+var cancelFn = ffi.Cancel
+
 // Cancel signals cooperative cancellation for a submitted job ticket without
 // discarding its result.
 //
@@ -272,10 +276,10 @@ func (s *handleState) cancel(ticket uint64) error {
 	if !s.enterCgo() {
 		return s.closedErr()
 	}
-	err := ffi.Cancel(s.ptr, ticket)
+	err := cancelFn(s.ptr, ticket)
 	s.cgoMu.RUnlock()
 	if err != nil && (errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned)) {
-		s.poisoned.Store(true)
+		s.latchPoisoned()
 	}
 	return err
 }

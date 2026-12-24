@@ -76,12 +76,12 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
-	bufID, slice, err := ffi.BufAlloc(s.ptr, n)
+	bufID, slice, err := bufAllocFn(s.ptr, n)
 	if err != nil {
 		s.cgoMu.RUnlock()
 		s.releaseBudget(charge)
-		if errors.Is(err, ErrPoisoned) {
-			s.poisoned.Store(true)
+		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
+			s.latchPoisoned()
 		}
 		return nil, err
 	}
