@@ -386,6 +386,32 @@ func TestPitfall_AutoSpillCallOver4KiB(t *testing.T) {
 		}
 	}
 
+	// With the whole budget held elsewhere, only a Call that has to spill is
+	// refused: inline input does not touch the budget.
+	held, err := budgeted.NewBuffer(8192)
+	if err != nil {
+		t.Fatalf("NewBuffer(whole budget) after spilled Calls = %v (budget leak?)", err)
+	}
+	if _, err := budgeted.Call(ctx, fits); !errors.Is(err, gusset.ErrBufferBudget) {
+		t.Fatalf("spilled Call with the budget held = %v, want ErrBufferBudget", err)
+	}
+	if got, err := budgeted.Call(ctx, fits[:4096]); err != nil || len(got) != 4096 {
+		t.Fatalf("inline Call with the budget held = (%d bytes, %v), want success", len(got), err)
+	}
+	if err := held.Free(); err != nil {
+		t.Fatalf("Free: %v", err)
+	}
+
+	// The spill path makes the same argument checks as the inline one.
+	var nilHandle *gusset.Handle
+	if _, err := nilHandle.Call(ctx, fits); !errors.Is(err, gusset.ErrNilHandle) {
+		t.Fatalf("nil handle, spilled Call = %v, want ErrNilHandle", err)
+	}
+	//lint:ignore SA1012 a nil context is the input under test
+	if _, err := budgeted.Call(nil, fits); !errors.Is(err, gusset.ErrNilContext) {
+		t.Fatalf("nil context, spilled Call = %v, want ErrNilContext", err)
+	}
+
 	// Verify ErrPoisoned is enforced on auto-spill Call.
 	poisoned, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithDiagnosticEngine())
 	if err != nil {
