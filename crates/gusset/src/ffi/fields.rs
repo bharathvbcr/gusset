@@ -20,7 +20,7 @@ use std::mem::{offset_of, size_of};
 
 use super::alloc::AllocStats;
 use super::status::FfiStatus;
-use super::{AbiLayout, ABI_TYPE_COUNT};
+use super::{ABI_TYPE_COUNT, AbiLayout};
 
 /// Number of named fields across the four crossing structs, in struct order
 /// `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`.

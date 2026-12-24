@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/gusset/internal/procstat"
 )
 
 func inlineRecord(ticket uint64, data []byte) []byte {
@@ -39,7 +40,7 @@ func TestTicketReaderParsesMixedRecordsAcrossShortReads(t *testing.T) {
 	}
 	var stream []byte
 	var wants []want
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		ticket := uint64(i + 1)
 		if i%3 == 0 {
 			stream = binary.NativeEndian.AppendUint64(stream, ticket)
@@ -130,7 +131,7 @@ func TestBackstop_ABurstOfDroppedHandlesRetainsBoundedThreads(t *testing.T) {
 	const burst = 48
 	// Warm up the Ms an ordinary open/call/close uses, so the baseline holds
 	// them already.
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 		if err != nil {
 			t.Fatal(err)
@@ -145,7 +146,7 @@ func TestBackstop_ABurstOfDroppedHandlesRetainsBoundedThreads(t *testing.T) {
 
 	states := make([]*handleState, 0, burst)
 	func() {
-		for i := 0; i < burst; i++ {
+		for range burst {
 			h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 			if err != nil {
 				t.Fatal(err)
@@ -447,6 +448,8 @@ func TestErrClosed_EveryEntryPointAfterClose(t *testing.T) {
 	wantClosed(t, "NewBuffer", err, is)
 	wantClosed(t, "Discard(outstanding ticket)", h.Discard(outstanding), is)
 	wantClosed(t, "Discard(unknown ticket)", h.Discard(1<<62), is)
+	wantClosed(t, "Cancel(outstanding ticket)", h.Cancel(outstanding), is)
+	wantClosed(t, "Cancel(unknown ticket)", h.Cancel(1<<62), is)
 
 	// Buffer operations after Close are contract, not errors.
 	if b := buf.Bytes(); b != nil {
@@ -853,7 +856,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 
 	t.Run("plain TraceCarrier leaves trace flags zero", func(t *testing.T) {
 		ctx := context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: tid})
-		hdr, err := callHeaderIDs(ctx, baseFlags, 0)
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
 		if err != nil {
 			t.Fatalf("callHeaderIDs: %v", err)
 		}
@@ -869,7 +872,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 				span:  sid,
 				flags: want,
 			})
-			hdr, err := callHeaderIDs(ctx, baseFlags, 0)
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
 			if err != nil {
 				t.Fatalf("flags %#02x: callHeaderIDs: %v", want, err)
 			}
@@ -891,7 +894,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 				span:    sid,
 				sampled: sampled,
 			})
-			hdr, err := callHeaderIDs(ctx, baseFlags, 0)
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
 			if err != nil {
 				t.Fatalf("sampled=%v: callHeaderIDs: %v", sampled, err)
 			}
@@ -911,7 +914,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 			testTraceFlagsCarrier: testTraceFlagsCarrier{trace: tid, span: sid, flags: 0x02},
 			sampled:               true,
 		})
-		hdr, err := callHeaderIDs(ctx, baseFlags, 0)
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
 		if err != nil {
 			t.Fatalf("callHeaderIDs: %v", err)
 		}
@@ -982,15 +985,6 @@ func BenchmarkCallNoopTraced(b *testing.B) {
 	benchmarkCallNoop(b, context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: [16]byte{1}}))
 }
 
-func openFDCount(t *testing.T) int {
-	t.Helper()
-	ents, err := os.ReadDir("/dev/fd")
-	if err != nil {
-		t.Skipf("cannot list /dev/fd: %v", err)
-	}
-	return len(ents)
-}
-
 // A SetNonblock failure on the duplicated write end must fail Open, wrap the
 // cause, and close both descriptors of the pipe pair: Rust would otherwise own
 // a blocking write end, and a full pipe would block a worker inside write.
@@ -1001,8 +995,8 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 	setNonblock = func(int, bool) error { return injected }
 
 	const rounds = 50
-	before := openFDCount(t)
-	for i := 0; i < rounds; i++ {
+	before := procstat.RequireOpenFDs(t)
+	for range rounds {
 		h, err := Open(WithPoolSize(1))
 		if err == nil {
 			_ = h.Close()
@@ -1013,7 +1007,7 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 		}
 	}
 	// A leaked descriptor per Open is 50 or 100 here; 10 absorbs background noise.
-	if after := openFDCount(t); after-before > 10 {
+	if after := procstat.RequireOpenFDs(t); after-before > 10 {
 		t.Fatalf("descriptors grew from %d to %d over %d failed Opens", before, after, rounds)
 	}
 }

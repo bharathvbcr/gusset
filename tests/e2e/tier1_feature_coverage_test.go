@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package e2e_test
 
 import (
@@ -77,7 +78,7 @@ func TestTier1_AsynchronousSubmitWait_Echo(t *testing.T) {
 	}
 	jobs := make([]jobRecord, numJobs)
 
-	for i := 0; i < numJobs; i++ {
+	for i := range numJobs {
 		payload := generateDeterministicBytes(256, byte(i))
 		payload[0] = 0 // mode 0: echo
 		ticket, err := h.Submit(ctx, payload)

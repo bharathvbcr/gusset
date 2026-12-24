@@ -2,10 +2,12 @@
 
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
-use super::{lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
-use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use super::{
+    Handle, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic, lock_recover, sys,
+};
+use crate::ffi::guard::{extract_panic_payload, take_panic_location};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 
@@ -169,11 +171,11 @@ fn caught_panic(
 /// - Storing the result (`materialize_result` allocates and takes locks): a
 ///   panic there is nothing published yet, so the ticket is completed with a
 ///   panic result instead and the handle is poisoned.
-/// - Publishing (`complete`): a panic here may have stored the result or
-///   written part of the record already, so a second completion could
-///   duplicate the ticket. It is not retried: the handle is poisoned and the
-///   fault logged, which is the loudest signal available once publication
-///   itself is the thing that failed.
+/// - Publishing (`complete_tracked`): a panic before the completion lands in
+///   the ring or pipe leaves `published == false`; the guard poisons the handle
+///   and attempts a fallback bare-ticket `JobResult::Panic` completion so the
+///   Go waiter permit never strands. Once `published == true`, it is not
+///   retried so the ticket is never duplicated.
 ///
 /// The cancel flag is removed whatever happened above, so `gusset_shutdown`'s
 /// drain never waits on a unit that can no longer finish. It is removed only
@@ -184,11 +186,18 @@ fn deliver(
     ticket: u64,
     result: JobResult,
     wants_inline: bool,
+    published: &AtomicBool,
     #[cfg(test)] trace: [u8; 16],
 ) {
     let Some(h) = weak.upgrade() else {
         return;
     };
+    // Test-only: a fault in `deliver` before `complete_tracked`, caught by the
+    // outer guard, to verify fallback panic completion when nothing published.
+    #[cfg(test)]
+    if trace == super::tests::DELIVER_PRE_COMPLETE_PANIC_TRACE {
+        panic!("injected pre-complete deliver panic (test)");
+    }
     let stored = catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
         if trace == super::tests::POST_ENGINE_PANIC_TRACE {
@@ -203,14 +212,26 @@ fn deliver(
         }),
     };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        h.complete(ticket, result, wants_inline)
+        #[cfg(test)]
+        if trace == super::tests::COMPLETE_PANIC_TRACE {
+            panic!("injected complete panic (test)");
+        }
+        h.complete_tracked(ticket, result, wants_inline, published)
     })) {
-        if let JobResult::Panic { msg, .. } = caught_panic(weak, payload, |msg| msg) {
+        let panic_res = caught_panic(weak, payload, |msg| {
+            format!("worker fault publishing completion: {}", msg)
+        });
+        if let JobResult::Panic { ref msg, .. } = panic_res {
             crate::ffi::log_event(&format!(
                 "gusset: panic while publishing the completion for ticket {}: {}; \
-                 the handle is poisoned and the ticket may have no completion",
+                 the handle is poisoned",
                 ticket, msg
             ));
+        }
+        if !published.load(Ordering::Acquire) {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                h.complete_tracked(ticket, panic_res, false, published)
+            }));
         }
     }
     // Test-only: a fault in `deliver` itself, past both inner guards.
@@ -230,10 +251,11 @@ impl Handle {
     /// wait is bounded by one shared deadline for the whole batch, not one per
     /// worker (a pool of 1024 would otherwise serialise 1024 thread start-ups).
     pub(super) fn spawn_workers(&self, count: usize) -> Result<(), String> {
-        let starting = {
+        let mut starting = Vec::with_capacity(count);
+        {
             let mut workers = lock_recover(&self.workers);
-            self.spawn_workers_locked(&mut workers, count)?
-        };
+            self.spawn_workers_locked(&mut workers, count, &mut starting)?;
+        }
         self.await_ready(starting)
     }
 
@@ -280,9 +302,7 @@ impl Handle {
                     .map(|at| workers.swap_remove(at))
             };
             if let Some(h) = removed {
-                if let Err(payload) = h.join() {
-                    drop_panic_payload(payload);
-                }
+                join_ignoring_panic(h);
                 self.exited.fetch_sub(1, Ordering::AcqRel);
             }
             self.respawn_pending.store(true, Ordering::Release);
@@ -295,9 +315,10 @@ impl Handle {
         &self,
         workers: &mut Vec<thread::JoinHandle<()>>,
         count: usize,
-    ) -> Result<Vec<Startup>, String> {
+        starting: &mut Vec<Startup>,
+    ) -> Result<(), String> {
         let weak_handle = lock_recover(&self.self_weak).clone();
-        let mut starting = Vec::with_capacity(count);
+        starting.reserve(count);
 
         for _ in 0..count {
             // Deterministic trigger for the failure path below. The fd-ownership
@@ -322,7 +343,7 @@ impl Handle {
 
             let weak_clone = weak_handle.clone();
             let exited = Arc::clone(&self.exited);
-            let receiver_clone = Arc::clone(&self.receiver);
+            let receiver_clone = super::sync::Arc::clone(&self.receiver);
             // Monotonic, so a respawned worker never reuses a retired worker's name
             // in a thread dump (workers.len() shrinks when dead entries are reaped).
             let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
@@ -469,28 +490,37 @@ impl Handle {
                         // and `deliver` itself taking its locks). Whatever it
                         // catches poisons the handle, is logged, and still takes
                         // the unit out of flight.
+                        let published = AtomicBool::new(false);
                         let delivered = catch_unwind(AssertUnwindSafe(|| {
                             deliver(
                                 &weak_clone,
                                 ticket,
                                 result,
                                 wants_inline,
+                                &published,
                                 #[cfg(test)]
                                 trace,
                             )
                         }));
                         if let Err(payload) = delivered {
-                            if let JobResult::Panic { msg, .. } =
-                                caught_panic(&weak_clone, payload, |msg| msg)
-                            {
+                            let panic_res = caught_panic(&weak_clone, payload, |msg| {
+                                format!("worker fault delivering completion: {}", msg)
+                            });
+                            if let JobResult::Panic { ref msg, .. } = panic_res {
                                 crate::ffi::log_event(&format!(
                                     "gusset: panic delivering the completion for ticket {}: \
                                      {}; the handle is poisoned",
                                     ticket, msg
                                 ));
                             }
-                            // `deliver` may not have reached its own removal.
-                            if let Some(h) = weak_clone.upgrade() {
+                            let upgraded = weak_clone.upgrade();
+                            if let Some(h) = upgraded {
+                                if !published.load(Ordering::Acquire) {
+                                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                                        h.complete_tracked(ticket, panic_res, false, &published)
+                                    }));
+                                }
+                                // `deliver` may not have reached its own removal.
                                 lock_recover(&h.cancel_flags).remove(&ticket);
                             }
                         }
@@ -516,7 +546,7 @@ impl Handle {
             workers.push(join_handle);
         }
 
-        Ok(starting)
+        Ok(())
     }
 
     /// Verifies worker health and respawns replacement workers if any died (I5).
@@ -559,9 +589,7 @@ impl Handle {
         // picked up by the next submit.
         self.exited.fetch_sub(done.len(), Ordering::AcqRel);
         for h in done {
-            if let Err(payload) = h.join() {
-                drop_panic_payload(payload);
-            }
+            join_ignoring_panic(h);
         }
 
         // `exited` still counts workers whose `ExitMark` ran but whose thread
@@ -574,13 +602,22 @@ impl Handle {
         let dying = self.exited.load(Ordering::Acquire).min(workers.len());
         let running = workers.len() - dying;
         let mut starting = Vec::new();
-        if running < self.pool_size {
+        let spawn_err = if running < self.pool_size {
             let needed = self.pool_size - running;
-            starting = self.spawn_workers_locked(&mut workers, needed)?;
-        }
+            self.spawn_workers_locked(&mut workers, needed, &mut starting)
+                .err()
+        } else {
+            None
+        };
         // Not across the wait: close takes this lock outside its join budget.
+        // Always await startup reports for any already-spawned workers even if a
+        // later spawn failed, so unverified or failed-sigaltstack threads are
+        // never left in `workers`.
         drop(workers);
-        self.await_ready(starting)?;
+        let ready_err = self.await_ready(starting).err();
+        if let Some(err) = spawn_err.or(ready_err) {
+            return Err(err);
+        }
         #[cfg(test)]
         super::tests::injected_delay(&super::tests::DELAY_BEFORE_CLEAR);
         // Whole again only if no exit is left to reap; otherwise it stays

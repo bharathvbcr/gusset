@@ -20,6 +20,9 @@ links = "gusset"
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[lints]
+workspace = true
+
 [features]
 tracing = ["dep:tracing"]
 
@@ -27,6 +30,9 @@ tracing = ["dep:tracing"]
 static_assertions = "1.1"
 libc = "0.2"
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
 
 [build-dependencies]
 
@@ -54,6 +60,12 @@ path = "../../tests/rust/constants_match.rs"
 name = "rust_runtime"
 path = "../../tests/rust/rust_runtime.rs"
 
+# Separate binary: frees a descriptor number and parks a sentinel on it with
+# dup2, which a parallel test's pipe() in the same binary would race.
+[[test]]
+name = "rust_fd_ownership"
+path = "../../tests/rust/rust_fd_ownership.rs"
+
 # Separate binary: registers engines in the process-global opcode registry,
 # which rust_runtime promises never to touch.
 [[test]]
@@ -65,6 +77,12 @@ path = "../../tests/rust/rust_deadline.rs"
 [[test]]
 name = "rust_worker_containment"
 path = "../../tests/rust/rust_worker_containment.rs"
+
+# Separate binary: registers a process-global engine handler that unwinds a
+# Rust panic across an internal `extern "C-unwind"` boundary inside a worker.
+[[test]]
+name = "rust_c_unwind_boundary"
+path = "../../tests/rust/rust_c_unwind_boundary.rs"
 
 # Separate binary: installs the counting global allocator.
 [[test]]

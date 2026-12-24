@@ -85,19 +85,29 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 		}
 		switch req.Op {
 		case opSubmit:
-			ctx, cancel := requestContext(req)
+			if req.ID == 0 {
+				stop()
+				return errors.New("isolate: submit id 0 is invalid")
+			}
+			if len(req.In) > maxInlineInput {
+				stop()
+				return fmt.Errorf("isolate: inline input of %d bytes exceeds the %d-byte limit", len(req.In), maxInlineInput)
+			}
 			mu.Lock()
 			if _, dup := cancels[req.ID]; dup {
 				mu.Unlock()
-				cancel()
 				stop()
 				return fmt.Errorf("isolate: duplicate in-flight id %d", req.ID)
 			}
+			if len(cancels) >= poolSize {
+				mu.Unlock()
+				stop()
+				return fmt.Errorf("isolate: in-flight submits exceed pool size %d", poolSize)
+			}
+			ctx, cancel := requestContext(req)
 			cancels[req.ID] = cancel
 			mu.Unlock()
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				out, err := run(ctx, h, req.In)
 				mu.Lock()
 				delete(cancels, req.ID)
@@ -108,7 +118,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 					sendErr = errors.Join(sendErr, err)
 					mu.Unlock()
 				}
-			}()
+			})
 		case opCancel:
 			mu.Lock()
 			if cancel, ok := cancels[req.ID]; ok {

@@ -55,7 +55,7 @@ func computeVectorSumSquaresOracle(data []byte) uint64 {
 // generateDeterministicBytes fills a slice of length n with deterministic patterned bytes.
 func generateDeterministicBytes(n int, seed byte) []byte {
 	out := make([]byte, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		out[i] = byte(i) ^ seed
 	}
 	return out
