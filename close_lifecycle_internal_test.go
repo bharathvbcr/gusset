@@ -518,7 +518,7 @@ func TestCloseContext_NilContextAndNilHandle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.Close()
-	//nolint:staticcheck // intentionally testing nil context handling
+	//lint:ignore SA1012 a nil context is the input under test
 	if err := h.CloseContext(nil); !errors.Is(err, ErrNilContext) {
 		t.Fatalf("CloseContext(nil) = %v, want ErrNilContext", err)
 	}
