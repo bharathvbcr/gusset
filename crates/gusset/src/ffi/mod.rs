@@ -683,10 +683,11 @@ pub unsafe extern "C" fn gusset_take(
                 }
                 // No location: an engine error has none the runtime knows, and
                 // this export's own line is not where it came from.
-                JobResult::Err(msg) => Err(FfiError::from(msg)),
+                JobResult::Err(err) => Err(FfiError::from(err)),
                 JobResult::Panic { msg, file, line } => Err(FfiError {
                     code: FFI_PANIC,
                     kind: FFI_KIND_ENGINE,
+                    domain_code: 0,
                     msg: format!("PANIC: {}", msg),
                     file,
                     line,

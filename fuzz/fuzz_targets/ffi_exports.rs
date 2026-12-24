@@ -450,7 +450,9 @@ impl Rig {
                     } else {
                         &mut h as *mut _
                     };
-                    let code = with_status(null_status, |st| gusset_handle_open(pool, fd as usize, out, st));
+                    let code = with_status(null_status, |st| {
+                        gusset_handle_open(pool, fd as usize, out, st)
+                    });
                     if code == FFI_OK {
                         // Only the write end is ever accepted, and the handle
                         // owns it from here: closing the handle closes w.

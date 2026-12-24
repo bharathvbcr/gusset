@@ -9,6 +9,7 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **`FfiStatus` gains `kind` and `domain_code` in its padding (still 48 bytes), and `AllocStats` grows to 40 bytes with `device_live_bytes` and `unified_device_bytes` (`internal/ffi/gusset.h`).**
 - **`gusset_handle_open` takes `uintptr_t wake_handle` instead of `int32_t pipe_write_fd`.** Go callers see no change. A C host passes its descriptor; a value over `INT32_MAX` is refused with `FFI_BAD_ARG`.
 - **A ring slot's record moved from byte 8 to byte 32 (`GUSSET_RING_SLOT_OFF_RECORD`).** A C host that reads the ring must recompile, and should check the slot stride at `GUSSET_RING_OFF_SLOT_BYTES`.
+- **An engine can return a typed error: `JobError { domain_code, message }` through `register_typed_engine` or `set_typed_engine_handler`, read in Go as `Error.DomainCode`.** `register_engine` and `set_engine_handler` are unchanged and report code 0.
 - **`errors.Is` matches `ErrShutdown`, `context.Canceled` and `context.DeadlineExceeded` by `FfiStatus.kind`, not by message text.** An engine error that copies the runtime's wording no longer matches them, and neither does a `gusset.Error` built by hand with that text.
 
 ### Fixed

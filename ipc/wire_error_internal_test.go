@@ -3,6 +3,7 @@ package ipc
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/bharathvbcr/gusset"
@@ -36,5 +37,16 @@ func TestWireError_CarriesRuntimeKind(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An engine's own error code has to survive the hop, whatever its value.
+func TestWireError_CarriesDomainCode(t *testing.T) {
+	for _, code := range []uint32{0, 1, math.MaxUint32} {
+		in := &gusset.Error{Code: gusset.ErrGeneric.Code, DomainCode: code, Msg: "engine"}
+		got, ok := errors.AsType[*gusset.Error](encodeError(in).decode())
+		if !ok || got.DomainCode != code {
+			t.Errorf("DomainCode %d became %+v", code, got)
+		}
 	}
 }

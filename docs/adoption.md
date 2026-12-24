@@ -743,25 +743,35 @@ Things worth knowing before you hit them:
 
 ### Production integration recipes
 
-#### Structured error prefixes over `Result<R, String>`
+#### Typed engine errors
 
-`gusset_core::set_engine_handler` and `gusset_core::register_engine` return
-`Result<R, String>`, so engine errors cross the C ABI as `*gusset.Error` with
-`Code == gusset.ErrGeneric.Code` and the string in `Msg`. To recover typed
-domain errors in Go without changing the C ABI, prefix every domain error in
-Rust with a stable `CODE: ` tag and split it back out in Go:
+Give each domain error a nonzero `u32` code and return it as a `JobError`. Use
+`register_typed_engine` for an opcode, or `set_typed_engine_handler` for the
+global engine. Any error type that converts into `JobError` works:
 
 ```rust
-fn run_domain(input: &[u8]) -> Result<Vec<u8>, String> {
+use gusset_core::{JobContext, JobError, register_typed_engine};
+
+const INVALID_INPUT: u32 = 1;
+const PAYLOAD_TOO_LARGE: u32 = 2;
+
+fn run_domain(_ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, JobError> {
     if input.is_empty() {
-        return Err("INVALID_INPUT: payload must not be empty".to_string());
+        return Err(JobError::new(INVALID_INPUT, "payload must not be empty"));
     }
     if input.len() > 64 * 1024 {
-        return Err("PAYLOAD_TOO_LARGE: exceeds 64 KiB domain cap".to_string());
+        return Err(JobError::new(PAYLOAD_TOO_LARGE, "exceeds 64 KiB domain cap"));
     }
     Ok(input.to_vec())
 }
+
+fn install() -> Result<(), String> {
+    register_typed_engine(7, run_domain)
+}
 ```
+
+In Go the error is still a `*gusset.Error` with `Code == gusset.ErrGeneric.Code`,
+and `DomainCode` holds the engine's code:
 
 ```go
 var (
@@ -771,23 +781,22 @@ var (
 
 func classifyEngineError(err error) error {
 	var ge *gusset.Error
-	if !errors.As(err, &ge) || ge.Code != gusset.ErrGeneric.Code {
+	if !errors.As(err, &ge) {
 		return err
 	}
-	code, detail, ok := strings.Cut(ge.Msg, ": ")
-	if !ok {
-		return err
-	}
-	switch code {
-	case "INVALID_INPUT":
-		return fmt.Errorf("%w: %s", ErrInvalidInput, detail)
-	case "PAYLOAD_TOO_LARGE":
-		return fmt.Errorf("%w: %s", ErrPayloadTooLarge, detail)
+	switch ge.DomainCode {
+	case 1:
+		return fmt.Errorf("%w: %s", ErrInvalidInput, ge.Msg)
+	case 2:
+		return fmt.Errorf("%w: %s", ErrPayloadTooLarge, ge.Msg)
 	default:
 		return err
 	}
 }
 ```
+
+`DomainCode` is 0 for a plain `String` error, a panic, a refusal and a
+cancellation, so do not use 0 for a domain error of your own.
 
 #### `!cgo` wire-parity fallbacks
 

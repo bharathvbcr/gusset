@@ -128,12 +128,13 @@ func satAddU64(a, b uint64) uint64 {
 // ErrShutdown). FFIKind is the runtime kind Rust stamped on a *gusset.Error;
 // without it a cancelled job would stop matching context.Canceled here.
 type wireError struct {
-	Code    int    `json:"code,omitempty"`
-	FFIKind uint32 `json:"ffi_kind,omitempty"`
-	Msg     string `json:"msg"`
-	File    string `json:"file,omitempty"`
-	Line    int    `json:"line,omitempty"`
-	Kind    string `json:"kind,omitempty"`
+	Code       int    `json:"code,omitempty"`
+	FFIKind    uint32 `json:"ffi_kind,omitempty"`
+	DomainCode uint32 `json:"domain_code,omitempty"`
+	Msg        string `json:"msg"`
+	File       string `json:"file,omitempty"`
+	Line       int    `json:"line,omitempty"`
+	Kind       string `json:"kind,omitempty"`
 }
 
 const (
@@ -150,7 +151,7 @@ func encodeError(err error) *wireError {
 		return nil
 	}
 	if fe, ok := errors.AsType[*gusset.Error](err); ok {
-		return &wireError{Code: fe.Code, FFIKind: ffi.ErrorKind(fe), Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
+		return &wireError{Code: fe.Code, FFIKind: ffi.ErrorKind(fe), DomainCode: fe.DomainCode, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
 	}
 	kind := kindOther
 	switch {
@@ -169,7 +170,9 @@ func encodeError(err error) *wireError {
 func (w *wireError) decode() error {
 	switch w.Kind {
 	case kindFFI:
-		return ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
+		fe := ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
+		fe.DomainCode = w.DomainCode
+		return fe
 	case kindClosed:
 		return &remoteError{msg: w.Msg, base: gusset.ErrClosed}
 	case kindShutdown:

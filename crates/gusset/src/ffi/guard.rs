@@ -4,7 +4,7 @@
 use super::status::{
     FFI_BAD_ARG, FFI_ERR, FFI_KIND_ENGINE, FFI_KIND_SHUTDOWN, FFI_OK, FFI_PANIC, FfiStatus,
 };
-use crate::pool::PoolError;
+use crate::pool::{JobError, PoolError};
 use std::cell::UnsafeCell;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
@@ -615,6 +615,8 @@ pub struct FfiError {
     pub code: i32,
     /// Runtime error kind discriminator (FFI_KIND_*).
     pub kind: u32,
+    /// Caller-defined domain error code (`0` for untyped errors).
+    pub domain_code: u32,
     /// Detailed error message.
     pub msg: String,
     /// Source file path where error occurred.
@@ -633,7 +635,22 @@ impl From<String> for FfiError {
         Self {
             code: FFI_ERR,
             kind: FFI_KIND_ENGINE,
+            domain_code: 0,
             msg,
+            file: None,
+            line: 0,
+        }
+    }
+}
+
+/// A domain error from an engine carries its `domain_code` across `FfiStatus`.
+impl From<JobError> for FfiError {
+    fn from(err: JobError) -> Self {
+        Self {
+            code: FFI_ERR,
+            kind: FFI_KIND_ENGINE,
+            domain_code: err.domain_code,
+            msg: err.message,
             file: None,
             line: 0,
         }
@@ -649,6 +666,7 @@ impl From<PoolError> for FfiError {
             PoolError::BadArg(msg) => Self {
                 code: FFI_BAD_ARG,
                 kind: FFI_KIND_ENGINE,
+                domain_code: 0,
                 msg,
                 file: None,
                 line: 0,
@@ -656,6 +674,7 @@ impl From<PoolError> for FfiError {
             PoolError::ShuttingDown(msg) => Self {
                 code: FFI_ERR,
                 kind: FFI_KIND_SHUTDOWN,
+                domain_code: 0,
                 msg,
                 file: None,
                 line: 0,
@@ -755,6 +774,7 @@ where
         Ok(Err(ffi_err)) => {
             let code = ffi_err.code;
             let kind = ffi_err.kind;
+            let domain_code = ffi_err.domain_code;
             if !status.is_null() {
                 // No location is a null file, not a placeholder name: the
                 // field is read as a path in this crate.
@@ -767,17 +787,20 @@ where
                 // Capped like a panic payload. An engine's Err(String) is as
                 // unbounded as its input, and Go reads at most 64 KiB of a
                 // status message, cutting wherever that lands.
-                let st = build_guarded_status(code, kind, file_ptr, file_len, line, move || {
-                    let truncated = truncate_payload(msg);
-                    FfiStatus::new_err_with_kind(
-                        code,
-                        kind,
-                        truncated.as_bytes(),
-                        file_ptr,
-                        file_len,
-                        line,
-                    )
-                });
+                let mut st =
+                    build_guarded_status(code, kind, file_ptr, file_len, line, move || {
+                        let truncated = truncate_payload(msg);
+                        FfiStatus::new_err_with_kind(
+                            code,
+                            kind,
+                            truncated.as_bytes(),
+                            file_ptr,
+                            file_len,
+                            line,
+                        )
+                    });
+                // Set after the build so it survives the null-message fallback.
+                st.domain_code = domain_code;
                 // SAFETY: `status` is non-null and valid for writing an
                 // `FfiStatus`; the previous value written above (`FfiStatus::ok()`)
                 // owns no heap message.
@@ -849,6 +872,7 @@ mod tests {
                 Err(FfiError {
                     code: FFI_BAD_ARG,
                     kind: FFI_KIND_ENGINE,
+                    domain_code: 0,
                     msg: "x".to_string(),
                     file: None,
                     line: 0,
@@ -1370,5 +1394,32 @@ mod tests {
         assert_eq!(by_bytes.intern(&SMALL_ARENA_BYTES, "78901"), "unknown_file");
         // Fits in remaining 4 bytes.
         assert_eq!(by_bytes.intern(&SMALL_ARENA_BYTES, "7890"), "7890");
+    }
+
+    #[test]
+    fn domain_code_comes_only_from_a_job_error() {
+        type Outcome = Result<(), FfiError>;
+        let run = |f: fn() -> Outcome| {
+            // A leftover code from an earlier call must not survive this one.
+            let mut st = FfiStatus::ok();
+            st.domain_code = 99;
+            // SAFETY: `st` is a valid local that owns no message.
+            let rc = unsafe { ffi_guard_code(&mut st, f) };
+            let got = (rc.err().unwrap_or(FFI_OK), st.domain_code, msg_of(&st));
+            // SAFETY: the guard initialised `st`.
+            unsafe { gusset_status_free(&mut st) };
+            got
+        };
+
+        let typed = run(|| Err(JobError::new(u32::MAX, "typed").into()));
+        assert_eq!(typed, (FFI_ERR, u32::MAX, "typed".to_string()));
+        let code_only = run(|| Err(JobError::code(7).into()));
+        assert_eq!(code_only, (FFI_ERR, 7, String::new()));
+
+        assert_eq!(run(|| Ok(())).1, 0);
+        assert_eq!(run(|| Err(FfiError::from("plain"))).1, 0);
+        assert_eq!(run(|| Err(PoolError::BadArg("bad".into()).into())).1, 0);
+        let panicked = run(|| panic!("boom"));
+        assert_eq!((panicked.0, panicked.1), (FFI_PANIC, 0));
     }
 }

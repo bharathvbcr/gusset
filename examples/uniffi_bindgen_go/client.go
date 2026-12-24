@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/bharathvbcr/gusset"
 )
 
 // ErrDelayOutOfRange is returned by ExecuteSlowJob for a delay whose millisecond
@@ -99,27 +101,13 @@ func (c *Client) Calculate(ctx context.Context, req CalculateRequest) (*Calculat
 	w.WriteFloat64(req.B)
 	out, err := c.transport.Call(ctx, w.Bytes())
 	if err != nil {
+		var ge *gusset.Error
+		if errors.As(err, &ge) && ge.DomainCode != 0 {
+			return nil, &MathError{Code: MathErrorCode(ge.DomainCode), Message: ge.Msg}
+		}
 		return nil, err
 	}
 	r := NewReader(out)
-	status, err := r.ReadUint8()
-	if err != nil {
-		return nil, err
-	}
-	if status == StatusError {
-		code, err := r.ReadInt32()
-		if err != nil {
-			return nil, err
-		}
-		msg, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		return nil, &MathError{Code: MathErrorCode(code), Message: msg}
-	}
-	if status != StatusSuccess {
-		return nil, fmt.Errorf("uniffi calculate: unknown status %d", status)
-	}
 	fieldResult, err := r.ReadFloat64()
 	if err != nil {
 		return nil, err
@@ -148,20 +136,6 @@ func (c *Client) TransformText(ctx context.Context, req TextTransformRequest) (*
 		return nil, err
 	}
 	r := NewReader(out)
-	status, err := r.ReadUint8()
-	if err != nil {
-		return nil, err
-	}
-	if status == StatusError {
-		msg, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("uniffi transform_text error: %s", msg)
-	}
-	if status != StatusSuccess {
-		return nil, fmt.Errorf("uniffi transform_text: unknown status %d", status)
-	}
 	fieldTransformed, err := r.ReadString()
 	if err != nil {
 		return nil, err
@@ -190,20 +164,6 @@ func (c *Client) ExecuteSlowJob(ctx context.Context, delay time.Duration) (*Slow
 		return nil, err
 	}
 	r := NewReader(out)
-	status, err := r.ReadUint8()
-	if err != nil {
-		return nil, err
-	}
-	if status == StatusError {
-		msg, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("uniffi execute_slow_job error: %s", msg)
-	}
-	if status != StatusSuccess {
-		return nil, fmt.Errorf("uniffi execute_slow_job: unknown status %d", status)
-	}
 	fieldElapsedMillis, err := r.ReadInt64()
 	if err != nil {
 		return nil, err

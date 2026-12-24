@@ -103,10 +103,13 @@ const (
 // Error represents an error returned across the FFI boundary.
 type Error struct {
 	Code int
-	Msg  string
-	File string
-	Line int
-	kind uint32
+	// DomainCode is the code the engine put in its JobError, or 0 when it set
+	// none. It never changes Code, so errors.Is(err, ErrGeneric) still matches.
+	DomainCode uint32
+	Msg        string
+	File       string
+	Line       int
+	kind       uint32
 }
 
 // ErrorKind returns the unexported runtime error kind discriminator of e.
@@ -133,6 +136,9 @@ func NewError(code int, kind uint32, msg, file string, line int) *Error {
 func (e *Error) Error() string {
 	if e.File != "" && e.Line > 0 {
 		return fmt.Sprintf("gusset error [%d]: %s (at %s:%d)", e.Code, e.Msg, e.File, e.Line)
+	}
+	if e.DomainCode != 0 {
+		return fmt.Sprintf("gusset error [%d] (domain %d): %s", e.Code, e.DomainCode, e.Msg)
 	}
 	return fmt.Sprintf("gusset error [%d]: %s", e.Code, e.Msg)
 }
@@ -236,15 +242,17 @@ func statusToError(st *C.FfiStatus) error {
 		file = string(b)
 	}
 	line := int(st.line)
+	domainCode := uint32(st.domain_code)
 
 	C.gusset_status_free(st)
 
 	return &Error{
-		Code: code,
-		Msg:  msg,
-		File: file,
-		Line: line,
-		kind: kind,
+		Code:       code,
+		DomainCode: domainCode,
+		Msg:        msg,
+		File:       file,
+		Line:       line,
+		kind:       kind,
 	}
 }
 

@@ -3,7 +3,8 @@
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
 use super::{
-    Handle, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic, lock_recover, sys,
+    Handle, JobError, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic,
+    lock_recover, sys,
 };
 use crate::ffi::guard::{extract_panic_payload, take_panic_location};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -99,7 +100,7 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
         // 1, so a zero here is an engine returning a default rather than a buffer
         // it allocated.
         Ok(Ok(JobOutput::Buffer(buf_id))) if buf_id == 0 || buf_id == unit.input_buffer_id => {
-            JobResult::Err(format!(
+            JobResult::Err(JobError::from(format!(
                 "engine returned buffer id {} as its output: {}; \
                  allocate a new buffer for the result",
                 buf_id,
@@ -108,21 +109,21 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
                 } else {
                     "that is the input buffer, which the caller still owns"
                 }
-            ))
+            )))
         }
         Ok(Ok(JobOutput::Allocated(out))) => match weak.upgrade() {
             Some(h) => h.adopt_output(out),
-            None => JobResult::Err("handle is closed".to_string()),
+            None => JobResult::Err(JobError::from("handle is closed")),
         },
         Ok(Ok(JobOutput::Buffer(buf_id))) => match weak.upgrade() {
             Some(h) => {
                 let live: &Handle = &h;
                 match live.claim_output(buf_id) {
                     Ok(()) => JobResult::Buffer(buf_id),
-                    Err(e) => JobResult::Err(e),
+                    Err(e) => JobResult::Err(JobError::from(e)),
                 }
             }
-            None => JobResult::Err("handle is closed".to_string()),
+            None => JobResult::Err(JobError::from("handle is closed")),
         },
         // An engine that stops because `ctx.check()` failed reports it in its
         // own words ("deadline exceeded"), and Go classifies a cancel only by the

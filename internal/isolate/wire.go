@@ -85,13 +85,14 @@ type response struct {
 // *gusset.Error) and non-FFI sentinels survive the hop losslessly while
 // keeping v1 JSON fields intact.
 type wireError struct {
-	Code      int      `json:"code,omitempty"`
-	FFIKind   uint32   `json:"ffi_kind,omitempty"`
-	Msg       string   `json:"msg"`
-	File      string   `json:"file,omitempty"`
-	Line      int      `json:"line,omitempty"`
-	Kind      string   `json:"kind,omitempty"`
-	Sentinels []string `json:"sentinels,omitempty"`
+	Code       int      `json:"code,omitempty"`
+	FFIKind    uint32   `json:"ffi_kind,omitempty"`
+	DomainCode uint32   `json:"domain_code,omitempty"`
+	Msg        string   `json:"msg"`
+	File       string   `json:"file,omitempty"`
+	Line       int      `json:"line,omitempty"`
+	Kind       string   `json:"kind,omitempty"`
+	Sentinels  []string `json:"sentinels,omitempty"`
 }
 
 const (
@@ -153,13 +154,14 @@ func encodeError(err error) *wireError {
 	}
 	if fe, ok := errors.AsType[*gusset.Error](err); ok {
 		return &wireError{
-			Code:      fe.Code,
-			FFIKind:   ffi.ErrorKind(fe),
-			Msg:       fe.Msg,
-			File:      fe.File,
-			Line:      fe.Line,
-			Kind:      kindFFI,
-			Sentinels: sentinels,
+			Code:       fe.Code,
+			FFIKind:    ffi.ErrorKind(fe),
+			DomainCode: fe.DomainCode,
+			Msg:        fe.Msg,
+			File:       fe.File,
+			Line:       fe.Line,
+			Kind:       kindFFI,
+			Sentinels:  sentinels,
 		}
 	}
 	kind := kindOther
@@ -198,6 +200,7 @@ func (w *wireError) decode() error {
 
 	if w.Kind == kindFFI {
 		fe := ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
+		fe.DomainCode = w.DomainCode
 		if len(matched) == 0 {
 			return fe
 		}

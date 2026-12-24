@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1058,6 +1059,7 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 		{ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_SHUTDOWN, "cancelled: Shutdown", "", 0), []error{gusset.ErrGeneric, gusset.ErrShutdown}},
 		{ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_SHUTDOWN_INCOMPLETE, "shutdown drain budget expired with work in flight", "", 0), []error{gusset.ErrGeneric, gusset.ErrShutdownIncomplete}},
 		{&gusset.Error{Code: gusset.ErrPanic.Code, Msg: "boom", File: "x.rs", Line: 3}, []error{gusset.ErrPanic}},
+		{&gusset.Error{Code: gusset.ErrGeneric.Code, DomainCode: math.MaxUint32, Msg: "engine"}, []error{gusset.ErrGeneric}},
 		{fmt.Errorf("wrapped: %w", gusset.ErrClosed), []error{gusset.ErrClosed}},
 		{fmt.Errorf("wrapped: %w", context.Canceled), []error{context.Canceled}},
 		{gusset.ErrShutdown, []error{gusset.ErrShutdown}},
