@@ -112,7 +112,7 @@ func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
 		{"undefined env", "          toolchain: ${{ env.RUST_NIGHTLY }}\n", "Rust toolchain ${{ env.RUST_NIGHTLY }},"},
 		{"unknown env", "env:\n  RUST_X: 1.100.1\njobs:\n          toolchain: ${{ env.RUST_X }}\n", "Rust toolchain ${{ env.RUST_X }},"},
 		{"undated nightly env", "env:\n  RUST_NIGHTLY: nightly\n", "RUST_NIGHTLY is \"nightly\", which is not a dated toolchain"},
-		{"dated beta through an unlisted env", "env:\n  RUST_BETA: beta-2026-12-18\njobs:\n          toolchain: ${{ env.RUST_BETA }}\n", "Rust toolchain ${{ env.RUST_BETA }},"},
+		{"undated beta env", "env:\n  RUST_BETA: beta\n", "RUST_BETA is \"beta\", which is not a dated toolchain"},
 		{"two-part go", "          go-version: '1.27'\n", "go-version 1.27, expected 1.27.5"},
 		{"caret go", "          go-version: ^1.27\n", "go-version ^1.27, expected 1.27.5"},
 		{"go expression", "          go-version: ${{ matrix.go }}\n", "go-version ${{ matrix.go }}, expected 1.27.5"},
@@ -133,11 +133,40 @@ func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
 	}
 }
 
-func TestGussetParity_DatedNightlyReferencesPass(t *testing.T) {
+func TestGussetParity_LeadingEdgeWorkflowScopedAllowances(t *testing.T) {
 	files := baseFixture()
-	files[".github/workflows/nightly.yml"] = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\njobs:\n" +
+	files[".github/workflows/leading-edge.yml"] = "jobs:\n" +
+		"  go-rc:\n" +
+		"          toolchain: '1.100.1'\n" +
+		"          go-version: '1.28.0-rc.1'\n" +
+		"  rust-leading-edge:\n" +
+		"          toolchain: ${{ matrix.channel }}\n" +
+		"          go-version: '1.27.5'\n" +
+		"  rust-leading-edge-musl:\n" +
+		"          /tmp/rustup-init -y --default-toolchain \"$RUST_CHANNEL\" --profile minimal\n"
+	if probs := problemsFor(t, files); probs != "" {
+		t.Fatalf("expected leading-edge.yml scoped channels to pass, got:\n%s", probs)
+	}
+
+	files[".github/workflows/leading-edge.yml"] += "          toolchain: stable\n          go-version: '1.27.x'\n"
+	probs := problemsFor(t, files)
+	for _, want := range []string{
+		"leading-edge.yml: Rust toolchain stable, expected 1.100.1",
+		"leading-edge.yml: go-version 1.27.x, expected 1.27.5",
+	} {
+		if !strings.Contains(probs, want) {
+			t.Errorf("missing %q in:\n%s", want, probs)
+		}
+	}
+}
+
+func TestGussetParity_DatedChannelsPass(t *testing.T) {
+	files := baseFixture()
+	files[".github/workflows/nightly.yml"] = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\n  RUST_BETA: beta-2026-12-18\njobs:\n" +
 		"          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
+		"          toolchain: ${{ env.RUST_BETA }}\n" +
 		"          /tmp/rustup-init -y --default-toolchain \"$RUST_NIGHTLY\" --profile minimal\n" +
+		"          /tmp/rustup-init -y --default-toolchain \"$RUST_BETA\" --profile minimal\n" +
 		"          RUSTFLAGS=-Zsanitizer=address cargo +${{ env.RUST_NIGHTLY }} build\n" +
 		"          go-version: '1.27.5'\n" +
 		"          GOTOOLCHAIN: local\n          rustup toolchain install \"$RUST_NIGHTLY\" --profile minimal\n"

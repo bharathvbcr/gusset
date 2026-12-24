@@ -548,6 +548,9 @@ func TestGateWiring(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^CROSS_TARGETS \?=.*\bx86_64-apple-darwin\b`).MatchString(mk) {
 		t.Error("CROSS_TARGETS does not include x86_64-apple-darwin")
 	}
+	if !regexp.MustCompile(`(?m)^CROSS_TARGETS \?=.*\baarch64-unknown-linux-musl\b`).MatchString(mk) {
+		t.Error("CROSS_TARGETS does not include aarch64-unknown-linux-musl")
+	}
 	if !strings.Contains(matrix, "tools/ci/lint.sh "+"staticcheck") || !strings.Contains(mk, "tools/ci/lint.sh\n") {
 		t.Error("make lint and the CI lint job do not both run tools/ci/lint.sh")
 	}
