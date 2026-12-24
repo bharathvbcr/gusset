@@ -89,7 +89,7 @@ func drainPipe(s *handleState) {
 				s.latchPoisoned()
 			}
 			res = callResult{err: takeErr}
-		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > inlineResultBytes):
+		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > MaxInlineBytes):
 			// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
 			// wraps with no Go copy; Wait copies out and frees. Wrapping here
 			// forced every Wait of a large result to allocate a *Buffer it

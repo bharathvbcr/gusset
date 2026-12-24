@@ -129,9 +129,9 @@ fn constants_agree_across_rust_c_and_go() {
         "Go MaxPoolSize"
     );
     assert_eq!(
-        go_const(&handle_go, "inlineResultBytes"),
+        go_const(&handle_go, "MaxInlineBytes"),
         MAX_INLINE_INPUT as u64,
-        "Go inlineResultBytes (the submit limit and the egress threshold)"
+        "Go MaxInlineBytes (the submit limit and the egress threshold)"
     );
     assert_eq!(
         go_const(&buffer_go, "MaxBufferBytes"),

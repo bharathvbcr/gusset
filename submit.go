@@ -30,7 +30,7 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 }
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
-	if len(in) <= inlineResultBytes {
+	if len(in) <= MaxInlineBytes {
 		ticket, err := s.submitInput(ctx, in, nil, 0)
 		if err != nil {
 			return nil, err
@@ -40,7 +40,7 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	return s.callSpill(ctx, in)
 }
 
-// callSpill handles synchronous Call inputs above inlineResultBytes (4 KiB) up
+// callSpill handles synchronous Call inputs above MaxInlineBytes (4 KiB) up
 // to MaxBufferBytes by allocating a temporary Rust buffer via ffi.BufAlloc,
 // copying in on the Go goroutine under cgoMu.RLock (R16), submitting by buffer
 // ID, waiting for the result, and freeing the temporary buffer without creating
@@ -221,7 +221,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	if spillBufID != 0 {
 		bufferID = spillBufID
 	} else if buf == nil {
-		if len(raw) > inlineResultBytes {
+		if len(raw) > MaxInlineBytes {
 			return 0, ErrInputTooLarge
 		}
 		rawInput = raw
@@ -255,7 +255,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 			// *Buffer escape, which boxed every Submit input on the heap
 			// (SubmitWait 2 -> 3 allocs/op).
 			data := v.data
-			if len(data) > inlineResultBytes {
+			if len(data) > MaxInlineBytes {
 				return 0, errBufferInputTooLarge
 			}
 			rawInput = data

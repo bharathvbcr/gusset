@@ -11,6 +11,7 @@ const ExpectedStatusAlign
 const ExpectedStatusSize
 const MaxBufferBytes
 const MaxDrain
+const MaxInlineBytes
 const MaxPoolSize
 func (b *Buffer) Bytes() []byte
 func (b *Buffer) Free() error

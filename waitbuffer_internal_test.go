@@ -120,7 +120,7 @@ func TestWaitBuffer_EverySizeIsAlignedAndCorrectWhetherAdoptedOrCopied(t *testin
 	ctx := context.Background()
 
 	var adopted, copied int
-	for n := 1; n <= inlineResultBytes; n++ {
+	for n := 1; n <= MaxInlineBytes; n++ {
 		in := echoInput(n)
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
@@ -156,7 +156,7 @@ func TestWaitBuffer_EverySizeIsAlignedAndCorrectWhetherAdoptedOrCopied(t *testin
 	if adopted == 0 || copied == 0 {
 		t.Fatalf("adopted %d, copied %d: the sweep did not exercise both arms", adopted, copied)
 	}
-	t.Logf("adopted %d sizes, copied %d, of %d", adopted, copied, inlineResultBytes)
+	t.Logf("adopted %d sizes, copied %d, of %d", adopted, copied, MaxInlineBytes)
 }
 
 // CallBuffer reaches the same Buffer through waitBuffer, from a Go-heap input
@@ -183,7 +183,7 @@ func TestCallBuffer_EverySizeIsAlignedAndCorrect(t *testing.T) {
 		if !isAligned64(got) {
 			t.Fatalf("%d B: result is not 64-byte aligned", n)
 		}
-		if n <= inlineResultBytes {
+		if n <= MaxInlineBytes {
 			if out.ID() != 0 || cap(got) != len(got) {
 				t.Fatalf("%d B: id %d cap %d len %d, want id 0 and cap == len", n, out.ID(), cap(got), len(got))
 			}
@@ -192,7 +192,7 @@ func TestCallBuffer_EverySizeIsAlignedAndCorrect(t *testing.T) {
 		}
 	}
 
-	for n := 1; n <= inlineResultBytes; n++ {
+	for n := 1; n <= MaxInlineBytes; n++ {
 		in := echoInput(n)
 		seed, err := h.Submit(ctx, in)
 		if err != nil {
@@ -205,7 +205,7 @@ func TestCallBuffer_EverySizeIsAlignedAndCorrect(t *testing.T) {
 		check(n, src, in)
 		_ = src.Free()
 	}
-	for _, n := range []int{inlineResultBytes + 1, inlineResultBytes + 64, 5000, 16384, 65536} {
+	for _, n := range []int{MaxInlineBytes + 1, MaxInlineBytes + 64, 5000, 16384, 65536} {
 		in, err := h.NewBuffer(n)
 		if err != nil {
 			t.Fatal(err)
@@ -331,14 +331,14 @@ func TestWaitBuffer_AlignedResultCostsOnlyTheBufferHeader(t *testing.T) {
 	}
 	defer h.Close()
 	ctx := context.Background()
-	in := echoInput(inlineResultBytes)
+	in := echoInput(MaxInlineBytes)
 
 	tk, err := h.Submit(ctx, in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if held := completedData(t, h.state, tk); dataPtr(held)%heapBufferAlign != 0 {
-		t.Fatalf("a %d-byte result is not 64-byte aligned (%#x): the size-class placement this fast path relies on no longer holds", inlineResultBytes, dataPtr(held))
+		t.Fatalf("a %d-byte result is not 64-byte aligned (%#x): the size-class placement this fast path relies on no longer holds", MaxInlineBytes, dataPtr(held))
 	}
 	if err := h.Discard(tk); err != nil {
 		t.Fatal(err)
@@ -364,7 +364,7 @@ func TestWaitBuffer_AlignedResultCostsOnlyTheBufferHeader(t *testing.T) {
 		}
 		_ = buf.Free()
 	})
-	t.Logf("allocs/op at %d B: Wait %v, WaitBuffer %v", inlineResultBytes, waitAllocs, waitBufferAllocs)
+	t.Logf("allocs/op at %d B: Wait %v, WaitBuffer %v", MaxInlineBytes, waitAllocs, waitBufferAllocs)
 	// Wait allocates the result once (drainPipe). WaitBuffer may add the
 	// *Buffer, and nothing else: a second backing array is the copy.
 	if waitBufferAllocs > waitAllocs+1 {
@@ -420,7 +420,7 @@ func TestWaitBuffer_CloseHooksAreRaceFreeAgainstWaitsOnAnotherHandle(t *testing.
 		bDone     = make(chan struct{})
 		ctx       = context.Background()
 		stateA    = hA.state
-		sizes     = []int{48, inlineResultBytes + 1, 16 << 10}
+		sizes     = []int{48, MaxInlineBytes + 1, 16 << 10}
 		fillHook  = func(s *handleState) {
 			if s != stateA {
 				hookedByB.Add(1)
@@ -431,7 +431,7 @@ func TestWaitBuffer_CloseHooksAreRaceFreeAgainstWaitsOnAnotherHandle(t *testing.
 	roundTrip := func(size int, viaBuffer bool) string {
 		want := echoInput(size)
 		var in any = want
-		if size > inlineResultBytes {
+		if size > MaxInlineBytes {
 			nb, err := hB.NewBuffer(size)
 			if err != nil {
 				return fmt.Sprintf("NewBuffer size %d: %v", size, err)
@@ -519,7 +519,7 @@ func TestWaitBuffer_CloseHooksAreRaceFreeAgainstWaitsOnAnotherHandle(t *testing.
 // Rust buffer for an inline result and copied into it with no lock held. Close
 // takes cgoMu exclusively and frees every Rust buffer of the handle, so a Close
 // landing in that gap finished first and the copy wrote the result into freed
-// allocator memory: a write of up to inlineResultBytes into the C heap, on a
+// allocator memory: a write of up to MaxInlineBytes into the C heap, on a
 // size class the next posix_memalign of the same size walks (the hammer SIGSEGV
 // was a 973-byte request in the 992-byte class finding a corrupted tcache next
 // pointer).
@@ -539,7 +539,7 @@ func TestWaitBuffer_CloseCannotFreeTheResultBeingFilled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := make([]byte, 973) // inline (<= inlineResultBytes): the size class of the original SIGSEGV
+	in := make([]byte, 973) // inline (<= MaxInlineBytes): the size class of the original SIGSEGV
 	for i := 1; i < len(in); i++ {
 		in[i] = byte(i*7 + 3)
 	}
@@ -609,7 +609,7 @@ func isAligned64(b []byte) bool {
 	return len(b) == 0 || uintptr(unsafe.Pointer(unsafe.SliceData(b)))%64 == 0
 }
 
-// An inline result (<= inlineResultBytes) is carried in 64-byte aligned Go
+// An inline result (<= MaxInlineBytes) is carried in 64-byte aligned Go
 // memory with id 0; anything larger stays a Rust take buffer. Both are used the
 // same way: Bytes, Free (idempotent, Bytes nil after), Submit input,
 // CallBuffer input. The Go-memory kind owns nothing in Rust.
@@ -621,7 +621,7 @@ func TestWaitBuffer_InlineResultIsGoMemoryWithTheSameContract(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 
-	for _, n := range []int{1, 48, 256, 1024, inlineResultBytes} {
+	for _, n := range []int{1, 48, 256, 1024, MaxInlineBytes} {
 		t.Run(fmt.Sprintf("%dB", n), func(t *testing.T) {
 			in := echoInput(n)
 			tk, err := h.Submit(ctx, in)
@@ -686,7 +686,7 @@ func TestWaitBuffer_InlineResultIsGoMemoryWithTheSameContract(t *testing.T) {
 	}
 
 	t.Run("over the inline limit stays Rust-owned", func(t *testing.T) {
-		const n = inlineResultBytes + 1
+		const n = MaxInlineBytes + 1
 		in, err := h.NewBuffer(n)
 		if err != nil {
 			t.Fatal(err)
@@ -831,7 +831,7 @@ func TestWaitBuffer_InlineResultSurvivesConcurrentClose(t *testing.T) {
 // hammers), which pass whenever the scheduler does not land a Close in the gap;
 // the hook holds the gap open every run.
 func TestTakeResult_CloseCannotFreeTheViewBeingUsed(t *testing.T) {
-	for _, size := range []int{inlineResultBytes + 1, 16 << 10} {
+	for _, size := range []int{MaxInlineBytes + 1, 16 << 10} {
 		for _, viaBuffer := range []bool{false, true} {
 			name := "Wait"
 			if viaBuffer {
@@ -922,7 +922,7 @@ func TestTakeResult_CloseCannotFreeTheViewBeingUsed(t *testing.T) {
 }
 
 func sizeName(n int) string {
-	if n == inlineResultBytes+1 {
+	if n == MaxInlineBytes+1 {
 		return "smallest-promoted"
 	}
 	return "16KiB"

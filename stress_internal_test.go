@@ -297,8 +297,8 @@ func payload(r *rand.Rand, n int) []byte {
 // correctly returned `09 0k` (nightly 39575563846 and 39754401724).
 func abandonInput(r *rand.Rand) (in, body []byte) {
 	body = payload(r, 1+r.IntN(6000))
-	if len(body) > inlineResultBytes-3 {
-		body = body[:inlineResultBytes-3]
+	if len(body) > MaxInlineBytes-3 {
+		body = body[:MaxInlineBytes-3]
 	}
 	in = append([]byte{9, byte(1 + r.IntN(4))}, body...)
 	return in, body
@@ -384,7 +384,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 
 	switch op {
 	case opEcho:
-		in := payload(r, r.IntN(inlineResultBytes+1))
+		in := payload(r, r.IntN(MaxInlineBytes+1))
 		out, err := h.Call(ctx, in)
 		if err != nil {
 			hm.check(h, op, err, short)
@@ -411,7 +411,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 		hm.verify(op, out, []byte{5, 0})
 
 	case opSubmitWait:
-		in := payload(r, r.IntN(inlineResultBytes+1))
+		in := payload(r, r.IntN(MaxInlineBytes+1))
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
 			hm.check(h, op, err, short)
@@ -432,7 +432,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 		}
 
 	case opWaitBuffer:
-		in := payload(r, r.IntN(inlineResultBytes+1))
+		in := payload(r, r.IntN(MaxInlineBytes+1))
 		tk, err := h.Submit(ctx, in)
 		if err != nil {
 			hm.check(h, op, err, short)
@@ -459,7 +459,7 @@ func (hm *hammer) step(s *hammerSlot, r *rand.Rand) {
 		}
 
 	case opCallBuffer:
-		n := inlineResultBytes + 1 + r.IntN(128<<10)
+		n := MaxInlineBytes + 1 + r.IntN(128<<10)
 		in, err := h.NewBuffer(n)
 		if err != nil {
 			hm.check(h, op, err, short)
@@ -971,7 +971,7 @@ func TestSoak_SingleHandleBookkeepingStaysFlat(t *testing.T) {
 			case k < 55: // Call: inline record, or a take copied onto the Go heap
 				n := r.IntN(64)
 				if r.IntN(8) == 0 {
-					n = 64 + r.IntN(inlineResultBytes-64)
+					n = 64 + r.IntN(MaxInlineBytes-64)
 				}
 				in := make([]byte, n+1)
 				for j := 1; j < len(in); j++ {
