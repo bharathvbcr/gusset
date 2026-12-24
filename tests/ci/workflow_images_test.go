@@ -2,7 +2,7 @@ package ci_test
 
 import (
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -182,7 +182,7 @@ func imageDriftViolations(all map[string][]imageUse) []string {
 	for n := range all {
 		names = append(names, n)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, name := range names {
 		for _, u := range all[name] {
 			at := strings.Index(u.ref, "@sha256:")
@@ -203,14 +203,14 @@ func imageDriftViolations(all map[string][]imageUse) []string {
 	for tag := range seen {
 		tags = append(tags, tag)
 	}
-	sort.Strings(tags)
+	slices.Sort(tags)
 	for _, tag := range tags {
 		if len(seen[tag]) > 1 {
 			var where []string
 			for d, at := range seen[tag] {
 				where = append(where, at+" "+d)
 			}
-			sort.Strings(where)
+			slices.Sort(where)
 			out = append(out, tag+" is pinned to different digests: "+strings.Join(where, "; "))
 		}
 	}

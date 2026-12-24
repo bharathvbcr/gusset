@@ -159,6 +159,18 @@ cp "$UMB/Cargo.toml" "$UMB/Cargo.toml.orig"
 [ -f "$UMB/target/release/libgusset.a" ] || fail "umbrella did not produce libgusset.a ([lib] name = \"gusset\")"
 echo "step 5 snippet compiled"
 
+step "R2: umbrella crate refuses CARGO_PROFILE_RELEASE_PANIC=abort at compile time"
+expect_fail "umbrella crate with CARGO_PROFILE_RELEASE_PANIC=abort" \
+	bash -c "cd '$UMB' && CARGO_TARGET_DIR='$UMB/target' CARGO_PROFILE_RELEASE_PANIC=abort cargo check --release"
+grep -F '(R2)' "$W/expect_fail.out" >/dev/null || {
+	cat "$W/expect_fail.out" >&2
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but not with the R2 compile_error!"
+}
+grep -F "requires panic = 'unwind'" "$W/expect_fail.out" >/dev/null || {
+	cat "$W/expect_fail.out" >&2
+	fail "CARGO_PROFILE_RELEASE_PANIC=abort failed, but did not name panic = 'unwind'"
+}
+
 step "step 5: a snippet with a bad type fails to compile"
 BAD="$W/adopter/umbrella-bad"
 mkdir -p "$BAD/src"
@@ -337,8 +349,15 @@ grep -E "myservice_engine_init" "$W/expect_fail.out" >/dev/null || { cat "$W/exp
 
 step "step 3, Option A: install the umbrella archive, build with -tags gusset_pkgconfig"
 PA="$W/prefix-umbrella"
+UMB_BEFORE="$(cksum <"$UMB/target/release/libgusset.a")"
 make -C "$CHECKOUT" install ARCHIVE="$UMB/target/release/libgusset.a" PREFIX="$PA" >/dev/null
-cmp "$UMB/target/release/libgusset.a" "$PA/lib/libgusset.a" || fail "the installed archive is not the umbrella's"
+# make install stages ARCHIVE through gussetseal -stage to strip LTO bitcode
+# sections before installing, so the installed archive is not byte-identical
+# to the raw Cargo output. Verify ARCHIVE was not mutated, the installed copy
+# is not Gusset's own archive, and the link + run below proves it carries the
+# umbrella's engine symbol and is LTO-clean.
+[ "$(cksum <"$UMB/target/release/libgusset.a")" = "$UMB_BEFORE" ] || fail "make install mutated ARCHIVE"
+! cmp -s "$PM/lib/libgusset.a" "$PA/lib/libgusset.a" || fail "the installed archive is Gusset's own, not the umbrella's"
 # Go caches the cgo flags pkg-config printed, keyed without PKG_CONFIG_PATH, so an
 # earlier pkg-config build against another prefix would link that prefix's -L. Each
 # pkg-config build therefore gets its own GOCACHE.
@@ -351,13 +370,14 @@ step "gussetvet from the install, on the adopter's shim"
 "$PA/bin/gussetvet" -h >/dev/null || fail "gussetvet -h did not exit 0"
 EXPORTS="$W/adopter/engine-exports.txt"
 [ ! -e "$APP/exports.txt" ] || fail "the toy app holds an exports.txt, so gussetvet has a default list to find"
+# Auto-discovers C symbols from the preamble with no -exports flag.
+(cd "$APP" && "$PA/bin/gussetvet" ./...)
+"$PA/bin/gussetvet" "$APP"
+# Explicit -exports override still works, including with -tags gusset_pkgconfig.
 "$PA/bin/gussetvet" -exports "$EXPORTS" "$APP"
-# Option A builds with -tags gusset_pkgconfig; vet the files that build compiles.
 "$PA/bin/gussetvet" -tags gusset_pkgconfig -exports "$EXPORTS" "$APP"
 : >"$W/empty-exports.txt"
 expect_fail "an empty export list" "$PA/bin/gussetvet" -exports "$W/empty-exports.txt" "$APP"
-expect_fail "gussetvet with no export list in an adopter repo" "$PA/bin/gussetvet" "$APP"
-grep -F "exports.txt" "$W/expect_fail.out" >/dev/null || { cat "$W/expect_fail.out" >&2; fail "gussetvet refused, but not over the missing exports.txt"; }
 
 # --- install.sh ---------------------------------------------------------------
 

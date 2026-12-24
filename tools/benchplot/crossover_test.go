@@ -186,3 +186,63 @@ func TestWakeupTableGroupsByProcs(t *testing.T) {
 		}
 	}
 }
+
+func TestWithinCellWithCIQualifiesThresholdOverlap(t *testing.T) {
+	arms := []crossoverArm{
+		{label: "noop", serial: 80, serialHi: 90},
+		{label: "718 ns", serial: 3.09, serialHi: 3.95},
+		{label: "7 µs", serial: 1.24, serialHi: 1.36},  // firmly under 2x
+		{label: "72 µs", serial: 1.06, serialHi: 1.15}, // median under 1.1x, upper bound crosses 1.1x
+		{label: "720 µs", serial: 1.02, serialHi: 1.05},
+	}
+	ratio := func(a crossoverArm) float64 { return a.serial }
+	ratioHi := func(a crossoverArm) float64 { return a.serialHi }
+
+	// 2x limit: upper bound 1.36x stays under 2x -> no overlap note.
+	loose := withinCellWithCI(arms, crossoverLoose, ratio, ratioHi)
+	if loose != "from 7 µs (1.24×); not at 718 ns (3.09×)" {
+		t.Errorf("loose cell = %q, want no overlap note", loose)
+	}
+
+	// 1.1x limit: 72 µs median is 1.06x but upper bound 1.15x crosses 1.1x.
+	tight := withinCellWithCI(arms, crossoverTight, ratio, ratioHi)
+	wantTight := "from 72 µs (1.06×; 95% CI up to 1.15× crosses 1.1×); not at 7 µs (1.24×)"
+	if tight != wantTight {
+		t.Errorf("tight cell = %q, want %q", tight, wantTight)
+	}
+
+	// Every arm qualifies by median, but upper bound crosses 2x.
+	allArms := []crossoverArm{
+		{label: "noop", serial: 1.80, serialHi: 2.15},
+		{label: "7 µs", serial: 1.20, serialHi: 1.30},
+	}
+	allCell := withinCellWithCI(allArms, crossoverLoose, ratio, ratioHi)
+	wantAll := "every arm, down to noop (1.80×; 95% CI up to 2.15× crosses 2×)"
+	if allCell != wantAll {
+		t.Errorf("every-arm cell = %q, want %q", allCell, wantAll)
+	}
+}
+
+func TestRenderCostTableIncludesConfidenceIntervals(t *testing.T) {
+	m := dataset(
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkCrossoverSerial/RawCgo/1000it-700ns", 700, 700, 700, 700, 700, 700)
+		},
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkCrossoverSerial/Gusset/1000it-700ns", 1800, 2000, 2000, 2000, 2000, 2500)
+		},
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkCrossoverParallel/RawCgo/1000it-700ns", 45, 45, 45, 45, 45, 45)
+		},
+		func() (string, []benchfile.Sample) {
+			return ns("BenchmarkCrossoverParallel/Gusset/1000it-700ns", 2700, 2700, 2700, 2700, 2700, 2700)
+		},
+	)
+	works := []workPoint{{iters: 1000, label: "700 ns"}}
+	table := renderCostTable(m, works, "8 goroutines")
+	for _, want := range []string{"700.00 ns ± 0%", "2.00 µs ± 25%", "45.00 ns ± 0%", "2.70 µs ± 0%"} {
+		if !strings.Contains(table, want) {
+			t.Errorf("cost table missing %q:\n%s", want, table)
+		}
+	}
+}
