@@ -8,7 +8,7 @@ import "math/bits"
 //go:noinline
 func pureGoSpin(iters uint64) uint64 {
 	var acc uint64
-	for i := uint64(0); i < iters; i++ {
+	for i := range iters {
 		acc += (i * i) ^ bits.RotateLeft64(acc, 7)
 	}
 	return acc

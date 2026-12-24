@@ -69,7 +69,7 @@ make docs         # Regenerates the README benchmark table using tools/benchdoc
 2. **Break It Before You Fix It:** Every bug fix must include a test in `tests/panic_zoo/` or `tests/pitfalls/` that reproduces the failure on unmodified code before the fix lands.
 3. **No Go Runtime Internals:** `//go:linkname`, `asmcgocall`, `purego`, and private runtime symbol tampering are prohibited.
 4. **No New Dependencies Without Discussion:** External dependencies add maintenance burden and potential security attack surface. Propose additions in an issue first.
-5. **Panic Profile is Strictly Unwind:** `panic = "abort"` is forbidden in all profiles, because `catch_unwind` cannot catch an abort (Rule R2, enforced by `build.rs`).
+5. **Panic Profile is Strictly Unwind:** `panic = "abort"` is forbidden in all profiles, because `catch_unwind` cannot catch an abort (Rule R2, enforced by `#[cfg(not(panic = "unwind"))] compile_error!` in `crates/gusset/src/lib.rs`, `build.rs`, and the CI check in `.github/workflows/matrix.yml`).
 
 ---
 

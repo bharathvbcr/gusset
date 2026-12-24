@@ -21,18 +21,17 @@ const (
 type baselineTransport struct {
 	key   string
 	label string
-	slug  string
 	col   string
 }
 
 var baselineTransports = []baselineTransport{
-	{key: "PureGo", label: "Pure Go", slug: "purego", col: "#1a7f37"},
-	{key: "RawCgo", label: "Raw cgo", slug: "rawcgo", col: "#cf222e"},
-	{key: "SemCgo", label: "Sem cgo", slug: "semcgo", col: "#e16f24"},
-	{key: "Gusset", label: "Gusset", slug: "gusset", col: "#0969da"},
-	{key: "WasmWazero", label: "Wasm (wazero)", slug: "wasmwazero", col: "#8250df"},
-	{key: "IsolateIPC", label: "Isolate IPC", slug: "isolateipc", col: "#bf3989"},
-	{key: "GrpcSidecar", label: "gRPC sidecar", slug: "grpcsidecar", col: "#57606a"},
+	{key: "PureGo", label: "Pure Go", col: "#1a7f37"},
+	{key: "RawCgo", label: "Raw cgo", col: "#cf222e"},
+	{key: "SemCgo", label: "Sem cgo", col: "#e16f24"},
+	{key: "Gusset", label: "Gusset", col: "#0969da"},
+	{key: "WasmWazero", label: "Wasm (wazero)", col: "#8250df"},
+	{key: "IsolateIPC", label: "Isolate IPC", col: "#bf3989"},
+	{key: "GrpcSidecar", label: "gRPC sidecar", col: "#57606a"},
 }
 
 type baselinesData struct {
@@ -83,7 +82,7 @@ func loadBaselinesFrom(dir string) (*baselinesData, bool) {
 
 	threads := make(map[string]map[string][]benchfile.Sample, len(baselineTransports))
 	for _, tr := range baselineTransports {
-		p := mustOne(dir, fmt.Sprintf("threads-%s-*.txt", tr.slug))
+		p := mustOne(dir, fmt.Sprintf("threads-%s-*.txt", strings.ToLower(tr.key)))
 		threads[tr.key] = mustLoad(p)
 	}
 

@@ -42,13 +42,7 @@ import (
 // nonCoop builds a mode 9 payload that sleeps for d without ever checking for
 // cancellation. Resolution is 10 ms and the byte caps the sleep at 2.55 s.
 func nonCoop(d time.Duration) []byte {
-	units := d.Milliseconds() / 10
-	if units < 1 {
-		units = 1
-	}
-	if units > 255 {
-		units = 255
-	}
+	units := min(max(d.Milliseconds()/10, 1), 255)
 	return []byte{9, byte(units)}
 }
 
@@ -296,7 +290,7 @@ func TestDeadline_AbandonedLargeResultDoesNotLeakRustMemory(t *testing.T) {
 	baseline := livebytes.Quiesce(t)
 	abandonedRounds := 0
 
-	for i := 0; i < rounds; i++ {
+	for i := range rounds {
 		b, err := h.NewBuffer(payload)
 		if err != nil {
 			t.Fatalf("NewBuffer %d failed: %v", i, err)
@@ -460,7 +454,7 @@ func TestDeadline_CloseReclaimsAbandonedTickets(t *testing.T) {
 
 	var wg sync.WaitGroup
 	var abandoned atomic.Int64
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 			defer cancel()
@@ -557,9 +551,9 @@ func TestChaos_NonCooperativeDeadlineStormKeepsThreadsBounded(t *testing.T) {
 	})
 
 	var abandoned, finished atomic.Int64
-	for w := 0; w < waves; w++ {
+	for range waves {
 		var wg sync.WaitGroup
-		for i := 0; i < poolSize; i++ {
+		for range poolSize {
 			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), deadline)
 				defer cancel()
@@ -600,7 +594,7 @@ func TestChaos_NonCooperativeDeadlineStormKeepsThreadsBounded(t *testing.T) {
 	// pool of callers once the abandoned work has drained.
 	var capWG sync.WaitGroup
 	capErr := make(chan error, poolSize)
-	for i := 0; i < poolSize; i++ {
+	for range poolSize {
 		capWG.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -637,11 +631,11 @@ func TestChaos_AbandonmentInterleavedWithEveryOtherOperation(t *testing.T) {
 	var ops atomic.Int64
 	deadline := time.Now().Add(60 * time.Second)
 
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			for i := 0; i < perWorker; i++ {
+			for i := range perWorker {
 				if time.Now().After(deadline) {
 					return
 				}
@@ -769,7 +763,7 @@ func TestChaos_AbandonmentInterleavedWithEveryOtherOperation(t *testing.T) {
 
 	// The handle must still be usable and must still have every permit.
 	var capWG sync.WaitGroup
-	for i := 0; i < poolSize; i++ {
+	for range poolSize {
 		capWG.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()

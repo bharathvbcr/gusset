@@ -12,3 +12,6 @@ description = "Zero-dependency pass-through UniFFI attribute and derive macros f
 
 [lib]
 proc-macro = true
+
+[lints]
+workspace = true

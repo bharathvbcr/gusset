@@ -41,7 +41,7 @@ func openWasmWazero(ctx context.Context, size int) (*wasmWazeroPool, error) {
 		return nil, fmt.Errorf("wazero CompileModule: %w", err)
 	}
 	pool := make(chan *wasmInstance, size)
-	for i := 0; i < size; i++ {
+	for i := range size {
 		cfg := wazero.NewModuleConfig().WithName(fmt.Sprintf("spin-%d", i))
 		mod, err := rt.InstantiateModule(ctx, compiled, cfg)
 		if err != nil {

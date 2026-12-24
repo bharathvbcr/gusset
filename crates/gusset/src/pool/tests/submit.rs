@@ -1,8 +1,8 @@
-use super::{make_pipe, read_ticket, Must, INJECT_LOCK, REGISTRY_TEST_LOCK};
+use super::{INJECT_LOCK, Must, REGISTRY_TEST_LOCK, make_pipe, read_ticket};
 use crate::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
 use crate::pool::{
-    lock_recover, register_engine, reserve_id, Handle, JobOutput, JobResult, ID_CEILING,
-    MAX_INLINE_INPUT,
+    Handle, ID_CEILING, JobOutput, JobResult, MAX_INLINE_INPUT, lock_recover, register_engine,
+    reserve_id,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -108,6 +108,7 @@ fn tickets_are_unique_across_handles() {
     }
     a.close().must("close");
     b.close().must("close");
+    // SAFETY: `ra` and `rb` are the pipe read ends owned by this test.
     unsafe {
         libc::close(ra);
         libc::close(rb);
@@ -175,6 +176,7 @@ fn submit_on_a_full_queue_fails_without_blocking_or_leaking() {
     assert!(accepted > 0, "the queue should accept at least one job");
 
     handle.close().must("close");
+    // SAFETY: `r` is the pipe read end owned by this test.
     unsafe {
         libc::close(r);
     }
@@ -198,6 +200,7 @@ fn large_ok_result_is_promoted_off_the_cgo_thread() {
         Ok(v) => v,
         Err(e) => panic!("buf_alloc failed: {}", e),
     };
+    // SAFETY: `buf_alloc(len)` returned a valid, uniquely writable buffer of `len` bytes.
     unsafe {
         std::ptr::write(ptr, 0u8);
         for i in 1..len {
@@ -227,6 +230,7 @@ fn large_ok_result_is_promoted_off_the_cgo_thread() {
                 Err(e) => panic!("buf_get failed: {}", e),
             };
             assert_eq!(out_len, len);
+            // SAFETY: `buf_get` confirmed `out_ptr` is live for `out_len == len > 100` bytes.
             unsafe {
                 assert_eq!(*out_ptr, 0);
                 assert_eq!(*out_ptr.add(100), 100u8);
@@ -245,6 +249,7 @@ fn large_ok_result_is_promoted_off_the_cgo_thread() {
 
     let _ = handle.buf_free(buf_id);
     handle.close().must("close");
+    // SAFETY: `r` is the pipe read end owned by this test.
     unsafe {
         libc::close(r);
     }
@@ -258,7 +263,7 @@ fn large_ok_result_is_promoted_off_the_cgo_thread() {
 #[cfg_attr(miri, ignore)]
 fn gusset_buf_alloc_marks_the_buffer_caller_held() {
     use crate::ffi::gusset_buf_alloc;
-    use crate::ffi::status::{FfiStatus, FFI_OK};
+    use crate::ffi::status::{FFI_OK, FfiStatus};
 
     const OPCODE_RETURN_EXPORTED: u32 = 9201;
     let _registry = lock_recover(&REGISTRY_TEST_LOCK);
@@ -328,6 +333,7 @@ fn gusset_buf_alloc_marks_the_buffer_caller_held() {
 
     let _ = handle.buf_free(id);
     handle.close().must("close");
+    // SAFETY: `r` is the pipe read end owned by this test.
     unsafe {
         libc::close(r);
     }
@@ -407,6 +413,7 @@ fn a_foreign_handles_buffer_id_is_refused_as_an_output() {
     let _ = b.buf_free(b_id);
     a.close().must("close a");
     b.close().must("close b");
+    // SAFETY: `ra` and `rb` are the pipe read ends owned by this test.
     unsafe {
         libc::close(ra);
         libc::close(rb);
@@ -492,23 +499,25 @@ fn submits_racing_close_leave_no_flag_and_none_is_accepted_after() {
             }
         });
         for _ in 0..4 {
-            scope.spawn(|| loop {
-                let was_closed = closed.load(Ordering::Acquire);
-                match handle.submit(header, &[0u8], 0) {
-                    Ok(_) if was_closed => {
-                        accepted_after.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(_) => {
-                        accepted.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) if e.contains("closed") => {
-                        if was_closed {
-                            break;
+            scope.spawn(|| {
+                loop {
+                    let was_closed = closed.load(Ordering::Acquire);
+                    match handle.submit(header, &[0u8], 0) {
+                        Ok(_) if was_closed => {
+                            accepted_after.fetch_add(1, Ordering::Relaxed);
                         }
+                        Ok(_) => {
+                            accepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) if e.contains("closed") => {
+                            if was_closed {
+                                break;
+                            }
+                        }
+                        // The bounded queue filled ahead of two workers: try again.
+                        Err(e) if e.contains("full") => std::thread::yield_now(),
+                        Err(e) => panic!("unexpected submit error: {e}"),
                     }
-                    // The bounded queue filled ahead of two workers: try again.
-                    Err(e) if e.contains("full") => std::thread::yield_now(),
-                    Err(e) => panic!("unexpected submit error: {e}"),
                 }
             });
         }

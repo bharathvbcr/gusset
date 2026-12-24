@@ -78,12 +78,12 @@ func calibrate(iters uint32) time.Duration {
 	}
 	burnIn()
 	best := time.Duration(1<<63 - 1)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		reps := 1
 		var elapsed time.Duration
 		for {
 			start := time.Now()
-			for r := 0; r < reps; r++ {
+			for range reps {
 				cgoSpin(uint64(iters))
 			}
 			elapsed = time.Since(start)
@@ -128,13 +128,8 @@ func labelsFor(sizes []uint32) []string {
 }
 
 func poolSize() int {
-	n := runtime.GOMAXPROCS(0)
-	if n < 1 {
-		n = 1
-	}
-	if n > gusset.MaxPoolSize {
-		n = gusset.MaxPoolSize
-	}
+	n := max(runtime.GOMAXPROCS(0), 1)
+	n = min(n, gusset.MaxPoolSize)
 	return n
 }
 
@@ -602,7 +597,7 @@ func runThreadPressure(b *testing.B, transport string, call func() error) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		var wg sync.WaitGroup
-		for j := 0; j < threadPressureConcurrency; j++ {
+		for range threadPressureConcurrency {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
