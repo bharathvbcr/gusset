@@ -74,7 +74,7 @@ impl Session {
 /// error. That is the "torn state" a panic leaves in the process-global hook.
 fn tearable(
     state: &Arc<Mutex<u32>>,
-) -> impl Fn(&JobContext, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static {
+) -> impl Fn(&JobContext, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static + use<> {
     let state = Arc::clone(state);
     move |_ctx: &JobContext, input: &[u8]| {
         let mut tears = match state.lock() {

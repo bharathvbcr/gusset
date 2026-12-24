@@ -622,11 +622,11 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
                 deliver(words[0] & !INLINE_RECORD_FLAG, &mut delivered);
             }
             // Nothing outstanding may be older than the slowest job by much.
-            if let Some(age) = lock_recover(&outstanding)
+            let max_age = lock_recover(&outstanding)
                 .values()
                 .map(|t| t.elapsed())
-                .max()
-            {
+                .max();
+            if let Some(age) = max_age {
                 assert!(
                     age < Duration::from_secs(5),
                     "pool {pool}: a job has been outstanding for {age:?}"

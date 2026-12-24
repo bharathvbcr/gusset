@@ -29,7 +29,7 @@ pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_
 pub use worker::WORKER_STACK_SIZE;
 
 use crate::continuation::ContinuationStore;
-use crate::ffi::guard::install_panic_hook;
+use crate::ffi::guard::{drop_panic_payload, install_panic_hook};
 use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
 use buffers::BufferSlot;
 use completion::size_completion_pipe;
@@ -277,6 +277,14 @@ pub enum JobResult {
 /// "could not lock" the same as "done".
 fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Joins a thread, disposing of any panic payload without letting its
+/// destructor unwind.
+pub(super) fn join_ignoring_panic(handle: thread::JoinHandle<()>) {
+    if let Err(payload) = handle.join() {
+        drop_panic_payload(payload);
+    }
 }
 
 /// Represents an active Gusset runtime handle (I4).

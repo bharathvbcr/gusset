@@ -35,12 +35,16 @@ fn a_huge_engine_error_is_capped_on_a_character_boundary() {
 
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
+    // SAFETY: `w` is a valid pipe write fd, `&mut handle` is writable, and a null
+    // status pointer is permitted.
     let code = unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
 
     let header = CallHeader::default();
     let input = [0u8; 40]; // 40_000 characters, 120_000 bytes
     let mut ticket = 0u64;
+    // SAFETY: `handle` is live, `&header` and `input` are valid for the call,
+    // `&mut ticket` is writable, and null status is permitted.
     let code = unsafe {
         gusset_submit(
             handle,
@@ -59,11 +63,16 @@ fn a_huge_engine_error_is_capped_on_a_character_boundary() {
     let mut id = 0u64;
     let mut p: *mut u8 = ptr::null_mut();
     let mut len = 0usize;
+    // SAFETY: `handle` is live and all out-pointers and `&mut st` are valid writable
+    // stack locations.
     let code = unsafe { gusset_take(handle, ticket, &mut id, &mut p, &mut len, &mut st) };
     assert_eq!(code, FFI_ERR);
     assert_eq!(st.code, FFI_ERR);
 
+    // SAFETY: `gusset_take` returned `FFI_ERR` and populated `st.msg` with `st.msg_len`
+    // initialized bytes owned by `st` until `gusset_status_free`.
     let msg = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) }.to_vec();
+    // SAFETY: `st` was populated by `gusset_take` and is freed once here.
     unsafe { gusset_status_free(&mut st) };
 
     assert!(
@@ -82,7 +91,9 @@ fn a_huge_engine_error_is_capped_on_a_character_boundary() {
         "a capped message must say it was capped"
     );
 
+    // SAFETY: `handle` was opened by `gusset_handle_open` and is closed once here.
     let code = unsafe { gusset_handle_close(handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }

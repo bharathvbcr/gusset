@@ -144,3 +144,26 @@ fn init_registers_once_per_opcode_and_refuses_opcode_zero() {
 fn panic_opcode_panics() {
     let _ = dispatch_direct(&ctx(), &[FN_TRIGGER_PANIC]);
 }
+
+#[test]
+fn guard_ffi_init_catches_ordinary_and_drop_bomb_panics() {
+    struct DropBomb;
+    impl Drop for DropBomb {
+        fn drop(&mut self) {
+            panic!("uniffi init drop bomb destructor panic");
+        }
+    }
+
+    assert_eq!(gusset_core::guard_ffi_init(|| 0), 0);
+    assert_eq!(gusset_core::guard_ffi_init(|| -1), -1);
+
+    let rc = gusset_core::guard_ffi_init(|| -> i32 {
+        panic!("ordinary uniffi init panic");
+    });
+    assert_eq!(rc, gusset_core::FFI_PANIC);
+
+    let rc = gusset_core::guard_ffi_init(|| -> i32 {
+        std::panic::panic_any(DropBomb);
+    });
+    assert_eq!(rc, gusset_core::FFI_PANIC);
+}

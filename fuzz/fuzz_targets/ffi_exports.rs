@@ -983,7 +983,8 @@ fn run_burst(
         }
 
         for (i, jh) in join_handles.into_iter().enumerate() {
-            if let Ok((tickets, buffers)) = jh.join() {
+            let joined = jh.join();
+            if let Ok((tickets, buffers)) = joined {
                 out_tickets[i] = tickets;
                 out_buffers[i] = buffers;
             }
