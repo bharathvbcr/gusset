@@ -2,8 +2,10 @@
 
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
-use super::{lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit};
-use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
+use super::{
+    join_ignoring_panic, lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit,
+};
+use crate::ffi::guard::{extract_panic_payload, take_panic_location};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -281,9 +283,7 @@ impl Handle {
                     .map(|at| workers.swap_remove(at))
             };
             if let Some(h) = removed {
-                if let Err(payload) = h.join() {
-                    drop_panic_payload(payload);
-                }
+                join_ignoring_panic(h);
                 self.exited.fetch_sub(1, Ordering::AcqRel);
             }
             self.respawn_pending.store(true, Ordering::Release);
@@ -492,7 +492,8 @@ impl Handle {
                                 ));
                             }
                             // `deliver` may not have reached its own removal.
-                            if let Some(h) = weak_clone.upgrade() {
+                            let upgraded = weak_clone.upgrade();
+                            if let Some(h) = upgraded {
                                 lock_recover(&h.cancel_flags).remove(&ticket);
                             }
                         }
@@ -561,9 +562,7 @@ impl Handle {
         // picked up by the next submit.
         self.exited.fetch_sub(done.len(), Ordering::AcqRel);
         for h in done {
-            if let Err(payload) = h.join() {
-                drop_panic_payload(payload);
-            }
+            join_ignoring_panic(h);
         }
 
         // `exited` still counts workers whose `ExitMark` ran but whose thread
