@@ -27,6 +27,13 @@ func Stats() AllocStats {
 	}
 }
 
+func clampUint64ToInt64(v uint64) int64 {
+	if v > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
 // AdviseMemoryLimit adjusts Go's runtime memory limit based on total budget and Rust live memory.
 // Calls debug.SetMemoryLimit(max(total - rustLive, floor)).
 // If total < 0, queries the current limit non-destructively.
@@ -47,17 +54,51 @@ func AdviseMemoryLimit(total int64) int64 {
 
 	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
 	st := Stats()
-	var rustLive int64
-	if st.LiveBytes > uint64(math.MaxInt64) {
-		rustLive = math.MaxInt64
-	} else {
-		rustLive = int64(st.LiveBytes)
+	rustLive := clampUint64ToInt64(st.LiveBytes)
+
+	target := max(total-rustLive, floor)
+
+	return debug.SetMemoryLimit(target)
+}
+
+// AdviseMemoryLimitWithExtra adjusts Go's runtime memory limit based on total
+// budget, Gusset's Rust live memory, and any caller-supplied extra live byte
+// counts (such as heaps from R14 sealed engines whose allocators are invisible
+// to Stats).
+//
+// Calls debug.SetMemoryLimit(max(total - (rustLive + sum(extraLiveBytes)), floor)).
+// If total < 0, queries the current limit non-destructively.
+//
+// Overflow when summing LiveBytes and extraLiveBytes saturates at math.MaxInt64
+// so the target clamps safely to the 16 MiB floor instead of wrapping.
+func AdviseMemoryLimitWithExtra(total int64, extraLiveBytes ...uint64) int64 {
+	if total < 0 {
+		return debug.SetMemoryLimit(-1)
 	}
 
-	target := total - rustLive
-	if target < floor {
-		target = floor
+	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
+	st := Stats()
+	live := st.LiveBytes
+	saturated := live > uint64(math.MaxInt64)
+	for _, extra := range extraLiveBytes {
+		if saturated {
+			break
+		}
+		if extra > uint64(math.MaxInt64)-live {
+			saturated = true
+			break
+		}
+		live += extra
 	}
+
+	var used int64
+	if saturated {
+		used = math.MaxInt64
+	} else {
+		used = int64(live)
+	}
+
+	target := max(total-used, floor)
 
 	return debug.SetMemoryLimit(target)
 }

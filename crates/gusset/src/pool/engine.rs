@@ -1,8 +1,8 @@
 //! The engine registry and dispatch order (R9).
 
-use super::diagnostic::{diagnostic_allocated, diagnostic_dispatch, DIAG_MODE_ALLOCATED};
+use super::diagnostic::{DIAG_MODE_ALLOCATED, diagnostic_allocated, diagnostic_dispatch};
 use super::{IdMap, JobOutput};
-use crate::header::{JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
+use crate::header::{GUSSET_FLAG_DIAGNOSTIC_ENGINE, JobContext};
 use std::sync::{Arc, RwLock};
 
 /// Engine handler function type.

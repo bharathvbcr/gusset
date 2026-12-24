@@ -11,7 +11,7 @@
 
 mod props;
 
-use props::{check_job_context, check_ring, check_submit, check_truncate, header_from, iters, Rng};
+use props::{Rng, check_job_context, check_ring, check_submit, check_truncate, header_from, iters};
 
 #[test]
 fn truncate_payload_is_a_bounded_char_boundary_prefix() {

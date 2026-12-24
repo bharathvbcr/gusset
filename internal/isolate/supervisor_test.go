@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -185,7 +186,7 @@ func countPayload(t *testing.T, path string, payload []byte) int {
 		want = strings.TrimSpace(strings.ToLower(hexBytes(payload)))
 	}
 	n := 0
-	for _, line := range strings.Split(string(b), "\n") {
+	for line := range strings.SplitSeq(string(b), "\n") {
 		if line == want {
 			n++
 		}
@@ -247,6 +248,14 @@ func TestSupervise_RefusesBadPolicy(t *testing.T) {
 	if !errors.Is(err, errZeroWindow) {
 		t.Fatalf("negative Window = %v; want %v", err, errZeroWindow)
 	}
+	_, err = Supervise(ctx, f, Policy{MaxRestarts: 1, Window: time.Second, InitialBackoff: -time.Millisecond})
+	if !errors.Is(err, errNegBackoff) {
+		t.Fatalf("negative InitialBackoff = %v; want %v", err, errNegBackoff)
+	}
+	_, err = Supervise(ctx, f, Policy{MaxRestarts: 1, Window: time.Second, MaxBackoff: -time.Millisecond})
+	if !errors.Is(err, errNegBackoff) {
+		t.Fatalf("negative MaxBackoff = %v; want %v", err, errNegBackoff)
+	}
 	if DefaultPolicy.MaxRestarts != 3 || DefaultPolicy.Window != time.Minute {
 		t.Fatalf("DefaultPolicy = %+v; want 3 restarts in one minute", DefaultPolicy)
 	}
@@ -296,8 +305,7 @@ func TestSupervisor_HelloFailureSpendsOneRestart(t *testing.T) {
 		n.Add(1)
 		return exec.Command("true"), nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s, err := Supervise(ctx, factory, Policy{MaxRestarts: 1, Window: time.Minute})
 	if err != nil {
 		t.Fatal(err)
@@ -462,8 +470,7 @@ func TestProc_InternalWriteBoundIsBoundedAndReportsDeadlineExceeded(t *testing.T
 	p := startWorkerMode(t, "deaf")
 	fillStdin(t, p)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	var err error
 	within(t, 10*time.Second, "Submit past the internal write bound", func() {
 		_, err = p.Submit(ctx, []byte{0x5A})
@@ -831,8 +838,7 @@ func TestSupervisor_GrandchildDrainBeforeNextHello(t *testing.T) {
 		cmd.Stderr = &lockedBuffer{}
 		return cmd, nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s, err := Supervise(ctx, factory, DefaultPolicy)
 	if err != nil {
 		t.Fatal(err)
@@ -954,7 +960,7 @@ func TestSupervisor_TicketIDsStopAtTheCeiling(t *testing.T) {
 func abandonPool(t *testing.T, h *supHarness, payload []byte) *Proc {
 	t.Helper()
 	var bound *Proc
-	for i := 0; i < workerPool; i++ {
+	for i := range workerPool {
 		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 		id, err := h.s.Submit(sctx, payload)
 		scancel()
@@ -1093,7 +1099,7 @@ func TestSupervisor_SilentHandshakeIsKilledWithinStartTimeout(t *testing.T) {
 	// Two callers attach to the one attempt; neither may park past the bound.
 	errs := make(chan error, 2)
 	begin := time.Now()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -1101,7 +1107,7 @@ func TestSupervisor_SilentHandshakeIsKilledWithinStartTimeout(t *testing.T) {
 			errs <- err
 		}()
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		select {
 		case err := <-errs:
 			if err == nil || !errors.Is(err, context.DeadlineExceeded) {
@@ -1407,8 +1413,7 @@ func TestSupervisor_CrashPlusFailingReplacementSpendsOneRestart(t *testing.T) {
 		cmd.Stderr = &lockedBuffer{}
 		return cmd, nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s, err := Supervise(ctx, factory, Policy{MaxRestarts: 2, Window: time.Minute})
 	if err != nil {
 		t.Fatal(err)
@@ -1698,13 +1703,11 @@ func TestSupervisor_SubmitRacingSigkill(t *testing.T) {
 	const rounds = 12
 	var advised atomic.Int32
 	var succeeded atomic.Int32
-	for round := 0; round < rounds; round++ {
+	for range rounds {
 		var wg sync.WaitGroup
 		start := make(chan struct{})
-		for i := 0; i < 4; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range 4 {
+			wg.Go(func() {
 				<-start
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
@@ -1724,7 +1727,7 @@ func TestSupervisor_SubmitRacingSigkill(t *testing.T) {
 					advised.Add(1)
 					t.Errorf("Wait on a job whose worker was SIGKILLed returned %q", err)
 				}
-			}()
+			})
 		}
 		close(start)
 		if pid := pidOf(h.s); pid != 0 {
@@ -1738,4 +1741,220 @@ func TestSupervisor_SubmitRacingSigkill(t *testing.T) {
 	if advised.Load() != 0 {
 		t.Fatalf("%d Submits or Waits were told to Close", advised.Load())
 	}
+}
+
+func TestSupervisor_ZeroValueReturnsErrNilHandle(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		s    *Supervisor
+	}{
+		{"nil", nil},
+		{"zero", &Supervisor{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, err := tc.s.Call(ctx, []byte{0}); out != nil || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Call = %v, %v; want nil, ErrNilHandle", out, err)
+			}
+			if id, err := tc.s.Submit(ctx, []byte{0}); id != 0 || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Submit = %d, %v; want 0, ErrNilHandle", id, err)
+			}
+			if out, err := tc.s.Wait(ctx, 1); out != nil || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Wait = %v, %v; want nil, ErrNilHandle", out, err)
+			}
+			if err := tc.s.Discard(1); !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Discard = %v; want ErrNilHandle", err)
+			}
+			if err := tc.s.Close(); !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Close = %v; want ErrNilHandle", err)
+			}
+		})
+	}
+}
+
+func TestSupervisor_FactoryPanicIsRecoveredAndSpendsRestart(t *testing.T) {
+	t.Run("exhausts_budget", func(t *testing.T) {
+		var calls atomic.Int32
+		factory := func() (*exec.Cmd, error) {
+			n := calls.Add(1)
+			panic("factory boom #" + strconv.Itoa(int(n)))
+		}
+		s, err := Supervise(context.Background(), factory, Policy{MaxRestarts: 2, Window: time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		ctx := context.Background()
+		for i := 1; i <= 2; i++ {
+			_, err := s.Call(ctx, []byte{0, 0x42})
+			if err == nil || !strings.Contains(err.Error(), "factory panicked") || !strings.Contains(err.Error(), "factory boom #"+strconv.Itoa(i)) {
+				t.Fatalf("attempt %d: err = %v; want recovered factory panic", i, err)
+			}
+		}
+		_, err = s.Call(ctx, []byte{0, 0x42})
+		if !errors.Is(err, ErrBudgetExhausted) {
+			t.Fatalf("attempt 3: err = %v; want ErrBudgetExhausted", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("factory calls = %d; want 2", got)
+		}
+	})
+
+	t.Run("recovers_on_next_attempt", func(t *testing.T) {
+		h := &supHarness{t: t}
+		var calls atomic.Int32
+		factory := func() (*exec.Cmd, error) {
+			if calls.Add(1) == 1 {
+				panic("transient factory panic")
+			}
+			return h.factory()
+		}
+		s, err := Supervise(context.Background(), factory, Policy{MaxRestarts: 2, Window: time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.s = s
+		t.Cleanup(func() { _ = s.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err = s.Call(ctx, []byte{0, 0x42})
+		if err == nil || !strings.Contains(err.Error(), "transient factory panic") {
+			t.Fatalf("attempt 1: err = %v; want recovered panic", err)
+		}
+		out, err := s.Call(ctx, []byte{0, 0x42})
+		if err != nil || !bytes.Equal(out, []byte{0, 0x42}) {
+			t.Fatalf("attempt 2: Call = %v, %v; want echo", out, err)
+		}
+	})
+}
+
+func TestPolicy_BackoffDelay(t *testing.T) {
+	cases := []struct {
+		name     string
+		policy   Policy
+		inWindow int
+		want     time.Duration
+	}{
+		{"disabled", Policy{}, 3, 0},
+		{"zero_in_window", Policy{InitialBackoff: 10 * time.Millisecond, MaxBackoff: time.Second}, 0, 0},
+		{"constant_when_max_zero", Policy{InitialBackoff: 10 * time.Millisecond}, 1, 10 * time.Millisecond},
+		{"constant_when_max_zero_high", Policy{InitialBackoff: 10 * time.Millisecond}, 10, 10 * time.Millisecond},
+		{"exp_step1", Policy{InitialBackoff: 10 * time.Millisecond, MaxBackoff: 35 * time.Millisecond}, 1, 10 * time.Millisecond},
+		{"exp_step2", Policy{InitialBackoff: 10 * time.Millisecond, MaxBackoff: 35 * time.Millisecond}, 2, 20 * time.Millisecond},
+		{"exp_capped", Policy{InitialBackoff: 10 * time.Millisecond, MaxBackoff: 35 * time.Millisecond}, 3, 35 * time.Millisecond},
+		{"max_below_initial", Policy{InitialBackoff: 50 * time.Millisecond, MaxBackoff: 20 * time.Millisecond}, 1, 20 * time.Millisecond},
+		{"overflow_large_in_window", Policy{InitialBackoff: time.Second, MaxBackoff: time.Hour}, 1000, time.Hour},
+		{"overflow_max_int64", Policy{InitialBackoff: math.MaxInt64/2 + 1, MaxBackoff: math.MaxInt64}, 100, math.MaxInt64},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.policy.backoffDelay(tc.inWindow); got != tc.want {
+				t.Fatalf("backoffDelay(%d) = %v; want %v", tc.inWindow, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSupervisor_RestartBackoff(t *testing.T) {
+	t.Run("exponential_and_capped", func(t *testing.T) {
+		var calls atomic.Int32
+		factory := func() (*exec.Cmd, error) {
+			calls.Add(1)
+			return nil, errors.New("boom")
+		}
+		policy := Policy{
+			MaxRestarts:    4,
+			Window:         time.Minute,
+			InitialBackoff: 40 * time.Millisecond,
+			MaxBackoff:     100 * time.Millisecond,
+		}
+		s, err := Supervise(context.Background(), factory, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		ctx := context.Background()
+		minWant := []time.Duration{
+			0,                     // initial attempt: no backoff
+			30 * time.Millisecond, // 1st restart: 40ms
+			65 * time.Millisecond, // 2nd restart: 80ms
+			85 * time.Millisecond, // 3rd restart: capped at 100ms
+		}
+		for i, minDur := range minWant {
+			start := time.Now()
+			_, err := s.Call(ctx, []byte{0, 0x42})
+			elapsed := time.Since(start)
+			if err == nil || !strings.Contains(err.Error(), "boom") {
+				t.Fatalf("attempt %d: err = %v; want boom", i+1, err)
+			}
+			if elapsed < minDur {
+				t.Fatalf("attempt %d: elapsed = %v; want at least %v", i+1, elapsed, minDur)
+			}
+		}
+		_, err = s.Call(ctx, []byte{0, 0x42})
+		if !errors.Is(err, ErrBudgetExhausted) {
+			t.Fatalf("attempt 5: err = %v; want ErrBudgetExhausted", err)
+		}
+		if got := calls.Load(); got != 4 {
+			t.Fatalf("factory calls = %d; want 4", got)
+		}
+	})
+
+	t.Run("caller_cancel_and_close_interrupt_backoff", func(t *testing.T) {
+		var calls atomic.Int32
+		factory := func() (*exec.Cmd, error) {
+			calls.Add(1)
+			return nil, errors.New("boom")
+		}
+		policy := Policy{
+			MaxRestarts:    3,
+			Window:         time.Minute,
+			InitialBackoff: 5 * time.Second,
+			MaxBackoff:     5 * time.Second,
+		}
+		s, err := Supervise(context.Background(), factory, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Initial attempt fails immediately and records 1 restart.
+		if _, err := s.Call(context.Background(), []byte{0, 0x42}); err == nil {
+			t.Fatal("initial Call succeeded; want failure")
+		}
+
+		// Second attempt enters the 5s backoff; caller's short deadline must
+		// return context.DeadlineExceeded without waiting out the backoff.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err = s.Call(shortCtx, []byte{0, 0x42})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Call with short deadline = %v; want DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("cancelled Call waited %v; want prompt return", elapsed)
+		}
+
+		// Close must interrupt the in-flight backoff timer immediately without
+		// invoking the factory a second time or spending another restart.
+		closeStart := time.Now()
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close = %v; want nil", err)
+		}
+		if elapsed := time.Since(closeStart); elapsed >= time.Second {
+			t.Fatalf("Close waited %v; want prompt interruption of backoff", elapsed)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("factory calls = %d; want 1", got)
+		}
+		s.mu.Lock()
+		restarts := len(s.restarts)
+		s.mu.Unlock()
+		if restarts != 1 {
+			t.Fatalf("restarts recorded = %d; want 1 (cancelled backoff must not spend a restart)", restarts)
+		}
+	})
 }

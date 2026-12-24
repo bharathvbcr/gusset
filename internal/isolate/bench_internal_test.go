@@ -3,11 +3,18 @@ package isolate
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
 	"runtime"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/gusset"
 )
 
 // The isolate benchmarks run through the same worker process the tests use:
@@ -16,10 +23,13 @@ import (
 // which takes a *testing.T, so it builds the harness value directly. factory
 // reads none of the fields a *testing.T would fill.
 //
-// Every figure here includes the pipe round trip to a separate process. That is
-// the cost the isolate package exists to add, and it is two to three orders of
-// magnitude above the in-process Call that BenchmarkCallNoopBare measures, so
-// the two sets are never compared with each other, only each with its own base.
+// Every figure here includes the pipe round trip to a separate process. The
+// gated echo benchmarks (BenchmarkProcCallEcho, BenchmarkSupervisorCallEcho)
+// track isolate's own regression baseline independently of BenchmarkCallNoopBare,
+// while BenchmarkCrossoverSerial and BenchmarkCrossoverParallel below measure
+// the IsolateIPC arm on the identical rs_spin workSizes used by
+// bench/seed/go/crossover_test.go so docs/choosing.md compares PureGo, RawCgo,
+// SemCgo, Gusset, and IsolateIPC side by side (`make bench-crossover`).
 
 var benchEcho = []byte{0, 0x42}
 
@@ -143,4 +153,103 @@ func BenchmarkSupervisorRestart(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(failed)/float64(b.N), "failed-calls/op")
+}
+
+// crossoverWorkSizes mirrors bench/seed/go/crossover_test.go's workSizes so
+// IsolateIPC is measured on the exact same rs_spin iteration counts as the
+// in-process transports.
+var crossoverWorkSizes = []uint32{0, 1_000, 1_450, 10_000, 14_500, 100_000, 1_000_000}
+
+func spinPayload(iters uint32) []byte {
+	p := make([]byte, 5)
+	p[0] = 11
+	binary.LittleEndian.PutUint32(p[1:], iters)
+	return p
+}
+
+func crossoverWorkLabel(iters uint32) string {
+	if iters == 0 {
+		return "noop"
+	}
+	return fmt.Sprintf("%dit", iters)
+}
+
+func crossoverPoolSize() int {
+	n := min(max(runtime.GOMAXPROCS(0), 1), gusset.MaxPoolSize)
+	return n
+}
+
+func startCrossoverProc(b *testing.B, pool int) *Proc {
+	b.Helper()
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(),
+		workerEnv+"=1",
+		workerPoolEnv+"="+strconv.Itoa(pool),
+	)
+	var stderr lockedBuffer
+	cmd.Stderr = &stderr
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p, err := Start(ctx, cmd)
+	if err != nil {
+		b.Fatalf("Start: %v\nworker stderr:\n%s", err, stderr.String())
+	}
+	b.Cleanup(func() { _ = p.close(5 * time.Second) })
+	return p
+}
+
+// BenchmarkCrossoverSerial measures the out-of-process pipe transport
+// (IsolateIPC) on the same spinPayload work sizes as bench/seed/go's serial
+// crossover sweep.
+func BenchmarkCrossoverSerial(b *testing.B) {
+	for _, iters := range crossoverWorkSizes {
+		name := crossoverWorkLabel(iters)
+		b.Run("IsolateIPC/"+name, func(b *testing.B) {
+			p := startCrossoverProc(b, 4)
+			ctx := context.Background()
+			payload := spinPayload(iters)
+			if _, err := p.Call(ctx, payload); err != nil {
+				b.Fatalf("warm-up Call failed: %v", err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := p.Call(ctx, payload); err != nil {
+					b.Fatalf("Call failed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkCrossoverParallel measures the out-of-process pipe transport
+// (IsolateIPC) under GOMAXPROCS concurrent callers on the same spinPayload work
+// sizes as bench/seed/go's parallel crossover sweep.
+func BenchmarkCrossoverParallel(b *testing.B) {
+	for _, iters := range crossoverWorkSizes {
+		name := crossoverWorkLabel(iters)
+		b.Run("IsolateIPC/"+name, func(b *testing.B) {
+			p := startCrossoverProc(b, crossoverPoolSize())
+			ctx := context.Background()
+			payload := spinPayload(iters)
+			if _, err := p.Call(ctx, payload); err != nil {
+				b.Fatalf("warm-up Call failed: %v", err)
+			}
+
+			before := gusset.Threads()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if _, err := p.Call(ctx, payload); err != nil {
+						b.Errorf("Call failed: %v", err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(gusset.Threads()-before), "Δthreads")
+		})
+	}
 }

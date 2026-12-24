@@ -26,11 +26,11 @@ func TestTipWorkflowBootstrapsFromGo1_26OrNewer(t *testing.T) {
 	tip := string(mustRead(t, filepath.Join(root, ".github", "workflows", "tip.yml")))
 	matrix := string(mustRead(t, filepath.Join(root, ".github", "workflows", "matrix.yml")))
 
-	makeAt := strings.Index(tip, "./make.bash")
-	if makeAt < 0 {
+	before0, _, ok0 := strings.Cut(tip, "./make.bash")
+	if !ok0 {
 		t.Fatal("tip.yml no longer builds Go tip with ./make.bash")
 	}
-	before := tip[:makeAt]
+	before := before0
 	setupAt := strings.LastIndex(before, "actions/setup-go@")
 	if setupAt < 0 {
 		t.Fatal("tip.yml runs ./make.bash with no actions/setup-go before it. " +
@@ -107,11 +107,11 @@ func goMinor(spec string) (int, bool) {
 func firstGoVersion(t *testing.T, s string) string {
 	t.Helper()
 	const key = "go-version:"
-	i := strings.Index(s, key)
-	if i < 0 {
+	_, after, ok := strings.Cut(s, key)
+	if !ok {
 		t.Fatalf("no go-version in the workflow fragment")
 	}
-	rest := strings.TrimSpace(s[i+len(key):])
+	rest := strings.TrimSpace(after)
 	if rest == "" {
 		t.Fatal("empty go-version")
 	}

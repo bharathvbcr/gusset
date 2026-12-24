@@ -106,7 +106,7 @@ func unsupportedPlatformProblems(steps [][]string) []string {
 
 func hasMakeCross(steps [][]string) bool {
 	for _, st := range steps {
-		for _, line := range strings.Split(stepCode(st), "\n") {
+		for line := range strings.SplitSeq(stepCode(st), "\n") {
 			if strings.TrimSpace(line) == "make cross" {
 				return true
 			}
@@ -150,7 +150,7 @@ func hasGoNamedRefusal(steps [][]string) bool {
 
 func stepCode(step []string) string {
 	var b strings.Builder
-	for _, line := range strings.Split(stepRunBody(step), "\n") {
+	for line := range strings.SplitSeq(stepRunBody(step), "\n") {
 		b.WriteString(stripComment(line))
 		b.WriteByte('\n')
 	}

@@ -1,10 +1,11 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
 	"runtime"
 	"strings"
 	"sync"
@@ -117,26 +118,26 @@ func TestInterop_AllocatorStress(t *testing.T) {
 	var ok, timedOut atomic.Int64
 	var wg sync.WaitGroup
 	errs := make(chan error, goroutines)
-	for g := 0; g < goroutines; g++ {
+	for g := range goroutines {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(g)))
-			for i := 0; i < perG; i++ {
-				n := 1 + rng.Intn(512*1024)
-				seed := byte(rng.Intn(256))
+			rng := rand.New(rand.NewPCG(uint64(g), 1))
+			for range perG {
+				n := 1 + rng.IntN(512*1024)
+				seed := byte(rng.IntN(256))
 				in := allocatedInput(n, seed)
 				// A fifth of calls get a deadline short enough to abandon the
 				// job; the rest a generous one.
 				d := 20 * time.Second
-				if rng.Intn(5) == 0 {
-					d = time.Duration(rng.Intn(3)) * time.Millisecond
+				if rng.IntN(5) == 0 {
+					d = time.Duration(rng.IntN(3)) * time.Millisecond
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), d)
 				var got []byte
 				var buf *gusset.Buffer
 				var err error
-				if rng.Intn(2) == 0 {
+				if rng.IntN(2) == 0 {
 					got, err = h.Call(ctx, in)
 				} else {
 					var ticket uint64
@@ -211,7 +212,7 @@ func TestInterop_BufferKeepsHandleAlive(t *testing.T) {
 		return b, b.Bytes() // h is unreachable from here on, except through b
 	}()
 
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -282,12 +283,10 @@ func TestInterop_ConcurrentCloseWaitsForTheFirst(t *testing.T) {
 
 	var firstDone atomic.Int64
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = h.Close()
 		firstDone.Store(time.Now().UnixNano())
-	}()
+	})
 	time.Sleep(50 * time.Millisecond)
 	_ = h.Close()
 	second := time.Now().UnixNano()
@@ -363,7 +362,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	// buffer's has to come first; left to the collector, the unrelated ones
 	// could all run ahead of it and the test would pass on the defect.
 	bufs := make([]*gusset.Buffer, 0, 20)
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		b, err := h.NewBuffer(4096)
 		if err != nil {
 			t.Fatal(err)
@@ -376,7 +375,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // Close holds the lock for the join by now
 	runtime.KeepAlive(bufs)           // the slice is live up to here, not just to its last append
 	bufs = nil
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		runtime.GC()
 	}
 	time.Sleep(100 * time.Millisecond) // the buffer cleanups run, or park
@@ -393,7 +392,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	}
 	stacks := make([]byte, 1<<20)
 	stacks = stacks[:runtime.Stack(stacks, true)]
-	for _, g := range strings.Split(string(stacks), "\n\n") {
+	for g := range strings.SplitSeq(string(stacks), "\n\n") {
 		if strings.Contains(g, "bufFreeCleanup") {
 			t.Fatalf("a forgotten buffer's cleanup is parked while Close joins the engine (a blocked cleanup stalls the queue behind it):\n%s", g)
 		}
@@ -401,7 +400,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 
 	fired := make(chan struct{}, 100)
 	func() {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			obj := new([64]byte)
 			runtime.AddCleanup(obj, func(ch chan struct{}) { ch <- struct{}{} }, fired)
 		}
@@ -659,7 +658,7 @@ func TestInterop_NewBufferIsZeroed(t *testing.T) {
 	}
 	defer h.Close()
 	for _, n := range []int{64, 4096, 100_000, 1 << 20} {
-		for round := 0; round < 4; round++ {
+		for round := range 4 {
 			b, err := h.NewBuffer(n)
 			if err != nil {
 				t.Fatal(err)

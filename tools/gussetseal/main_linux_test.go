@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"debug/elf"
+	"debug/macho"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
 
 // COMDAT groups are ELF-only, so this file is too: on darwin the test does not
@@ -49,7 +53,7 @@ func TestPersonalityComdatIsRenamedPerEngine(t *testing.T) {
 	if err := seal(in, "ea_", out); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
-	f, err := elf.Open(filepath.Join(dir, "sealed.o"))
+	f, err := elf.Open(extractSingleMember(t, out))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,4 +115,247 @@ int main(void) { return ea_flag() == eb_flag() && eb_flag() == g_flag() ? 0 : 1;
 	if err := exec.Command(bin).Run(); err != nil {
 		t.Fatalf("the two sealed engines see different ___asan_globals_registered flags: %v", err)
 	}
+}
+
+// TestVerifyObjectRejectsAllDisallowedLTOSections proves verifyObject calls
+// ltostrip.ObjectSections on both ELF and Mach-O objects and rejects .llvm.lto,
+// .gnu.lto_*, .gnu.debuglto_*, .llvmbc, .llvmcmd, SHT_LLVM_LTO, and __LLVM.
+func TestVerifyObjectRejectsAllDisallowedLTOSections(t *testing.T) {
+	need(t, "cc", "ar", "ld", "objcopy")
+	elfCases := []struct {
+		name      string
+		asm       string
+		want      string
+		patchType uint32
+	}{
+		{"llvm.lto", `.section .llvm.lto,\"\",%progbits\n.byte 1,2,3,4\n.text\n`, ".llvm.lto", 0},
+		{"gnu.lto_", `.section .gnu.lto_.inline.1,\"\",%progbits\n.byte 1,2,3,4\n.text\n`, ".gnu.lto_.inline.1", 0},
+		{"gnu.debuglto_", `.section .gnu.debuglto_.debug_info,\"\",%progbits\n.byte 1,2,3,4\n.text\n`, ".gnu.debuglto_.debug_info", 0},
+		{"llvmbc", `.section .llvmbc,\"\",%progbits\n.byte 1,2,3,4\n.text\n`, ".llvmbc", 0},
+		{"llvmcmd", `.section .llvmcmd,\"\",%progbits\n.byte 1,2,3,4\n.text\n`, ".llvmcmd", 0},
+		{"SHT_LLVM_LTO", `.section .custom_lto,\"\",%progbits\n.byte 1,2,3,4\n.text\n`, ".custom_lto", 0x6fff4c0c},
+	}
+	for _, tc := range elfCases {
+		t.Run("elf/"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := engineC + "\n__asm__(\"" + tc.asm + "\");\n"
+			in := archive(t, dir, src)
+			if tc.patchType != 0 {
+				member := filepath.Join(dir, "engine_member.o")
+				patchELFSectionType(t, member, tc.want, tc.patchType)
+				_ = os.Remove(in)
+				if err := run(context.Background(), "ar", "rcs", in, member); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Build an object with only symbols localized (no LTO stripping):
+			// verifyObject must reject it and name the disallowed LTO section.
+			unstripped := filepath.Join(dir, "unstripped.o")
+			if err := run(context.Background(), "ld", "-r", "--whole-archive", in, "--no-whole-archive", "-o", unstripped); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(context.Background(), "objcopy", "--wildcard", "--keep-global-symbol=ea_*", unstripped); err != nil {
+				t.Fatal(err)
+			}
+			err := verifyObject(unstripped, "ea_")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("verifyObject with %s: err = %v, want refusal naming %s", tc.name, err, tc.want)
+			}
+
+			// Full seal must strip it via ltostrip.StripObject and pass verification.
+			out := filepath.Join(dir, "sealed.a")
+			if err := seal(in, "ea_", out); err != nil {
+				t.Fatalf("seal with %s: %v", tc.name, err)
+			}
+			if found, err := ltostrip.Scan(out); err != nil || len(found) != 0 {
+				t.Fatalf("sealed archive still has LTO sections: %v (err=%v)", found, err)
+			}
+		})
+	}
+
+	// Synthetic Mach-O object with an exported _ea_call symbol and an __LLVM,__bitcode
+	// section: verifyObject must reject it on every host OS.
+	t.Run("macho/__LLVM", func(t *testing.T) {
+		dir := t.TempDir()
+		obj := filepath.Join(dir, "macho_lto.o")
+		if err := os.WriteFile(obj, syntheticMachOObjectWithExportAndLLVM("_ea_call"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := verifyObject(obj, "ea_")
+		if err == nil || !strings.Contains(err.Error(), "__LLVM,__bitcode") {
+			t.Fatalf("verifyObject on Mach-O with __LLVM: err = %v, want refusal naming __LLVM,__bitcode", err)
+		}
+	})
+}
+
+// patchELFSectionType rewrites the sh_type field of the named section in a
+// 64-bit little-endian ELF object file on disk.
+func patchELFSectionType(t *testing.T, path, secName string, newType uint32) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := elf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := -1
+	for i, s := range f.Sections {
+		if s.Name == secName {
+			idx = i
+			break
+		}
+	}
+	f.Close()
+	if idx < 0 {
+		t.Fatalf("section %q not found in %s", secName, path)
+	}
+	shoff := binary.LittleEndian.Uint64(data[40:48])
+	shentsize := binary.LittleEndian.Uint16(data[58:60])
+	typeOff := shoff + uint64(idx)*uint64(shentsize) + 4
+	binary.LittleEndian.PutUint32(data[typeOff:typeOff+4], newType)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// syntheticMachOObjectWithExportAndLLVM constructs a minimal valid 64-bit
+// little-endian Mach-O object containing one __LLVM,__bitcode section and one
+// LC_SYMTAB exporting symName.
+func syntheticMachOObjectWithExportAndLLVM(symName string) []byte {
+	const (
+		hdrSize    = 32
+		segSize    = 72
+		secSize    = 80
+		symtabSize = 24
+		nlistSize  = 16
+	)
+	segCmdSize := uint32(segSize + secSize)
+	cmdsSize := segCmdSize + symtabSize
+	symOff := uint32(hdrSize) + cmdsSize
+	strtab := []byte("\x00" + symName + "\x00")
+	strOff := symOff + nlistSize
+
+	buf := make([]byte, int(strOff)+len(strtab))
+	// Mach-O 64 header
+	binary.LittleEndian.PutUint32(buf[0:4], macho.Magic64)
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(macho.CpuAmd64))
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(macho.TypeObj))
+	binary.LittleEndian.PutUint32(buf[16:20], 2) // LC_SEGMENT_64 + LC_SYMTAB
+	binary.LittleEndian.PutUint32(buf[20:24], cmdsSize)
+
+	// LC_SEGMENT_64 (__LLVM with 1 section __bitcode)
+	seg := buf[hdrSize:]
+	binary.LittleEndian.PutUint32(seg[0:4], uint32(macho.LoadCmdSegment64))
+	binary.LittleEndian.PutUint32(seg[4:8], segCmdSize)
+	copy(seg[8:24], "__LLVM")
+	binary.LittleEndian.PutUint32(seg[64:68], 1)
+	sec := seg[segSize:]
+	copy(sec[0:16], "__bitcode")
+	copy(sec[16:32], "__LLVM")
+
+	// LC_SYMTAB
+	st := buf[hdrSize+segCmdSize:]
+	binary.LittleEndian.PutUint32(st[0:4], uint32(macho.LoadCmdSymtab))
+	binary.LittleEndian.PutUint32(st[4:8], symtabSize)
+	binary.LittleEndian.PutUint32(st[8:12], symOff)
+	binary.LittleEndian.PutUint32(st[12:16], 1)
+	binary.LittleEndian.PutUint32(st[16:20], strOff)
+	binary.LittleEndian.PutUint32(st[20:24], uint32(len(strtab)))
+
+	// nlist_64: N_SECT (0x0e) | N_EXT (0x01) = 0x0f, sect = 1
+	nl := buf[symOff:]
+	binary.LittleEndian.PutUint32(nl[0:4], 1) // strx -> symName
+	nl[4] = 0x0f                              // N_SECT | N_EXT
+	nl[5] = 1                                 // n_sect
+
+	copy(buf[strOff:], strtab)
+	return buf
+}
+
+// TestSealWithLinkers exercises -linker=gnu, -linker=lld, and -linker=rust-lld
+// plus validation errors, with zero skips.
+func TestSealWithLinkers(t *testing.T) {
+	need(t, "cc", "ar", "ld", "objcopy")
+
+	// Validation errors.
+	if _, err := resolveLinker(context.Background(), "bogus"); err == nil {
+		t.Error("resolveLinker accepted unknown linker")
+	}
+	if _, err := resolveLinker(context.Background(), "ld64"); err == nil {
+		t.Error("resolveLinker accepted ld64 on Linux")
+	}
+
+	// GNU linker.
+	t.Run("gnu", func(t *testing.T) {
+		dir := t.TempDir()
+		in := archive(t, dir, personalityC)
+		out := filepath.Join(dir, "sealed.a")
+		if err := sealWithLinker(in, "ea_", out, "gnu"); err != nil {
+			t.Fatalf("sealWithLinker(gnu): %v", err)
+		}
+	})
+
+	// Real rust-lld / lld when present in rustc's sysroot or PATH; otherwise
+	// verify resolution and invocation via a synthetic RUSTC sysroot shim so
+	// no CI leg ever skips.
+	t.Run("rust-lld", func(t *testing.T) {
+		dir := t.TempDir()
+		if p := rustLLD(context.Background()); p == "" {
+			fakeSysroot := filepath.Join(dir, "sysroot")
+			host := "x86_64-unknown-linux-gnu"
+			gccLD := filepath.Join(fakeSysroot, "lib", "rustlib", host, "bin", "gcc-ld")
+			if err := os.MkdirAll(gccLD, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ldPath, err := exec.LookPath("ld")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakeLLD := filepath.Join(gccLD, "ld.lld")
+			if err := os.WriteFile(fakeLLD, []byte("#!/bin/sh\nexec \""+ldPath+"\" \"$@\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fakeRustc := filepath.Join(dir, "rustc")
+			script := "#!/bin/sh\nif [ \"$1\" = \"--print\" ]; then echo \"" + fakeSysroot + "\"; else echo \"host: " + host + "\"; fi\n"
+			if err := os.WriteFile(fakeRustc, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("RUSTC", fakeRustc)
+		}
+		got, err := resolveLinker(context.Background(), "rust-lld")
+		if err != nil || !strings.HasSuffix(got, filepath.Join("gcc-ld", "ld.lld")) {
+			t.Fatalf("resolveLinker(rust-lld) = %q, %v; want .../gcc-ld/ld.lld", got, err)
+		}
+		in := archive(t, dir, personalityC)
+		out := filepath.Join(dir, "sealed.a")
+		if err := sealWithLinker(in, "ea_", out, "rust-lld"); err != nil {
+			t.Fatalf("sealWithLinker(rust-lld): %v", err)
+		}
+	})
+
+	t.Run("lld", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := resolveLinker(context.Background(), "lld"); err != nil {
+			binDir := filepath.Join(dir, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ldPath, lerr := exec.LookPath("ld")
+			if lerr != nil {
+				t.Fatal(lerr)
+			}
+			if err := os.WriteFile(filepath.Join(binDir, "ld.lld"), []byte("#!/bin/sh\nexec \""+ldPath+"\" \"$@\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		}
+		in := archive(t, dir, personalityC)
+		out := filepath.Join(dir, "sealed.a")
+		if err := sealWithLinker(in, "ea_", out, "lld"); err != nil {
+			t.Fatalf("sealWithLinker(lld): %v", err)
+		}
+	})
 }
