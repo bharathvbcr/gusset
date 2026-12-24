@@ -699,8 +699,8 @@ var lintRun = regexp.MustCompile(`^tools/ci/lint\.sh ([A-Za-z0-9-]+)$`)
 func stepIfGuard(step []string) (string, bool) {
 	for _, l := range step {
 		trim := strings.TrimSpace(l)
-		if strings.HasPrefix(trim, "if:") {
-			return strings.TrimSpace(strings.TrimPrefix(trim, "if:")), true
+		if after, ok := strings.CutPrefix(trim, "if:"); ok {
+			return strings.TrimSpace(after), true
 		}
 	}
 	return "", false
@@ -941,12 +941,7 @@ func probeEnvViolations(lines []string) []string {
 }
 
 func workflowRunsGoTest(lines []string) bool {
-	for _, st := range workflowSteps(lines) {
-		if stepInvokesGoTest(st) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(workflowSteps(lines), stepInvokesGoTest)
 }
 
 // workflowSteps splits a workflow (or one job) into steps. A `      #` comment

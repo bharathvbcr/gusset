@@ -305,8 +305,7 @@ func TestSupervisor_HelloFailureSpendsOneRestart(t *testing.T) {
 		n.Add(1)
 		return exec.Command("true"), nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s, err := Supervise(ctx, factory, Policy{MaxRestarts: 1, Window: time.Minute})
 	if err != nil {
 		t.Fatal(err)
@@ -471,8 +470,7 @@ func TestProc_InternalWriteBoundIsBoundedAndReportsDeadlineExceeded(t *testing.T
 	p := startWorkerMode(t, "deaf")
 	fillStdin(t, p)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	var err error
 	within(t, 10*time.Second, "Submit past the internal write bound", func() {
 		_, err = p.Submit(ctx, []byte{0x5A})
@@ -840,8 +838,7 @@ func TestSupervisor_GrandchildDrainBeforeNextHello(t *testing.T) {
 		cmd.Stderr = &lockedBuffer{}
 		return cmd, nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s, err := Supervise(ctx, factory, DefaultPolicy)
 	if err != nil {
 		t.Fatal(err)
@@ -963,7 +960,7 @@ func TestSupervisor_TicketIDsStopAtTheCeiling(t *testing.T) {
 func abandonPool(t *testing.T, h *supHarness, payload []byte) *Proc {
 	t.Helper()
 	var bound *Proc
-	for i := 0; i < workerPool; i++ {
+	for i := range workerPool {
 		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 		id, err := h.s.Submit(sctx, payload)
 		scancel()
@@ -1102,7 +1099,7 @@ func TestSupervisor_SilentHandshakeIsKilledWithinStartTimeout(t *testing.T) {
 	// Two callers attach to the one attempt; neither may park past the bound.
 	errs := make(chan error, 2)
 	begin := time.Now()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -1110,7 +1107,7 @@ func TestSupervisor_SilentHandshakeIsKilledWithinStartTimeout(t *testing.T) {
 			errs <- err
 		}()
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		select {
 		case err := <-errs:
 			if err == nil || !errors.Is(err, context.DeadlineExceeded) {
@@ -1416,8 +1413,7 @@ func TestSupervisor_CrashPlusFailingReplacementSpendsOneRestart(t *testing.T) {
 		cmd.Stderr = &lockedBuffer{}
 		return cmd, nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s, err := Supervise(ctx, factory, Policy{MaxRestarts: 2, Window: time.Minute})
 	if err != nil {
 		t.Fatal(err)
@@ -1707,10 +1703,10 @@ func TestSupervisor_SubmitRacingSigkill(t *testing.T) {
 	const rounds = 12
 	var advised atomic.Int32
 	var succeeded atomic.Int32
-	for round := 0; round < rounds; round++ {
+	for range rounds {
 		var wg sync.WaitGroup
 		start := make(chan struct{})
-		for i := 0; i < 4; i++ {
+		for range 4 {
 			wg.Go(func() {
 				<-start
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

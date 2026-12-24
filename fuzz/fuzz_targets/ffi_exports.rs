@@ -18,21 +18,22 @@
 //! life and the loop opens a fresh one after all scoped threads have joined, so
 //! a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
+// libfuzzer_sys::fuzz_target! expands to Result::expect, which root clippy.toml forbids in FFI code.
 #![allow(unsafe_code, clippy::disallowed_methods)]
 
 use gusset::ffi::status::{
-    FfiStatus, FFI_BAD_ARG, FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_OK, FFI_PANIC,
-    FFI_POISONED, FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE,
+    FFI_BAD_ARG, FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED,
+    FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE, FfiStatus,
 };
 use gusset::ffi::{
-    gusset_abi_fields, gusset_abi_layout, gusset_alloc_stats, gusset_buf_alloc, gusset_buf_free,
-    gusset_cancel, gusset_cancel_all, gusset_drain_logs, gusset_handle_close, gusset_handle_open,
-    gusset_handle_ring, gusset_init, gusset_ring_release, gusset_shutdown, gusset_status_free,
-    gusset_submit, gusset_take, AbiLayout,
+    AbiLayout, gusset_abi_fields, gusset_abi_layout, gusset_alloc_stats, gusset_buf_alloc,
+    gusset_buf_free, gusset_cancel, gusset_cancel_all, gusset_drain_logs, gusset_handle_close,
+    gusset_handle_open, gusset_handle_ring, gusset_init, gusset_ring_release, gusset_shutdown,
+    gusset_status_free, gusset_submit, gusset_take,
 };
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
-use gusset::pool::ring::Ring;
 use gusset::pool::MAX_POOL_SIZE;
+use gusset::pool::ring::Ring;
 use gusset::{AllocStats, Handle};
 use libfuzzer_sys::fuzz_target;
 use std::ptr;
@@ -45,7 +46,7 @@ use std::ptr;
 /// gusset crate's tests.
 #[path = "../../crates/gusset/tests/ffi_exports_bound.rs"]
 mod bound;
-use bound::{buf_alloc_len, MAX_JOB_OUTPUT, MAX_LIVE_BYTES, MAX_OPS, MAX_REAL_BUFFER};
+use bound::{MAX_JOB_OUTPUT, MAX_LIVE_BYTES, MAX_OPS, MAX_REAL_BUFFER, buf_alloc_len};
 
 const TAKE_OWNED_FLAG: u64 = 1 << 63;
 
@@ -98,7 +99,7 @@ struct Rig {
 
 /// Every code `gusset_init` or `gusset_shutdown` may return.
 fn lifecycle_code(code: i32) -> bool {
-    matches!(code, FFI_OK | FFI_ERR | FFI_PANIC)
+    matches!(code, FFI_OK | FFI_ERR | FFI_PANIC | FFI_SHUTDOWN_INCOMPLETE)
 }
 
 /// Wrapper allowing a live `*mut Handle` to be shared across scoped threads.
@@ -486,10 +487,10 @@ impl Rig {
                         close_fd(w);
                     }
                     close_fd(r);
-                    if let Some(f) = extra {
-                        if f >= 0 {
-                            close_fd(f);
-                        }
+                    if let Some(f) = extra
+                        && f >= 0
+                    {
+                        close_fd(f);
                     }
                 }
                 11 => {
