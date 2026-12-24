@@ -155,7 +155,7 @@ func TestPitfall_AddCleanupProgressUnderLoweredGOMAXPROCS(t *testing.T) {
 
 	runtime.GOMAXPROCS(highProcs)
 	func() {
-		for i := 0; i < bufCount; i++ {
+		for i := range bufCount {
 			b, err := h.NewBuffer(bufSize)
 			if err != nil {
 				t.Fatalf("NewBuffer #%d failed: %v", i, err)
@@ -202,7 +202,7 @@ func TestPitfall_AddCleanupProgressUnderLoweredGOMAXPROCS(t *testing.T) {
 
 	runtime.GOMAXPROCS(highProcs)
 	func() {
-		for i := 0; i < handleCount; i++ {
+		for i := range handleCount {
 			lh, err := gusset.Open(gusset.WithPoolSize(1))
 			if err != nil {
 				t.Fatalf("Open #%d failed: %v", i, err)

@@ -1,6 +1,6 @@
 //! Process-wide shutdown, the live-handle registry, and closing a handle (I4).
 
-use super::{join_ignoring_panic, lock_recover, sys, Handle};
+use super::{Handle, join_ignoring_panic, lock_recover, sys};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;

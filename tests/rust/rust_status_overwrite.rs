@@ -12,8 +12,8 @@
 //!
 //! Separate binary because it installs the counting global allocator.
 
-use gusset::ffi::status::{FfiStatus, FFI_ERR};
-use gusset::{get_alloc_stats, Counting};
+use gusset::ffi::status::{FFI_ERR, FfiStatus};
+use gusset::{Counting, get_alloc_stats};
 use std::alloc::System;
 
 #[global_allocator]

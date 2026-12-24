@@ -43,7 +43,7 @@ mod common;
 
 use common::parse_args;
 use gusset::header::{
-    CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION,
+    CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION, JobContext,
 };
 use gusset::pool::{Handle, INLINE_RECORD_FLAG};
 use gusset::{clear_engine_handlers, register_engine, set_engine_handler};
