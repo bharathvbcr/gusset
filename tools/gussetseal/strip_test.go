@@ -169,3 +169,21 @@ func TestStageMain_UsageAndSafetyErrors(t *testing.T) {
 		t.Errorf("staging into input dir: err = %v, want refusal", err)
 	}
 }
+
+func TestStripLTOMain_DashPrefixedRelativeOutputDir(t *testing.T) {
+	need(t, "cc", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, ltoSource("sym_a"))
+	t.Chdir(dir)
+
+	if err := os.MkdirAll("--inert-opt-dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join("--inert-opt-dir", "out.a")
+	if code := stripLTOMain(out, "", []string{filepath.Base(in)}); code != 0 {
+		t.Fatalf("exit %d, want 0", code)
+	}
+	if found, err := ltostrip.Scan(out); err != nil || len(found) != 0 {
+		t.Fatalf("Scan(%q) = %v, %v; want clean", out, found, err)
+	}
+}

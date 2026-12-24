@@ -49,6 +49,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/gusset/internal/ltostrip"
 )
@@ -154,6 +155,93 @@ func checkPrefix(prefix string) error {
 	return nil
 }
 
+// validateELFSymbol rejects ELF COMDAT group signatures and common symbol names
+// that could inject options, response files, or malformed --redefine-sym pairs
+// into objcopy.
+func validateELFSymbol(name string) error {
+	if name == "" {
+		return errors.New("empty ELF symbol name")
+	}
+	if strings.HasPrefix(name, "@") || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("ELF symbol name %q starts with an unsafe character", name)
+	}
+	for _, r := range name {
+		if r == '\x00' || r == '=' || unicode.IsSpace(r) {
+			return fmt.Errorf("ELF symbol name %q contains disallowed character %q", name, r)
+		}
+	}
+	return nil
+}
+
+// darwinLinkArgs builds the compiler driver arguments for partially linking an
+// archive on darwin. It uses -Xlinker pairs instead of -Wl,... so commas in
+// archive or export-list paths are never split into extra linker flags.
+func darwinLinkArgs(arch, obj, archive, list string) ([]string, error) {
+	if arch == "" || strings.HasPrefix(arch, "-") || strings.HasPrefix(arch, "@") {
+		return nil, fmt.Errorf("invalid darwin architecture %q", arch)
+	}
+	for _, r := range arch {
+		if r == '\x00' || unicode.IsSpace(r) {
+			return nil, fmt.Errorf("invalid darwin architecture %q", arch)
+		}
+	}
+	absObj, err := ltostrip.ToolPath(obj)
+	if err != nil {
+		return nil, err
+	}
+	absArchive, err := ltostrip.ToolPath(archive)
+	if err != nil {
+		return nil, err
+	}
+	absList, err := ltostrip.ToolPath(list)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"-arch", arch, "-r", "-nostdlib", "-o", absObj,
+		"-Xlinker", "-force_load", "-Xlinker", absArchive,
+		"-Xlinker", "-exported_symbols_list", "-Xlinker", absList,
+	}, nil
+}
+
+// linuxObjcopyArgs builds the objcopy arguments for localizing symbols and
+// renaming COMDAT groups and common symbols on Linux.
+func linuxObjcopyArgs(prefix string, groups, commons []string, obj string) ([]string, error) {
+	absObj, err := ltostrip.ToolPath(obj)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{
+		"--wildcard",
+		"--keep-global-symbol=" + prefix + "*",
+	}
+	for _, g := range groups {
+		if err := validateELFSymbol(g); err != nil {
+			return nil, fmt.Errorf("invalid COMDAT group signature: %w", err)
+		}
+		if !engineOwned(g, prefix) {
+			args = append(args, "--redefine-sym="+g+"="+g+"."+prefix)
+		}
+	}
+	// A common has no section, so objcopy cannot localize it, and the final
+	// link merges same-named commons across engines. Each one is renamed to
+	// a name only this engine has, and kept global so it still has storage;
+	// the image-wide protocol commons are left to merge on purpose.
+	for _, c := range commons {
+		if err := validateELFSymbol(c); err != nil {
+			return nil, fmt.Errorf("invalid common symbol name: %w", err)
+		}
+		switch {
+		case isImageShared(c):
+			args = append(args, "--keep-global-symbol="+c)
+		case !engineOwned(c, prefix):
+			args = append(args, "--redefine-sym="+c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
+		}
+	}
+	args = append(args, "--", absObj)
+	return args, nil
+}
+
 func seal(archive, prefix, out string) error {
 	return sealWithLinker(archive, prefix, out, "auto")
 }
@@ -193,6 +281,14 @@ func sealWithLinker(archive, prefix, out, linker string) (retErr error) {
 		}
 	}()
 
+	// Every path below reaches a tool: absolute, so none is read as an option or
+	// a response file.
+	if archive, err = ltostrip.ToolPath(archive); err != nil {
+		return err
+	}
+	if tmpDir, err = ltostrip.ToolPath(tmpDir); err != nil {
+		return err
+	}
 	base := strings.TrimSuffix(filepath.Base(out), ".a")
 	obj := filepath.Join(tmpDir, base+".o")
 	tmpOut := filepath.Join(tmpDir, filepath.Base(out))
@@ -218,8 +314,11 @@ func sealWithLinker(archive, prefix, out, linker string) (retErr error) {
 		// The compiler driver rather than bare ld, so ld64 gets -platform_version,
 		// and -arch from the archive itself: left to default, the driver assumes
 		// the host's, and an x86_64 archive sealed on arm64 comes out empty.
-		if err := run(ctx, tool, "-arch", arch, "-r", "-nostdlib", "-o", obj,
-			"-Wl,-force_load,"+archive, "-Wl,-exported_symbols_list,"+list); err != nil {
+		args, err := darwinLinkArgs(arch, obj, archive, list)
+		if err != nil {
+			return err
+		}
+		if err := run(ctx, tool, args...); err != nil {
 			return err
 		}
 	case "linux":
@@ -230,25 +329,11 @@ func sealWithLinker(archive, prefix, out, linker string) (retErr error) {
 		if err != nil {
 			return err
 		}
-		args := []string{"--wildcard", "--keep-global-symbol=" + prefix + "*"}
-		for _, g := range groups {
-			if !engineOwned(g, prefix) {
-				args = append(args, "--redefine-sym", g+"="+g+"."+prefix)
-			}
+		args, err := linuxObjcopyArgs(prefix, groups, commons, obj)
+		if err != nil {
+			return err
 		}
-		// A common has no section, so objcopy cannot localize it, and the final
-		// link merges same-named commons across engines. Each one is renamed to
-		// a name only this engine has, and kept global so it still has storage;
-		// the image-wide protocol commons are left to merge on purpose.
-		for _, c := range commons {
-			switch {
-			case isImageShared(c):
-				args = append(args, "--keep-global-symbol="+c)
-			case !engineOwned(c, prefix):
-				args = append(args, "--redefine-sym", c+"="+c+"."+prefix, "--keep-global-symbol="+c+"."+prefix)
-			}
-		}
-		if err := run(ctx, env("OBJCOPY", "objcopy"), append(args, obj)...); err != nil {
+		if err := run(ctx, env("OBJCOPY", "objcopy"), args...); err != nil {
 			return err
 		}
 	default:

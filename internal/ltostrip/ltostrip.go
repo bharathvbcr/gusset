@@ -408,7 +408,11 @@ func Strip(ctx context.Context, in, out string) (Result, error) {
 		for _, s := range res.Removed {
 			args = append(args, "--remove-section="+s)
 		}
-		args = append(args, "--", tmpName)
+		toolTmp, err := ToolPath(tmpName)
+		if err != nil {
+			return res, err
+		}
+		args = append(args, "--", toolTmp)
 		rctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
 		if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
@@ -484,7 +488,11 @@ func StripObject(ctx context.Context, in, out string) (Result, error) {
 		for _, s := range res.Removed {
 			args = append(args, "--remove-section="+s)
 		}
-		args = append(args, "--", tmp.Name())
+		toolTmp, err := ToolPath(tmp.Name())
+		if err != nil {
+			return res, err
+		}
+		args = append(args, "--", toolTmp)
 		rctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
 		if output, err := exec.CommandContext(rctx, tool, args...).CombinedOutput(); err != nil {
@@ -537,6 +545,20 @@ func syncFile(path string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// ToolPath makes path safe to hand to an external tool as an argument. An
+// absolute path cannot be read as an option, nor as an @file response file,
+// which binutils and llvm expand even after "--".
+func ToolPath(path string) (string, error) {
+	if strings.ContainsRune(path, '\x00') {
+		return "", fmt.Errorf("path %q contains a NUL byte", path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve path %q: %w", path, err)
+	}
+	return abs, nil
 }
 
 // verifyStripped re-reads the archive objcopy wrote: the same members in the
