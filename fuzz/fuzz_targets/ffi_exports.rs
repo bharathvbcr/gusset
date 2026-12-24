@@ -21,7 +21,10 @@
 // libfuzzer_sys::fuzz_target! expands to Result::expect, which root clippy.toml forbids in FFI code.
 #![allow(unsafe_code, clippy::disallowed_methods)]
 
-use gusset::ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
+use gusset::ffi::status::{
+    FFI_BAD_ARG, FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED,
+    FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE, FfiStatus,
+};
 use gusset::ffi::{
     AbiLayout, gusset_abi_fields, gusset_abi_layout, gusset_alloc_stats, gusset_buf_alloc,
     gusset_buf_free, gusset_cancel, gusset_cancel_all, gusset_drain_logs, gusset_handle_close,
@@ -112,7 +115,15 @@ unsafe impl Sync for SendHandle {}
 fn documented(code: i32) -> bool {
     matches!(
         code,
-        FFI_OK | FFI_ERR | FFI_PANIC | FFI_POISONED | FFI_BAD_ARG
+        FFI_OK
+            | FFI_ERR
+            | FFI_PANIC
+            | FFI_POISONED
+            | FFI_BAD_ARG
+            | FFI_CANCELLED
+            | FFI_DEADLINE_EXCEEDED
+            | FFI_SHUTDOWN
+            | FFI_SHUTDOWN_INCOMPLETE
     )
 }
 

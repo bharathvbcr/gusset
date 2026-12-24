@@ -606,7 +606,7 @@ fn shutdown_raced_submit_is_refused_and_enqueues_no_work() {
             reserved: OPCODE_COUNT_RUNS,
             ..Default::default()
         };
-        h_submit.submit(header, &[1, 2, 3], 0)
+        h_submit.submit_classified(header, &[1, 2, 3], 0)
     });
 
     // Wait until the submitter has passed the entry `is_shutting_down()` check
@@ -640,9 +640,11 @@ fn shutdown_raced_submit_is_refused_and_enqueues_no_work() {
             "submit racing shutdown was accepted with ticket {ticket} after a clean drain \
              (in_flight={in_flight}, completion_written={completion_written}, executed={executed})"
         ),
+        // Go matches ErrShutdown by status code, so the class matters here, not
+        // only the text: a Failed refusal would cross as FFI_ERR.
         Err(e) => assert!(
-            e.contains("shutting down"),
-            "expected shutdown refusal, got: {e}"
+            matches!(&e, crate::pool::PoolError::Shutdown(m) if m.contains("shutting down")),
+            "expected PoolError::Shutdown, got: {e:?}"
         ),
     }
     assert_eq!(

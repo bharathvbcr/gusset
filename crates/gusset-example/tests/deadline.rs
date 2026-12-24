@@ -14,7 +14,7 @@ use gusset::ffi::status::FfiStatus;
 use gusset::ffi::{gusset_status_free, gusset_take};
 use gusset::header::CallHeader;
 use gusset::pool::{Handle, JobResult};
-use gusset::{CancelReason, FFI_ERR};
+use gusset::{CancelReason, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_PANIC};
 use gusset_example::init_example_engine;
 
 #[path = "../../../tests/rust/common/mod.rs"]
@@ -94,8 +94,8 @@ fn an_engine_stopping_on_its_own_deadline_reports_deadline_exceeded() {
         ),
     }
 
-    // Across the boundary: the status message is the exact string Go's
-    // Error.Is maps to context.DeadlineExceeded, with no fabricated location.
+    // Across the boundary: the status code is FFI_DEADLINE_EXCEEDED with no
+    // fabricated location.
     let ticket = submit_under_deadline(&handle, r, 0, &payload);
     let raw = std::sync::Arc::as_ptr(&handle) as *mut Handle;
     let (mut buf_id, mut out_ptr, mut out_len) = (0u64, std::ptr::null_mut(), 0usize);
@@ -111,7 +111,8 @@ fn an_engine_stopping_on_its_own_deadline_reports_deadline_exceeded() {
             &mut st,
         )
     };
-    assert_eq!(rc, FFI_ERR);
+    assert_eq!(rc, FFI_DEADLINE_EXCEEDED);
+    assert_eq!(st.code, FFI_DEADLINE_EXCEEDED);
     // SAFETY: `gusset_take` populated `st.msg` with `st.msg_len` live bytes.
     let msg = unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) };
     assert_eq!(msg, b"cancelled: DeadlineExceeded");
@@ -122,7 +123,90 @@ fn an_engine_stopping_on_its_own_deadline_reports_deadline_exceeded() {
     // SAFETY: `st` was initialised by gusset_take.
     unsafe { gusset_status_free(&mut st) };
 
-    assert!(!handle.is_poisoned());
+    // An engine error carrying cancellation or shutdown text must stay FFI_ERR
+    // so it can never be misclassified as a runtime cancellation or shutdown.
+    const SPOOF_ERR: u32 = 78;
+    assert!(
+        gusset::register_engine(SPOOF_ERR, |_ctx, input| -> Result<Vec<u8>, String> {
+            Err(String::from_utf8_lossy(input).into_owned())
+        })
+        .is_ok()
+    );
+    for spoof in [
+        "cancelled: Explicit",
+        "cancelled: DeadlineExceeded",
+        "cancelled: Shutdown",
+        "gusset runtime is shutting down",
+        "shutdown drain budget expired with work in flight",
+    ] {
+        let header = CallHeader {
+            reserved: SPOOF_ERR,
+            ..Default::default()
+        };
+        let ticket = match handle.submit(header, spoof.as_bytes(), 0) {
+            Ok(t) => t,
+            Err(e) => panic!("submit spoof failed: {e}"),
+        };
+        assert_eq!(read_ticket(r), ticket);
+        let mut st = FfiStatus::ok();
+        // SAFETY: `raw` is a live handle and every out pointer is a valid local.
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            )
+        };
+        assert_eq!(
+            rc, FFI_ERR,
+            "spoofed engine error {spoof:?} must return FFI_ERR"
+        );
+        assert_eq!(st.code, FFI_ERR);
+        // SAFETY: `st` was initialised by gusset_take.
+        unsafe { gusset_status_free(&mut st) };
+    }
+
+    // A panic carrying cancellation text must stay FFI_PANIC (and poison the handle).
+    const SPOOF_PANIC: u32 = 79;
+    assert!(
+        gusset::register_engine(SPOOF_PANIC, |_ctx, _input| -> Result<Vec<u8>, String> {
+            panic!("cancelled: Explicit");
+        })
+        .is_ok()
+    );
+    let ticket = match handle.submit(
+        CallHeader {
+            reserved: SPOOF_PANIC,
+            ..Default::default()
+        },
+        &[],
+        0,
+    ) {
+        Ok(t) => t,
+        Err(e) => panic!("submit spoof panic failed: {e}"),
+    };
+    assert_eq!(read_ticket(r), ticket);
+    let mut st = FfiStatus::ok();
+    // SAFETY: `raw` is a live handle and every out pointer is a valid local.
+    let rc = unsafe {
+        gusset_take(
+            raw,
+            ticket,
+            &mut buf_id,
+            &mut out_ptr,
+            &mut out_len,
+            &mut st,
+        )
+    };
+    assert_eq!(rc, FFI_PANIC);
+    assert_eq!(st.code, FFI_PANIC);
+    // SAFETY: `st` was initialised by gusset_take.
+    unsafe { gusset_status_free(&mut st) };
+
+    assert!(handle.is_poisoned());
     assert!(handle.close().is_ok());
     // SAFETY: `r` is the read end this test opened.
     unsafe { libc::close(r) };

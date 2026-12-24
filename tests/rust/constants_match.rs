@@ -60,7 +60,10 @@ fn go_const(src: &str, name: &str) -> u64 {
 
 #[test]
 fn constants_agree_across_rust_c_and_go() {
-    use gusset::ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+    use gusset::ffi::status::{
+        FFI_BAD_ARG, FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_OK, FFI_PANIC,
+        FFI_POISONED, FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE,
+    };
     use gusset::header::{
         GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TRACE_FLAGS_MASK,
         GUSSET_FLAG_TRACE_FLAGS_SHIFT,
@@ -77,6 +80,10 @@ fn constants_agree_across_rust_c_and_go() {
         ("FFI_PANIC", FFI_PANIC as u64),
         ("FFI_POISONED", FFI_POISONED as u64),
         ("FFI_BAD_ARG", FFI_BAD_ARG as u64),
+        ("FFI_CANCELLED", FFI_CANCELLED as u64),
+        ("FFI_DEADLINE_EXCEEDED", FFI_DEADLINE_EXCEEDED as u64),
+        ("FFI_SHUTDOWN", FFI_SHUTDOWN as u64),
+        ("FFI_SHUTDOWN_INCOMPLETE", FFI_SHUTDOWN_INCOMPLETE as u64),
         (
             "GUSSET_FLAG_DIAGNOSTIC_ENGINE",
             GUSSET_FLAG_DIAGNOSTIC_ENGINE as u64,

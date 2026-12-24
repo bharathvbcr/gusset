@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
 )
 
@@ -1043,14 +1044,39 @@ func TestServe_FailsLoudOnProtocolErrors(t *testing.T) {
 
 func TestWireError_KeepsErrorsIs(t *testing.T) {
 	for _, tc := range []struct {
-		err  error
-		want []error
+		err     error
+		want    []error
+		notWant []error
 	}{
-		{&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"}, []error{gusset.ErrGeneric, context.DeadlineExceeded}},
-		{&gusset.Error{Code: gusset.ErrPanic.Code, Msg: "boom", File: "x.rs", Line: 3}, []error{gusset.ErrPanic}},
-		{fmt.Errorf("wrapped: %w", gusset.ErrClosed), []error{gusset.ErrClosed}},
-		{fmt.Errorf("wrapped: %w", context.Canceled), []error{context.Canceled}},
-		{gusset.ErrShutdown, []error{gusset.ErrShutdown}},
+		{
+			&gusset.Error{Code: ffi.FFI_DEADLINE_EXCEEDED, Msg: "cancelled: DeadlineExceeded"},
+			[]error{context.DeadlineExceeded},
+			[]error{gusset.ErrGeneric, context.Canceled},
+		},
+		{
+			&gusset.Error{Code: ffi.FFI_CANCELLED, Msg: "cancelled: Explicit"},
+			[]error{context.Canceled},
+			[]error{gusset.ErrGeneric, context.DeadlineExceeded},
+		},
+		{
+			&gusset.Error{Code: ffi.FFI_SHUTDOWN, Msg: "cancelled: Shutdown"},
+			[]error{gusset.ErrShutdown},
+			[]error{gusset.ErrGeneric, context.Canceled},
+		},
+		{
+			&gusset.Error{Code: ffi.FFI_SHUTDOWN_INCOMPLETE, Msg: "shutdown drain budget expired with work in flight"},
+			[]error{gusset.ErrShutdownIncomplete},
+			[]error{gusset.ErrGeneric, gusset.ErrPanic},
+		},
+		{
+			&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"},
+			[]error{gusset.ErrGeneric},
+			[]error{context.DeadlineExceeded, context.Canceled, gusset.ErrShutdown},
+		},
+		{&gusset.Error{Code: gusset.ErrPanic.Code, Msg: "boom", File: "x.rs", Line: 3}, []error{gusset.ErrPanic}, nil},
+		{fmt.Errorf("wrapped: %w", gusset.ErrClosed), []error{gusset.ErrClosed}, nil},
+		{fmt.Errorf("wrapped: %w", context.Canceled), []error{context.Canceled}, nil},
+		{gusset.ErrShutdown, []error{gusset.ErrShutdown}, nil},
 	} {
 		got := encodeError(tc.err).decode()
 		if got.Error() != tc.err.Error() {
@@ -1059,6 +1085,11 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 		for _, w := range tc.want {
 			if !errors.Is(got, w) {
 				t.Errorf("%q no longer matches %v", got, w)
+			}
+		}
+		for _, nw := range tc.notWant {
+			if errors.Is(got, nw) {
+				t.Errorf("%q unexpectedly matches %v", got, nw)
 			}
 		}
 	}

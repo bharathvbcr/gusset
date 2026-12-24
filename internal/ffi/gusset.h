@@ -25,11 +25,23 @@ extern "C" {
  *     does not know (checked after the handle's state: a poisoned, closed or
  *     shut-down handle reports that instead);
  *   - gusset_buf_alloc: len of 0 or above GUSSET_MAX_BUFFER_BYTES.
- * Every other refusal (an unknown ticket or buffer id, a closed handle, a
- * shutting-down runtime, an engine's own error) stays FFI_ERR. Before this
- * release the pool size, descriptor, flag-bit and buffer-length refusals
- * returned FFI_ERR (DECISIONS.md 2026-10-24); a host that tested for FFI_ERR
- * there must now test for FFI_BAD_ARG.
+ * Every other refusal (an unknown ticket or buffer id, a closed handle, an
+ * engine's own error) stays FFI_ERR. Before DECISIONS.md 2026-10-24 the pool
+ * size, descriptor, flag-bit and buffer-length refusals returned FFI_ERR; a
+ * host that tested for FFI_ERR there must test for FFI_BAD_ARG.
+ *
+ * Cancellation and shutdown outcomes carry dedicated status codes so callers
+ * can distinguish them from engine errors without inspecting FfiStatus.msg:
+ *   - FFI_CANCELLED: job cancelled explicitly before or during execution
+ *     (gusset_take).
+ *   - FFI_DEADLINE_EXCEEDED: job exceeded its relative timeout deadline
+ *     (gusset_take).
+ *   - FFI_SHUTDOWN: runtime is shutting down — either gusset_submit refused a
+ *     new submission or gusset_take reported a job cancelled by shutdown.
+ *   - FFI_SHUTDOWN_INCOMPLETE: gusset_shutdown's drain budget expired with
+ *     work still in flight.
+ * Previously these four outcomes returned FFI_ERR (DECISIONS.md 2026-12-18);
+ * a host that tested for FFI_ERR there must now test for the dedicated code.
  *
  * The exports that return nothing cannot report a refusal. Given a NULL
  * pointer they do nothing: gusset_abi_layout, gusset_alloc_stats,
@@ -42,6 +54,10 @@ extern "C" {
 #define FFI_PANIC 2
 #define FFI_POISONED 3
 #define FFI_BAD_ARG 4
+#define FFI_CANCELLED 5
+#define FFI_DEADLINE_EXCEEDED 6
+#define FFI_SHUTDOWN 7
+#define FFI_SHUTDOWN_INCOMPLETE 8
 
 /* CallHeader.flags bits. Bit 0 opts a submission into the built-in diagnostic
  * engine, which selects behaviour from the first input byte. Production callers
@@ -169,8 +185,8 @@ void gusset_abi_layout(AbiLayout* out);
  * entries into each non-null pointer and returns the full field count. */
 uint32_t gusset_abi_fields(uint32_t* offsets, uint32_t* sizes, uint32_t cap);
 int32_t gusset_init(void);
-/* FFI_OK: drained. FFI_ERR: drain budget expired with work in flight.
- * FFI_PANIC: shutdown itself panicked; drain state unknown. */
+/* FFI_OK: drained. FFI_SHUTDOWN_INCOMPLETE: drain budget expired with work in
+ * flight. FFI_PANIC: shutdown itself panicked; drain state unknown. */
 int32_t gusset_shutdown(uint32_t drain_ms);
 int32_t gusset_handle_open(uint32_t pool_size, int32_t pipe_write_fd, GussetHandle** out_handle, FfiStatus* status);
 int32_t gusset_handle_close(GussetHandle* handle, FfiStatus* status);

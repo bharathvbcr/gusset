@@ -54,8 +54,9 @@ use sys::RawBuffer;
 pub(crate) enum PoolError {
     /// A caller-supplied argument was refused: `FFI_BAD_ARG`.
     BadArg(String),
-    /// Anything else, including a state refusal (poisoned, closed, shutting
-    /// down) and an unknown buffer id: `FFI_ERR`.
+    /// The runtime is shutting down and refuses new work: `FFI_SHUTDOWN`.
+    Shutdown(String),
+    /// Anything else, including a closed handle or an unknown buffer id: `FFI_ERR`.
     Failed(String),
 }
 
@@ -69,7 +70,7 @@ impl PoolError {
     /// The message alone, which is all the `String`-returning forms report.
     fn into_message(self) -> String {
         match self {
-            Self::BadArg(msg) | Self::Failed(msg) => msg,
+            Self::BadArg(msg) | Self::Shutdown(msg) | Self::Failed(msg) => msg,
         }
     }
 }
@@ -508,7 +509,9 @@ impl Handle {
             return Err("handle is closed".to_string().into());
         }
         if is_shutting_down() {
-            return Err("gusset runtime is shutting down".to_string().into());
+            return Err(PoolError::Shutdown(
+                "gusset runtime is shutting down".to_string(),
+            ));
         }
 
         // Reject unknown flag bits instead of ignoring them, so a caller built
@@ -584,7 +587,9 @@ impl Handle {
             // this lock after `cancel_all` ran, must refuse here instead of
             // inserting a flag and enqueueing work after a clean drain.
             if is_shutting_down() {
-                return Err("gusset runtime is shutting down".to_string().into());
+                return Err(PoolError::Shutdown(
+                    "gusset runtime is shutting down".to_string(),
+                ));
             }
             flags.insert(ticket, Arc::clone(&cancel_flag));
         }

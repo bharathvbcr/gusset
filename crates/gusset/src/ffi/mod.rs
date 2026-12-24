@@ -15,7 +15,12 @@ use guard::{
     guarded_new_err, install_panic_hook, take_panic_location,
 };
 use static_assertions::{assert_eq_align, assert_eq_size};
-use status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
+#[cfg(test)]
+use status::FFI_ERR;
+use status::{
+    FFI_BAD_ARG, FFI_CANCELLED, FFI_DEADLINE_EXCEEDED, FFI_OK, FFI_PANIC, FFI_POISONED,
+    FFI_SHUTDOWN, FFI_SHUTDOWN_INCOMPLETE, FfiStatus,
+};
 use std::mem::{align_of, size_of};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -409,12 +414,12 @@ pub unsafe extern "C" fn gusset_init() -> i32 {
 ///
 /// Refuses new submissions, cancels every job on every live handle, then waits up
 /// to `drain_ms` for the work already running to finish. Returns `FFI_OK` on a
-/// clean drain and `FFI_ERR` when work was still in flight at the deadline —
-/// cancellation is cooperative, so a work unit that never calls
+/// clean drain and `FFI_SHUTDOWN_INCOMPLETE` when work was still in flight at
+/// the deadline — cancellation is cooperative, so a work unit that never calls
 /// `JobContext::check` cannot be drained, and the caller is told rather than
 /// handed a success it can't rely on. A panic caught inside the shutdown itself
 /// returns `FFI_PANIC`: the drain state is then unknown, which is not the same
-/// as a budget that expired, and the two used to share `FFI_ERR`.
+/// as a budget that expired.
 ///
 /// # Safety
 ///
@@ -434,7 +439,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
                 "gusset: shutdown drain budget of {} ms expired with {} work unit(s) still in flight",
                 drain_ms, remaining
             ));
-            FFI_ERR
+            FFI_SHUTDOWN_INCOMPLETE
         }
     })) {
         Ok(code) => code,
@@ -675,18 +680,30 @@ pub unsafe extern "C" fn gusset_take(
                     line,
                 }),
                 // A cancel flag set by gusset_shutdown reads as Explicit to the
-                // engine. Reported that way, Go mapped it to context.Canceled
-                // although the caller's context was live; "Shutdown" lets it
-                // surface as ErrShutdown instead.
-                JobResult::Cancelled(reason) => Err(FfiError::from(
-                    if reason == crate::header::CancelReason::Explicit
-                        && crate::pool::is_shutting_down()
-                    {
-                        "cancelled: Shutdown".to_string()
-                    } else {
-                        String::from(reason)
-                    },
-                )),
+                // engine. Reported with FFI_SHUTDOWN so callers distinguish it
+                // from an explicit caller cancel (FFI_CANCELLED) and from a
+                // deadline expiry (FFI_DEADLINE_EXCEEDED) without string matching.
+                JobResult::Cancelled(reason) => {
+                    let (code, msg) = match reason {
+                        crate::header::CancelReason::Explicit
+                            if crate::pool::is_shutting_down() =>
+                        {
+                            (FFI_SHUTDOWN, "cancelled: Shutdown".to_string())
+                        }
+                        crate::header::CancelReason::Explicit => {
+                            (FFI_CANCELLED, String::from(reason))
+                        }
+                        crate::header::CancelReason::DeadlineExceeded => {
+                            (FFI_DEADLINE_EXCEEDED, String::from(reason))
+                        }
+                    };
+                    Err(FfiError {
+                        code,
+                        msg,
+                        file: None,
+                        line: 0,
+                    })
+                }
             }
         })
     };
@@ -1796,7 +1813,10 @@ mod lifecycle_panic_tests {
         // SAFETY: no pointer arguments.
         let rc = unsafe { gusset_shutdown(0) };
         assert_eq!(rc, FFI_PANIC, "a caught shutdown panic must be FFI_PANIC");
-        assert_ne!(rc, FFI_ERR, "FFI_ERR means the drain budget expired");
+        assert_ne!(
+            rc, FFI_SHUTDOWN_INCOMPLETE,
+            "FFI_SHUTDOWN_INCOMPLETE means the drain budget expired"
+        );
         assert!(
             !crate::pool::is_shutting_down(),
             "the injected fault must stop shutdown before it latches"
