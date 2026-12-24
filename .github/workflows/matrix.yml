@@ -176,6 +176,8 @@ jobs:
         run: |
           set -euo pipefail
           GOWORK=off go test -count=1 -v ./tools/... | tee tools.txt
+          # gussetvet is its own module, so ./tools/... above does not reach it.
+          GOWORK=off go -C tools/gussetvet test -count=1 -v ./... | tee -a tools.txt
           if grep -q -- '--- SKIP' tools.txt; then
             echo "::error::a tool test skipped"; exit 1
           fi

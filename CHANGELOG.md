@@ -5,7 +5,7 @@
 ### Fixed
 
 - **`Submit` no longer holds a pool permit while it waits at the `WithMaxUncollected` ceiling, and closing or poisoning the handle wakes it at once (`submit.go`, `handle.go`, `drain.go`).** A submitter that is told a slot is free and then loses its context passes the wake to the next one.
-- **`NewBuffer` latches the poisoned state when the allocation panics in Rust (`buffer.go`).**
+- **`NewBuffer` latches the poisoned state when the allocation panics in Rust (`buffer.go`), and poison learned by a large-input `Call` or by `Cancel` wakes parked submitters (`submit.go`, `wait.go`).**
 - **A worker panic before a completion is published now delivers a panic result instead of leaving the waiter without one (`crates/gusset/src/pool/worker.rs`, `completion.rs`).**
 - **A wake token whose pipe write failed is counted in bits 1..31 of the ring's `waiting` word, so the reader stops polling for it (`ring.rs`, `ticket_reader.go`, `internal/ffi/gusset.h`).**
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
