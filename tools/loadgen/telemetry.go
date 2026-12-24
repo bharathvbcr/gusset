@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"math"
 	"os"
 	"os/exec"
@@ -267,11 +268,8 @@ func (t *Telemetry) Sample(inflight int64) IntervalSample {
 
 	var intervalMaxPause uint64
 	if ms.NumGC > t.lastNumGC {
-		delta := ms.NumGC - t.lastNumGC
-		if delta > 256 {
-			delta = 256
-		}
-		for i := uint32(0); i < delta; i++ {
+		delta := min(ms.NumGC-t.lastNumGC, 256)
+		for i := range delta {
 			idx := (ms.NumGC - 1 - i) % 256
 			if ms.PauseNs[idx] > intervalMaxPause {
 				intervalMaxPause = ms.PauseNs[idx]
@@ -462,8 +460,18 @@ func CompleteProvenanceAfter(p *Provenance) {
 	}
 }
 
+// hostToolTimeout bounds each helper command. On a loaded host top can take a
+// minute, and a missing reading is reported as unmeasured.
+const hostToolTimeout = 10 * time.Second
+
+func hostTool(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), hostToolTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
+
 func readGitCommit() string {
-	out, err := exec.Command("git", "rev-parse", "--short=12", "HEAD").Output()
+	out, err := hostTool("git", "rev-parse", "--short=12", "HEAD")
 	if err != nil {
 		return "unknown"
 	}
@@ -486,7 +494,7 @@ func sampleCPUIdle(window time.Duration) (float64, bool) {
 		return 100.0 * float64(idle2-idle1) / float64(total2-total1), true
 	}
 	if runtime.GOOS == "darwin" {
-		out, err := exec.Command("top", "-l", "2", "-n", "0", "-s", "1").Output()
+		out, err := hostTool("top", "-l", "2", "-n", "0", "-s", "1")
 		if err != nil {
 			return 0, false
 		}

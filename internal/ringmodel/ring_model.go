@@ -26,7 +26,7 @@ type RingConfig struct {
 	// Fault-injection mutations (all false for the contracted production protocol):
 
 	// SkipWaitingRecheck omits the `!ringReady() && !overflowPending()` check
-	// after `SwapUint32(waiting, 1)` in ticketReader.waitRing (ticket_reader.go:L228).
+	// after `OrWaiting(1)` in ticketReader.waitRing (ticket_reader.go).
 	SkipWaitingRecheck bool
 	// OmitDekkerFence omits `fence(Ordering::SeqCst)` in Ring::take_waiter
 	// (ring.rs:L159). Requires StoreBuffer=true to expose weak-memory reordering.
@@ -684,7 +684,7 @@ func (m *RingModel) stepReader(describe bool) (string, []Fault) {
 		return "no pipe drain needed -> waitRing", nil
 
 	case rAnnounceWait:
-		// ticket_reader.go:L226 (atomic.SwapUint32(waiting, 1))
+		// ticketReader.waitRing (Ring.OrWaiting(1))
 		m.waiting = 1
 		if m.cfg.SkipWaitingRecheck {
 			r.pc = rParkPipe

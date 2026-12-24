@@ -67,8 +67,8 @@ func rustNightlyPins(file string, lines []string) []nightlyPin {
 		if !topEnv {
 			continue
 		}
-		if strings.HasPrefix(l, "  RUST_NIGHTLY:") {
-			val := strings.TrimSpace(strings.TrimPrefix(l, "  RUST_NIGHTLY:"))
+		if after, ok := strings.CutPrefix(l, "  RUST_NIGHTLY:"); ok {
+			val := strings.TrimSpace(after)
 			out = append(out, nightlyPin{file: file, line: i + 1, value: val})
 		}
 	}

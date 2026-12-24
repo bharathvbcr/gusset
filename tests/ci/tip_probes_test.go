@@ -15,7 +15,7 @@ func TestTipWorkflowRunsProcmemAndCgoBindingsChecks(t *testing.T) {
 		"GUSSET_REQUIRE_PROCMEM_PROFILE: '1'",
 		"GOEXPERIMENT: cgobindings",
 		"go vet ./...",
-		"go run ./tools/gussetvet",
+		"go -C tools/gussetvet run .",
 	} {
 		if !strings.Contains(tip, want) {
 			t.Errorf("tip.yml is missing %q", want)

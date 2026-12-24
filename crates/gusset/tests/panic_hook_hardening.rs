@@ -13,12 +13,12 @@
 //! opening pipes or writing to stderr.
 
 use std::alloc::System;
-use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gusset::ffi::guard::{ffi_guard_code, install_panic_hook, FfiError};
+use gusset::ffi::guard::{FfiError, ffi_guard_code, install_panic_hook};
 use gusset::ffi::gusset_status_free;
-use gusset::{get_alloc_stats, Counting, FfiStatus, FFI_PANIC};
+use gusset::{Counting, FFI_PANIC, FfiStatus, get_alloc_stats};
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting::new(System);
@@ -48,11 +48,16 @@ fn panic_hook_is_zero_alloc_and_chains_previous_with_closed_stderr() {
     //    - must perform zero heap allocations in Gusset's panic hook
     //    - must invoke `previous(info)` once
     //    - must still record file and line in FfiStatus
+    // SAFETY: Duplicating fd 2 saves stderr so it can be restored below.
     let saved_stderr = unsafe { libc::dup(2) };
     assert!(saved_stderr >= 0, "dup(2) failed");
-    assert_eq!(unsafe { libc::close(2) }, 0, "close(2) failed");
+    // SAFETY: Closing fd 2 in this isolated test binary simulates a closed stderr;
+    // `saved_stderr` restores fd 2 immediately after the guarded call.
+    let close_stderr_rc = unsafe { libc::close(2) };
+    assert_eq!(close_stderr_rc, 0, "close(2) failed");
 
     let mut st = FfiStatus::ok();
+    // SAFETY: `&mut st` is a valid, exclusively owned `FfiStatus` out-pointer.
     let rc: Result<(), i32> = unsafe {
         ffi_guard_code(&mut st, || -> Result<(), FfiError> {
             panic!("guarded panic with closed stderr")
@@ -60,7 +65,9 @@ fn panic_hook_is_zero_alloc_and_chains_previous_with_closed_stderr() {
     };
 
     // Restore stderr immediately before asserting so test failure output works.
+    // SAFETY: `saved_stderr` is the valid duplicate of original stderr created above.
     let dup2_rc = unsafe { libc::dup2(saved_stderr, 2) };
+    // SAFETY: `saved_stderr` is closed once here after being duplicated back to fd 2.
     let close_rc = unsafe { libc::close(saved_stderr) };
     assert_eq!(dup2_rc, 2, "dup2(saved_stderr, 2) failed");
     assert_eq!(close_rc, 0, "close(saved_stderr) failed");
@@ -69,12 +76,15 @@ fn panic_hook_is_zero_alloc_and_chains_previous_with_closed_stderr() {
     assert_eq!(st.code, FFI_PANIC);
     assert!(!st.file.is_null(), "caught panic must still record file");
     assert!(st.line > 0, "caught panic must still record line");
+    // SAFETY: `st.file` was verified non-null and `ffi_guard_code` populated it
+    // with `st.file_len` valid bytes that live until `gusset_status_free`.
     let file_bytes = unsafe { std::slice::from_raw_parts(st.file, st.file_len) };
     let file_str = String::from_utf8_lossy(file_bytes);
     assert!(
         file_str.ends_with("panic_hook_hardening.rs"),
         "unexpected recorded file: {file_str}"
     );
+    // SAFETY: `st` was populated by `ffi_guard_code` and is freed once here.
     unsafe { gusset_status_free(&mut st) };
 
     assert_eq!(
@@ -97,12 +107,14 @@ fn panic_hook_is_zero_alloc_and_chains_previous_with_closed_stderr() {
         }
     }
     let mut st2 = FfiStatus::ok();
+    // SAFETY: `&mut st2` is a valid, exclusively owned `FfiStatus` out-pointer.
     let rc2: Result<(), i32> = unsafe {
         ffi_guard_code(&mut st2, || -> Result<(), FfiError> {
             std::panic::panic_any(Bomb)
         })
     };
     assert_eq!(rc2, Err(FFI_PANIC));
+    // SAFETY: `st2` was populated by `ffi_guard_code` and is freed once here.
     unsafe { gusset_status_free(&mut st2) };
     assert_eq!(
         PREVIOUS_HOOK_CALLS.load(Ordering::SeqCst),
