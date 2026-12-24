@@ -13,7 +13,7 @@
 //! while any worker is polling. An idle pool polls once for that window and
 //! then sleeps exactly as before, so it costs no CPU at rest.
 
-use super::sync::{lock_recover, thread, Arc, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering};
+use super::sync::{Arc, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering, lock_recover, thread};
 use std::collections::VecDeque;
 use std::time::Duration;
 #[cfg(not(loom))]

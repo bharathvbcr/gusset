@@ -27,7 +27,7 @@
 //! The layout is part of the C ABI and is spelled out in `gusset.h`
 //! (`GUSSET_RING_*`); `tests/rust/constants_match.rs` checks the offsets.
 
-use super::sync::{fence, AtomicU32, AtomicU64, Ordering};
+use super::sync::{AtomicU32, AtomicU64, Ordering, fence};
 
 use super::INLINE_RECORD_MAX;
 
@@ -346,7 +346,7 @@ mod tests {
 
 #[cfg(all(test, loom))]
 mod loom_tests {
-    use super::super::sync::{fence, Arc, AtomicBool, AtomicUsize, Ordering};
+    use super::super::sync::{Arc, AtomicBool, AtomicUsize, Ordering, fence};
     use super::*;
 
     fn rec(t: u64) -> [u8; 8] {

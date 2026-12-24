@@ -9,13 +9,13 @@ pub mod status;
 use crate::header::CallHeader;
 use crate::pool::ring::Ring;
 use crate::pool::{Handle, JobResult};
-use alloc::{get_alloc_stats, AllocStats};
+use alloc::{AllocStats, get_alloc_stats};
 use guard::{
-    clear_panic_location, drop_panic_payload, extract_panic_payload, ffi_guard_code,
-    guarded_new_err, install_panic_hook, take_panic_location, FfiError,
+    FfiError, clear_panic_location, drop_panic_payload, extract_panic_payload, ffi_guard_code,
+    guarded_new_err, install_panic_hook, take_panic_location,
 };
 use static_assertions::{assert_eq_align, assert_eq_size};
-use status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
+use status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
 use std::mem::{align_of, size_of};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -939,11 +939,7 @@ fn drain_cut(ring: &[u8], cap: usize) -> usize {
     while cut > 0 && ring[cut] & 0xC0 == 0x80 {
         cut -= 1;
     }
-    if cut == 0 {
-        count
-    } else {
-        cut
-    }
+    if cut == 0 { count } else { cut }
 }
 
 /// 13. Allocates 64-byte aligned Rust-owned buffer memory (R16).
@@ -1113,7 +1109,7 @@ mod drain_cut_tests {
 
 #[cfg(test)]
 mod evict_cut_tests {
-    use super::{append_line, evict_cut, LOG_RING_CAPACITY};
+    use super::{LOG_RING_CAPACITY, append_line, evict_cut};
 
     /// Eviction as it was specified: drop the oldest line, newline included,
     /// until `needed` fits; a remainder with no newline is one partial line.

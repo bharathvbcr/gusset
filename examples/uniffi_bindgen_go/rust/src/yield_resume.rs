@@ -2,8 +2,8 @@
 //! continuations demonstrating non-blocking Rust workers over Gusset.
 
 use crate::scaffolding_gen::{
-    read_string, write_i32, write_string, write_u8, IFACE_ID_HOSTCALLBACK,
-    METHOD_ID_HOSTCALLBACK_ON_CALL, STATUS_SUCCESS,
+    IFACE_ID_HOSTCALLBACK, METHOD_ID_HOSTCALLBACK_ON_CALL, STATUS_SUCCESS, read_string, write_i32,
+    write_string, write_u8,
 };
 use gusset_core::alloc::{count_buffer_alloc, count_buffer_dealloc};
 use gusset_core::{Continuation, JobContext, JobOutput, TurnOutput};

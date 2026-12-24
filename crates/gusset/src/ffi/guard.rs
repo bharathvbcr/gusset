@@ -1,13 +1,13 @@
 //! Panic firewall and FFI boundary guard (R1, R2, R3).
 #![allow(unsafe_code)]
 
-use super::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC};
+use super::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FfiStatus};
 use crate::pool::PoolError;
 use std::cell::UnsafeCell;
 use std::hash::{Hash, Hasher};
-use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 use std::thread::{self, ThreadId};
 

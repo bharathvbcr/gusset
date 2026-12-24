@@ -44,14 +44,19 @@ func genTree(t *testing.T) (root, pkg string) {
 		}
 		writeFile(t, filepath.Join(pkg, name), data)
 	}
-	// gen.go invokes tools/gussetseal -stage (which imports internal/ltostrip),
-	// so the tree carries the real packages (not test doubles) under the
-	// repository's own module path.
-	strip, err := os.ReadFile(filepath.Join("..", "ltostrip", "ltostrip.go"))
-	if err != nil {
-		t.Fatal(err)
+	// gen.go invokes tools/gussetseal -stage, so the tree carries it and what it
+	// imports, the real packages (not test doubles), under the repository's own
+	// module path.
+	for _, dep := range []string{
+		filepath.Join("internal", "ltostrip", "ltostrip.go"),
+		filepath.Join("tools", "internal", "cliexit", "cliexit.go"),
+	} {
+		data, err := os.ReadFile(filepath.Join("..", "..", dep))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(root, dep), data)
 	}
-	writeFile(t, filepath.Join(root, "internal", "ltostrip", "ltostrip.go"), strip)
 	sealEntries, err := os.ReadDir(filepath.Join("..", "..", "tools", "gussetseal"))
 	if err != nil {
 		t.Fatal(err)

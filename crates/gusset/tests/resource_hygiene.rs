@@ -21,7 +21,7 @@ use gusset::pool::{Handle, MAX_POOL_SIZE};
 
 #[path = "../../../tests/rust/common/mod.rs"]
 mod common;
-use common::procfs::{baseline, maps, settled, usage, Usage};
+use common::procfs::{Usage, baseline, maps, settled, usage};
 use common::{make_pipe, read_ticket};
 
 fn close(fd: i32) {

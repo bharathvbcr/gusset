@@ -3,10 +3,10 @@
 use super::buffers::materialize_result;
 use super::engine::default_dispatch;
 use super::{
-    join_ignoring_panic, lock_recover, sys, Handle, JobOutput, JobResult, TaskPayload, WorkUnit,
+    Handle, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic, lock_recover, sys,
 };
 use crate::ffi::guard::{extract_panic_payload, take_panic_location};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;

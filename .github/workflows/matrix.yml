@@ -79,7 +79,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          RUSTFLAGS="-D rust-2024-compatibility" cargo check --locked --workspace --all-targets
 
       - name: Build Rust static library
         run: cargo build --locked --release
@@ -135,7 +134,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets -- -D warnings
-          RUSTFLAGS="-D rust-2024-compatibility" cargo check --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets
           cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 
       # The golden bytes above tie each half to a file, not to each other. This
