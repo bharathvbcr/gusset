@@ -22,12 +22,12 @@ has_breaking=0
 fail=0
 
 if [[ -n "$PR_TITLE" ]]; then
-  if ! grep -Eq "$CC_REGEX" <<< "$PR_TITLE"; then
+  if ! grep -Eq "$CC_REGEX" <<<"$PR_TITLE"; then
     echo "error: PR title does not follow Conventional Commits: '$PR_TITLE'" >&2
     echo "  expected: <type>[optional (scope)][optional !]: <description>" >&2
     fail=1
   fi
-  if grep -Eq "$BREAKING_HEADER_REGEX" <<< "$PR_TITLE"; then
+  if grep -Eq "$BREAKING_HEADER_REGEX" <<<"$PR_TITLE"; then
     has_breaking=1
   fi
 fi
@@ -45,14 +45,14 @@ fi
 for sha in "${commits[@]}"; do
   subject="$(git show -s --format=%s "$sha")"
   body="$(git show -s --format=%b "$sha")"
-  if ! grep -Eq "$CC_REGEX" <<< "$subject"; then
+  if ! grep -Eq "$CC_REGEX" <<<"$subject"; then
     echo "error: commit $sha subject does not follow Conventional Commits: '$subject'" >&2
     fail=1
   fi
-  if grep -Eq "$BREAKING_HEADER_REGEX" <<< "$subject"; then
+  if grep -Eq "$BREAKING_HEADER_REGEX" <<<"$subject"; then
     has_breaking=1
   fi
-  if grep -Eq "$BREAKING_FOOTER_REGEX" <<< "$body"; then
+  if grep -Eq "$BREAKING_FOOTER_REGEX" <<<"$body"; then
     has_breaking=1
   fi
 done

@@ -3,6 +3,7 @@ package ci_test
 import (
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -45,13 +46,7 @@ func TestShellcheckGateIsWiredAndPinned(t *testing.T) {
 	for _, p := range shellcheckGateProblems(lintSh) {
 		t.Error(p)
 	}
-	found := false
-	for _, s := range lintSteps(t) {
-		if s == "shellcheck" {
-			found = true
-			break
-		}
-	}
+	found := slices.Contains(lintSteps(t), "shellcheck")
 	if !found {
 		t.Error("tools/ci/lint.sh STEPS does not include shellcheck")
 	}
