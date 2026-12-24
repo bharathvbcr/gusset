@@ -288,9 +288,10 @@ func (s *handleState) cancel(ticket uint64) error {
 //
 // A result nobody Waits for is otherwise kept until Close (see Submit). For a
 // result already stored, Discard frees it now, Rust take buffer included. For
-// a job still running, Discard signals cooperative cancellation to the engine,
-// drops the result when it lands, and returns the pool permit only once the
-// work actually stops, exactly as for a ticket abandoned at its deadline (I4).
+// a job still running, the result is freed when it lands and the pool permit
+// comes back when the work stops, exactly as for a ticket abandoned at its
+// deadline (I4). Discard does not cancel the job: the work runs to completion,
+// and only its result is dropped. To stop it as well, call Cancel first.
 //
 // A discarded ticket is spent: Wait, Cancel and Discard on it return
 // ErrUnknownTicket. A ticket another goroutine is Waiting on returns
@@ -315,17 +316,12 @@ func (s *handleState) discard(ticket uint64) error {
 	}
 	s.mu.Lock()
 	_, takeID, done, err := s.claimLocked(ticket)
-	cancelRunning := !done && err == nil
-	if cancelRunning {
+	if !done && err == nil {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
 		s.abandoned[ticket] = struct{}{}
 	}
 	s.mu.Unlock()
-	if cancelRunning && s.enterCgo() {
-		_ = ffi.Cancel(s.ptr, ticket)
-		s.cgoMu.RUnlock()
-	}
 	s.discardTake(takeID)
 	return err
 }

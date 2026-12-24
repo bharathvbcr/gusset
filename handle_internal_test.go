@@ -312,10 +312,6 @@ func TestDiscard_RunningTicketKeepsItsPermitUntilTheWorkStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Let the worker dequeue the job and enter mode 9's non-cooperative sleep:
-	// Discard now signals cancellation, so discarding while still queued lets
-	// the worker cancel before entering mode 9 and legitimately release the permit.
-	time.Sleep(20 * time.Millisecond)
 	if err := h.Discard(ticket); err != nil {
 		t.Fatalf("Discard of a running ticket: %v", err)
 	}
