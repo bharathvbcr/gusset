@@ -13,3 +13,6 @@ publish = false
 
 [dependencies]
 gusset = { path = "../gusset" }
+
+[lints]
+workspace = true

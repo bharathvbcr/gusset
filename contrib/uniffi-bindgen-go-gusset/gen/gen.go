@@ -152,8 +152,8 @@ func (g *generator) errorPrefix(name string) string {
 	if p, ok := g.opts.ErrorPrefixes[name]; ok {
 		return p
 	}
-	if strings.HasSuffix(name, "Error") {
-		return strings.TrimSuffix(name, "Error") + "Err"
+	if before, ok := strings.CutSuffix(name, "Error"); ok {
+		return before + "Err"
 	}
 	return name
 }

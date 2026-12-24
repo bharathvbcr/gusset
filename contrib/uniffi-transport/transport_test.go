@@ -105,7 +105,7 @@ func TestGussetTransport_ConcurrentLargePayloads(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()

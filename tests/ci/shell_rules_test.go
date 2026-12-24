@@ -50,7 +50,7 @@ var engineWords = regexp.MustCompile(`(?:^|[\s/])(?:docker|podman|nerdctl)\b`)
 var simpleVarName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func flattenSubst(s string, keep *regexp.Regexp) string {
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		n := shellSubst.ReplaceAllStringFunc(s, func(m string) string {
 			inner := m[2 : len(m)-1]
 			if keep.MatchString(inner) {

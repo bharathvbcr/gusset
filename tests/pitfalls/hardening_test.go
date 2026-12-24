@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -40,7 +41,7 @@ func TestHardening_UntrustedInputCannotSelectPanic(t *testing.T) {
 	defer cancel()
 
 	// Every possible first byte, including the panic selectors.
-	for b := 0; b < 256; b++ {
+	for b := range 256 {
 		_, err := h.Call(ctx, []byte{byte(b), 0xAA, 0xBB})
 		if err == nil {
 			t.Fatalf("byte %d was executed by an implicit engine; submission must be refused", b)
@@ -381,7 +382,7 @@ func TestPitfall_NegativeBufferBudgetIsRefused(t *testing.T) {
 		t.Fatalf("WithBufferBudget(0) was refused: %v", err)
 	}
 	defer unlimited.Close()
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		u, err := unlimited.NewBuffer(64 << 10)
 		if err != nil {
 			t.Fatalf("WithBufferBudget(0) is unlimited, but NewBuffer %d failed: %v", i, err)
@@ -407,11 +408,13 @@ func TestPitfall_InlineSliceOver4KiBIsRefused(t *testing.T) {
 
 	over := make([]byte, 4097)
 	over[0] = 0
-	if _, err := h.Call(ctx, over); err == nil {
-		t.Fatal("Call with 4097-byte []byte must be refused (R16); use NewBuffer")
+	if _, err := h.Submit(ctx, over); !errors.Is(err, gusset.ErrInputTooLarge) {
+		t.Fatalf("Submit with 4097-byte []byte must be refused with ErrInputTooLarge (R16), got: %v", err)
 	}
-	if _, err := h.Submit(ctx, over); err == nil {
-		t.Fatal("Submit with 4097-byte []byte must be refused (R16); use NewBuffer")
+	if got, err := h.Call(ctx, over); err != nil {
+		t.Fatalf("Call with 4097-byte []byte must auto-spill via Rust buffer, got: %v", err)
+	} else if len(got) != len(over) {
+		t.Fatalf("Call with 4097-byte []byte returned %d bytes, want %d", len(got), len(over))
 	}
 
 	// 4 KiB is the documented copy ceiling and must still work.
@@ -538,7 +541,7 @@ func TestPitfall_DiscardReleasesUncollectedResults(t *testing.T) {
 	baseline := livebytes.Quiesce(t)
 
 	tickets := make([]uint64, 0, rounds)
-	for i := 0; i < rounds; i++ {
+	for range rounds {
 		tickets = append(tickets, submit([]byte{0}))
 	}
 	retained := baseline + rounds*payload
@@ -611,7 +614,7 @@ func TestPitfall_TypedNilTraceCarrierDoesNotPanicOrLeakPermit(t *testing.T) {
 	base, cancelBase := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelBase()
 	ctx := context.WithValue(base, gusset.SpanContextKey, carrier)
-	for i := 0; i < pool+1; i++ {
+	for i := range pool + 1 {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -627,7 +630,7 @@ func TestPitfall_TypedNilTraceCarrierDoesNotPanicOrLeakPermit(t *testing.T) {
 	// Every permit must still be there: pool concurrent submits get in at once.
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for i := 0; i < pool; i++ {
+	for i := range pool {
 		tk, err := h.Submit(sctx, []byte{0, byte(i)})
 		if err != nil {
 			t.Fatalf("submit %d after the carrier failures: %v (a permit leaked)", i, err)
@@ -648,7 +651,7 @@ func TestPitfall_TypedNilTraceCarrierDoesNotPanicOrLeakPermit(t *testing.T) {
 	traced := context.WithValue(context.Background(), gusset.SpanContextKey, ok)
 	bare := context.Background()
 	in := []byte{0, 1}
-	for i := 0; i < 50; i++ { // warm both paths
+	for range 50 { // warm both paths
 		_, _ = h.Call(traced, in)
 		_, _ = h.Call(bare, in)
 	}

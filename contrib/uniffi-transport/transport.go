@@ -84,11 +84,12 @@ func (g *GussetTransport) Call(ctx context.Context, payload []byte) ([]byte, err
 	}
 	defer func() { _ = inBuf.Free() }()
 
-	dst := inBuf.Bytes()
-	if dst == nil {
-		return nil, ErrTransportClosed
+	if err := inBuf.Write(func(dst []byte) error {
+		copy(dst, payload)
+		return nil
+	}); err != nil {
+		return nil, mapGussetError(err)
 	}
-	copy(dst, payload)
 
 	outBuf, err := g.handle.CallBuffer(ctx, inBuf)
 	if err != nil {
@@ -96,12 +97,14 @@ func (g *GussetTransport) Call(ctx context.Context, payload []byte) ([]byte, err
 	}
 	defer func() { _ = outBuf.Free() }()
 
-	raw := outBuf.Bytes()
-	if raw == nil {
-		return nil, ErrTransportClosed
+	var out []byte
+	if err := outBuf.Read(func(raw []byte) error {
+		out = make([]byte, len(raw))
+		copy(out, raw)
+		return nil
+	}); err != nil {
+		return nil, mapGussetError(err)
 	}
-	out := make([]byte, len(raw))
-	copy(out, raw)
 	return out, nil
 }
 
@@ -126,11 +129,12 @@ func (g *GussetTransport) Submit(ctx context.Context, payload []byte) (uint64, e
 	}
 	defer func() { _ = inBuf.Free() }()
 
-	dst := inBuf.Bytes()
-	if dst == nil {
-		return 0, ErrTransportClosed
+	if err := inBuf.Write(func(dst []byte) error {
+		copy(dst, payload)
+		return nil
+	}); err != nil {
+		return 0, mapGussetError(err)
 	}
-	copy(dst, payload)
 
 	ticket, err := g.handle.Submit(ctx, inBuf)
 	if err != nil {

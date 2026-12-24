@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,6 +47,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkGussetWaitBuffer",
 	"bench:BenchmarkGussetWaitBufferResultSize",
 	"bench:BenchmarkStats",
+	"bench:BenchmarkArea1",
 	"bench:BenchmarkSumSquares",
 	".:BenchmarkCallNoopBare",
 	".:BenchmarkCallNoopTraced",
@@ -59,6 +60,8 @@ var gatedBenchmarks = []string{
 // not be empty.
 var manualOnlyBenchmarks = map[string]string{
 	"bench:BenchmarkHandleChurn":                  "one Open plus Close is worker-thread start and join, dominated by the kernel and the runner's load, the same reason BenchmarkSupervisorRestart is manual-only; it swings past the gate's 10% between identical runs. Package bench runs whole, so every whole-package run excludes it with -skip (TestWholePackageBenchRunsSkipManualOnlyBenchmarks). Run it by hand with `go test -run '^$' -bench HandleChurn ./bench/`.",
+	"internal/isolate:BenchmarkCrossoverParallel": "out-of-process pipe IPC crossover arm across workSizes; recorded by `make bench-crossover` alongside bench/seed/go's in-process arms.",
+	"internal/isolate:BenchmarkCrossoverSerial":   "out-of-process pipe IPC crossover arm across workSizes; recorded by `make bench-crossover` alongside bench/seed/go's in-process arms.",
 	"internal/isolate:BenchmarkSupervisorRestart": "one restart is a kill plus a process start and handshake, dominated by the kernel and the runner's load; it swings well past the gate's 10% between identical runs, so gating it would fail on noise. Record it with RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh OUT 1s COUNT BenchmarkSupervisorRestart.",
 
 	"crates/gusset/benches/dispatch.rs":       "cargo bench compares its own arms (diagnostic vs registered engine, opcode 0 vs nonzero) interleaved inside one process and has no base-versus-head mode. `make bench-dispatch` records it.",
@@ -88,6 +91,15 @@ var manualOnlyBenchmarks = map[string]string{
 	"examples/uniffi_bindgen_go:BenchmarkUniFFIGusset_64KiB":     "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
 	"examples/uniffi_bindgen_go:BenchmarkManualCallBuffer_1MiB":  "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
 	"examples/uniffi_bindgen_go:BenchmarkUniFFIGusset_1MiB":      "requires -tags gusset_uniffi_engine and the umbrella libgusset.a; recorded via `make bench-uniffi` into bench/results/uniffi/.",
+	"examples/uniffi_bindgen_go:BenchmarkYieldResumeStream":      "requires the gusset_uniffi_engine build tag and the compiled umbrella archive in examples/uniffi_bindgen_go/rust/target/release; run via make test-uniffi-link or go test -tags gusset_uniffi_engine.",
+	"examples/uniffi_bindgen_go:BenchmarkSingleShotCallBuffer":   "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"examples/uniffi_bindgen_go:BenchmarkHostCallbackRoundTrip":  "requires the gusset_uniffi_engine build tag and the compiled umbrella archive; see BenchmarkYieldResumeStream.",
+	"bench/wasm:BenchmarkWasmSpin":                               "wazero Wasm sandbox comparison in its own module (bench/wasm/go.mod); recorded by `make bench-wasm`, not part of the product's CI regression gate.",
+	"bench/adversarial:BenchmarkAdversarialTailLatency":          "Tier 1 adversarial stress benchmark (oversubscribed tail latency up to 2048 callers); excluded from PR CI to bound latency and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialDeadlineStorm":        "Tier 1 adversarial stress benchmark (concurrent cooperative and non-cooperative deadline storms); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialPanicFirewall":        "Tier 1 adversarial stress benchmark (concurrent Rust panic containment, poisoning, and fresh handle recovery); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialLargePayload":         "Tier 1 adversarial stress benchmark (1 MiB to 64 MiB round-trip, mode 16, and chunked streaming transfers); excluded from PR CI and recorded via `make bench-adversarial`.",
+	"bench/adversarial:BenchmarkAdversarialMemLimitGC":           "Tier 1 adversarial stress benchmark (GOMEMLIMIT and AdviseMemoryLimit pacing under concurrent Go+Rust churn); excluded from PR CI and recorded via `make bench-adversarial`.",
 }
 
 // benchmarkFuncRe is Go's own rule: Benchmark followed by anything but a
@@ -199,7 +211,7 @@ func benchmarkListViolations(found map[string]string, gated []string, manual map
 			out = append(out, n+": manual-only with no reason")
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -251,7 +263,7 @@ func (T) BenchmarkMethod(b *testing.B) {}
 	for n := range found {
 		got = append(got, n)
 	}
-	sort.Strings(got)
+	slices.Sort(got)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("discovered %v, want %v", got, want)
 	}
@@ -368,12 +380,7 @@ func TestGatedBenchmarksAreWhatTheJobRuns(t *testing.T) {
 }
 
 func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, s)
 }
 
 // wholeBenchRun matches `-bench .` / `-test.bench .`: every benchmark of the
@@ -458,7 +465,7 @@ func manualOnlyInPackage(dir string) []string {
 			out = append(out, fn)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
