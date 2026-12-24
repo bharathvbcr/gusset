@@ -28,8 +28,8 @@ const closeUnblockLimit = 100 * time.Millisecond
 //     ErrClosed well before the worker join during Close.
 //   - Exp 3: Parked Wait and WaitBuffer callers on non-cooperative jobs (inline
 //     and large payloads) unblock with ErrClosed well before the worker join with zero nil races.
-//   - Exp 4: Discard on a running cooperative job releases its worker permit
-//     promptly, matching cancelled Wait within 2x.
+//   - Exp 4: Cancel then Discard on a running cooperative job releases its
+//     worker permit promptly, matching cancelled Wait within 2x.
 func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 	const trials = 5
 
@@ -277,7 +277,7 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 		}
 	})
 
-	t.Run("Exp4_DiscardMatchesCancelledWait", func(t *testing.T) {
+	t.Run("Exp4_CancelThenDiscardMatchesCancelledWait", func(t *testing.T) {
 		var waitLatencies, discardLatencies []time.Duration
 		for trial := range trials {
 			// Measure cancelled Wait permit release on 300 ms cooperative mode 5 job.
@@ -302,7 +302,7 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 			waitLatencies = append(waitLatencies, time.Since(t0))
 			_ = h1.Close()
 
-			// Measure Discard permit release on 300 ms cooperative mode 5 job.
+			// Measure Cancel then Discard permit release on 300 ms cooperative mode 5 job.
 			h2, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 			if err != nil {
 				t.Fatalf("trial %d: Open h2: %v", trial, err)
@@ -313,6 +313,10 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 				t.Fatalf("trial %d: Submit h2: %v", trial, err)
 			}
 			t1 := time.Now()
+			if err := h2.Cancel(tk2); err != nil {
+				_ = h2.Close()
+				t.Fatalf("trial %d: Cancel: %v", trial, err)
+			}
 			if err := h2.Discard(tk2); err != nil {
 				_ = h2.Close()
 				t.Fatalf("trial %d: Discard: %v", trial, err)
@@ -326,18 +330,45 @@ func TestExperiment_CloseLifecycleAndAsyncCancel(t *testing.T) {
 		}
 		waitMed := medianDuration(waitLatencies)
 		discardMed := medianDuration(discardLatencies)
-		t.Logf("Exp4 cancelled Wait: %v (median %v); Discard: %v (median %v)",
+		t.Logf("Exp4 cancelled Wait: %v (median %v); Cancel then Discard: %v (median %v)",
 			waitLatencies, waitMed, discardLatencies, discardMed)
 		if discardMed >= 100*time.Millisecond {
-			t.Fatalf("Exp4 Discard median permit release = %v, want << 300ms", discardMed)
+			t.Fatalf("Exp4 Cancel then Discard median permit release = %v, want << 300ms", discardMed)
 		}
 		// Allow 2x of cancelled Wait median (with a 15ms floor for mode 5's 10ms sleep quantum).
 		limit := max(2*waitMed, 15*time.Millisecond)
 		if discardMed > limit {
-			t.Fatalf("Exp4 Discard median (%v) exceeded 2x cancelled Wait (%v, limit %v)",
+			t.Fatalf("Exp4 Cancel then Discard median (%v) exceeded 2x cancelled Wait (%v, limit %v)",
 				discardMed, waitMed, limit)
 		}
 	})
+}
+
+// Discard drops the result and nothing else: a cooperative job, which would stop
+// within 10 ms of a cancel, still runs its full 300 ms and keeps its permit
+// until then (I4). A sleep never ends early, so load can only lengthen it.
+func TestDiscard_DoesNotCancelACooperativeJob(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ctx := context.Background()
+	start := time.Now()
+	ticket, err := h.Submit(ctx, []byte{5, 30})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if err := h.Discard(ticket); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	// Needs the only permit, so it returns once the discarded job has stopped.
+	if _, err := h.Call(ctx, []byte{0, 1}); err != nil {
+		t.Fatalf("follow-up Call: %v", err)
+	}
+	if ran := time.Since(start); ran < 290*time.Millisecond {
+		t.Fatalf("the discarded job stopped after %v, want its full 300ms: Discard cancelled it", ran)
+	}
 }
 
 func TestCancel_StopsCooperativeJobEarly(t *testing.T) {
