@@ -18,8 +18,9 @@ extern "C" {
  * again. These refusals return it, and no others do:
  *   - any export that returns a status code, given a NULL pointer it requires
  *     (a NULL status is allowed);
- *   - gusset_handle_open: pool_size above GUSSET_MAX_POOL_SIZE, a negative
- *     pipe_write_fd, or a descriptor that is not the write end of an open pipe;
+ *   - gusset_handle_open: pool_size above GUSSET_MAX_POOL_SIZE, a wake_handle
+ *     above INT32_MAX (which a negative descriptor becomes when it is cast), or
+ *     a descriptor that is not the write end of an open pipe;
  *   - gusset_submit: an inline input over GUSSET_MAX_INLINE_INPUT, a NULL
  *     input_ptr with a nonzero input_len, or CallHeader flag bits this library
  *     does not know (checked after the handle's state: a poisoned, closed or
@@ -70,11 +71,15 @@ extern "C" {
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
 /* Bits 8..15: W3C Trace Context 8-bit trace-flags byte (bit 8 is sampled, 0x01). */
+/* Bits 2..5 are assigned and refused until this library implements them:
+ * 2 telemetry, 3 inline error completions, 4 streaming, 5 copy-out take. */
 #define GUSSET_FLAG_TRACE_FLAGS_SHIFT 8u
 #define GUSSET_FLAG_TRACE_FLAGS_MASK (255u << 8)
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
+/* Largest record a ring slot holds. GUSSET_INLINE_RECORD_MAX stays the pipe's. */
+#define GUSSET_RING_RECORD_MAX 64u
 
 /* Limits and encodings a C host must honour. tests/rust/constants_match.rs checks
  * each against the Rust constant and the Go constant that mirror it. */
@@ -94,6 +99,8 @@ extern "C" {
  * only says where the buffer came from: an id without it is a buffer too, and
  * is freed the same way (see gusset_take). */
 #define GUSSET_TAKE_OWNED_FLAG (1ull << 63)
+/* Ticket and buffer ids stay below 2^62. Bit 62 of a record's ticket word is
+ * reserved for inline errors. */
 
 /* CallHeader. The field is named `reserved` but it is the engine dispatch opcode (0 = global handler).
  * Unknown flag bits are refused. */
@@ -109,7 +116,8 @@ typedef struct {
  * either way. A non-NULL status is overwritten on every call without freeing
  * what it held, so pass each failed status to gusset_status_free before
  * reusing it. msg is UTF-8, at most about 32 KiB, and may contain NUL bytes;
- * file is static and never freed. */
+ * file is static and never freed. domain_code is the engine's own error code, or
+ * 0 when it set none. */
 typedef struct {
     int32_t code;
     uint32_t kind;
@@ -118,6 +126,7 @@ typedef struct {
     const uint8_t* file;
     size_t file_len;
     uint32_t line;
+    uint32_t domain_code;
 } FfiStatus;
 
 /* Sizes and aligns are ordered: CallHeader, FfiStatus, AbiLayout, AllocStats. */
@@ -127,10 +136,15 @@ typedef struct {
     uint32_t aligns[4];
 } AbiLayout;
 
+/* device_live_bytes is what engines report as live in device memory, which no
+ * allocator sees. unified_device_bytes is the part of it that shares physical RAM
+ * with the host. */
 typedef struct {
     size_t live_bytes;
     size_t peak_bytes;
     size_t alloc_count;
+    size_t device_live_bytes;
+    size_t unified_device_bytes;
 } AllocStats;
 
 typedef struct GussetHandle GussetHandle;
@@ -141,8 +155,12 @@ typedef struct GussetHandle GussetHandle;
  *
  * Once attached, completions are published into slots instead of the pipe.
  * Slot i (at slots + i * GUSSET_RING_SLOT_BYTES) starts with a native-endian
- * u64 sequence number and is followed, at GUSSET_RING_SLOT_OFF_RECORD, by one
- * completion record in the pipe format (a bare ticket, or an inline record).
+ * u64 sequence number, then three u64 telemetry words at
+ * GUSSET_RING_SLOT_OFF_TELEMETRY (zero unless documented otherwise), then, at
+ * GUSSET_RING_SLOT_OFF_RECORD, one completion record in the pipe format (a bare
+ * ticket, or an inline record) of at most GUSSET_RING_RECORD_MAX bytes. Check
+ * the u64 at shared + GUSSET_RING_OFF_SLOT_BYTES against GUSSET_RING_SLOT_BYTES
+ * before reading a slot.
  * The single reader keeps a private position `head`, starting at 0:
  *   slot = slots[head & (capacity - 1)]
  *   if atomic_load_acquire(slot.seq) == head + 1:
@@ -171,7 +189,8 @@ typedef struct GussetRing GussetRing;
 #define GUSSET_RING_OFF_WAITING 64u
 #define GUSSET_RING_OFF_OVERFLOW 128u
 #define GUSSET_RING_SLOT_BYTES 128u
-#define GUSSET_RING_SLOT_OFF_RECORD 8u
+#define GUSSET_RING_SLOT_OFF_TELEMETRY 8u
+#define GUSSET_RING_SLOT_OFF_RECORD 32u
 
 void gusset_abi_layout(AbiLayout* out);
 /* Named-field offsets and sizes of the four structs above, in declaration
@@ -182,7 +201,8 @@ int32_t gusset_init(void);
 /* FFI_OK: drained. FFI_ERR: drain budget expired with work in flight.
  * FFI_PANIC: shutdown itself panicked; drain state unknown. */
 int32_t gusset_shutdown(uint32_t drain_ms);
-int32_t gusset_handle_open(uint32_t pool_size, int32_t pipe_write_fd, GussetHandle** out_handle, FfiStatus* status);
+/* wake_handle is the write end of the completion pipe: on Unix, its descriptor. */
+int32_t gusset_handle_open(uint32_t pool_size, uintptr_t wake_handle, GussetHandle** out_handle, FfiStatus* status);
 int32_t gusset_handle_close(GussetHandle* handle, FfiStatus* status);
 int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint8_t* input_ptr, size_t input_len, uint64_t buffer_id, uint64_t* out_ticket, FfiStatus* status);
 /* Takes the result of a completed ticket. On FFI_OK, *out_buf_id is 0 or the id

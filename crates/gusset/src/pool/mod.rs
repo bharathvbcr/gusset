@@ -19,7 +19,7 @@ pub(crate) mod sync;
 pub mod sys;
 mod worker;
 
-pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
+pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, RING_RECORD_MAX};
 pub use diagnostic::{DIAG_MODE_ALLOCATED, diagnostic_dispatch};
 pub use engine::{
     EngineFn, clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
@@ -298,15 +298,17 @@ pub const MAX_BUFFER_BYTES: usize = sys::MAX_BUFFER_BYTES;
 /// a full pipe under the documented bounded-concurrency contract (I4, R11).
 pub const MAX_POOL_SIZE: usize = 1024;
 
-/// Tickets and buffer ids occupy the low 63 bits and start at 1.
+/// Tickets and buffer ids occupy the low 62 bits and start at 1. Bit 63 marks an
+/// inline result or an owned buffer; bit 62 of a record's ticket word is reserved
+/// for an inline error.
 ///
 /// Zero means "no buffer" on the submit header. A counter that wraps, or that
 /// advances while refusing, later reissues an id that is still live.
-const ID_CEILING: u64 = TAKE_OWNED_FLAG;
+const ID_CEILING: u64 = 1 << 62;
 
 /// Set on `gusset_take`'s buffer id when that id is the result's own buffer,
 /// which the caller frees once consumed (`GUSSET_TAKE_OWNED_FLAG`). Every id is
-/// below `ID_CEILING`, which is this bit, so the flag never collides.
+/// below `ID_CEILING`, so the flag never collides.
 pub const TAKE_OWNED_FLAG: u64 = 1 << 63;
 
 /// Ticket counter shared by every handle in the process.
@@ -316,8 +318,8 @@ pub const TAKE_OWNED_FLAG: u64 = 1 << 63;
 /// B with a ticket from handle A found B's own ticket of that number: B's
 /// result went to A's caller with a nil error, and B's real waiter then got
 /// `ErrUnknownTicket`. Unique tickets make a foreign ticket unknown everywhere
-/// but its own handle, which is what `ErrUnknownTicket` promises. 2^63 tickets
-/// is ~292,000 years at a million submissions a second.
+/// but its own handle, which is what `ErrUnknownTicket` promises. 2^62 tickets
+/// is ~146,000 years at a million submissions a second.
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 /// Buffer-id counter shared by every handle in the process.

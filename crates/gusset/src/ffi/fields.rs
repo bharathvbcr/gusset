@@ -27,7 +27,7 @@ use super::{ABI_TYPE_COUNT, AbiLayout};
 /// Number of named fields across all `#[repr(C)]` structs crossing the boundary,
 /// in struct order `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`,
 /// `RingShared`, `Slot`.
-pub const ABI_FIELD_COUNT: usize = 24;
+pub const ABI_FIELD_COUNT: usize = 27;
 
 /// `Type.field` in the same order as [`layout`].
 ///
@@ -46,12 +46,15 @@ pub const ABI_FIELD_NAMES: [&str; ABI_FIELD_COUNT] = [
     "FfiStatus.file",
     "FfiStatus.file_len",
     "FfiStatus.line",
+    "FfiStatus.domain_code",
     "AbiLayout.version",
     "AbiLayout.sizes",
     "AbiLayout.aligns",
     "AllocStats.live_bytes",
     "AllocStats.peak_bytes",
     "AllocStats.alloc_count",
+    "AllocStats.device_live_bytes",
+    "AllocStats.unified_device_bytes",
     "RingShared.capacity",
     "RingShared.slot_bytes",
     "RingShared.waiting",
@@ -89,12 +92,15 @@ pub fn layout() -> ([u32; ABI_FIELD_COUNT], [u32; ABI_FIELD_COUNT]) {
         slot!(FfiStatus, file, *const u8),
         slot!(FfiStatus, file_len, usize),
         slot!(FfiStatus, line, u32),
+        slot!(FfiStatus, domain_code, u32),
         slot!(AbiLayout, version, u32),
         slot!(AbiLayout, sizes, [u32; ABI_TYPE_COUNT]),
         slot!(AbiLayout, aligns, [u32; ABI_TYPE_COUNT]),
         slot!(AllocStats, live_bytes, usize),
         slot!(AllocStats, peak_bytes, usize),
         slot!(AllocStats, alloc_count, usize),
+        slot!(AllocStats, device_live_bytes, usize),
+        slot!(AllocStats, unified_device_bytes, usize),
         slot!(RingShared, capacity, u64),
         slot!(RingShared, slot_bytes, u64),
         slot!(RingShared, waiting, AtomicU32),

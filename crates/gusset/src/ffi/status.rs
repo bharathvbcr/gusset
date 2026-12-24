@@ -44,6 +44,9 @@ pub struct FfiStatus {
     pub file_len: usize,
     /// Source line number where error or panic occurred.
     pub line: u32,
+    /// Engine-defined error code, or 0 when the engine set none. It takes the
+    /// 4 bytes of tail padding after `line`.
+    pub domain_code: u32,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -73,6 +76,7 @@ impl FfiStatus {
             file,
             file_len,
             line,
+            domain_code: 0,
         }
     }
 
@@ -104,6 +108,7 @@ impl FfiStatus {
                 file,
                 file_len,
                 line,
+                domain_code: 0,
             }
         }
     }

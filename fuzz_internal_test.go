@@ -463,8 +463,9 @@ func (fr *fzFakeRing) tryPublish(record []byte) bool {
 		switch d := int64(seq - pos); {
 		case d == 0:
 			if atomic.CompareAndSwapUint64(tail, pos, pos+1) {
+				rec := base + uint64(ffi.RingSlotOffRecord)/8
 				for i := 0; i < len(record)/8; i++ {
-					atomic.StoreUint64(&fr.slots[base+1+uint64(i)], binary.NativeEndian.Uint64(record[i*8:]))
+					atomic.StoreUint64(&fr.slots[rec+uint64(i)], binary.NativeEndian.Uint64(record[i*8:]))
 				}
 				atomic.StoreUint64(&fr.slots[base], pos+1)
 				return true

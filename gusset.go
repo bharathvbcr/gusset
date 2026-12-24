@@ -174,7 +174,7 @@ const (
 	// version-2 size so an older caller's buffer is never overwritten.
 	ExpectedLayoutSize = 36
 	// ExpectedStatsSize is size_of AllocStats, in bytes.
-	ExpectedStatsSize = 24
+	ExpectedStatsSize = 40
 
 	// ExpectedHeaderAlign is align_of CallHeader, in bytes.
 	ExpectedHeaderAlign = 8

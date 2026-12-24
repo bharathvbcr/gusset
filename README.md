@@ -295,7 +295,7 @@ Gusset exports strictly 17 C ABI functions from `libgusset.a` (enforced by `test
 - `gusset_abi_fields(offsets, sizes, cap)`: Named-field offsets and sizes of all `#[repr(C)]` types.
 - `gusset_init()`: Global runtime initialization and panic hook installation.
 - `gusset_shutdown(drain_ms)`: Graceful shutdown and worker drain.
-- `gusset_handle_open(pool_size, pipe_write_fd, out_handle, status)`: Opens bounded worker pool.
+- `gusset_handle_open(pool_size, wake_handle, out_handle, status)`: Opens bounded worker pool.
 - `gusset_handle_close(handle, status)`: Closes handle, cancels tasks, and closes write fd.
 - `gusset_handle_ring(handle, out_ring, out_shared, out_slots, out_capacity, status)`: Attaches the completion ring. Optional for a C host; `Open` calls it. The ring outlives `gusset_handle_close`.
 - `gusset_ring_release(ring)`: Drops the reader's reference to that ring.
@@ -333,12 +333,12 @@ work never exceeds the pool size. Cancellation itself is cooperative — an engi
 that never calls `JobContext::check` keeps running until it is done, and the only
 thing that changes is that nobody is blocked on it.
 
-### 4 Boundary `#[repr(C)]` Types (ABI Version 2)
+### 4 Boundary `#[repr(C)]` Types (ABI Version 3)
 At startup, `gusset_abi_layout` exports the memory layout of the four types in the ABI manifest (`CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`). Go's `init()` checks them against both compiled-in constants and cgo's compiled struct layouts. `gusset_abi_fields` exports the offset and size of every named field of those structs; Go checks that against cgo `unsafe.Offsetof` and `unsafe.Sizeof`. Size and alignment stay the same when two equal-width fields trade places, so the field table is the check that catches it. The table is its own export: `AbiLayout` stays 36 bytes, which is what an ABI version 2 caller allocates.
 - `CallHeader` (40 bytes, align 8): Relative `timeout_ns` (uint64), OpenTelemetry `trace_id` (16 bytes), `span_id` (8 bytes), `flags` (uint32), `reserved` (uint32).
-- `FfiStatus` (48 bytes, align 8): Status code (i32), message pointer (`*mut u8`) and length (`usize`), file pointer (`*const u8`) and length (`usize`), line (u32).
-- `AbiLayout` (36 bytes, align 4): ABI version (`2`), array of 4 sizes (`[u32; 4]`), array of 4 alignments (`[u32; 4]`).
-- `AllocStats` (24 bytes, align 8): Non-allocating allocator accounting with `live_bytes` (u64), `peak_bytes` (u64), and `alloc_count` (u64).
+- `FfiStatus` (48 bytes, align 8): Status code (i32), runtime error kind (u32), message pointer (`*mut u8`) and length (`usize`), file pointer (`*const u8`) and length (`usize`), line (u32), engine error code (u32).
+- `AbiLayout` (36 bytes, align 4): ABI version (`3`), array of 4 sizes (`[u32; 4]`), array of 4 alignments (`[u32; 4]`).
+- `AllocStats` (40 bytes, align 8): Non-allocating allocator accounting with `live_bytes`, `peak_bytes` and `alloc_count`, plus what engines report about device memory in `device_live_bytes` and `unified_device_bytes` (all u64).
 
 ---
 

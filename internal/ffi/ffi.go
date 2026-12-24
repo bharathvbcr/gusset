@@ -266,7 +266,7 @@ const AbiTypeCount = 4
 // AllocStats, RingShared, Slot) and declaration order within each struct. It
 // has to match the count Rust returns from gusset_abi_fields; a mismatch is a
 // refused start.
-const AbiFieldCount = 24
+const AbiFieldCount = 27
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -282,12 +282,15 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"FfiStatus.file",
 	"FfiStatus.file_len",
 	"FfiStatus.line",
+	"FfiStatus.domain_code",
 	"AbiLayout.version",
 	"AbiLayout.sizes",
 	"AbiLayout.aligns",
 	"AllocStats.live_bytes",
 	"AllocStats.peak_bytes",
 	"AllocStats.alloc_count",
+	"AllocStats.device_live_bytes",
+	"AllocStats.unified_device_bytes",
 	"RingShared.capacity",
 	"RingShared.slot_bytes",
 	"RingShared.waiting",
@@ -317,6 +320,7 @@ const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
 	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
 	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
+	RingRecordMax           = int(C.GUSSET_RING_RECORD_MAX)
 )
 
 // TakeOwnedFlag marks a Take buffer id as the result's own buffer, which the
@@ -333,9 +337,11 @@ type AbiLayout struct {
 
 // AllocStats is the Go representation of AllocStats.
 type AllocStats struct {
-	LiveBytes  uint64
-	PeakBytes  uint64
-	AllocCount uint64
+	LiveBytes          uint64
+	PeakBytes          uint64
+	AllocCount         uint64
+	DeviceLiveBytes    uint64
+	UnifiedDeviceBytes uint64
 }
 
 // AbiLayout retrieves the runtime ABI layout from Rust.
@@ -393,12 +399,15 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(status.file)),
 		uint32(unsafe.Offsetof(status.file_len)),
 		uint32(unsafe.Offsetof(status.line)),
+		uint32(unsafe.Offsetof(status.domain_code)),
 		uint32(unsafe.Offsetof(layout.version)),
 		uint32(unsafe.Offsetof(layout.sizes)),
 		uint32(unsafe.Offsetof(layout.aligns)),
 		uint32(unsafe.Offsetof(stats.live_bytes)),
 		uint32(unsafe.Offsetof(stats.peak_bytes)),
 		uint32(unsafe.Offsetof(stats.alloc_count)),
+		uint32(unsafe.Offsetof(stats.device_live_bytes)),
+		uint32(unsafe.Offsetof(stats.unified_device_bytes)),
 		uint32(RingOffCapacity),
 		uint32(RingOffSlotBytes),
 		uint32(RingOffWaiting),
@@ -419,18 +428,21 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(status.file)),
 		uint32(unsafe.Sizeof(status.file_len)),
 		uint32(unsafe.Sizeof(status.line)),
+		uint32(unsafe.Sizeof(status.domain_code)),
 		uint32(unsafe.Sizeof(layout.version)),
 		uint32(unsafe.Sizeof(layout.sizes)),
 		uint32(unsafe.Sizeof(layout.aligns)),
 		uint32(unsafe.Sizeof(stats.live_bytes)),
 		uint32(unsafe.Sizeof(stats.peak_bytes)),
 		uint32(unsafe.Sizeof(stats.alloc_count)),
+		uint32(unsafe.Sizeof(stats.device_live_bytes)),
+		uint32(unsafe.Sizeof(stats.unified_device_bytes)),
 		uint32(unsafe.Sizeof(uint64(0))),
 		uint32(unsafe.Sizeof(uint64(0))),
 		uint32(unsafe.Sizeof(uint32(0))),
 		uint32(unsafe.Sizeof(uint64(0))),
 		uint32(unsafe.Sizeof(uint64(0))),
-		uint32(InlineRecordMax),
+		uint32(RingRecordMax),
 	}
 	return offsets, sizes
 }
@@ -545,7 +557,7 @@ func (h Handle) Valid() bool {
 func HandleOpen(poolSize uint32, pipeWriteFD int) (Handle, error) {
 	var cHandle *C.GussetHandle
 	var st C.FfiStatus
-	code := C.gusset_handle_open(C.uint32_t(poolSize), C.int32_t(pipeWriteFD), &cHandle, &st)
+	code := C.gusset_handle_open(C.uint32_t(poolSize), C.uintptr_t(pipeWriteFD), &cHandle, &st)
 	if code != C.FFI_OK {
 		return Handle{}, statusToError(&st)
 	}
@@ -569,12 +581,13 @@ type Ring struct {
 
 // Completion ring layout (gusset.h).
 const (
-	RingOffCapacity   = uintptr(C.GUSSET_RING_OFF_CAPACITY)
-	RingOffSlotBytes  = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
-	RingOffWaiting    = uintptr(C.GUSSET_RING_OFF_WAITING)
-	RingOffOverflow   = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
-	RingSlotBytes     = uintptr(C.GUSSET_RING_SLOT_BYTES)
-	RingSlotOffRecord = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingOffCapacity      = uintptr(C.GUSSET_RING_OFF_CAPACITY)
+	RingOffSlotBytes     = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
+	RingOffWaiting       = uintptr(C.GUSSET_RING_OFF_WAITING)
+	RingOffOverflow      = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
+	RingSlotBytes        = uintptr(C.GUSSET_RING_SLOT_BYTES)
+	RingSlotOffTelemetry = uintptr(C.GUSSET_RING_SLOT_OFF_TELEMETRY)
+	RingSlotOffRecord    = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
 )
 
 const inlineHeaderBytes = InlineRecordMax - InlineResultMax
@@ -893,9 +906,11 @@ func GetAllocStats() AllocStats {
 	var cStats C.AllocStats
 	C.gusset_alloc_stats(&cStats)
 	return AllocStats{
-		LiveBytes:  uint64(cStats.live_bytes),
-		PeakBytes:  uint64(cStats.peak_bytes),
-		AllocCount: uint64(cStats.alloc_count),
+		LiveBytes:          uint64(cStats.live_bytes),
+		PeakBytes:          uint64(cStats.peak_bytes),
+		AllocCount:         uint64(cStats.alloc_count),
+		DeviceLiveBytes:    uint64(cStats.device_live_bytes),
+		UnifiedDeviceBytes: uint64(cStats.unified_device_bytes),
 	}
 }
 

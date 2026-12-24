@@ -37,11 +37,17 @@ pub struct AllocStats {
     pub peak_bytes: usize,
     /// Total number of allocations made.
     pub alloc_count: usize,
+    /// Bytes engines report as live in device memory, which no allocator sees.
+    /// Includes `unified_device_bytes`.
+    pub device_live_bytes: usize,
+    /// The part of `device_live_bytes` that shares physical RAM with the host
+    /// (Apple Silicon, integrated GPUs).
+    pub unified_device_bytes: usize,
 }
 
 #[cfg(target_pointer_width = "64")]
-assert_eq_size!(AllocStats, [u8; 24]);
-assert_eq_size!(AllocStats, [usize; 3]);
+assert_eq_size!(AllocStats, [u8; 40]);
+assert_eq_size!(AllocStats, [usize; 5]);
 assert_eq_align!(AllocStats, usize);
 const_assert_eq!(std::mem::offset_of!(AllocStats, live_bytes), 0);
 const_assert_eq!(
@@ -51,6 +57,14 @@ const_assert_eq!(
 const_assert_eq!(
     std::mem::offset_of!(AllocStats, alloc_count),
     2 * std::mem::size_of::<usize>()
+);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, device_live_bytes),
+    3 * std::mem::size_of::<usize>()
+);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, unified_device_bytes),
+    4 * std::mem::size_of::<usize>()
 );
 
 /// A value that owns its cache lines, so nothing else shares one with it.
@@ -259,6 +273,8 @@ impl Counters {
             live_bytes: reported(self.hot.live.load(Ordering::Relaxed)),
             peak_bytes: reported(self.peak.load(Ordering::Relaxed)),
             alloc_count: reported(self.hot.count.load(Ordering::Relaxed)),
+            device_live_bytes: 0,
+            unified_device_bytes: 0,
         }
     }
 }
@@ -836,7 +852,7 @@ mod tests {
              live total and the count are written on"
         );
         // The C ABI struct is untouched by any of this.
-        assert_eq!(size_of::<AllocStats>(), 3 * size_of::<usize>());
+        assert_eq!(size_of::<AllocStats>(), 5 * size_of::<usize>());
     }
 
     #[test]

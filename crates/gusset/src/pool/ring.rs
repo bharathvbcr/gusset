@@ -31,15 +31,18 @@ use super::sync::{AtomicU32, AtomicU64, Ordering, fence};
 #[cfg(not(loom))]
 use static_assertions::{assert_eq_size, const_assert_eq};
 
-use super::INLINE_RECORD_MAX;
+use super::RING_RECORD_MAX;
 
-/// Bytes per slot: the sequence word and up to [`INLINE_RECORD_MAX`] bytes
-/// of record, padded to two cache lines so neighbouring slots written by
+/// Bytes per slot: the sequence word, the telemetry words and up to
+/// [`RING_RECORD_MAX`] bytes of record, padded to two cache lines so neighbouring slots written by
 /// different workers never share a line.
 pub const RING_SLOT_BYTES: usize = 128;
 
 /// Record words per slot (the record format of the pipe protocol).
-pub(crate) const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
+pub(crate) const RECORD_WORDS: usize = RING_RECORD_MAX / 8;
+
+/// Telemetry words per slot, between the sequence and the record.
+pub(crate) const TELEMETRY_WORDS: usize = 3;
 
 /// One slot. `words` holds a completion record exactly as the pipe protocol
 /// would carry it: `[ticket | INLINE_RECORD_FLAG][len][data padded to 8]`, or a
@@ -48,6 +51,9 @@ pub(crate) const RECORD_WORDS: usize = INLINE_RECORD_MAX / 8;
 pub struct Slot {
     /// Sequence number synchronizing producer and consumer.
     pub seq: AtomicU64,
+    /// Reserved for per-job timings, and zero until a submission asks for them.
+    /// Outside the field table: `RING_SLOT_OFF_TELEMETRY` pins it.
+    pub(crate) telemetry: [AtomicU64; TELEMETRY_WORDS],
     /// Completion record words in the pipe protocol format.
     pub words: [AtomicU64; RECORD_WORDS],
 }
@@ -89,6 +95,7 @@ impl Ring {
         let slots: Box<[Slot]> = (0..capacity)
             .map(|i| Slot {
                 seq: AtomicU64::new(i as u64),
+                telemetry: std::array::from_fn(|_| AtomicU64::new(0)),
                 words: std::array::from_fn(|_| AtomicU64::new(0)),
             })
             .collect();
@@ -119,10 +126,10 @@ impl Ring {
         self.slots.as_ptr()
     }
 
-    /// Publishes `record` (at most `INLINE_RECORD_MAX` bytes, a multiple of
+    /// Publishes `record` (at most `RING_RECORD_MAX` bytes, a multiple of
     /// 8), or returns false when the ring is full.
     pub fn try_publish(&self, record: &[u8]) -> bool {
-        debug_assert!(record.len() <= INLINE_RECORD_MAX && record.len().is_multiple_of(8));
+        debug_assert!(record.len() <= RING_RECORD_MAX && record.len().is_multiple_of(8));
         let mut pos = self.shared.tail.load(Ordering::Relaxed);
         loop {
             let slot = &self.slots[(pos & self.mask) as usize];
@@ -203,7 +210,9 @@ pub const RING_OFF_SLOT_BYTES: usize = std::mem::offset_of!(RingShared, slot_byt
 pub const RING_OFF_WAITING: usize = std::mem::offset_of!(RingShared, waiting);
 /// See [`RING_OFF_CAPACITY`].
 pub const RING_OFF_OVERFLOW: usize = std::mem::offset_of!(RingShared, overflow);
-/// Offset of the record inside a slot (the sequence word comes first).
+/// Offset of the telemetry words inside a slot (the sequence word comes first).
+pub const RING_SLOT_OFF_TELEMETRY: usize = std::mem::offset_of!(Slot, telemetry);
+/// Offset of the record inside a slot.
 pub const RING_SLOT_OFF_RECORD: usize = std::mem::offset_of!(Slot, words);
 
 #[cfg(not(loom))]
@@ -213,8 +222,9 @@ mod layout_asserts {
     assert_eq_size!(Slot, [u8; RING_SLOT_BYTES]);
     const_assert_eq!(std::mem::align_of::<Slot>(), 128);
     const_assert_eq!(std::mem::offset_of!(Slot, seq), 0);
-    const_assert_eq!(std::mem::offset_of!(Slot, words), 8);
-    const_assert_eq!(RING_SLOT_OFF_RECORD, 8);
+    const_assert_eq!(RING_SLOT_OFF_TELEMETRY, 8);
+    const_assert_eq!(RING_SLOT_OFF_RECORD, 32);
+    const_assert_eq!(RING_SLOT_OFF_RECORD + RING_RECORD_MAX, 96);
 
     assert_eq_size!(RingShared, [u8; 256]);
     const_assert_eq!(std::mem::align_of::<RingShared>(), 64);

@@ -70,7 +70,7 @@ fn constants_agree_across_rust_c_and_go() {
     };
     use gusset::pool::{
         INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, MAX_BUFFER_BYTES,
-        MAX_INLINE_INPUT, MAX_POOL_SIZE, TAKE_OWNED_FLAG, ring,
+        MAX_INLINE_INPUT, MAX_POOL_SIZE, RING_RECORD_MAX, TAKE_OWNED_FLAG, ring,
     };
 
     let h = read_repo_file("internal/ffi/gusset.h");
@@ -122,6 +122,11 @@ fn constants_agree_across_rust_c_and_go() {
         ("GUSSET_RING_OFF_WAITING", ring::RING_OFF_WAITING as u64),
         ("GUSSET_RING_OFF_OVERFLOW", ring::RING_OFF_OVERFLOW as u64),
         ("GUSSET_RING_SLOT_BYTES", ring::RING_SLOT_BYTES as u64),
+        ("GUSSET_RING_RECORD_MAX", RING_RECORD_MAX as u64),
+        (
+            "GUSSET_RING_SLOT_OFF_TELEMETRY",
+            ring::RING_SLOT_OFF_TELEMETRY as u64,
+        ),
         (
             "GUSSET_RING_SLOT_OFF_RECORD",
             ring::RING_SLOT_OFF_RECORD as u64,

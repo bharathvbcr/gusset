@@ -48,10 +48,11 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 3 when `FfiStatus.kind` joined the verified field set (occupying
-/// the 4-byte padding after `code` so `FfiStatus` remains 48 bytes on 64-bit
-/// targets). A Go binary built against version 2 refuses to start against this
-/// library rather than misreading runtime error kinds.
+/// Version 3 added `FfiStatus.kind` and `FfiStatus.domain_code` (in padding, so
+/// the struct is still 48 bytes), grew `AllocStats` from 24 to 40 bytes, widened
+/// `gusset_handle_open`'s descriptor to `uintptr_t` and moved a ring slot's
+/// record from byte 8 to byte 32. A Go binary built against version 2 refuses
+/// to start against this library rather than misreading any of them.
 pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
@@ -451,9 +452,14 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 
 /// 4. Opens a new handle with a worker pool (I4).
 ///
-/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, a negative
-/// `pipe_write_fd` and a descriptor that is not the write end of an open pipe
-/// (`DECISIONS.md` 2026-10-24). A refusal leaves the descriptor untouched.
+/// `wake_handle` is the write end of the completion pipe, as a file descriptor.
+/// It is pointer-wide so a platform whose handles are not `int`s can use the
+/// same signature.
+///
+/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, a `wake_handle`
+/// over `INT32_MAX` (which every negative descriptor becomes) and a descriptor
+/// that is not the write end of an open pipe (`DECISIONS.md` 2026-10-24). A
+/// refusal leaves the descriptor untouched.
 ///
 /// # Safety
 ///
@@ -461,7 +467,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_handle_open(
     pool_size: u32,
-    pipe_write_fd: i32,
+    wake_handle: libc::uintptr_t,
     out_handle: *mut *mut Handle,
     status: *mut FfiStatus,
 ) -> i32 {
@@ -474,6 +480,12 @@ pub unsafe extern "C" fn gusset_handle_open(
     // `out_handle` was checked non-null and is valid for writing a `*mut Handle`.
     let res = unsafe {
         ffi_guard_code(status, || {
+            let pipe_write_fd = i32::try_from(wake_handle).map_err(|_| FfiError {
+                code: FFI_BAD_ARG,
+                ..FfiError::from(format!(
+                    "wake_handle {wake_handle:#x} is not a file descriptor: it exceeds INT32_MAX"
+                ))
+            })?;
             let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
             let raw = Arc::into_raw(handle) as *mut Handle;
             ptr::write(out_handle, raw);
@@ -1596,7 +1608,7 @@ mod argument_refusal_tests {
         let mut handle: *mut Handle = ptr::null_mut();
         let mut st = FfiStatus::ok();
         // SAFETY: `handle` and `st` are valid locals.
-        let rc = unsafe { gusset_handle_open(pool_size, fd, &mut handle, &mut st) };
+        let rc = unsafe { gusset_handle_open(pool_size, fd as usize, &mut handle, &mut st) };
         let code = st.code;
         let msg = take_msg(&mut st);
         if rc == FFI_OK {
@@ -1644,7 +1656,7 @@ mod argument_refusal_tests {
             "pool size u32::MAX",
             "exceeds maximum",
         );
-        assert_bad_arg(open_with(1, -1), "negative fd", "non-negative");
+        assert_bad_arg(open_with(1, -1), "negative fd", "exceeds INT32_MAX");
 
         // Open, writable, and not a FIFO.
         // SAFETY: a NUL-terminated path; the descriptor is closed below.

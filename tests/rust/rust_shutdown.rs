@@ -369,6 +369,8 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     let mut out_ticket = 0u64;
     let mut st = FfiStatus::ok();
     let hdr = diagnostic_header();
+    // SAFETY: `handle` is live for the call, `input` outlives it, and both out
+    // pointers are locals.
     let rc = unsafe {
         gusset_submit(
             Arc::as_ptr(&handle) as *mut Handle,
@@ -382,6 +384,7 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     };
     assert_eq!(rc, FFI_ERR);
     assert_eq!(st.kind, FFI_KIND_SHUTDOWN);
+    // SAFETY: `st` was written by the refused submit and is freed once.
     unsafe { gusset_status_free(&mut st) };
 
     pool::rearm();

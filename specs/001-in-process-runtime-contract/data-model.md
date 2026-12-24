@@ -8,8 +8,8 @@ No database. The entities are the `#[repr(C)]` types that cross the boundary, th
 | :--- | :--- | :--- |
 | `CallHeader` | `crates/gusset/src/header.rs`, `internal/ffi/gusset.h` | 40 bytes per `AGENTS.md`; carries the opcode, flags, trace ids and a relative `timeout_ns`. Absolute monotonic times never cross. |
 | `FfiStatus` | `crates/gusset/src/ffi/status.rs` | 48 bytes per `AGENTS.md`; code plus a Rust-allocated message freed only with `gusset_status_free`. |
-| `AbiLayout` | `crates/gusset/src/ffi/mod.rs` | 36 bytes, ABI version 2; `gusset_abi_fields` returns the named field offsets separately so an older caller is not overwritten. |
-| `AllocStats` | `crates/gusset/src/ffi/alloc.rs`, `stats.go` | live bytes, peak bytes, allocation count. |
+| `AbiLayout` | `crates/gusset/src/ffi/mod.rs` | 36 bytes, ABI version 3; `gusset_abi_fields` returns the named field offsets separately so an older caller is not overwritten. |
+| `AllocStats` | `crates/gusset/src/ffi/alloc.rs`, `stats.go` | live bytes, peak bytes, allocation count, and the device and unified device bytes engines report. |
 | `RingShared`, `Slot` | `crates/gusset/src/pool/ring.rs` | Completion ring records; C never declares them, Go reads them through the `GUSSET_RING_*` offsets checked by `tests/rust/constants_match.rs`. |
 | `Handle`, `Buffer`, `Error` | `handle.go`, `buffer.go`, `internal/ffi/ffi.go` | Go-side lifecycle objects; the exported surface is pinned in `testdata/public_api.txt`. |
 

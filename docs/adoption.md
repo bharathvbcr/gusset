@@ -542,9 +542,9 @@ after every `cargo build`.
 
 #### Preventing Go–Rust commit skew in CI (and local sibling checkouts)
 
-Gusset's startup ABI check (I6, ABI v2) verifies struct layouts, sizes,
+Gusset's startup ABI check (I6, ABI v3) verifies struct layouts, sizes,
 alignments, and field offsets, not behavioral or semantic changes between two
-commits that share ABI v2. If your repository tracks Gusset in both `go.mod`
+commits that share ABI v3. If your repository tracks Gusset in both `go.mod`
 and a Rust checkout (for example a `third_party/gusset` submodule or sibling
 checkout), add a CI check that compares the 12-character commit prefix in
 `go.mod` against `git rev-parse HEAD` of the Rust checkout:

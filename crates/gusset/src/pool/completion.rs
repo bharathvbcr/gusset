@@ -78,17 +78,26 @@ pub(super) fn write_completion(
 pub const INLINE_RESULT_MAX: usize = 48;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
-/// below 2^63 (`ID_CEILING`), so the bit never collides with a ticket.
+/// below 2^62 (`ID_CEILING`), so the bit never collides with a ticket.
 pub const INLINE_RECORD_FLAG: u64 = 1 << 63;
 
-/// Largest completion record: ticket word, length word, payload padded to 8.
+/// Largest completion record the pipe carries: ticket word, length word, payload
+/// padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
+
+/// Largest completion record a ring slot holds. Its own constant, because a slot
+/// can grow without the pipe's atomic write growing with it: a record that spills
+/// from a full ring and exceeds [`INLINE_RECORD_MAX`] is stored for `take`
+/// instead of being written.
+pub const RING_RECORD_MAX: usize = INLINE_RECORD_MAX;
+
+const _: () = assert!(RING_RECORD_MAX >= INLINE_RECORD_MAX);
 
 /// Builds an inline completion record into `buf`, returning its length.
 ///
 /// Layout, native-endian u64 words: `ticket | INLINE_RECORD_FLAG`, `len`, then
 /// `len` bytes zero-padded to a multiple of 8.
-fn inline_record(buf: &mut [u8; INLINE_RECORD_MAX], ticket: u64, data: &[u8]) -> usize {
+fn inline_record(buf: &mut [u8; RING_RECORD_MAX], ticket: u64, data: &[u8]) -> usize {
     buf[..8].copy_from_slice(&(ticket | INLINE_RECORD_FLAG).to_ne_bytes());
     buf[8..16].copy_from_slice(&(data.len() as u64).to_ne_bytes());
     let padded = data.len().div_ceil(8) * 8;
@@ -158,7 +167,7 @@ impl Handle {
         published: &AtomicBool,
     ) {
         let ring = self.ring.get();
-        let mut record = [0u8; INLINE_RECORD_MAX];
+        let mut record = [0u8; RING_RECORD_MAX];
         let (len, stored) = match result {
             // A ring slot holds a full record whatever the pipe could, so the
             // ring does not depend on inline_ok; only its overflow does.
@@ -195,8 +204,9 @@ impl Handle {
             return;
         }
         // Full, which the Go side's permits rule out: fall back to the pipe.
-        // An inline record the pipe was not sized for becomes a stored result.
-        let landed = if len > 8 && !self.inline_ok {
+        // An inline record the pipe was not sized for, or that only a slot can
+        // hold, becomes a stored result.
+        let landed = if len > 8 && (!self.inline_ok || len > INLINE_RECORD_MAX) {
             if let Some(res) = stored {
                 lock_recover(&self.results).insert(ticket, res);
             }

@@ -189,7 +189,7 @@ sequenceDiagram
 | **Memory Accounting** | Go blind to Rust heap | Go blind to Rust heap | Pre-computed buffers | **Integrated**: `Counting<A>` + `AdviseMemoryLimit` |
 | **GC Pointer Safety** | Easy to violate R6 | Manages copies | Forces `GODEBUG=cgocheck=0` | **Strict**: Dual-path buffer model (R6 & R16 verified) |
 | **State Corruption** | Cascades or deadlocks | Unhandled | Unhandled | **Bulkhead**: Atomic handle poisoning (`ErrPoisoned`) |
-| **ABI Drift Detection** | Undetected heap corruption | Checked via hash | Unchecked | **ABI v2 + Fields**: Verifies layout, sizes, alignments & named field offsets at `init()` |
+| **ABI Drift Detection** | Undetected heap corruption | Checked via hash | Unchecked | **ABI v3 + Fields**: Verifies layout, sizes, alignments & named field offsets at `init()` |
 | **Multi-Engine Staticlibs** | Duplicate std symbols or silent std sharing | Unhandled | Unhandled | **R14 Sealed**: `gussetseal` isolates secondary archives; one Gusset runtime |
 
 ---
