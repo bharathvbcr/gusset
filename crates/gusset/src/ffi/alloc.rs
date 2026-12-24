@@ -985,8 +985,8 @@ mod tests {
         let _turn = HOOK_TURN.lock().unwrap_or_else(|e| e.into_inner());
         // Peak never falls, so a nonzero one here must survive the panic. A
         // guard around the whole read would return zeroed stats instead.
-        COUNTERS.alloc(1);
-        COUNTERS.dealloc(1);
+        count_buffer_alloc(1);
+        count_buffer_dealloc(1);
         let st = stats_with(|| panic!("injected external memory hook failure (test)"));
         assert_ne!(st.peak_bytes, 0, "the host counters were lost");
         assert_eq!((st.device_live_bytes, st.unified_device_bytes), (0, 0));
