@@ -311,7 +311,7 @@ func TestTelemetry_ObserverPanicDoesNotKillDrainPipe(t *testing.T) {
 	defer h.Close()
 
 	ctx := context.Background()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		out, err := h.Call(ctx, []byte{0, byte(i)})
 		if err != nil || len(out) != 2 || out[1] != byte(i) {
 			t.Fatalf("Call %d after observer panic failed: out=%v err=%v", i, out, err)
