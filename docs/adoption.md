@@ -71,8 +71,11 @@ codegen-units = 1
 panic = "unwind"                   # R2: catch_unwind cannot catch an abort
 ```
 
-`panic = "unwind"` is required — `build.rs` fails the build under `abort`, because
-the panic firewall silently becomes a no-op. LTO is **your** choice: `lto = "thin"`
+`panic = "unwind"` is required — `crates/gusset` enforces it with a crate-level
+`#[cfg(not(panic = "unwind"))] compile_error!` gate (alongside `build.rs` for
+`RUSTFLAGS="-C panic=abort"`), so profile-level `panic = "abort"` settings and
+`CARGO_PROFILE_RELEASE_PANIC=abort` both fail at compile time instead of silently
+turning the panic firewall into a no-op. LTO is **your** choice: `lto = "thin"`
 and `lto = "fat"` are both fine, and no Gusset invariant depends on either. Note
 that a `fat`-LTO archive holds LLVM bitcode, which a system `nm` from an older LLVM
 cannot read; use the toolchain's `llvm-nm` if you inspect symbols.
@@ -131,7 +134,8 @@ use gusset_core::JobContext;
 fn run_engine(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
     // Cooperative cancellation between work units (I3, R9). `?` converts
     // the CancelReason into the message Go maps to context.Canceled /
-    // context.DeadlineExceeded.
+    // context.DeadlineExceeded. An Err returned after a failed check is
+    // reported as the cancel whatever its text, so your own wording works too.
     ctx.check()?;
 
     // Validate at the boundary. Return Err for bad input; never panic and
@@ -313,7 +317,7 @@ it exports its init (step 2 above). Have the init and the reset share one
 function that installs every engine:
 
 ```rust
-use gusset_core::{clear_engine_handlers, register_engine, set_engine_handler};
+use gusset_core::{clear_engine_handlers, guard_ffi_init, register_engine, set_engine_handler};
 
 fn install_engines() -> Result<(), String> {
     // Fresh state for every engine, built here and not shared across calls.
@@ -324,8 +328,10 @@ fn install_engines() -> Result<(), String> {
 /// Call after Close on a poisoned handle and before the next Open.
 #[no_mangle]
 pub extern "C" fn myservice_reset_engines() -> i32 {
-    clear_engine_handlers(); // the global engine AND every opcode entry
-    if install_engines().is_ok() { 0 } else { 1 }
+    guard_ffi_init(|| {
+        clear_engine_handlers(); // the global engine AND every opcode entry
+        if install_engines().is_ok() { 0 } else { 1 }
+    })
 }
 ```
 

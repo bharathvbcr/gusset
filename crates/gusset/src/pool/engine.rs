@@ -181,7 +181,7 @@ macro_rules! export_engines {
 
         #[allow(unsafe_code)]
         #[used]
-        #[export_name = "__gusset_exported_engines_init"]
+        #[unsafe(export_name = "__gusset_exported_engines_init")]
         static __GUSSET_EXPORTED_ENGINES_INIT: extern "C" fn() -> usize =
             __gusset_install_exported_engines;
     };
@@ -192,7 +192,7 @@ macro_rules! export_engines {
 #[macro_export]
 macro_rules! __export_engines_munch {
     ($seen:ident, $count:ident, ) => {};
-    ($seen:ident, $count:ident, ($name:expr, $handler:expr) $(, $($rest:tt)* )? ) => {{
+    ($seen:ident, $count:ident, ($name:expr_2021, $handler:expr_2021) $(, $($rest:tt)* )? ) => {{
         let name: &'static str = $name;
         assert!(!name.is_empty(), "gusset::export_engines!: engine name must not be empty");
         let opcode = $crate::engine_opcode(name);
@@ -209,7 +209,7 @@ macro_rules! __export_engines_munch {
         $count += 1;
         $( $crate::__export_engines_munch!($seen, $count, $($rest)*); )?
     }};
-    ($seen:ident, $count:ident, stream($name:expr, $engine:expr) $(, $($rest:tt)* )? ) => {{
+    ($seen:ident, $count:ident, stream($name:expr_2021, $engine:expr_2021) $(, $($rest:tt)* )? ) => {{
         let name: &'static str = $name;
         assert!(!name.is_empty(), "gusset::export_engines!: stream engine name must not be empty");
         let opcode = $crate::engine_opcode(name);
