@@ -492,7 +492,8 @@ impl Handle {
                                 ));
                             }
                             // `deliver` may not have reached its own removal.
-                            if let Some(h) = weak_clone.upgrade() {
+                            let upgraded = weak_clone.upgrade();
+                            if let Some(h) = upgraded {
                                 lock_recover(&h.cancel_flags).remove(&ticket);
                             }
                         }

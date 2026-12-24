@@ -334,10 +334,15 @@ impl<A> Counting<A> {
     }
 }
 
+// SAFETY: `Counting<A>` delegates every `GlobalAlloc` method directly to the
+// underlying `A: GlobalAlloc` with identical pointer/layout contracts and only
+// updates lock-free atomic accounting counters around those calls.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         mark_counting_active();
         let size = layout.size();
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions for `layout`;
+        // forwarded unchanged to `self.inner`.
         let ptr = unsafe { self.inner.alloc(layout) };
         if !ptr.is_null() {
             add_live_bytes(size);
@@ -349,6 +354,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         mark_counting_active();
         let size = layout.size();
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions (`ptr` was
+        // allocated by `self.inner` with `layout`); forwarded unchanged.
         unsafe { self.inner.dealloc(ptr, layout) };
         dec_live_bytes(size);
     }
@@ -356,6 +363,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         mark_counting_active();
         let size = layout.size();
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` preconditions for
+        // `layout`; forwarded unchanged to `self.inner`.
         let ptr = unsafe { self.inner.alloc_zeroed(layout) };
         if !ptr.is_null() {
             add_live_bytes(size);
@@ -367,6 +376,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         mark_counting_active();
         let old_size = layout.size();
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` preconditions for `ptr`,
+        // `layout`, and `new_size`; forwarded unchanged to `self.inner`.
         let new_ptr = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
             count_resize(old_size, new_size);
@@ -408,6 +419,9 @@ fn counts_itself<A: 'static>() -> bool {
 /// with a larger size than it requested (the Allocator contract allows up to the
 /// returned block length) leaves the live total low, never wrapped: the
 /// subtraction saturates.
+// SAFETY: `Counting<A>` forwards every `Allocator` operation unchanged to the
+// underlying `A: Allocator` (preserving all memory-block validity, alignment,
+// and cloning guarantees) and only updates atomic accounting counters.
 unsafe impl<A: Allocator + 'static> Allocator for Counting<A> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let block = self.inner.allocate(layout)?;
@@ -422,6 +436,8 @@ unsafe impl<A: Allocator + 'static> Allocator for Counting<A> {
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: Caller upholds `Allocator::deallocate` preconditions for
+        // `ptr` and `layout`; forwarded unchanged to `self.inner`.
         unsafe { self.inner.deallocate(ptr, layout) };
         if !self.forwards_to_counted_global() {
             dec_live_bytes(layout.size());
@@ -434,6 +450,8 @@ unsafe impl<A: Allocator + 'static> Allocator for Counting<A> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: Caller upholds `Allocator::grow` preconditions for `ptr`,
+        // `old`, and `new`; forwarded unchanged to `self.inner`.
         let block = unsafe { self.inner.grow(ptr, old, new) }?;
         self.count_moved(old.size(), new.size());
         Ok(block)
@@ -445,6 +463,8 @@ unsafe impl<A: Allocator + 'static> Allocator for Counting<A> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: Caller upholds `Allocator::grow_zeroed` preconditions for
+        // `ptr`, `old`, and `new`; forwarded unchanged to `self.inner`.
         let block = unsafe { self.inner.grow_zeroed(ptr, old, new) }?;
         self.count_moved(old.size(), new.size());
         Ok(block)
@@ -456,6 +476,8 @@ unsafe impl<A: Allocator + 'static> Allocator for Counting<A> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: Caller upholds `Allocator::shrink` preconditions for `ptr`,
+        // `old`, and `new`; forwarded unchanged to `self.inner`.
         let block = unsafe { self.inner.shrink(ptr, old, new) }?;
         self.count_moved(old.size(), new.size());
         Ok(block)
@@ -524,6 +546,11 @@ impl BufferAlloc {
     }
 }
 
+// SAFETY: `BufferAlloc` is a stateless ZST (`Copy`) that delegates all
+// allocations to `System` with alignment raised to at least `BUFFER_ALIGN`
+// (which satisfies every requested alignment) and applies the exact same
+// `buffer_layout` transformation on `deallocate`, `grow`, `grow_zeroed`, and
+// `shrink`.
 unsafe impl Allocator for BufferAlloc {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let real = Self::buffer_layout(layout).ok_or(AllocError)?;
@@ -543,6 +570,9 @@ unsafe impl Allocator for BufferAlloc {
         // Cannot fail: the same size rounded successfully when it was allocated.
         // Leaking is the safe answer if it ever did, never a mismatched free.
         if let Some(real) = Self::buffer_layout(layout) {
+            // SAFETY: Caller guarantees `ptr` was allocated by `BufferAlloc`
+            // with a layout fitting `layout`; `real` applies the same alignment
+            // floor used during allocation, so `real` fits the `System` block.
             unsafe { System.deallocate(ptr, real) };
             count_buffer_dealloc(real.size());
         }
@@ -555,6 +585,9 @@ unsafe impl Allocator for BufferAlloc {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         let (o, n) = Self::pair(old, new)?;
+        // SAFETY: Caller upholds `Allocator::grow` preconditions (`n.size() >= o.size()`
+        // since `buffer_layout` preserves size), and `o` matches the alignment
+        // floor used when `ptr` was allocated from `System`.
         let block = unsafe { System.grow(ptr, o, n) }?;
         count_resize(o.size(), n.size());
         Ok(block)
@@ -567,6 +600,9 @@ unsafe impl Allocator for BufferAlloc {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         let (o, n) = Self::pair(old, new)?;
+        // SAFETY: Caller upholds `Allocator::grow_zeroed` preconditions
+        // (`n.size() >= o.size()`), and `o` matches the alignment floor used
+        // when `ptr` was allocated from `System`.
         let block = unsafe { System.grow_zeroed(ptr, o, n) }?;
         count_resize(o.size(), n.size());
         Ok(block)
@@ -579,6 +615,9 @@ unsafe impl Allocator for BufferAlloc {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         let (o, n) = Self::pair(old, new)?;
+        // SAFETY: Caller upholds `Allocator::shrink` preconditions
+        // (`n.size() <= o.size()`), and `o` matches the alignment floor used
+        // when `ptr` was allocated from `System`.
         let block = unsafe { System.shrink(ptr, o, n) }?;
         count_resize(o.size(), n.size());
         Ok(block)
