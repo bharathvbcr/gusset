@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 // Fuzz targets for the FFI boundary.
