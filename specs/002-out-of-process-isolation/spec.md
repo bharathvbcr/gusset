@@ -50,7 +50,7 @@ As a maintainer, I need a host and a worker built from different revisions to re
 - **Scenario 1: Version mismatch is refused at the hello frame**
   - **Given** a worker whose hello frame carries a protocol version other than 1
   - **When** `isolate.Start` reads it
-  - **Then** the start fails instead of proceeding (the check is in `internal/isolate/proc.go` at the hello read; no test named for it was found, see `research.md` Unverified).
+  - **Then** the start fails instead of proceeding (`TestStart_RefusesMismatchedHelloVersion`, `TestStart_RefusesNonHelloOp` in `internal/isolate/isolate_internal_test.go`).
 - **Scenario 2: Oversized and truncated frames poison the stream**
   - **Given** a request frame above 64 KiB, a response frame above the result bound, or a frame cut mid-body
   - **When** the host or worker reads or writes it

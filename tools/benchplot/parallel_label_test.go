@@ -30,7 +30,7 @@ func recording(t *testing.T, procs ...string) *benchfile.File {
 		"CrossoverParallel/RawCgo", "CrossoverParallel/Gusset",
 	} {
 		for _, work := range []string{"noop", "1000it-718ns"} {
-			for rep := 0; rep < 2; rep++ {
+			for rep := range 2 {
 				suffix, extra := "18", ""
 				if strings.HasPrefix(arm, "CrossoverParallel") {
 					suffix = procs[rep%len(procs)]
@@ -125,23 +125,21 @@ func TestParallelLabelRefusesARecordingWithoutTheParallelArm(t *testing.T) {
 	}
 }
 
-// The committed recording was made at GOMAXPROCS 18, and the rendered docs say
-// so: this is the byte-identity `make docs-check` holds the generated block to,
-// asserted on the label alone so that a failure points here and not at a diff.
-func TestParallelLabelOfTheCommittedRecordingIs18(t *testing.T) {
-	hits, err := filepath.Glob(filepath.Join("..", "..", resultsDir, "transport-*.txt"))
-	if err != nil || len(hits) != 1 {
-		t.Fatalf("want exactly one committed transport recording, got %v (err %v)", hits, err)
-	}
-	f, err := benchfile.Parse(hits[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	label, err := parallelGoroutines(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if label != "18 goroutines" {
-		t.Fatalf("label = %q, want %q", label, "18 goroutines")
+// The committed recordings were made at GOMAXPROCS 18 (darwin) and 4 (linux),
+// and the rendered docs say so: this is the byte-identity `make docs-check`
+// holds the generated block to, asserted on the label alone so that a failure
+// points here and not at a diff.
+func TestParallelLabelOfTheCommittedRecordings(t *testing.T) {
+	for dir, want := range map[string]string{
+		resultsDir:        "18 goroutines",
+		linuxCrossoverDir: "4 goroutines",
+	} {
+		label, err := parallelGoroutines(committedTransport(t, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if label != want {
+			t.Errorf("%s: label = %q, want %q", dir, label, want)
+		}
 	}
 }

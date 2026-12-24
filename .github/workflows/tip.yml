@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           go vet ./...
-          go run ./tools/gussetvet
+          go -C tools/gussetvet run . "$(pwd)/internal/ffi"
           go test -v -timeout 20m . ./internal/ffi ./tests/e2e/... ./tests/panic_zoo/...
 
   go-rc:

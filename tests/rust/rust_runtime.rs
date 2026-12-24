@@ -4,10 +4,13 @@
 //! the pre-fix code; the comment on each names the failure it reproduces.
 //!
 //! These run in one test binary and share process globals, so no test here touches
-//! the shutdown flag or registers an engine handler. Those live in their own test
-//! binaries (`rust_shutdown.rs`, and the adopter test in `crates/gusset-example`)
-//! precisely because a global that one test mutates is a global every parallel test
-//! in the same binary observes.
+//! the shutdown flag, registers an engine handler, or asserts on a descriptor
+//! *number* after closing it. Those live in their own test binaries
+//! (`rust_shutdown.rs`, `rust_fd_ownership.rs`, and the adopter test in
+//! `crates/gusset-example`) precisely because a global that one test mutates is a
+//! global every parallel test in the same binary observes, and the descriptor
+//! table is one: a number one test frees is the next number another test's
+//! `pipe()` is handed.
 
 use gusset::ffi::guard::panic_location_count;
 use gusset::ffi::log_event;
@@ -16,12 +19,7 @@ use gusset::pool::{Handle, MAX_POOL_SIZE};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{make_pipe, read_ticket_within, Must};
-
-/// Reports whether a descriptor number is currently open in this process.
-fn fd_is_open(fd: i32) -> bool {
-    unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
-}
+use common::{Must, make_pipe, read_ticket_within, still_the_same_pipe};
 
 /// Pool size came straight from a caller argument with no ceiling. Each worker is an
 /// OS thread with an 8 MiB stack, so `WithPoolSize(1 << 20)` was a request for a
@@ -42,61 +40,18 @@ fn open_rejects_pool_size_above_maximum() {
         }
     }
 
-    // The refusal must leave the caller's descriptors untouched.
-    assert!(fd_is_open(w), "refused open must not close the write fd");
-    assert!(fd_is_open(r), "refused open must not close the read fd");
+    // The refusal must leave the caller's descriptors untouched. Identity, not
+    // liveness: a closed number reused by a parallel test would pass a liveness
+    // check against the very bug this guards.
+    assert!(
+        still_the_same_pipe(w, r),
+        "refused open must not close either end of the caller's pipe"
+    );
 
+    // SAFETY: `r` and `w` are test-owned pipe descriptors not taken by the refused open.
     unsafe {
         libc::close(r);
         libc::close(w);
-    }
-}
-
-/// `Handle` used to take the write descriptor at construction, so an `open` that
-/// failed after the `Arc` existed ran `Drop` -> `close` -> `close(fd)` on a
-/// descriptor the caller still owned and would close itself. Double-closing an fd
-/// number shuts whatever unrelated file has since been handed that number.
-///
-/// The descriptor is now published only once `open` has fully succeeded, and `close`
-/// takes it back with a swap, so it is released exactly once and only by the owner.
-#[test]
-fn descriptor_ownership_transfers_only_on_successful_open() {
-    // A rejected open leaves the descriptor with the caller.
-    let (r1, w1) = make_pipe();
-    assert!(Handle::open((MAX_POOL_SIZE + 1) as u32, w1).is_err());
-    assert!(
-        fd_is_open(w1),
-        "a handle that never opened must not close the caller's descriptor"
-    );
-    unsafe {
-        libc::close(r1);
-        libc::close(w1);
-    }
-
-    // A successful open takes ownership, and close releases it exactly once.
-    let (r2, w2) = make_pipe();
-    let handle = match Handle::open(2, w2) {
-        Ok(h) => h,
-        Err(e) => panic!("open failed: {}", e),
-    };
-    assert!(fd_is_open(w2), "an open handle owns a live descriptor");
-
-    assert!(handle.close().is_ok());
-    assert!(
-        !fd_is_open(w2),
-        "close must release the completion pipe descriptor"
-    );
-
-    // Second close, and the Drop that follows, must not close it again.
-    assert!(handle.close().is_ok());
-    drop(handle);
-    assert!(
-        !fd_is_open(w2),
-        "descriptor must stay closed, not be closed twice"
-    );
-
-    unsafe {
-        libc::close(r2);
     }
 }
 
@@ -111,31 +66,34 @@ fn submit_rejects_unknown_header_flags() {
         Err(e) => panic!("open failed: {}", e),
     };
 
-    // No such bit in this ABI version.
-    let header = CallHeader {
-        flags: 1 << 31,
-        ..Default::default()
-    };
-    match handle.submit(header, &[0u8], 0) {
-        Ok(_) => panic!("an unknown flag bit must be refused, not ignored"),
-        Err(e) => assert!(
-            e.contains("unknown CallHeader flag"),
-            "error should name the offending bits, got: {}",
-            e
-        ),
+    // Bits outside GUSSET_FLAGS_KNOWN (2..=7 and 16..=31) must be refused.
+    for bit in [2u32, 7, 16, 31] {
+        let header = CallHeader {
+            flags: 1 << bit,
+            ..Default::default()
+        };
+        match handle.submit(header, &[0u8], 0) {
+            Ok(_) => panic!("unknown flag bit {bit} must be refused, not ignored"),
+            Err(e) => assert!(
+                e.contains("unknown CallHeader flag"),
+                "error for bit {bit} should name the offending bits, got: {}",
+                e
+            ),
+        }
     }
 
-    // The known bit is accepted, so the check rejects the unknown rather than all.
+    // Known bits (including all 8 W3C trace-flags bits 8..=15) are accepted.
     let known = CallHeader {
-        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | gusset::header::GUSSET_FLAG_TRACE_FLAGS_MASK,
         ..Default::default()
     };
     match handle.submit(known, &[0u8], 0) {
         Ok(_) => {}
-        Err(e) => panic!("known flag bit must be accepted: {}", e),
+        Err(e) => panic!("known flag bits must be accepted: {}", e),
     }
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe {
         libc::close(r);
     }
@@ -151,6 +109,8 @@ fn log_ring_evicts_oldest_and_stays_bounded() {
     fn drain() -> Vec<u8> {
         let mut out = vec![0u8; 1 << 21];
         let mut n = 0usize;
+        // SAFETY: `out` is writable for `out.len()` bytes and `&mut n` is a valid
+        // writable `usize` pointer.
         unsafe {
             gusset::ffi::gusset_drain_logs(out.as_mut_ptr(), out.len(), &mut n);
         }
@@ -244,13 +204,14 @@ fn log_ring_evicts_oldest_and_stays_bounded() {
     // whole foreign line logged by another test in this binary. It is skipped
     // when the front line is a `line-` line, which the loop above already
     // judges as a whole one, and when our first retained line is `line-0`.
-    if let Some(front) = text.lines().next() {
-        if !front.starts_with("line-") && first_ours > 0 {
-            assert!(
-                !format!("line-{}", first_ours - 1).ends_with(front),
-                "eviction must drop whole lines, found fragment at the front: {front:?}"
-            );
-        }
+    if let Some(front) = text.lines().next()
+        && !front.starts_with("line-")
+        && first_ours > 0
+    {
+        assert!(
+            !format!("line-{}", first_ours - 1).ends_with(front),
+            "eviction must drop whole lines, found fragment at the front: {front:?}"
+        );
     }
 }
 
@@ -288,10 +249,12 @@ fn read_until_eof(fd: i32, deadline: Duration) -> (Vec<u8>, bool) {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `&mut pfd` points to a valid 1-element `pollfd` array for `poll(2)`.
         if unsafe { libc::poll(&mut pfd, 1, 200) } <= 0 {
             continue;
         }
         let mut buf = [0u8; 4096];
+        // SAFETY: `fd` is an open pipe read end and `buf` is writable for `buf.len()` bytes.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n == 0 {
             return (bytes, true);
@@ -324,6 +287,7 @@ fn a_worker_holding_the_last_reference_closes_the_handle_cleanly() {
     let junk = [0xEEu8; 4096];
     let mut filled = 0usize;
     loop {
+        // SAFETY: `w` is an open non-blocking pipe write end and `junk` is readable for `junk.len()` bytes.
         let n = unsafe { libc::write(w, junk.as_ptr() as *const libc::c_void, junk.len()) };
         if n <= 0 {
             break;
@@ -344,6 +308,7 @@ fn a_worker_holding_the_last_reference_closes_the_handle_cleanly() {
     std::thread::sleep(Duration::from_millis(1500));
     drop(h);
     let (bytes, eof) = read_until_eof(r, Duration::from_secs(8));
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
     assert!(
         eof,
@@ -368,7 +333,7 @@ fn a_worker_holding_the_last_reference_closes_the_handle_cleanly() {
 /// silently treated as empty input.
 #[test]
 fn submit_validates_inline_input_before_building_a_slice() {
-    use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_OK};
+    use gusset::ffi::status::{FFI_BAD_ARG, FFI_OK, FfiStatus};
     use gusset::ffi::{gusset_buf_alloc, gusset_buf_free, gusset_status_free, gusset_submit};
 
     let (r, w) = make_pipe();
@@ -390,26 +355,36 @@ fn submit_validates_inline_input_before_building_a_slice() {
         (bogus as *const u8, usize::MAX, "length past isize::MAX"),
         (bogus as *const u8, 4097, "length past the inline limit"),
     ] {
+        // SAFETY: `raw` is a live handle, `&header`, `&mut ticket`, and `&mut st` are
+        // valid pointers; `gusset_submit` validates `(ptr, len)` before dereferencing.
         let rc = unsafe { gusset_submit(raw, &header, ptr, len, 0, &mut ticket, &mut st) };
         assert_eq!(rc, FFI_BAD_ARG, "{what} must be refused");
+        // SAFETY: `st` was populated by `gusset_submit` and is freed once here.
         unsafe { gusset_status_free(&mut st) };
     }
 
     // A buffer submission never reads the inline pair, however bogus it is.
     let mut id = 0u64;
     let mut p = std::ptr::null_mut();
+    // SAFETY: `raw` is a live handle and `&mut id`, `&mut p`, `&mut st` are valid writable pointers.
     let rc = unsafe { gusset_buf_alloc(raw, 8, &mut id, &mut p, &mut st) };
     assert_eq!(rc, FFI_OK);
+    // SAFETY: `gusset_buf_alloc` returned `FFI_OK`, so `p` points to 8 writable bytes.
     unsafe { std::ptr::write_bytes(p, 0, 8) };
+    // SAFETY: `raw` is a live handle, `id` is a valid registered buffer id, so
+    // `gusset_submit` ignores `(bogus, usize::MAX)` and uses the buffer instead.
     let rc = unsafe { gusset_submit(raw, &header, bogus, usize::MAX, id, &mut ticket, &mut st) };
     assert_eq!(rc, FFI_OK, "buffer submission must ignore the inline pair");
     let mut b = [0u8; 8];
+    // SAFETY: `r` is the open pipe read end and `b` is writable for 8 bytes.
     let n = unsafe { libc::read(r, b.as_mut_ptr() as *mut libc::c_void, 8) };
     assert_eq!(n, 8);
     let _ = h.take(ticket);
+    // SAFETY: `raw` is a live handle and `id` was registered by `gusset_buf_alloc`, freed once here.
     let rc = unsafe { gusset_buf_free(raw, id, &mut st) };
     assert_eq!(rc, FFI_OK);
     assert!(h.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -420,6 +395,7 @@ fn submit_validates_inline_input_before_building_a_slice() {
 #[test]
 fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
     let (r, w) = make_pipe();
+    // SAFETY: `w` is a valid open pipe fd; `F_SETPIPE_SZ` takes a single `c_int` size.
     let page = unsafe { libc::fcntl(w, libc::F_SETPIPE_SZ, 4096) };
     assert!(page >= 4096, "could not shrink the test pipe");
     let pool = (page as usize / 8) + 8;
@@ -428,6 +404,7 @@ fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };
+    // SAFETY: `r` is a valid open pipe fd; `F_GETPIPE_SZ` queries its capacity.
     let now = unsafe { libc::fcntl(r, libc::F_GETPIPE_SZ) };
     assert!(
         now as usize >= pool * 8,
@@ -435,6 +412,7 @@ fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
         pool * 8
     );
     assert!(h.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -443,6 +421,7 @@ fn fill_pipe(w: i32) -> usize {
     let junk = [0xEEu8; 4096];
     let mut filled = 0usize;
     loop {
+        // SAFETY: `w` is an open non-blocking pipe write end and `junk` is readable for `junk.len()` bytes.
         let n = unsafe { libc::write(w, junk.as_ptr() as *const libc::c_void, junk.len()) };
         if n <= 0 {
             return filled;
@@ -461,10 +440,12 @@ fn read_exact_within(fd: i32, n: usize, deadline: Duration) -> Vec<u8> {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `&mut pfd` points to a valid 1-element `pollfd` array for `poll(2)`.
         if unsafe { libc::poll(&mut pfd, 1, 100) } <= 0 {
             continue;
         }
         let mut buf = vec![0u8; n - out.len()];
+        // SAFETY: `fd` is an open pipe read end and `buf` is writable for `buf.len()` bytes.
         let got = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if got > 0 {
             out.extend_from_slice(&buf[..got as usize]);
@@ -539,6 +520,7 @@ fn a_stalled_completion_counts_as_in_flight_and_is_delivered_after_recovery() {
     );
     assert_eq!(h.in_flight(), 0);
     assert!(h.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -546,12 +528,15 @@ fn a_stalled_completion_counts_as_in_flight_and_is_delivered_after_recovery() {
 /// sits above a guard page.
 #[test]
 fn workers_get_a_guard_paged_sigaltstack_of_at_least_the_floor() {
-    use gusset::pool::sys::{install_sigaltstack, sigaltstack_size, SIGALTSTACK_MIN};
+    use gusset::pool::sys::{SIGALTSTACK_MIN, install_sigaltstack, sigaltstack_size};
     assert!(sigaltstack_size() >= SIGALTSTACK_MIN);
     let res = std::thread::spawn(|| {
         let guard = install_sigaltstack();
         assert!(guard.is_some(), "install_sigaltstack failed");
+        // SAFETY: `libc::stack_t` is a plain C struct for which all-zeroes is valid.
         let mut cur: libc::stack_t = unsafe { std::mem::zeroed() };
+        // SAFETY: Passing null `ss` and valid `&mut cur` queries the current thread's
+        // alternate signal stack without modifying it.
         let rc = unsafe { libc::sigaltstack(std::ptr::null(), &mut cur) };
         assert_eq!(rc, 0);
         assert!(cur.ss_size >= SIGALTSTACK_MIN, "ss_size {}", cur.ss_size);
@@ -594,6 +579,7 @@ fn shared_ticket_reader_gives_up_at_its_deadline() {
         "a silent pipe held the reader for {:?}",
         start.elapsed()
     );
+    // SAFETY: `r` and `w` are test-owned pipe descriptors closed once here.
     unsafe {
         libc::close(r);
         libc::close(w);
@@ -609,18 +595,22 @@ fn shared_ticket_reader_reassembles_a_split_ticket_and_refuses_a_torn_one() {
     let (r, w) = make_pipe();
     let writer = std::thread::spawn(move || {
         for half in bytes.chunks(4) {
+            // SAFETY: `w` is an open pipe write end and `half` is readable for `half.len()` bytes.
             let n = unsafe { libc::write(w, half.as_ptr() as *const libc::c_void, half.len()) };
             assert_eq!(n, 4, "write of a ticket half failed");
             std::thread::sleep(Duration::from_millis(20));
         }
         // Half a ticket, then end-of-file.
+        // SAFETY: `w` is an open pipe write end and `bytes` has 8 readable bytes (>= 4).
         let n = unsafe { libc::write(w, bytes.as_ptr() as *const libc::c_void, 4) };
         assert_eq!(n, 4, "write of the torn half failed");
+        // SAFETY: `w` is the test-owned pipe write end closed once here to signal EOF.
         unsafe { libc::close(w) };
     });
     assert_eq!(read_ticket_within(r, Duration::from_secs(5)), Some(ticket));
     assert!(writer.join().is_ok());
     assert_eq!(read_ticket_within(r, Duration::from_secs(5)), None);
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -670,6 +660,7 @@ fn deadline_alone_cancels_a_multi_unit_job_with_deadline_exceeded() {
         "stopped after {elapsed:?}, before the {DEADLINE:?} deadline"
     );
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -712,5 +703,6 @@ fn deadline_edges_expire_at_once_or_never_early() {
         other => panic!("a u64::MAX timeout must not expire a 30 ms job, got {other:?}"),
     }
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }

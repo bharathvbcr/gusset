@@ -7,11 +7,11 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -31,15 +31,22 @@ type callResult struct {
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
 type handleState struct {
-	ptr           unsafe.Pointer
-	callFlags     uint32
-	defaultOpcode uint32
-	sem           chan struct{}
-	// ring is the attached completion ring, if any (Owner nil when not).
+	ptr            ffi.Handle
+	callFlags      uint32
+	defaultOpcode  uint32
+	allowedOpcodes []uint32
+	sem            chan struct{}
+	// ring is the attached completion ring, if any (!Attached() when not).
 	// drainPipe releases it once it has stopped reading.
-	ring      ffi.Ring
-	poisoned  atomic.Bool
-	closed    atomic.Bool
+	ring     ffi.Ring
+	poisoned atomic.Bool
+	closed   atomic.Bool
+	// closing is closed when close begins (after closed.Swap(true) succeeds),
+	// before CancelAll or cgoMu.Lock(), so parked waiters (waitInternal,
+	// pollResult) return ErrClosed instead of stalling behind the worker join.
+	// Parked submitters use stopCh, which a poisoned handle or a dead reader
+	// closes too; a waiter must not, because its result may still arrive.
+	closing   chan struct{}
 	pipe      *os.File
 	drainDone chan struct{}
 	// bufBudget caps live NewBuffer bytes (0 = unlimited); bufBytes is the
@@ -92,19 +99,33 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
+	// inFlightIDs and inFlightIDCounts track in-flight jobs for Rust-backed
+	// *Buffers by buffer ID (avoiding both *Buffer escape on Submit and any
+	// lock/allocation in NewBuffer or Free).
+	inFlightIDs      map[uint64]uint64
+	inFlightIDCounts map[uint64]int32
+	hasInFlightIDs   atomic.Bool
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
 	uncollectedCh chan struct{}
+	// stopCh is closed once as soon as the handle is closed or poisoned, waking
+	// submitters parked on s.sem or s.maxUncollected immediately without waiting
+	// for worker joins or drainDone.
+	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
-// inlineResultBytes is the egress twin of the 4 KiB submit copy limit (R16).
-// Results this size and under are copied onto the Go heap in drainPipe so a
-// one-byte Call does not pay a Buffer wrapper and AddCleanup. Larger results
-// keep take()'s Rust buffer id until a waiter consumes it: WaitBuffer wraps
-// with no Go copy, Wait copies out and frees. Wrapping in drainPipe taxed
-// Wait with a Buffer object it immediately destroyed (6 allocs/op vs 3).
-const inlineResultBytes = 4096
+// MaxInlineBytes is the 4 KiB inline copy limit for both ingress and egress (R16).
+// Inputs up to MaxInlineBytes bytes are copied during Submit and Call; larger
+// inputs must travel in a Rust-owned Buffer from NewBuffer (submitted via
+// CallBuffer or Submit). On egress, results this size and under are copied onto
+// the Go heap in drainPipe so a one-byte Call does not pay a Buffer wrapper and
+// AddCleanup. Larger results keep take()'s Rust buffer id until a waiter consumes
+// it: WaitBuffer wraps with no Go copy, Wait copies out and frees. Wrapping in
+// drainPipe taxed Wait with a Buffer object it immediately destroyed (6 allocs/op
+// vs 3).
+const MaxInlineBytes = 4096
 
 // Handle represents an active Gusset runtime session (I4).
 type Handle struct {
@@ -154,6 +175,19 @@ func Open(opts ...Option) (*Handle, error) {
 	}
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
+	}
+	var allowedOpcodes []uint32
+	if cfg.allowedOpcodesSet {
+		if len(cfg.allowedOpcodes) == 0 {
+			return nil, &Error{Code: ErrBadArg.Code, Msg: "allowed opcodes must not be empty"}
+		}
+		allowedOpcodes = make([]uint32, len(cfg.allowedOpcodes))
+		copy(allowedOpcodes, cfg.allowedOpcodes)
+		slices.Sort(allowedOpcodes)
+		allowedOpcodes = slices.Compact(allowedOpcodes)
+		if !opcodeAllowed(allowedOpcodes, cfg.defaultOpcode) {
+			return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("default opcode %d is not in allowed opcodes", cfg.defaultOpcode)}
+		}
 	}
 
 	r, w, err := os.Pipe()
@@ -208,21 +242,23 @@ func Open(opts ...Option) (*Handle, error) {
 	}
 
 	state := &handleState{
-		ptr:           hPtr,
-		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
-		defaultOpcode: cfg.defaultOpcode,
-		bufBudget:     cfg.bufferBudget,
-		sem:           make(chan struct{}, cfg.poolSize),
-		ring:          ring,
-		pipe:          r,
-		drainDone:     make(chan struct{}),
-		closeDone:     make(chan struct{}),
-		pending:       make(map[uint64]chan callResult),
-		waitChans:     make([]chan callResult, 0, cfg.poolSize),
-		completed:     make(map[uint64]callResult),
-		semTickets:    make(map[uint64]struct{}),
-		abandoned:     make(map[uint64]struct{}),
-		takeIDs:       make(map[uint64]uint64),
+		ptr:            hPtr,
+		callFlags:      cfg.callFlags | ffi.FlagInlineCompletion,
+		defaultOpcode:  cfg.defaultOpcode,
+		allowedOpcodes: allowedOpcodes,
+		bufBudget:      cfg.bufferBudget,
+		sem:            make(chan struct{}, cfg.poolSize),
+		ring:           ring,
+		pipe:           r,
+		closing:        make(chan struct{}),
+		drainDone:      make(chan struct{}),
+		closeDone:      make(chan struct{}),
+		pending:        make(map[uint64]chan callResult),
+		waitChans:      make([]chan callResult, 0, cfg.poolSize),
+		completed:      make(map[uint64]callResult),
+		semTickets:     make(map[uint64]struct{}),
+		abandoned:      make(map[uint64]struct{}),
+		takeIDs:        make(map[uint64]uint64),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
@@ -230,6 +266,7 @@ func Open(opts ...Option) (*Handle, error) {
 			return DefaultMaxUncollected
 		}(),
 		uncollectedCh: make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
 	}
 
 	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -273,11 +310,66 @@ func (h *Handle) Close() error {
 	return err
 }
 
+// CloseContext cancels pending work, begins joining the pool, and waits for
+// teardown to finish or for ctx to expire, whichever comes first.
+//
+// Like [Handle.Close], CloseContext signals shutdown to all parked callers
+// immediately via the closing broadcast channel. If ctx expires before the
+// Rust worker join completes, CloseContext returns ctx.Err() while the
+// background teardown goroutine continues owning Rust handle cleanup and cgoMu
+// exclusion safely within Rust's close join budget (30s).
+func (h *Handle) CloseContext(ctx context.Context) error {
+	if h == nil || h.state == nil {
+		return ErrNilHandle
+	}
+	if ctx == nil {
+		return ErrNilContext
+	}
+	h.cleanup.Stop()
+	err := h.state.closeContext(ctx)
+	runtime.KeepAlive(h)
+	return err
+}
+
 func (s *handleState) close() error {
 	if s.closed.Swap(true) {
 		<-s.closeDone
 		return s.closeErr
 	}
+	s.beginStop()
+	return s.finishClose()
+}
+
+// beginStop wakes everyone the close must not strand: waiters through closing,
+// parked submitters through stopCh. Only the caller that won closed.Swap runs it.
+func (s *handleState) beginStop() {
+	close(s.closing)
+	s.signalStop()
+}
+
+func (s *handleState) closeContext(ctx context.Context) error {
+	if !s.closed.Swap(true) {
+		s.beginStop()
+		go func() {
+			_ = s.finishClose()
+		}()
+	}
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	case <-ctx.Done():
+	}
+	// select picks at random when both are ready, and an error here means the
+	// teardown is still running. If it has finished, say so.
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	default:
+		return ctx.Err()
+	}
+}
+
+func (s *handleState) finishClose() error {
 	var err error
 	defer func() {
 		s.closeErr = err
@@ -286,7 +378,7 @@ func (s *handleState) close() error {
 
 	// 1. Cancel in-flight jobs in Rust memory (R9, I3)
 	s.cgoMu.RLock()
-	if s.ptr != nil {
+	if s.ptr.Valid() {
 		_ = ffi.CancelAll(s.ptr)
 	}
 	s.cgoMu.RUnlock()
@@ -302,12 +394,12 @@ func (s *handleState) close() error {
 	toFree := s.takeUnclaimedLocked()
 	s.mu.Unlock()
 	for _, id := range toFree {
-		if id != 0 && s.ptr != nil {
+		if id != 0 && s.ptr.Valid() {
 			_ = ffi.BufFree(s.ptr, id)
 		}
 	}
 	err = ffi.HandleClose(s.ptr)
-	s.ptr = nil
+	s.ptr = ffi.Handle{}
 	s.cgoMu.Unlock()
 
 	// 3. Stop the drain reader. It used to wait for EOF, which needs every
@@ -332,6 +424,9 @@ func (s *handleState) close() error {
 		delete(s.semTickets, ticket)
 		<-s.sem
 	}
+	clear(s.inFlightIDs)
+	clear(s.inFlightIDCounts)
+	s.hasInFlightIDs.Store(false)
 	s.mu.Unlock()
 
 	return err
@@ -350,6 +445,16 @@ func shutdownCause(ctx context.Context, err error) error {
 	return err
 }
 
+func (s *handleState) isBufInFlight(id uint64) bool {
+	if !s.hasInFlightIDs.Load() {
+		return false
+	}
+	s.mu.Lock()
+	n := s.inFlightIDCounts[id]
+	s.mu.Unlock()
+	return n > 0
+}
+
 // enterCgo takes cgoMu for reading without ever blocking, and only while the
 // handle is open. On true the caller holds the read lock and must RUnlock.
 //
@@ -362,9 +467,26 @@ func (s *handleState) enterCgo() bool {
 	if s.closed.Load() || !s.cgoMu.TryRLock() {
 		return false
 	}
-	if s.closed.Load() || s.ptr == nil {
+	if s.closed.Load() || !s.ptr.Valid() {
 		s.cgoMu.RUnlock()
 		return false
 	}
 	return true
+}
+
+// signalStop closes stopCh once to wake any submitter parked on s.sem or
+// s.maxUncollected when the handle begins closing or becomes poisoned.
+func (s *handleState) signalStop() {
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() {
+			close(s.stopCh)
+		})
+	}
+}
+
+// latchPoisoned records that the handle is poisoned (I2/R10) and wakes any
+// submitter parked on permits or uncollected backpressure.
+func (s *handleState) latchPoisoned() {
+	s.poisoned.Store(true)
+	s.signalStop()
 }
