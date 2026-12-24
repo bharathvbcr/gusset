@@ -121,6 +121,7 @@ jobs:
       # workspace. Uploads nothing.
       - name: Verify crates.io package dry-run
         run: |
+          set -euo pipefail
           cargo package --locked --list -p gusset
           cargo publish --locked --dry-run -p gusset
 
