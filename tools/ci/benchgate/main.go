@@ -46,7 +46,7 @@ import (
 	"math"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -178,7 +178,7 @@ func (s nameSet) String() string {
 	for n := range s {
 		names = append(names, n)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return strings.Join(names, ",")
 }
 
@@ -428,6 +428,6 @@ func allowed(allow map[string]struct{}, name string) bool {
 }
 
 func sorted(s []string) []string {
-	sort.Strings(s)
+	slices.Sort(s)
 	return s
 }

@@ -91,19 +91,21 @@ var (
 	// the allow list (allowedRust, allowedGo, allowedGoToolchain): a value
 	// that is not recognised fails, so a new spelling of "float" (beta, bare
 	// nightly, '1.27', ^1.27, a matrix expression) is refused, not missed.
-	reGoVersionField = regexp.MustCompile(`(?m)^[ \t-]*go-version:[ \t]*(.*?)[ \t]*$`)
-	reToolchainField = regexp.MustCompile(`(?m)^[ \t-]*toolchain:[ \t]*(.*?)[ \t]*$`)
-	reDefaultTC      = regexp.MustCompile(`--default-toolchain[ \t]+(\S+)`)
-	reCargoPlus      = regexp.MustCompile(`\bcargo[ \t]+\+(\$\{\{[^}]*\}\}|\S+)`)
-	reRustupTCEnv    = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
-	reRustupInstall  = regexp.MustCompile(`\brustup[ \t]+(?:toolchain[ \t]+install|default|override[ \t]+set)[ \t]+(\S+)`)
-	reGoToolchainEnv = regexp.MustCompile(`\bGOTOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
-	reDatedEnvDef    = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY):[ \t]*(\S+)[ \t]*$`)
-	reEnvExpr        = regexp.MustCompile(`^\$\{\{\s*env\.([A-Z_]+)\s*\}\}$`)
-	reShellVar       = regexp.MustCompile(`^\$\{?([A-Z_]+)\}?$`)
-	reYAMLComment    = regexp.MustCompile(`[ \t]+#.*$`)
-	reTrailingPunct  = regexp.MustCompile("[`'\",;)]+$")
-	reLeadingPunct   = regexp.MustCompile("^[`'\"(]+")
+	reGoVersionField   = regexp.MustCompile(`(?m)^[ \t-]*go-version:[ \t]*(.*?)[ \t]*$`)
+	reToolchainField   = regexp.MustCompile(`(?m)^[ \t-]*toolchain:[ \t]*(.*?)[ \t]*$`)
+	reDefaultTC        = regexp.MustCompile(`--default-toolchain[ \t]+(\S+)`)
+	reCargoPlus        = regexp.MustCompile(`\bcargo[ \t]+\+(\$\{\{[^}]*\}\}|\S+)`)
+	reRustupTCEnv      = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
+	reRustupInstall    = regexp.MustCompile(`\brustup[ \t]+(?:toolchain[ \t]+install|default|override[ \t]+set)[ \t]+(\S+)`)
+	reGoToolchainEnv   = regexp.MustCompile(`\bGOTOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
+	reDatedEnvDef      = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY):[ \t]*(\S+)[ \t]*$`)
+	reDatedEnvInputDef = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY):[ \t]*\$\{\{\s*inputs\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}[ \t]*$`)
+	reWorkflowCall     = regexp.MustCompile(`(?m)^[ \t]+workflow_call[ \t]*:`)
+	reEnvExpr          = regexp.MustCompile(`^\$\{\{\s*env\.([A-Z_]+)\s*\}\}$`)
+	reShellVar         = regexp.MustCompile(`^\$\{?([A-Z_]+)\}?$`)
+	reYAMLComment      = regexp.MustCompile(`[ \t]+#.*$`)
+	reTrailingPunct    = regexp.MustCompile("[`'\",;)]+$")
+	reLeadingPunct     = regexp.MustCompile("^[`'\"(]+")
 )
 
 // toolchainValue strips what surrounds a toolchain in a workflow line: a YAML
@@ -317,7 +319,8 @@ func checkGussetParity(opts options) []string {
 	if err != nil {
 		problems = append(problems, fmt.Sprintf("cannot read %s: %v", wfDir, err))
 	}
-	checked, pins := 0, 0
+	wfTexts := map[string]string{}
+	var wfRels []string
 	for _, e := range entries {
 		if e.IsDir() || (!strings.HasSuffix(e.Name(), ".yml") && !strings.HasSuffix(e.Name(), ".yaml")) {
 			continue
@@ -328,8 +331,14 @@ func checkGussetParity(opts options) []string {
 			problems = append(problems, fmt.Sprintf("%s: %v", rel, err))
 			continue
 		}
+		wfTexts[rel] = string(raw)
+		wfRels = append(wfRels, rel)
+	}
+	sort.Strings(wfRels)
+	checked, pins := 0, 0
+	for _, rel := range wfRels {
 		checked++
-		p, n := workflowPinProblems(rel, string(raw), expectedGo, expectedTC, expectedRust)
+		p, n := workflowPinProblems(rel, wfTexts[rel], wfTexts, expectedGo, expectedTC, expectedRust)
 		problems = append(problems, p...)
 		pins += n
 	}
@@ -362,9 +371,106 @@ func checkGussetParity(opts options) []string {
 	return problems
 }
 
+type reusableCallerInput struct {
+	callerRel string
+	job       string
+	value     string
+	present   bool
+}
+
+// reusableCallerInputs returns the `with.<inputName>` value passed by every
+// job across allWorkflows that calls `./<targetRel>`.
+func reusableCallerInputs(allWorkflows map[string]string, targetRel, inputName string) []reusableCallerInput {
+	wantUses := "./" + targetRel
+	var rels []string
+	for rel := range allWorkflows {
+		rels = append(rels, rel)
+	}
+	sort.Strings(rels)
+
+	var out []reusableCallerInput
+	for _, rel := range rels {
+		lines := strings.Split(allWorkflows[rel], "\n")
+		inJobs := false
+		var curJob string
+		var curJobLines []string
+		flush := func() {
+			if curJob == "" {
+				return
+			}
+			var usesVal string
+			inWith := false
+			withVal := ""
+			withPresent := false
+			for _, jl := range curJobLines {
+				trimmed := strings.TrimSpace(jl)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				indent := len(jl) - len(strings.TrimLeft(jl, " "))
+				if indent == 4 {
+					inWith = false
+					if strings.HasPrefix(trimmed, "uses:") {
+						usesVal = toolchainValue(strings.TrimPrefix(trimmed, "uses:"))
+					} else if trimmed == "with:" {
+						inWith = true
+					}
+					continue
+				}
+				if inWith && indent == 6 {
+					prefix := inputName + ":"
+					if strings.HasPrefix(trimmed, prefix) {
+						withVal = toolchainValue(strings.TrimPrefix(trimmed, prefix))
+						withPresent = true
+					}
+				}
+			}
+			if usesVal == wantUses {
+				out = append(out, reusableCallerInput{
+					callerRel: rel,
+					job:       curJob,
+					value:     withVal,
+					present:   withPresent,
+				})
+			}
+		}
+
+		for _, l := range lines {
+			if l != "" && l[0] != ' ' && l[0] != '#' {
+				if inJobs {
+					flush()
+					curJob = ""
+					curJobLines = nil
+				}
+				inJobs = strings.TrimRight(l, " \t") == "jobs:"
+				continue
+			}
+			if !inJobs {
+				continue
+			}
+			if strings.HasPrefix(l, "  ") && !strings.HasPrefix(l, "   ") {
+				t := strings.TrimSpace(l)
+				if t != "" && !strings.HasPrefix(t, "#") && strings.HasSuffix(t, ":") {
+					flush()
+					curJob = strings.TrimSuffix(t, ":")
+					curJobLines = nil
+					continue
+				}
+			}
+			if curJob != "" {
+				curJobLines = append(curJobLines, l)
+			}
+		}
+		if inJobs {
+			flush()
+		}
+	}
+	return out
+}
+
 // workflowPinProblems checks every toolchain one workflow names against the
 // allow list and returns the problems and how many pins it looked at.
-func workflowPinProblems(rel, text, expectedGo, expectedTC, expectedRust string) ([]string, int) {
+func workflowPinProblems(rel, text string, allWorkflows map[string]string, expectedGo, expectedTC, expectedRust string) ([]string, int) {
 	var problems []string
 	pins := 0
 
@@ -374,6 +480,28 @@ func workflowPinProblems(rel, text, expectedGo, expectedTC, expectedRust string)
 		defined[m[1]] = v
 		if !datedChannelEnv[m[1]].MatchString(v) {
 			problems = append(problems, fmt.Sprintf("%s: %s is %q, which is not a dated toolchain (%s)", rel, m[1], v, datedChannelEnv[m[1]]))
+		}
+	}
+	for _, m := range reDatedEnvInputDef.FindAllStringSubmatch(text, -1) {
+		envName, inputName := m[1], m[2]
+		if !reWorkflowCall.MatchString(text) {
+			problems = append(problems, fmt.Sprintf("%s: %s references inputs.%s, but workflow has no workflow_call trigger", rel, envName, inputName))
+			continue
+		}
+		callers := reusableCallerInputs(allWorkflows, rel, inputName)
+		if len(callers) == 0 {
+			problems = append(problems, fmt.Sprintf("%s: %s references inputs.%s, but no workflow calls ./%s", rel, envName, inputName, rel))
+			continue
+		}
+		allValid := true
+		for _, c := range callers {
+			if !c.present || !datedChannelEnv[envName].MatchString(c.value) {
+				allValid = false
+				problems = append(problems, fmt.Sprintf("%s: caller %s (job %s) passes %s=%q to ./%s, which is not a dated toolchain (%s)", rel, c.callerRel, c.job, inputName, c.value, rel, datedChannelEnv[envName]))
+			}
+		}
+		if allValid {
+			defined[envName] = "inputs." + inputName
 		}
 	}
 
