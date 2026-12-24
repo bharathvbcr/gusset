@@ -60,6 +60,9 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bits 8..15: W3C Trace Context 8-bit trace-flags byte (bit 8 is sampled, 0x01). */
+#define GUSSET_FLAG_TRACE_FLAGS_SHIFT 8u
+#define GUSSET_FLAG_TRACE_FLAGS_MASK (255u << 8)
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
@@ -139,16 +142,19 @@ typedef struct GussetHandle GussetHandle;
  *       read the record, then atomic_store_release(slot.seq, head + capacity)
  *       and head += 1
  *   otherwise the ring is empty.
- * Before blocking on the pipe the reader must set `waiting` (u32 at
- * shared + GUSSET_RING_OFF_WAITING) to 1 with a sequentially consistent
- * atomic swap (e.g. Go's `atomic.SwapUint32`, which lowers to `SWPALW` on
- * ARM64 so the store cannot reorder past the ring re-check; a plain
- * store-release such as `STLRW` is insufficient), re-check the ring, and only
- * then block. The first worker to publish
- * after that swaps it back to 0 and writes one wake token: 8 zero bytes
- * ("ticket 0", never a real ticket), which the reader discards. If the reader
- * clears `waiting` itself with an atomic swap that returns 0, a token for it
- * is on its way and will still arrive. A record that finds the ring full goes
+ * `waiting` (u32 at shared + GUSSET_RING_OFF_WAITING) holds a parked flag in
+ * bit 0 and, in bits 1..31, a count of wake tokens whose pipe write failed.
+ * Before blocking on the pipe the reader must set bit 0 with a sequentially
+ * consistent atomic read-modify-write (e.g. Go's `atomic.OrUint32`, which
+ * lowers to `LDSETALW` on ARM64 so it cannot reorder past the ring re-check; a
+ * plain store-release such as `STLRW` is insufficient), re-check the ring, and
+ * only then block. The first worker to publish after that clears bit 0 and
+ * writes one wake token: 8 zero bytes ("ticket 0", never a real ticket), which
+ * the reader discards. If the reader clears `waiting` itself with an atomic
+ * swap whose result has bit 0 clear, a worker took the flag and a token is on
+ * its way, unless its write failed: each failed write adds 1 to the count
+ * (2 to the word), possibly after that swap, and that token never arrives.
+ * A record that finds the ring full goes
  * through the pipe, after which the u64 at shared + GUSSET_RING_OFF_OVERFLOW
  * is incremented. capacity is at least the pool size, so a host that holds at
  * most pool_size unread completions never overflows. */

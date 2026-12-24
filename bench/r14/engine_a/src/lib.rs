@@ -8,7 +8,7 @@
 #![allow(clippy::disallowed_macros)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 struct Counting;
@@ -18,11 +18,11 @@ static LIVE: AtomicI64 = AtomicI64::new(0);
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         LIVE.fetch_add(l.size() as i64, Ordering::Relaxed);
-        System.alloc(l)
+        unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size() as i64, Ordering::Relaxed);
-        System.dealloc(p, l)
+        unsafe { System.dealloc(p, l) }
     }
 }
 
@@ -31,7 +31,7 @@ static GA: Counting = Counting;
 
 /// Returns the sum of `0..n` computed on a fresh thread, or -1 when `n < 0`,
 /// which panics inside the engine and is caught here.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ea_call(n: i64) -> i64 {
     catch_unwind(AssertUnwindSafe(|| {
         if n < 0 {
@@ -49,13 +49,13 @@ pub extern "C" fn ea_call(n: i64) -> i64 {
 }
 
 /// Bytes live in engine A's allocator. Engine B's allocations never show here.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ea_live_bytes() -> i64 {
     LIVE.load(Ordering::Relaxed)
 }
 
 /// Installs a silent panic hook in engine A's copy of std.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ea_set_quiet_hook() {
     std::panic::set_hook(Box::new(|_| {}));
 }
@@ -65,21 +65,21 @@ static HELD_A: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new()
 thread_local!(static TLS_A: std::cell::Cell<i64> = const { std::cell::Cell::new(0) });
 
 /// Allocates and keeps `bytes` through engine A's global allocator.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ea_hold(bytes: u64) {
     let mut held = HELD_A.lock().unwrap_or_else(|p| p.into_inner());
     held.push(vec![1u8; bytes as usize]);
 }
 
 /// Frees everything `ea_hold` kept.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ea_release() {
     HELD_A.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 /// Increments and returns this OS thread's counter in engine A's copy of std,
 /// or -1 if that copy believes the thread is still unwinding.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ea_tls_next() -> i64 {
     if std::thread::panicking() {
         return -1;

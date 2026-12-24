@@ -2,7 +2,9 @@ package gusset
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
@@ -32,7 +34,9 @@ func ringReaderWith(t *testing.T, stream []byte, word, n uint64) (*ticketReader,
 	if word != 0 || n != 0 {
 		slots[0] = 1 // published for position 0
 	}
-	tr.attachRing(ring)
+	if err := tr.attachRing(ring); err != nil {
+		t.Fatal(err)
+	}
 	return tr, slots
 }
 
@@ -185,5 +189,122 @@ func TestTicketReaderDecodesInlineCancelTags(t *testing.T) {
 		if _, _, _, _, err := tr.next(); err == nil {
 			t.Fatalf("ring accepted unknown word1 %#x", bad)
 		}
+	}
+}
+
+func TestAttachRing_RejectsInvalidRingsWithoutUnderflow(t *testing.T) {
+	ring, shared, slots := fakeRing(4)
+	overflowCap := uint64(1) << 63
+
+	cases := []struct {
+		name string
+		ring ffi.Ring
+	}{
+		{
+			name: "nil owner and shared",
+			ring: ffi.NewTestRing(nil, slots, 4),
+		},
+		{
+			name: "nil slots",
+			ring: ffi.NewTestRing(shared, nil, 4),
+		},
+		{
+			name: "zero capacity",
+			ring: ffi.NewTestRing(shared, slots, 0),
+		},
+		{
+			name: "non-power-of-two capacity",
+			ring: ffi.NewTestRing(shared, slots, 3),
+		},
+		{
+			name: "overflowing capacity",
+			ring: ffi.NewTestRing(shared, slots, overflowCap),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &ticketReader{}
+			err := tr.attachRing(tc.ring)
+			if err == nil {
+				t.Fatalf("attachRing accepted %s", tc.name)
+			}
+			if !errors.Is(err, ErrGeneric) {
+				t.Fatalf("want ErrGeneric, got %v", err)
+			}
+			if tr.ring.Attached() || tr.mask != 0 {
+				t.Fatalf("failed attachRing mutated reader state: attached=%v mask=%#x", tr.ring.Attached(), tr.mask)
+			}
+		})
+	}
+
+	tr := &ticketReader{}
+	if err := tr.attachRing(ring); err != nil {
+		t.Fatalf("attachRing rejected valid ring: %v", err)
+	}
+	if tr.mask != 3 {
+		t.Fatalf("tr.mask = %d, want 3", tr.mask)
+	}
+}
+
+func TestDrainPipe_FailsClosedOnInvalidRing(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfd, err := syscall.Dup(int(w.Fd()))
+	if err != nil {
+		_ = r.Close()
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	_ = syscall.SetNonblock(wfd, true)
+
+	h, err := ffi.HandleOpen(1, wfd)
+	if err != nil {
+		_ = r.Close()
+		_ = syscall.Close(wfd)
+		t.Fatal(err)
+	}
+	ring, err := ffi.HandleRing(h)
+	if err != nil {
+		_ = ffi.HandleClose(h)
+		_ = r.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = ffi.HandleClose(h)
+		_ = r.Close()
+	})
+
+	// Corrupt capacity on the copy handed to drainPipe while keeping the real
+	// Rust owner so drainPipe's deferred Release frees it cleanly.
+	badRing := ring
+	badRing.Capacity = 0
+
+	waiter := make(chan callResult, 1)
+	s := &handleState{
+		ptr:       h,
+		pipe:      r,
+		ring:      badRing,
+		drainDone: make(chan struct{}),
+		pending:   map[uint64]chan callResult{1: waiter},
+		completed: make(map[uint64]callResult),
+		abandoned: make(map[uint64]struct{}),
+		takeIDs:   make(map[uint64]uint64),
+	}
+
+	drainPipe(s)
+
+	if !s.drainExited.Load() {
+		t.Fatal("drainExited was not set after invalid ring")
+	}
+	if s.drainErr.Load() == nil {
+		t.Fatal("drainErr was not recorded after invalid ring")
+	}
+	res := <-waiter
+	if res.err == nil {
+		t.Fatal("pending waiter did not receive an error after invalid ring")
 	}
 }

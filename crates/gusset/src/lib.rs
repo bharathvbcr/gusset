@@ -35,23 +35,41 @@ compile_error!(
      see docs/platforms.md."
 );
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+// R2: Enforce panic = "unwind" at compile time.
+// Cargo omits profile-level panic overrides (e.g. CARGO_PROFILE_RELEASE_PANIC=abort)
+// from CARGO_CFG_PANIC in build.rs, so this cfg(panic = "unwind") guard is the
+// authoritative compile-time check while build.rs still catches RUSTFLAGS="-C panic=abort" early.
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+    "gusset requires panic = 'unwind'; building without stack unwinding disables the panic firewall (R2)."
+);
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub mod alloc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod continuation;
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub mod ffi;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub mod header;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub mod pool;
 
 // Convenient re-exports
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
+pub use alloc::{ALLOCATOR_API, AllocStats, BUFFER_ALIGN, BufferAlloc, Counting, get_alloc_stats};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use alloc::{get_alloc_stats, AllocStats, BufferAlloc, Counting, ALLOCATOR_API, BUFFER_ALIGN};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use ffi::{gusset_abi_layout, AbiLayout, GUSSET_ABI_VERSION};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use continuation::{
+    Continuation, ContinuationStore, TurnOutput, component_opcode, dispatch_framed,
+    encode_turn_output,
+};
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
+pub use ffi::guard::{guard_ffi_init, guard_ffi_void};
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
+pub use ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
+pub use ffi::{AbiLayout, GUSSET_ABI_VERSION, gusset_abi_layout};
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use header::{CallHeader, CancelReason, JobContext};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use pool::{clear_engine_handlers, register_engine, set_engine_handler, Handle, JobOutput};
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
+pub use pool::{Handle, JobOutput, clear_engine_handlers, register_engine, set_engine_handler};

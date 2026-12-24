@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/gusset/internal/procstat"
 )
 
 func inlineRecord(ticket uint64, data []byte) []byte {
@@ -39,7 +40,7 @@ func TestTicketReaderParsesMixedRecordsAcrossShortReads(t *testing.T) {
 	}
 	var stream []byte
 	var wants []want
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		ticket := uint64(i + 1)
 		if i%3 == 0 {
 			stream = binary.NativeEndian.AppendUint64(stream, ticket)
@@ -130,7 +131,7 @@ func TestBackstop_ABurstOfDroppedHandlesRetainsBoundedThreads(t *testing.T) {
 	const burst = 48
 	// Warm up the Ms an ordinary open/call/close uses, so the baseline holds
 	// them already.
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 		if err != nil {
 			t.Fatal(err)
@@ -145,7 +146,7 @@ func TestBackstop_ABurstOfDroppedHandlesRetainsBoundedThreads(t *testing.T) {
 
 	states := make([]*handleState, 0, burst)
 	func() {
-		for i := 0; i < burst; i++ {
+		for range burst {
 			h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
 			if err != nil {
 				t.Fatal(err)
@@ -447,6 +448,8 @@ func TestErrClosed_EveryEntryPointAfterClose(t *testing.T) {
 	wantClosed(t, "NewBuffer", err, is)
 	wantClosed(t, "Discard(outstanding ticket)", h.Discard(outstanding), is)
 	wantClosed(t, "Discard(unknown ticket)", h.Discard(1<<62), is)
+	wantClosed(t, "Cancel(outstanding ticket)", h.Cancel(outstanding), is)
+	wantClosed(t, "Cancel(unknown ticket)", h.Cancel(1<<62), is)
 
 	// Buffer operations after Close are contract, not errors.
 	if b := buf.Bytes(); b != nil {
@@ -807,6 +810,155 @@ type testSpanCarrier struct{ trace [16]byte }
 func (s testSpanCarrier) TraceID() [16]byte { return s.trace }
 func (s testSpanCarrier) SpanID() [8]byte   { return [8]byte{s.trace[0]} }
 
+type testTraceFlagsCarrier struct {
+	trace [16]byte
+	span  [8]byte
+	flags byte
+}
+
+func (c testTraceFlagsCarrier) TraceID() [16]byte { return c.trace }
+func (c testTraceFlagsCarrier) SpanID() [8]byte   { return c.span }
+func (c testTraceFlagsCarrier) TraceFlags() byte  { return c.flags }
+
+type testSampledCarrier struct {
+	trace   [16]byte
+	span    [8]byte
+	sampled bool
+}
+
+func (c testSampledCarrier) TraceID() [16]byte { return c.trace }
+func (c testSampledCarrier) SpanID() [8]byte   { return c.span }
+func (c testSampledCarrier) IsSampled() bool   { return c.sampled }
+
+type testBothFlagsAndSampledCarrier struct {
+	testTraceFlagsCarrier
+	sampled bool
+}
+
+func (c testBothFlagsAndSampledCarrier) IsSampled() bool { return c.sampled }
+
+type panicTraceFlagsCarrier struct{}
+
+func (panicTraceFlagsCarrier) TraceID() [16]byte { return [16]byte{1} }
+func (panicTraceFlagsCarrier) SpanID() [8]byte   { return [8]byte{2} }
+func (panicTraceFlagsCarrier) TraceFlags() byte  { panic("boom in TraceFlags") }
+
+type panicIsSampledCarrier struct{}
+
+func (panicIsSampledCarrier) TraceID() [16]byte { return [16]byte{1} }
+func (panicIsSampledCarrier) SpanID() [8]byte   { return [8]byte{2} }
+func (panicIsSampledCarrier) IsSampled() bool   { panic("boom in IsSampled") }
+
+func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
+	baseFlags := ffi.FlagDiagnosticEngine | ffi.FlagInlineCompletion
+	tid := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	sid := [8]byte{21, 22, 23, 24, 25, 26, 27, 28}
+
+	t.Run("plain TraceCarrier leaves trace flags zero", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: tid})
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+		if err != nil {
+			t.Fatalf("callHeaderIDs: %v", err)
+		}
+		if hdr.Flags != baseFlags {
+			t.Fatalf("Flags = %#08x, want %#08x", hdr.Flags, baseFlags)
+		}
+	})
+
+	t.Run("TraceFlagsCarrier packs all 8 bits without clobbering lower flags", func(t *testing.T) {
+		for _, want := range []byte{0x00, 0x01, 0x02, 0x03, 0xfe, 0xff} {
+			ctx := context.WithValue(context.Background(), SpanContextKey, testTraceFlagsCarrier{
+				trace: tid,
+				span:  sid,
+				flags: want,
+			})
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+			if err != nil {
+				t.Fatalf("flags %#02x: callHeaderIDs: %v", want, err)
+			}
+			wantFlags := baseFlags | (uint32(want) << ffi.FlagTraceFlagsShift)
+			if hdr.Flags != wantFlags {
+				t.Fatalf("flags %#02x: Flags = %#08x, want %#08x", want, hdr.Flags, wantFlags)
+			}
+			gotByte := byte((hdr.Flags & ffi.FlagTraceFlagsMask) >> ffi.FlagTraceFlagsShift)
+			if gotByte != want {
+				t.Fatalf("extracted trace flags = %#02x, want %#02x", gotByte, want)
+			}
+		}
+	})
+
+	t.Run("IsSampled fallback sets 0x01 when true and 0x00 when false", func(t *testing.T) {
+		for _, sampled := range []bool{false, true} {
+			ctx := context.WithValue(context.Background(), SpanContextKey, testSampledCarrier{
+				trace:   tid,
+				span:    sid,
+				sampled: sampled,
+			})
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+			if err != nil {
+				t.Fatalf("sampled=%v: callHeaderIDs: %v", sampled, err)
+			}
+			var want byte
+			if sampled {
+				want = 0x01
+			}
+			wantFlags := baseFlags | (uint32(want) << ffi.FlagTraceFlagsShift)
+			if hdr.Flags != wantFlags {
+				t.Fatalf("sampled=%v: Flags = %#08x, want %#08x", sampled, hdr.Flags, wantFlags)
+			}
+		}
+	})
+
+	t.Run("TraceFlagsCarrier takes precedence over IsSampled", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), SpanContextKey, testBothFlagsAndSampledCarrier{
+			testTraceFlagsCarrier: testTraceFlagsCarrier{trace: tid, span: sid, flags: 0x02},
+			sampled:               true,
+		})
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+		if err != nil {
+			t.Fatalf("callHeaderIDs: %v", err)
+		}
+		wantFlags := baseFlags | (uint32(0x02) << ffi.FlagTraceFlagsShift)
+		if hdr.Flags != wantFlags {
+			t.Fatalf("Flags = %#08x, want %#08x", hdr.Flags, wantFlags)
+		}
+	})
+}
+
+func TestTraceFlags_PanickingCarrierRecoveredWithoutLeakingPermit(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	for name, carrier := range map[string]TraceCarrier{
+		"TraceFlags": panicTraceFlagsCarrier{},
+		"IsSampled":  panicIsSampledCarrier{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.WithValue(context.Background(), SpanContextKey, carrier)
+			if _, err := h.Call(ctx, []byte{0, 1}); err == nil || !strings.Contains(err.Error(), "panicked") {
+				t.Fatalf("Call with panicking %s: got %v, want panic error", name, err)
+			}
+			if n := len(h.state.sem); n != 0 {
+				t.Fatalf("%d pool permit(s) held after panicking %s (I4)", n, name)
+			}
+		})
+	}
+
+	// Handle must remain usable and accept sampled trace flags end-to-end.
+	ctx := context.WithValue(context.Background(), SpanContextKey, testTraceFlagsCarrier{
+		trace: [16]byte{1},
+		span:  [8]byte{2},
+		flags: 0x01,
+	})
+	out, err := h.Call(ctx, []byte{0, 9})
+	if err != nil || len(out) != 2 || out[1] != 9 {
+		t.Fatalf("Call after panicking carriers: out=%v err=%v", out, err)
+	}
+}
+
 var benchSink []byte
 
 func benchmarkCallNoop(b *testing.B, ctx context.Context) {
@@ -833,15 +985,6 @@ func BenchmarkCallNoopTraced(b *testing.B) {
 	benchmarkCallNoop(b, context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: [16]byte{1}}))
 }
 
-func openFDCount(t *testing.T) int {
-	t.Helper()
-	ents, err := os.ReadDir("/dev/fd")
-	if err != nil {
-		t.Skipf("cannot list /dev/fd: %v", err)
-	}
-	return len(ents)
-}
-
 // A SetNonblock failure on the duplicated write end must fail Open, wrap the
 // cause, and close both descriptors of the pipe pair: Rust would otherwise own
 // a blocking write end, and a full pipe would block a worker inside write.
@@ -852,8 +995,8 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 	setNonblock = func(int, bool) error { return injected }
 
 	const rounds = 50
-	before := openFDCount(t)
-	for i := 0; i < rounds; i++ {
+	before := procstat.RequireOpenFDs(t)
+	for range rounds {
 		h, err := Open(WithPoolSize(1))
 		if err == nil {
 			_ = h.Close()
@@ -864,7 +1007,7 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 		}
 	}
 	// A leaked descriptor per Open is 50 or 100 here; 10 absorbs background noise.
-	if after := openFDCount(t); after-before > 10 {
+	if after := procstat.RequireOpenFDs(t); after-before > 10 {
 		t.Fatalf("descriptors grew from %d to %d over %d failed Opens", before, after, rounds)
 	}
 }
@@ -951,7 +1094,7 @@ func TestSubmitInputFastPathChecksCtxErrBeforeSemaphore(t *testing.T) {
 	defer cancel()
 
 	// Precedence: input validation still runs before ctx.Err().
-	if _, err := h.Submit(expired, make([]byte, inlineResultBytes+1)); !errors.Is(err, ErrInputTooLarge) {
+	if _, err := h.Submit(expired, make([]byte, MaxInlineBytes+1)); !errors.Is(err, ErrInputTooLarge) {
 		t.Fatalf("oversized input with expired ctx: got %v, want ErrInputTooLarge", err)
 	}
 

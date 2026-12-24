@@ -7,8 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"math/rand"
-	randv2 "math/rand/v2"
+	"math/rand/v2"
 	"os"
 	"runtime"
 	"runtime/metrics"
@@ -32,7 +31,7 @@ func TestCallAllocatesOnlyItsResult(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 	in := []byte{0}
-	for i := 0; i < 100; i++ { // warm the free list and the maps
+	for range 100 { // warm the free list and the maps
 		if _, err := h.Call(ctx, in); err != nil {
 			t.Fatal(err)
 		}
@@ -87,15 +86,17 @@ func TestReusedWaitChansNeverCrossDeliver(t *testing.T) {
 	var wg sync.WaitGroup
 	var ok, expired atomic.Int64
 	errs := make(chan error, 32)
-	for g := 0; g < 32; g++ {
+	for g := range 32 {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(g)))
-			for i := 0; i < 400; i++ {
+			rng := rand.New(rand.NewPCG(uint64(g), 1))
+			for i := range 400 {
 				// Mode 0 echoes its input, so the payload identifies the call.
-				in := make([]byte, 1+rng.Intn(40))
-				rng.Read(in)
+				in := make([]byte, 1+rng.IntN(40))
+				for j := range in {
+					in[j] = byte(rng.Uint32())
+				}
 				in[0] = 0
 				if len(in) >= 9 {
 					binary.LittleEndian.PutUint64(in[1:], uint64(g)<<32|uint64(i))
@@ -103,22 +104,22 @@ func TestReusedWaitChansNeverCrossDeliver(t *testing.T) {
 				ctx := context.Background()
 				var cancel context.CancelFunc = func() {}
 				var want []byte
-				if rng.Intn(2) == 0 {
+				if rng.IntN(2) == 0 {
 					// A short job whose deadline lands near its end: the
 					// completion races the deadline, which drives the raced
 					// receive and the abandon path. Mode 11's result is a
 					// function of its iteration count, so it identifies the call.
-					iters := uint32(2_000 + rng.Intn(18_000))
+					iters := uint32(2_000 + rng.IntN(18_000))
 					in = []byte{11, 0, 0, 0, 0}
 					binary.LittleEndian.PutUint32(in[1:], iters)
 					want = spinResult(iters)
-					ctx, cancel = context.WithTimeout(ctx, time.Duration(2+rng.Intn(25))*time.Microsecond)
+					ctx, cancel = context.WithTimeout(ctx, time.Duration(2+rng.IntN(25))*time.Microsecond)
 				} else {
 					want = in
 				}
-				switch rng.Intn(3) {
+				switch rng.IntN(3) {
 				case 0: // expires around the round trip
-					ctx, cancel = context.WithTimeout(ctx, time.Duration(rng.Intn(8))*time.Microsecond)
+					ctx, cancel = context.WithTimeout(ctx, time.Duration(rng.IntN(8))*time.Microsecond)
 				case 1: // already expired
 					if want[0] != 0 || len(want) == 0 {
 						break
@@ -198,7 +199,7 @@ func TestWaitDeadlineBranchesRecycleTheirChannel(t *testing.T) {
 	const rounds = 50
 	for _, raced := range []bool{true, false} {
 		racedHits := 0
-		for round := 0; round < rounds; round++ {
+		for range rounds {
 			s := fakeWaitState(ticket)
 			ctx, cancel := context.WithCancel(context.Background())
 			type out struct {
@@ -341,7 +342,7 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 	end := time.Now().Add(dur)
 	for round := 0; time.Now().Before(end); round++ {
 		rounds.Add(1)
-		rng := randv2.New(randv2.NewPCG(uint64(round), 7))
+		rng := rand.New(rand.NewPCG(uint64(round), 7))
 		opts := []Option{WithPoolSize(1 + rng.IntN(4)), WithDiagnosticEngine()}
 		if rng.IntN(3) == 0 {
 			opts = append(opts, withPipeOnly())
@@ -354,11 +355,11 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 		var guard sync.RWMutex // Bytes views are valid only until Close
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
-		for g := 0; g < 12; g++ {
+		for g := range 12 {
 			wg.Add(1)
 			go func(seed uint64) {
 				defer wg.Done()
-				r := randv2.New(randv2.NewPCG(seed, uint64(round)))
+				r := rand.New(rand.NewPCG(seed, uint64(round)))
 				for {
 					select {
 					case <-stop:
@@ -719,7 +720,7 @@ func TestSerialCall_HandsOffWithoutScheduling(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 	in := []byte{0}
-	for i := 0; i < 200; i++ { // past the first-call and refresh paths
+	for range 200 { // past the first-call and refresh paths
 		if _, err := h.Call(ctx, in); err != nil {
 			t.Fatal(err)
 		}
@@ -727,7 +728,7 @@ func TestSerialCall_HandsOffWithoutScheduling(t *testing.T) {
 
 	const calls = 4000
 	before := schedTransitions(t)
-	for i := 0; i < calls; i++ {
+	for range calls {
 		if _, err := h.Call(ctx, in); err != nil {
 			t.Fatal(err)
 		}
@@ -887,7 +888,7 @@ func TestPollResult_Gates(t *testing.T) {
 	newState := func(procs int, inFlight int) *handleState {
 		s := &handleState{sem: make(chan struct{}, 4)}
 		s.quietProcs.Store(quietAt(procs))
-		for i := 0; i < inFlight; i++ {
+		for range inFlight {
 			s.sem <- struct{}{}
 		}
 		return s
@@ -949,7 +950,7 @@ func TestPollResult_Gates(t *testing.T) {
 // failed under cgocheck2 on a loaded host (258 us past a cancelled context).
 func minElapsed(n int, f func()) time.Duration {
 	best := time.Duration(1<<63 - 1)
-	for i := 0; i < n; i++ {
+	for range n {
 		start := time.Now()
 		f()
 		if d := time.Since(start); d < best {

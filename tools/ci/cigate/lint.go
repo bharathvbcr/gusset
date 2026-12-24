@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -43,6 +44,7 @@ var forbiddenPatterns = []struct {
 }{
 	{"//go:" + "link" + "name", "linkname forbidden (R13)", false},
 	{"asmcgo" + "call", "asmcgo" + "call forbidden (R13)", true},
+	{"pure" + "go", "pure" + "go forbidden (R13)", true},
 	{"cgocheck" + "=0", "GODEBUG cgocheck" + "=0 forbidden", false},
 	{"invalidptr" + "=0", "GODEBUG invalidptr" + "=0 forbidden", false},
 	{"//" + "nolint", "//" + "nolint is not honored by staticcheck; use //lint:ignore <CHECK> <reason>", false},
@@ -666,6 +668,13 @@ func (c *lintConfig) stepGofmt() error {
 	return nil
 }
 
+// modernizeAnalyzers are the go fix analyzers the tree is held to. To repair a
+// finding, run go fix with the same flags; cgo files need the edit by hand.
+var modernizeAnalyzers = []string{
+	"-rangeint", "-minmax", "-testingcontext", "-stringscut", "-errorsastype",
+	"-forvar", "-slicesbackward", "-stringscutprefix", "-slicescontains", "-mapsloop",
+}
+
 func (c *lintConfig) stepGoVet() error {
 	mods, err := discoverGoModules(c.root)
 	if err != nil {
@@ -675,11 +684,23 @@ func (c *lintConfig) stepGoVet() error {
 		mods = []string{"."}
 	}
 	failed := false
+	fixTool := strings.TrimSpace(runCapture(c.root, c.env, "go", "tool", "-n", "fix"))
+	if fixTool == "" {
+		fmt.Fprintln(c.stderr, "go tool -n fix failed; the modernize analyzers did not run")
+		failed = true
+	}
 	for _, mod := range mods {
 		modAbs := filepath.Join(c.root, filepath.FromSlash(mod))
 		fmt.Fprintf(c.stdout, "  go vet [%s] (default)\n", mod)
 		if err := c.runCmd(modAbs, c.env, "go", "vet", "./..."); err != nil {
 			failed = true
+		}
+		if fixTool != "" {
+			fmt.Fprintf(c.stdout, "  go vet [%s] (modernize analyzers)\n", mod)
+			args := append([]string{"vet", "-vettool=" + fixTool}, modernizeAnalyzers...)
+			if err := c.runCmd(modAbs, c.env, "go", append(args, "./...")...); err != nil {
+				failed = true
+			}
 		}
 		tags, err := discoverModuleBuildTags(c.root, mod, mods)
 		if err != nil {
@@ -814,6 +835,10 @@ func runGoList(modDir string, env []string) []goListPkg {
 	return pkgs
 }
 
+func isTestdataPath(p string) bool {
+	return slices.Contains(strings.Split(filepath.ToSlash(p), "/"), "testdata")
+}
+
 func (c *lintConfig) stepGussetvet() error {
 	files, err := gitTrackedFiles(c.root)
 	if err != nil {
@@ -821,15 +846,19 @@ func (c *lintConfig) stepGussetvet() error {
 	}
 	var exportDirs []string
 	for _, f := range files {
-		if filepath.Base(f) == "exports.txt" {
+		if filepath.Base(f) == "exports.txt" && !isTestdataPath(f) {
 			exportDirs = append(exportDirs, filepath.ToSlash(filepath.Dir(f)))
 		}
 	}
 	sort.Strings(exportDirs)
 
 	gussetvetPkg := filepath.Join(c.toolRoot, "tools", "gussetvet")
+	runGussetvet := func(args ...string) error {
+		cmdArgs := append([]string{"-C", gussetvetPkg, "run", "."}, args...)
+		return c.runCmd(c.root, c.env, "go", cmdArgs...)
+	}
 	if len(exportDirs) == 0 {
-		return c.runCmd(c.root, c.env, "go", "run", gussetvetPkg)
+		return runGussetvet(filepath.Join(c.root, "internal", "ffi"))
 	}
 
 	failed := false
@@ -838,13 +867,13 @@ func (c *lintConfig) stepGussetvet() error {
 		defaultCgo, taggedCgo := discoverCgoShimTags(absDir)
 		if defaultCgo || len(taggedCgo) == 0 {
 			fmt.Fprintf(c.stdout, "  gussetvet [%s] (default)\n", dir)
-			if err := c.runCmd(c.root, c.env, "go", "run", gussetvetPkg, dir); err != nil {
+			if err := runGussetvet(absDir); err != nil {
 				failed = true
 			}
 		}
 		for _, tag := range taggedCgo {
 			fmt.Fprintf(c.stdout, "  gussetvet [%s] (-tags %s)\n", dir, tag)
-			if err := c.runCmd(c.root, c.env, "go", "run", gussetvetPkg, "-tags", tag, dir); err != nil {
+			if err := runGussetvet("-tags", tag, absDir); err != nil {
 				failed = true
 			}
 		}
@@ -858,7 +887,8 @@ func (c *lintConfig) stepGussetvet() error {
 	}
 	for _, mod := range nestedModulesWithoutShim(mods, exportDirs) {
 		fmt.Fprintf(c.stdout, "  gussetvet [%s] (-scan-module)\n", mod)
-		if err := c.runCmd(c.root, c.env, "go", "run", gussetvetPkg, "-scan-module", mod); err != nil {
+		absMod := filepath.Join(c.root, filepath.FromSlash(mod))
+		if err := runGussetvet("-scan-module", absMod); err != nil {
 			failed = true
 		}
 	}
@@ -892,7 +922,7 @@ func nestedModulesWithoutShim(mods, exportDirs []string) []string {
 
 // discoverCgoShimTags inspects non-test .go files in dir that import "C" and
 // reports whether any are compiled with default tags plus any custom build tags
-// gating cgo files in dir.
+// gating cgo files or #cgo directives in dir.
 func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -931,8 +961,51 @@ func discoverCgoShimTags(dir string) (hasDefault bool, customTags []string) {
 				tagSet[t] = true
 			}
 		}
+		for _, t := range extractCgoDirectiveTags(data) {
+			if t == "ignore" || t == "cgo" || t == "unix" || knownGOOS[t] || knownGOARCH[t] || goReleaseTagRe.MatchString(t) {
+				continue
+			}
+			tagSet[t] = true
+		}
 	}
 	return hasDefault, sortedKeys(tagSet)
+}
+
+// extractCgoDirectiveTags extracts build tags referenced in `#cgo <constraint> <key>:`
+// directive lines (for example `#cgo gusset_pkgconfig pkg-config: gusset`).
+func extractCgoDirectiveTags(data []byte) []string {
+	var tags []string
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "#cgo") {
+			continue
+		}
+		rest := line[len("#cgo"):]
+		if len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
+			continue
+		}
+		fields := strings.Fields(rest)
+		colonIdx := -1
+		for i, f := range fields {
+			if strings.HasSuffix(f, ":") {
+				colonIdx = i
+				break
+			}
+		}
+		if colonIdx <= 0 {
+			continue
+		}
+		for _, expr := range fields[:colonIdx] {
+			for _, part := range strings.Split(expr, ",") {
+				tag := strings.TrimPrefix(strings.TrimSpace(part), "!")
+				if tag != "" {
+					tags = append(tags, tag)
+				}
+			}
+		}
+	}
+	return tags
 }
 
 func (c *lintConfig) stepStaticcheck() error {
@@ -1033,7 +1106,7 @@ var commentLineRe = regexp.MustCompile(`^[^:]+:\d+:\s*//`)
 func (c *lintConfig) stepForbiddenPatterns() error {
 	failed := false
 	for _, p := range forbiddenPatterns {
-		cmd := exec.Command("git", "grep", "-nF", "-e", p.pattern, "--", "*.go", "*.rs")
+		cmd := exec.Command("git", "grep", "-nF", "-e", p.pattern, "--", "*.go", "*.rs", ":(glob)**/go.mod")
 		cmd.Dir = c.root
 		cmd.Env = c.env
 		out, err := cmd.Output()
