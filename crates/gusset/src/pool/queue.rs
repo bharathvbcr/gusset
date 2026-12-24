@@ -13,11 +13,11 @@
 //! while any worker is polling. An idle pool polls once for that window and
 //! then sleeps exactly as before, so it costs no CPU at rest.
 
-use super::lock_recover;
+use super::sync::{lock_recover, thread, Arc, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(loom))]
+use std::time::Instant;
 
 /// How long an idle worker polls before parking.
 pub const WORKER_SPIN: Duration = Duration::from_micros(50);
@@ -61,14 +61,15 @@ pub struct JobQueue<T> {
     /// Zero skips the polling loop completely and parks immediately.
     worker_spin: Duration,
     /// Per-queue non-yielding hot spin prefix within `worker_spin`.
+    #[cfg_attr(loom, allow(dead_code))]
     worker_spin_hot: Duration,
     /// Test-only: how long a polling taker pauses after releasing the lock
     /// with a unit in hand, and how many times it did. Widens the window
     /// between the take and the return so the wake decision in `push` can be
     /// checked deterministically.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pause_after_fast_take: Mutex<Option<Duration>>,
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     fast_take_pauses: AtomicUsize,
 }
 
@@ -110,9 +111,9 @@ impl<T> JobQueue<T> {
             closed: AtomicBool::new(false),
             worker_spin,
             worker_spin_hot: worker_spin_hot.min(worker_spin),
-            #[cfg(test)]
+            #[cfg(all(test, not(loom)))]
             pause_after_fast_take: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, not(loom)))]
             fast_take_pauses: AtomicUsize::new(0),
         });
         (QueueSender(Arc::clone(&q)), q)
@@ -157,7 +158,9 @@ impl<T> JobQueue<T> {
     pub fn pop(&self) -> Option<T> {
         if !self.worker_spin.is_zero() {
             self.spinning.fetch_add(1, Ordering::SeqCst);
+            #[cfg(not(loom))]
             let start = Instant::now();
+            #[cfg(not(loom))]
             let mut hot = !self.worker_spin_hot.is_zero();
             let mut polls = 0u32;
             loop {
@@ -166,8 +169,10 @@ impl<T> JobQueue<T> {
                 // another worker taking a unit right now is fine: poll again
                 // rather than queue behind it.
                 if self.queued.load(Ordering::Acquire) > 0 {
-                    if let Ok(mut st) = self.state.try_lock() {
-                        if let Some(item) = st.items.pop_front() {
+                    let lock_res = self.state.try_lock();
+                    if let Ok(mut st) = lock_res {
+                        let popped = st.items.pop_front();
+                        if let Some(item) = popped {
                             self.queued.store(st.items.len(), Ordering::Release);
                             // Stop counting as a poller before unlocking. `push`
                             // reads `spinning` under this lock to decide whether a
@@ -177,7 +182,7 @@ impl<T> JobQueue<T> {
                             // out this worker's whole job beside an idle sleeper.
                             self.spinning.fetch_sub(1, Ordering::SeqCst);
                             drop(st);
-                            #[cfg(test)]
+                            #[cfg(all(test, not(loom)))]
                             self.pause_after_fast_take();
                             return Some(item);
                         }
@@ -188,22 +193,33 @@ impl<T> JobQueue<T> {
                     break;
                 }
                 polls = polls.wrapping_add(1);
-                if polls.is_multiple_of(32) {
-                    let spent = start.elapsed();
-                    if spent >= self.worker_spin {
+                #[cfg(loom)]
+                {
+                    const LOOM_SPIN_POLLS: u32 = 2;
+                    if polls >= LOOM_SPIN_POLLS {
                         break;
                     }
-                    hot = spent < self.worker_spin_hot;
+                    thread::yield_now();
                 }
-                // Past the hot window, yield rather than burn: under load, the
-                // core this poll would occupy belongs to a worker with a unit to
-                // run. Pure spinning cost ~6% on 1 ms parallel jobs on 4 vCPUs;
-                // sched_yield returns at once when nothing else is runnable, so
-                // an idle poll stays as fast as a spin.
-                if !hot && polls.is_multiple_of(4) {
-                    std::thread::yield_now();
-                } else {
-                    std::hint::spin_loop();
+                #[cfg(not(loom))]
+                {
+                    if polls.is_multiple_of(32) {
+                        let spent = start.elapsed();
+                        if spent >= self.worker_spin {
+                            break;
+                        }
+                        hot = spent < self.worker_spin_hot;
+                    }
+                    // Past the hot window, yield rather than burn: under load, the
+                    // core this poll would occupy belongs to a worker with a unit to
+                    // run. Pure spinning cost ~6% on 1 ms parallel jobs on 4 vCPUs;
+                    // sched_yield returns at once when nothing else is runnable, so
+                    // an idle poll stays as fast as a spin.
+                    if !hot && polls.is_multiple_of(4) {
+                        thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
                 }
             }
             self.spinning.fetch_sub(1, Ordering::SeqCst);
@@ -225,7 +241,7 @@ impl<T> JobQueue<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 impl<T> JobQueue<T> {
     fn pause_after_fast_take(&self) {
         let pause = *lock_recover(&self.pause_after_fast_take);
@@ -260,7 +276,7 @@ impl<T> Drop for QueueSender<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -492,5 +508,126 @@ mod tests {
         all.sort_unstable();
         assert_eq!(all.len() as u64, total);
         assert!(all.iter().copied().eq(0..total));
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+
+    /// Deterministic model check for the fast-take wake race: two workers each
+    /// pop one unit while the producer pushes two units without closing the
+    /// queue. If `spinning.fetch_sub(1, SeqCst)` is delayed past `drop(st)`,
+    /// Loom explores the interleaving where one worker sleeps, the second
+    /// fast-takes unit 1 and unlocks, and the push of unit 2 skips
+    /// `notify_one()` — stranding unit 2 beside the sleeping worker and
+    /// triggering a deterministic deadlock.
+    #[test]
+    fn push_during_fast_take_wakes_sleeping_worker() {
+        loom::model(|| {
+            let (tx, q) = JobQueue::<u32>::new(4);
+            let w1 = {
+                let q = Arc::clone(&q);
+                loom::thread::spawn(move || q.pop())
+            };
+            let w2 = {
+                let q = Arc::clone(&q);
+                loom::thread::spawn(move || q.pop())
+            };
+
+            assert!(tx.try_send(1).is_ok());
+            assert!(tx.try_send(2).is_ok());
+
+            // Join both workers BEFORE closing `tx`: neither may remain parked
+            // while a unit is queued.
+            let v1 = match w1.join() {
+                Ok(Some(v)) => v,
+                Ok(None) => panic!("worker 1 observed closed queue before close"),
+                Err(_) => panic!("worker 1 panicked"),
+            };
+            let v2 = match w2.join() {
+                Ok(Some(v)) => v,
+                Ok(None) => panic!("worker 2 observed closed queue before close"),
+                Err(_) => panic!("worker 2 panicked"),
+            };
+            drop(tx);
+
+            let mut got = [v1, v2];
+            got.sort_unstable();
+            assert_eq!(got, [1, 2]);
+        });
+    }
+
+    /// Concurrent `push` and `pop` across spinning and sleeping workers with a
+    /// bounded capacity (3 slots, 3 items) loses and duplicates nothing.
+    #[test]
+    fn concurrent_push_and_pop_across_workers() {
+        loom::model(|| {
+            let (tx, q) = JobQueue::<u32>::new(3);
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let q = Arc::clone(&q);
+                    loom::thread::spawn(move || {
+                        let mut got = Vec::new();
+                        while let Some(v) = q.pop() {
+                            got.push(v);
+                        }
+                        got
+                    })
+                })
+                .collect();
+
+            for i in 1..=3u32 {
+                assert!(tx.try_send(i).is_ok());
+            }
+            drop(tx);
+
+            let mut all = Vec::new();
+            for w in workers {
+                match w.join() {
+                    Ok(mut v) => all.append(&mut v),
+                    Err(_) => panic!("worker panicked"),
+                }
+            }
+            all.sort_unstable();
+            assert_eq!(all, vec![1, 2, 3]);
+        });
+    }
+
+    /// Closing the queue concurrently with spinning and sleeping workers drains
+    /// all already-queued units, rejects subsequent sends, and wakes every
+    /// worker to exit.
+    #[test]
+    fn close_drains_queued_items_and_wakes_all_workers() {
+        loom::model(|| {
+            let (tx, q) = JobQueue::<u32>::new(2);
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let q = Arc::clone(&q);
+                    loom::thread::spawn(move || {
+                        let mut got = Vec::new();
+                        while let Some(v) = q.pop() {
+                            got.push(v);
+                        }
+                        got
+                    })
+                })
+                .collect();
+
+            assert!(tx.try_send(10).is_ok());
+            assert!(tx.try_send(20).is_ok());
+            tx.close();
+            assert!(matches!(tx.try_send(30), Err(PushError::Closed(30))));
+
+            let mut all = Vec::new();
+            for w in workers {
+                match w.join() {
+                    Ok(mut v) => all.append(&mut v),
+                    Err(_) => panic!("worker panicked"),
+                }
+            }
+            all.sort_unstable();
+            assert_eq!(all, vec![10, 20]);
+        });
     }
 }
