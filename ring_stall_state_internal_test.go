@@ -23,7 +23,9 @@ func TestRingStallState_NamesAPublishedSlotAtTheReadersPosition(t *testing.T) {
 	defer w.Close()
 	fr := newFakeRing(2, w)
 	tr := newTicketReader(r)
-	tr.attachRing(fr.ring())
+	if err := tr.attachRing(fr.ring()); err != nil {
+		t.Fatal(err)
+	}
 
 	if !fr.tryPublish(encodeRecord(fuzzRecord{ticket: 7, inline: true, data: []byte("abc")})) {
 		t.Fatal("an empty ring refused a record")
@@ -62,7 +64,9 @@ func TestRingStallState_EmptyRingIsNotPublished(t *testing.T) {
 	defer w.Close()
 	fr := newFakeRing(4, w)
 	tr := newTicketReader(r)
-	tr.attachRing(fr.ring())
+	if err := tr.attachRing(fr.ring()); err != nil {
+		t.Fatal(err)
+	}
 
 	got := ringStallState(tr, map[uint64][]byte{})
 	if !strings.Contains(got, "published false") || !strings.Contains(got, "outstanding tickets: []") {
@@ -83,7 +87,9 @@ func TestRingStallState_TornBufferWindowIsNamedNotSliced(t *testing.T) {
 	defer w.Close()
 	fr := newFakeRing(2, w)
 	tr := newTicketReader(r)
-	tr.attachRing(fr.ring())
+	if err := tr.attachRing(fr.ring()); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, c := range []struct{ start, end int }{
 		{200, 0},   // start moved past end: end -= start landed first
@@ -114,7 +120,7 @@ func parkedStallReader(r *os.File, done chan<- error) {
 // parkedReaderIn reports whether dump shows parkedStallReader blocked in the
 // poller's IO wait: parked in the pipe read, not merely started.
 func parkedReaderIn(dump string) bool {
-	for _, g := range strings.Split(dump, "\n\n") {
+	for g := range strings.SplitSeq(dump, "\n\n") {
 		if strings.Contains(g, "parkedStallReader") && strings.Contains(g, "[IO wait") {
 			return true
 		}

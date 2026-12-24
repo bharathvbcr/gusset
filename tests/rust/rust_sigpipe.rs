@@ -16,15 +16,20 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn a_closed_completion_pipe_does_not_kill_the_process() {
+    // SAFETY: Restoring `SIG_DFL` for `SIGPIPE` is a valid process-wide signal
+    // disposition change in this dedicated single-test binary.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 
     let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: `fds` is a valid writable 2-element `i32` array for `pipe(2)`.
+    let pipe_rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(pipe_rc, 0);
     let (r, w) = (fds[0], fds[1]);
     let h = match Handle::open(1, w) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),
     };
+    // SAFETY: `r` is the test-owned pipe read end closed once here to trigger EPIPE.
     unsafe { libc::close(r) };
 
     let header = CallHeader {

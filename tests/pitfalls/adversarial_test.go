@@ -1,13 +1,10 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
 	"context"
 	"errors"
-	"os"
-	"os/exec"
 	"runtime"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/gusset/internal/procstat"
 )
 
 // mustReturnWithin fails the test if fn has not returned by d.
@@ -33,16 +31,6 @@ func mustReturnWithin(t *testing.T, d time.Duration, what string, fn func()) {
 	case <-time.After(d):
 		t.Fatalf("%s did not return within %v (hang)", what, d)
 	}
-}
-
-// openFDCount reports how many descriptors this process holds.
-func openFDCount(t *testing.T) int {
-	t.Helper()
-	out, err := exec.Command("lsof", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		t.Skipf("cannot count open fds via lsof: %v", err)
-	}
-	return len(strings.Split(strings.TrimSpace(string(out)), "\n")) - 1
 }
 
 // TestAdversarial_WaitOnUnknownTicketRespectsContext.
@@ -90,7 +78,7 @@ func TestAdversarial_DoubleWaitOnSameTicketDoesNotOrphan(t *testing.T) {
 
 	var wg sync.WaitGroup
 	var errs [2]error
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -154,7 +142,7 @@ func TestPitfall_DoubleWaitDoesNotReleaseSemaphore(t *testing.T) {
 	}
 	results := make(chan outcome, 2)
 	start := make(chan struct{})
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() {
 			<-start
 			_, werr := h.Wait(context.Background(), ticket)
@@ -216,7 +204,7 @@ func TestAdversarial_HandleChurnDoesNotLeakDescriptors(t *testing.T) {
 	defer cancel()
 
 	// Warm up so one-off allocations are not counted as a leak.
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("Open failed: %v", err)
@@ -226,10 +214,10 @@ func TestAdversarial_HandleChurnDoesNotLeakDescriptors(t *testing.T) {
 	}
 	runtime.GC()
 
-	before := openFDCount(t)
+	before := procstat.RequireOpenFDs(t)
 
 	const cycles = 150
-	for i := 0; i < cycles; i++ {
+	for i := range cycles {
 		h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("Open failed at cycle %d: %v", i, err)
@@ -251,7 +239,7 @@ func TestAdversarial_HandleChurnDoesNotLeakDescriptors(t *testing.T) {
 
 	runtime.GC()
 	time.Sleep(100 * time.Millisecond)
-	after := openFDCount(t)
+	after := procstat.RequireOpenFDs(t)
 
 	t.Logf("open fds before %d cycles: %d, after: %d", cycles, before, after)
 	// Each leaked cycle costs two descriptors, so 150 cycles would be +300.
@@ -285,7 +273,7 @@ func TestAdversarial_PoisonStormUnderConcurrency(t *testing.T) {
 	start := make(chan struct{})
 
 	mustReturnWithin(t, 60*time.Second, "poison storm", func() {
-		for g := 0; g < goroutines; g++ {
+		for g := range goroutines {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
@@ -355,7 +343,7 @@ func TestAdversarial_CloseRacesEveryOperation(t *testing.T) {
 	var completedTrials atomic.Int64
 
 	mustReturnWithin(t, 180*time.Second, "close-vs-everything race", func() {
-		for trial := 0; trial < trials; trial++ {
+		for trial := range trials {
 			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 			if err != nil {
 				t.Errorf("trial %d: Open failed: %v", trial, err)
@@ -372,7 +360,7 @@ func TestAdversarial_CloseRacesEveryOperation(t *testing.T) {
 				})
 			}
 
-			for i := 0; i < 6; i++ {
+			for range 6 {
 				worker(func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 					defer cancel()
@@ -449,9 +437,9 @@ func TestAdversarial_DeadlineStormDoesNotLeakPermits(t *testing.T) {
 	var timedOut, completed atomic.Int64
 
 	mustReturnWithin(t, 180*time.Second, "deadline storm", func() {
-		for w := 0; w < waves; w++ {
+		for range waves {
 			var wg sync.WaitGroup
-			for i := 0; i < poolSize; i++ {
+			for range poolSize {
 				wg.Go(func() {
 					// Job runs 10 x 10ms = 100ms; the deadline lands at 40ms.
 					ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
@@ -478,7 +466,7 @@ func TestAdversarial_DeadlineStormDoesNotLeakPermits(t *testing.T) {
 	// If any permit leaked, the handle can no longer admit pool-size callers.
 	mustReturnWithin(t, 30*time.Second, "post-storm capacity check", func() {
 		var wg sync.WaitGroup
-		for i := 0; i < poolSize; i++ {
+		for range poolSize {
 			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
@@ -551,7 +539,7 @@ func TestAdversarial_SubmitBufferUnderGCPressure(t *testing.T) {
 	defer h.Close()
 
 	mustReturnWithin(t, 90*time.Second, "buffer submit under GC pressure", func() {
-		for i := 0; i < 200; i++ {
+		for i := range 200 {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 
 			buf, err := h.NewBuffer(8192)
@@ -621,7 +609,7 @@ func TestAdversarial_CancelIsSafeForEveryTicketState(t *testing.T) {
 	}
 
 	mustReturnWithin(t, 20*time.Second, "cancel of odd ticket states", func() {
-		for i := 0; i < 50; i++ {
+		for range 50 {
 			dead, deadCancel := context.WithTimeout(context.Background(), time.Nanosecond)
 			// Unknown ticket, already-taken ticket, and a huge id.
 			_, _ = h.Wait(dead, ticket)
@@ -678,8 +666,15 @@ func TestAdversarial_EmptyAndOversizedInputs(t *testing.T) {
 	for _, n := range []int{4097, 1 << 16, 1 << 20} {
 		in := make([]byte, n)
 		in[0] = 0
-		if _, err := h.Call(ctx, in); err == nil {
-			t.Fatalf("Call with %d-byte []byte must be refused (R16); use NewBuffer", n)
+		if _, err := h.Submit(ctx, in); !errors.Is(err, gusset.ErrInputTooLarge) {
+			t.Fatalf("Submit with %d-byte []byte must be refused with ErrInputTooLarge (R16), got: %v", n, err)
+		}
+		spillOut, err := h.Call(ctx, in)
+		if err != nil {
+			t.Fatalf("Call with %d-byte []byte must auto-spill, got: %v", n, err)
+		}
+		if len(spillOut) != n {
+			t.Fatalf("auto-spill echo of %d-byte slice returned %d", n, len(spillOut))
 		}
 		buf, err := h.NewBuffer(n)
 		if err != nil {
@@ -710,7 +705,7 @@ func TestAdversarial_NoGoroutineLeakAfterChurn(t *testing.T) {
 	defer cancel()
 
 	// Warm up first: the runtime starts helpers on first use.
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		h, _ := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 		_, _ = h.Call(ctx, []byte{0, 1})
 		_ = h.Close()
@@ -720,7 +715,7 @@ func TestAdversarial_NoGoroutineLeakAfterChurn(t *testing.T) {
 	before := runtime.NumGoroutine()
 
 	const cycles = 100
-	for i := 0; i < cycles; i++ {
+	for i := range cycles {
 		h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("Open failed at cycle %d: %v", i, err)
@@ -835,12 +830,12 @@ func TestAdversarial_SustainedThroughputStaysBounded(t *testing.T) {
 
 	mustReturnWithin(t, 180*time.Second, "sustained throughput soak", func() {
 		var wg sync.WaitGroup
-		for c := 0; c < callers; c++ {
+		for c := range callers {
 			wg.Add(1)
 			go func(c int) {
 				defer wg.Done()
 				h := hs[c%handles]
-				for j := 0; j < perCaller; j++ {
+				for j := range perCaller {
 					payload := []byte{0, byte(c), byte(j)}
 					if _, err := h.Call(ctx, payload); err != nil {
 						failed.Add(1)

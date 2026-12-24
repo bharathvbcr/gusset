@@ -3,6 +3,7 @@ package gusset
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -36,7 +37,6 @@ func TestCheckABI_RefusesEveryDrift(t *testing.T) {
 	add("version+1", "version mismatch", func(r *abiReport) { r.rust.Version++ })
 	add("version-1", "version mismatch", func(r *abiReport) { r.rust.Version-- })
 	for i, n := range ffi.AbiTypeNames {
-		i, n := i, n
 		add("rust size "+n, "size/alignment mismatch", func(r *abiReport) { r.rust.Sizes[i]++ })
 		add("rust align "+n, "size/alignment mismatch", func(r *abiReport) { r.rust.Aligns[i] *= 2 })
 		// Rust agrees with the Go constants but cgo's compiled header does not.
@@ -57,13 +57,11 @@ func TestCheckABI_RefusesEveryDrift(t *testing.T) {
 		r.rustFields[0][a], r.rustFields[0][b] = r.rustFields[0][b], r.rustFields[0][a]
 	})
 	for i, name := range ffi.AbiFieldNames {
-		i, name := i, name
 		add("field offset "+name, "ABI field "+name+" drifted", func(r *abiReport) { r.rustFields[0][i]++ })
 		add("field size "+name, "ABI field "+name+" drifted", func(r *abiReport) { r.localFlds[1][i]++ })
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			r := base
 			tc.mutate(&r)
@@ -211,9 +209,11 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	h, _, _ := rawRingHandle(t)
 
 	t.Run("unknown flag bits", func(t *testing.T) {
-		header := ffi.CallHeader{Flags: ffi.FlagDiagnosticEngine | 1<<31}
-		_, err := ffi.Submit(h, header, []byte{0}, 0)
-		wantBadArg(t, "Submit with an unknown flag bit", err, "unknown CallHeader flag")
+		for _, bit := range []uint32{2, 7, 16, 31} {
+			header := ffi.CallHeader{Flags: ffi.FlagDiagnosticEngine | (1 << bit)}
+			_, err := ffi.Submit(h, header, []byte{0}, 0)
+			wantBadArg(t, fmt.Sprintf("Submit with unknown flag bit %d", bit), err, "unknown CallHeader flag")
+		}
 	})
 
 	t.Run("buffer length zero", func(t *testing.T) {

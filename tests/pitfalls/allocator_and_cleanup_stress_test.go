@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -44,7 +45,7 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 	baseLive := livebytes.Quiesce(t)
 
 	// Phase 1: Rust-allocated Buffer (ID > 0)
-	for trial := 0; trial < 20; trial++ {
+	for trial := range 20 {
 		const bufSize = 16384 // 16 KiB
 		buf, err := h.NewBuffer(bufSize)
 		if err != nil {
@@ -59,7 +60,7 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 
-		for r := 0; r < racierCount; r++ {
+		for range racierCount {
 			wg.Go(func() {
 				<-start
 				if err := buf.Free(); err != nil {
@@ -83,7 +84,7 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 	}
 
 	// Phase 2: Go-owned heap Buffer (ID == 0) from an inline result
-	for trial := 0; trial < 20; trial++ {
+	for trial := range 20 {
 		// Echo a 64-byte payload
 		payload := make([]byte, 64)
 		payload[0] = 0 // mode 0 echo
@@ -107,7 +108,7 @@ func TestAllocatorStress_ConcurrentDoubleFreeProtection(t *testing.T) {
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 
-		for r := 0; r < racierCount; r++ {
+		for range racierCount {
 			wg.Go(func() {
 				<-start
 				if err := heapBuf.Free(); err != nil {
@@ -223,7 +224,7 @@ func TestAllocatorStress_BufferFreeVsHandleCloseRace(t *testing.T) {
 	baseLive := livebytes.Quiesce(t)
 
 	const iterations = 50
-	for iter := 0; iter < iterations; iter++ {
+	for iter := range iterations {
 		h, err := gusset.Open(
 			gusset.WithPoolSize(2),
 			gusset.WithDiagnosticEngine(),
@@ -234,7 +235,7 @@ func TestAllocatorStress_BufferFreeVsHandleCloseRace(t *testing.T) {
 
 		const numBufs = 10
 		buffers := make([]*gusset.Buffer, numBufs)
-		for i := 0; i < numBufs; i++ {
+		for i := range numBufs {
 			b, err := h.NewBuffer(2048)
 			if err != nil {
 				t.Fatalf("iter %d: NewBuffer failed: %v", iter, err)
@@ -246,7 +247,7 @@ func TestAllocatorStress_BufferFreeVsHandleCloseRace(t *testing.T) {
 		start := make(chan struct{})
 
 		// Goroutines freeing buffers
-		for i := 0; i < numBufs; i++ {
+		for i := range numBufs {
 			wg.Add(1)
 			go func(b *gusset.Buffer) {
 				defer wg.Done()
@@ -297,7 +298,7 @@ func TestAllocatorStress_AllocatorStatsMonotonicityAndMonotonicPeak(t *testing.T
 	)
 
 	const workers = 16
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
@@ -334,7 +335,7 @@ func TestAllocatorStress_AllocatorStatsMonotonicityAndMonotonicPeak(t *testing.T
 		lastAllocCount := baseStats.AllocCount
 		lastPeakBytes := baseStats.PeakBytes
 
-		for i := 0; i < 300; i++ {
+		for range 300 {
 			s := gusset.Stats()
 			if s.AllocCount < lastAllocCount {
 				t.Errorf("AllocCount violation: current %d < last %d", s.AllocCount, lastAllocCount)
@@ -397,7 +398,7 @@ func TestAllocatorStress_AddCleanupGarbageCollectionBackstop(t *testing.T) {
 
 	// Allocate 32 buffers of 4 KiB each (total 128 KiB, exhausting budget)
 	func() {
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			buf, err := h.NewBuffer(4096)
 			if err != nil {
 				t.Fatalf("alloc %d failed: %v", i, err)
@@ -419,7 +420,7 @@ func TestAllocatorStress_AddCleanupGarbageCollectionBackstop(t *testing.T) {
 	}
 
 	// Trigger GC to run AddCleanup handlers
-	for attempts := 0; attempts < 10; attempts++ {
+	for attempts := range 10 {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
 		runtime.GC()
@@ -486,13 +487,13 @@ func TestAllocatorStress_CleanupVsManualFreeRace(t *testing.T) {
 	})
 
 	// 8 workers allocating, randomly freeing or dropping buffers
-	for w := 0; w < 8; w++ {
+	for w := range 8 {
 		workerWg.Add(1)
 		go func(wid int) {
 			defer workerWg.Done()
 			r := rand.New(rand.NewPCG(uint64(wid)+500, 333))
 
-			for i := 0; i < 30; i++ {
+			for range 30 {
 				buf, err := h.NewBuffer(4096)
 				if err != nil {
 					if errors.Is(err, gusset.ErrBufferBudget) {
@@ -515,7 +516,7 @@ func TestAllocatorStress_CleanupVsManualFreeRace(t *testing.T) {
 	gcWg.Wait()
 
 	// Quiesce and run GC to flush any remaining cleanups
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -556,13 +557,13 @@ func TestAllocatorStress_ARM64MemoryBarrierRingChurn(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 
-	for c := 0; c < concurrency; c++ {
+	for c := range concurrency {
 		wg.Add(1)
 		go func(cid int) {
 			defer wg.Done()
 			<-start
 
-			for op := 0; op < operationsPerWorker; op++ {
+			for op := range operationsPerWorker {
 				// Prepare 128-byte payload with mode 0 echo
 				payload := make([]byte, 128)
 				payload[0] = 0 // mode 0 echo
@@ -625,7 +626,7 @@ func TestAllocatorStress_ZeroLeakMixedEgressStress(t *testing.T) {
 	const totalOps = 150
 	var wg sync.WaitGroup
 
-	for i := 0; i < totalOps; i++ {
+	for i := range totalOps {
 		wg.Add(1)
 		go func(op int) {
 			defer wg.Done()
