@@ -213,6 +213,11 @@ bench: linked-target-dir
 # take minutes to no extra effect.
 BENCHTIME ?= 1s
 CROSS_SUFFIX ?= $(shell go env GOOS)-$(shell go env GOARCH)-go$(shell go env GOVERSION | sed 's/^go//')-rust$(shell rustc --version | cut -d' ' -f2).txt
+# One directory per platform: benchplot charts exactly one recording from each and
+# refuses two in one place. darwin/arm64 is the top level; anything else gets its
+# own folder, of which benchplot reads linux-amd64.
+CROSS_PLATFORM := $(shell go env GOOS)-$(shell go env GOARCH)
+CROSS_DIR ?= bench/results/crossover$(if $(filter-out darwin-arm64,$(CROSS_PLATFORM)),/$(CROSS_PLATFORM))
 bench-crossover: linked-target-dir
 	cargo build --locked --release
 	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
@@ -231,10 +236,10 @@ bench-crossover: linked-target-dir
 	@# out-of-process IsolateIPC arm in internal/isolate (keeping internal/isolate
 	@# behind Go's internal package boundary); record.sh assembles each file's
 	@# arms after they all pass.
-	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+	bench/record.sh $(CROSS_DIR)/transport-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
 		CrossoverSerial/PureGo CrossoverSerial/RawCgo CrossoverSerial/SemCgo CrossoverSerial/Gusset \
 		CrossoverParallel/PureGo CrossoverParallel/RawCgo CrossoverParallel/SemCgo CrossoverParallel/Gusset
-	RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh bench/results/crossover/isolate-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+	RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh $(CROSS_DIR)/isolate-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
 		CrossoverSerial/IsolateIPC CrossoverParallel/IsolateIPC
 	@# One transport per file, and one isolated -count=1 process per repetition.
 	@#
@@ -246,11 +251,11 @@ bench-crossover: linked-target-dir
 	@# predecessor made. RECORD_ISOLATE_REPS=1 spawns PRESSURE_COUNT separate
 	@# single-count processes per transport and assembles them into one certified
 	@# recording with repeat-run spread.
-	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-rawcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/RawCgo'
-	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-semcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-semcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/SemCgo'
-	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/Gusset'
 
 # The concurrency sweep the thread-cost chart is drawn from.
@@ -286,11 +291,11 @@ bench-scaling: linked-target-dir
 	@# "need >= 6 samples" for every row of this sweep. A median with no
 	@# dispersion behind it is the defect BENCH_COUNT already exists to prevent,
 	@# reintroduced in the target that was added later.
-	bench/record.sh bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	bench/record.sh $(CROSS_DIR)/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/RawCgo'
-	bench/record.sh bench/results/crossover/scaling-semcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	bench/record.sh $(CROSS_DIR)/scaling-semcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/SemCgo'
-	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	bench/record.sh $(CROSS_DIR)/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
 
 # Raw blocking cgo, native Gusset, and pure-Go Wasm (wazero) on byte-identical

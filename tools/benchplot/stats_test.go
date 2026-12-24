@@ -67,35 +67,59 @@ func TestSummarizeAndPctRange(t *testing.T) {
 }
 
 // Pin our 95% CI formatting directly against benchstat's median ± % output on
-// the committed crossover recording in bench/results/crossover/.
+// each platform's committed crossover recording.
 func TestCommittedCrossoverIntervalsMatchBenchstat(t *testing.T) {
-	hits, err := filepath.Glob(filepath.Join("..", "..", resultsDir, "transport-*.txt"))
+	type want struct {
+		prefix string
+		iters  int
+		want   string
+	}
+	for dir, cases := range map[string][]want{
+		// benchstat's figures are in bench/results/gp-feat-001/README.md.
+		resultsDir: {
+			{"BenchmarkCrossoverSerial/RawCgo/", 1000, "702.15 ns ± 1%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 1000, "2.17 µs ± 28%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 1000, "44.94 ns ± 6%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 1000, "2.73 µs ± 7%"},
+			{"BenchmarkCrossoverSerial/RawCgo/", 10000, "7.29 µs ± 6%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 10000, "9.04 µs ± 3%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 10000, "495.15 ns ± 9%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 10000, "3.00 µs ± 3%"},
+		},
+		linuxCrossoverDir: {
+			{"BenchmarkCrossoverSerial/RawCgo/", 1000, "1.35 µs ± 2%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 1000, "5.25 µs ± 11%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 1000, "421.50 ns ± 7%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 1000, "2.61 µs ± 7%"},
+			{"BenchmarkCrossoverSerial/RawCgo/", 10000, "12.90 µs ± 4%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 10000, "21.24 µs ± 11%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 10000, "4.16 µs ± 3%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 10000, "5.71 µs ± 5%"},
+		},
+	} {
+		t.Run(filepath.Base(dir), func(t *testing.T) {
+			f := committedTransport(t, dir)
+			for _, tc := range cases {
+				s := summarizeByIters(f.ByName, tc.prefix, tc.iters, "ns/op")
+				got := fmtWithCI(fmtDur(s.median), s)
+				if got != tc.want {
+					t.Errorf("%s (%dit) = %q, want %q", tc.prefix, tc.iters, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// committedTransport parses the one transport recording committed in dir.
+func committedTransport(t *testing.T, dir string) *benchfile.File {
+	t.Helper()
+	hits, err := filepath.Glob(filepath.Join("..", "..", dir, "transport-*.txt"))
 	if err != nil || len(hits) != 1 {
-		t.Fatalf("want exactly one committed transport recording, got %v (err %v)", hits, err)
+		t.Fatalf("want exactly one committed transport recording in %s, got %v (err %v)", dir, hits, err)
 	}
 	f, err := benchfile.Parse(hits[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	cases := []struct {
-		prefix string
-		iters  int
-		want   string
-	}{
-		{"BenchmarkCrossoverSerial/RawCgo/", 1000, "1.35 µs ± 2%"},
-		{"BenchmarkCrossoverSerial/Gusset/", 1000, "5.25 µs ± 11%"},
-		{"BenchmarkCrossoverParallel/RawCgo/", 1000, "421.50 ns ± 7%"},
-		{"BenchmarkCrossoverParallel/Gusset/", 1000, "2.61 µs ± 7%"},
-		{"BenchmarkCrossoverSerial/RawCgo/", 10000, "12.90 µs ± 4%"},
-		{"BenchmarkCrossoverSerial/Gusset/", 10000, "21.24 µs ± 11%"},
-		{"BenchmarkCrossoverParallel/RawCgo/", 10000, "4.16 µs ± 3%"},
-		{"BenchmarkCrossoverParallel/Gusset/", 10000, "5.71 µs ± 5%"},
-	}
-	for _, tc := range cases {
-		s := summarizeByIters(f.ByName, tc.prefix, tc.iters, "ns/op")
-		got := fmtWithCI(fmtDur(s.median), s)
-		if got != tc.want {
-			t.Errorf("%s (%dit) = %q, want %q", tc.prefix, tc.iters, got, tc.want)
-		}
-	}
+	return f
 }

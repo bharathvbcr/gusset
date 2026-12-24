@@ -369,14 +369,9 @@ func pressureSamples(m map[string][]benchfile.Sample, transport string) []benchf
 // the SVGs by file name.
 func galleryCharts() map[string]string {
 	darwin := mustLoad(mustOne(darwinResultsDir, "darwin-*.txt"))
-	dRawPath := mustOne(resultsDir, "threads-rawcgo-*.txt")
-	dRaw := mustLoad(dRawPath)
-	dSem := mustLoad(mustOne(resultsDir, "threads-semcgo-*.txt"))
-	dGus := mustLoad(mustOne(resultsDir, "threads-gusset-*.txt"))
-
-	primaryLabel := "darwin arm64, 18 cores"
-	if strings.Contains(filepath.Base(dRawPath), "linux-amd64") {
-		primaryLabel = "linux amd64, 4 vCPU"
+	// SemCgo is recorded on Linux only.
+	pressure := func(dir, arm string) map[string][]benchfile.Sample {
+		return mustLoad(mustOne(dir, "threads-"+arm+"-*.txt"))
 	}
 
 	vm := func(name string) map[string][]benchfile.Sample { return mustLoad(filepath.Join(vmResultsDir, name)) }
@@ -393,6 +388,10 @@ func galleryCharts() map[string]string {
 		"vm-memory.svg": memChart(scRaw, nil, scAfter, concs,
 			"Peak resident memory under the same load (4 vCPU Linux VM)",
 			"Measured with ps(1), not derived from a stack size. The thread cost is mostly not a memory cost."),
-		"thread-pressure.svg": pressureChartWithBaselines(primaryLabel, dRaw, dSem, dGus, thRaw, thBefore, thAfter),
+		"thread-pressure.svg": pressureChart(pressure(resultsDir, "rawcgo"), pressure(resultsDir, "gusset"),
+			thRaw, thBefore, thAfter),
+		"thread-pressure-linux-amd64.svg": pressureChartWithBaselines("linux amd64, 4 vCPU",
+			pressure(linuxCrossoverDir, "rawcgo"), pressure(linuxCrossoverDir, "semcgo"), pressure(linuxCrossoverDir, "gusset"),
+			thRaw, thBefore, thAfter),
 	}
 }

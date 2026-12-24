@@ -120,7 +120,10 @@ func TestMultiArmCostAndDocTablesRenderAllBaselines(t *testing.T) {
 		t.Fatalf("expected IsolateIPC transport to be detected")
 	}
 
-	block := renderDocTables(tm, rm, sm, gm, works, []int{32, 2048}, "4 goroutines")
+	block := renderDocTables(platformData{
+		name: "linux/amd64", tm: tm, works: works, parallel: "4 goroutines",
+		raw: rm, sem: sm, gus: gm, concs: []int{32, 2048},
+	})
 	for _, want := range []string{
 		"PureGo, serial",
 		"RawCgo, serial",
