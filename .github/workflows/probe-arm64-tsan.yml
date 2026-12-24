@@ -1,8 +1,7 @@
 name: Probe arm64 TSan startup
 
-# Temporary: measures why every TSan binary dies with SIGSEGV on
-# ubuntu-24.04-arm before libtest prints a line. Removed before this branch
-# becomes a pull request.
+# Temporary: runs nightly.yml's tsan job from this branch. Removed before the
+# branch becomes a pull request.
 on:
   push:
     branches: [fix/nightly-arm64-tsan]
@@ -13,75 +12,80 @@ permissions:
 
 env:
   RUST_NIGHTLY: nightly-2026-12-18
+  GUSSET_REQUIRE_PROBES: '1'
 
 jobs:
-  probe:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+  tsan:
+    name: ThreadSanitizer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          # Since nightly-2026-10-16, -Zbuild-std instruments compiler_builtins'
+          # __aarch64_* outline atomics. The TSan runtime calls them before its
+          # thread state exists, so every binary, even an empty main, dies with
+          # SIGSEGV before main (rust-lang/rust#166163). Linking libgcc's
+          # uninstrumented copies avoids it. Drop link_args once a pinned
+          # nightly carries the fix; x86-64 has no outline atomics.
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            link_args: -Clink-arg=-Wl,--whole-archive -Clink-arg=-lgcc -Clink-arg=-Wl,--no-whole-archive
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
           components: rust-src, llvm-tools
-      - name: Host facts
-        run: |
-          uname -a
-          getconf PAGESIZE
-          sudo cat /proc/sys/vm/mmap_rnd_bits /proc/sys/kernel/randomize_va_space
-          grep -m1 -i features /proc/cpuinfo || true
-          tail -n 3 /proc/self/maps
-          command -v gdb || true
-      - name: Build
+
+      # pool::tests::respawn_and_failed_open_release_threads_and_mappings counts
+      # /proc/self/maps entries and fails under TSan because TSan's own shadow
+      # mappings grow the map table. Every other --lib unit test runs under TSan.
+      - name: Run the Rust lib unit tests under TSan
         env:
-          RUSTFLAGS: -Zsanitizer=thread
+          RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
         run: |
           set -euo pipefail
-          cargo new --vcs none "$RUNNER_TEMP/hello"
-          (cd "$RUNNER_TEMP/hello" && cargo build -Zbuild-std --target aarch64-unknown-linux-gnu)
-          cp "$(find "$RUNNER_TEMP/hello/target" -type f -name hello -perm -u+x | head -1)" "$RUNNER_TEMP/hello.bin"
-          cargo test --locked -p gusset -Zbuild-std --target aarch64-unknown-linux-gnu \
-            --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
-          jq -r 'select(.executable != null) | .executable' "$RUNNER_TEMP/build.json" | tail -1 > "$RUNNER_TEMP/lib.path"
-          cat "$RUNNER_TEMP/lib.path"
-      - name: Crash counts by ASLR setting
+          cargo test --locked -p gusset -Zbuild-std \
+            --target ${{ matrix.target }} --lib -- \
+            --skip pool::tests::respawn_and_failed_open_release_threads_and_mappings
+
+      # Every eligible integration binary of crates/gusset under LLVM TSan on
+      # both x86-64 and ARM64. tests/ci TestNightlyTSanRunsEveryRustTestBinaryOrNamesWhyNot
+      # enforces that every binary is listed here or excluded with a reason.
+      - name: Run the Rust integration suite under TSan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
         run: |
-          set +e -u
-          lib=$(cat "$RUNNER_TEMP/lib.path")
-          count() { # label, command...
-            label=$1; shift; ok=0; bad=0; last=
-            for _ in $(seq 20); do
-              if "$@" > "$RUNNER_TEMP/out" 2>&1; then ok=$((ok+1)); else last=$?; bad=$((bad+1)); fi
-            done
-            echo "$label: ok=$ok failed=$bad last_status=${last:-0}"
-            head -c 600 "$RUNNER_TEMP/out"; echo
-          }
-          orig=$(sudo cat /proc/sys/vm/mmap_rnd_bits)
-          for bits in "$orig" 32 30 28 24 18; do
-            sudo sysctl -w "vm.mmap_rnd_bits=$bits" || continue
-            count "hello bits=$bits" "$RUNNER_TEMP/hello.bin"
-            count "lib --list bits=$bits" "$lib" --list
-          done
-          sudo sysctl -w "vm.mmap_rnd_bits=$orig"
-          count "hello setarch -R" setarch -R "$RUNNER_TEMP/hello.bin"
-          count "lib --list setarch -R" setarch -R "$lib" --list
-      - name: Where it crashes
-        if: always()
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std \
+            --target ${{ matrix.target }} \
+            --test rust_runtime --test rust_fd_ownership --test rust_shutdown \
+            --test ffi_null_status --test engine_error_bounded \
+            --test drain_logs_boundaries --test counting_global_buffers \
+            --test rust_allocator_api --test rust_allocator_counting \
+            --test rust_sigpipe --test rust_unwind_reclaim \
+            --test rust_deadline --test rust_counting_flip \
+            --test engine_registry_recovery --test boundary_props \
+            --test log_ring_props --test log_ring_contention \
+            --test take_ownership --test hygiene_baseline \
+            --test handle_fd_reuse --test rust_status_overwrite \
+            --test rust_worker_containment \
+            --test rust_c_unwind_boundary --test panic_hook_hardening
+
+      - name: Run the opt-in tracing suite under TSan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread ${{ matrix.link_args }}
         run: |
-          set +e -u
-          command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null
-          lib=$(cat "$RUNNER_TEMP/lib.path")
-          for off in off on; do
-            for b in "$RUNNER_TEMP/hello.bin" "$lib"; do
-              echo "== $b disable-randomization $off"
-              gdb -batch -ex "set disable-randomization $off" -ex run -ex bt -ex 'info registers pc sp' \
-                -ex 'x/4i $pc' -ex 'info proc mappings' --args "$b" --list 2>&1 | tail -n 70
-            done
-          done
-      - name: Lib suite without ASLR
-        if: always()
-        run: |
-          setarch -R "$(cat "$RUNNER_TEMP/lib.path")" \
-            --skip pool::tests::respawn_and_failed_open_release_threads_and_mappings 2>&1 | tail -n 60
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std --features tracing \
+            --target ${{ matrix.target }} --test rust_tracing
