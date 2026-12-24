@@ -92,12 +92,42 @@ const (
 	FFI_BAD_ARG  = int(C.FFI_BAD_ARG)
 )
 
+const (
+	FFI_KIND_ENGINE              = uint32(C.FFI_KIND_ENGINE)
+	FFI_KIND_CANCELED            = uint32(C.FFI_KIND_CANCELED)
+	FFI_KIND_DEADLINE_EXCEEDED   = uint32(C.FFI_KIND_DEADLINE_EXCEEDED)
+	FFI_KIND_SHUTDOWN            = uint32(C.FFI_KIND_SHUTDOWN)
+	FFI_KIND_SHUTDOWN_INCOMPLETE = uint32(C.FFI_KIND_SHUTDOWN_INCOMPLETE)
+)
+
 // Error represents an error returned across the FFI boundary.
 type Error struct {
 	Code int
 	Msg  string
 	File string
 	Line int
+	kind uint32
+}
+
+// ErrorKind returns the unexported runtime error kind discriminator of e.
+func ErrorKind(e *Error) uint32 {
+	if e == nil {
+		return FFI_KIND_ENGINE
+	}
+	return e.kind
+}
+
+// NewError constructs an Error with an explicit runtime kind discriminator.
+// Used by internal/isolate to reconstruct authenticated runtime errors without
+// consulting Msg.
+func NewError(code int, kind uint32, msg, file string, line int) *Error {
+	return &Error{
+		Code: code,
+		Msg:  msg,
+		File: file,
+		Line: line,
+		kind: kind,
+	}
 }
 
 func (e *Error) Error() string {
@@ -114,19 +144,18 @@ func (e *Error) Is(target error) bool {
 	if t, ok := target.(*Error); ok {
 		return e.Code == t.Code
 	}
-	// Rust reports cooperative cancel as FFI_ERR with "cancelled: {reason}".
-	// Callers already use errors.Is(..., context.DeadlineExceeded / Canceled);
-	// matching only *Error by code made a correctly cancelled job look unexpected.
+	if e.Code != FFI_ERR {
+		return false
+	}
 	switch target {
 	case context.DeadlineExceeded:
-		return e.Msg == "cancelled: DeadlineExceeded"
+		return e.kind == FFI_KIND_DEADLINE_EXCEEDED
 	case context.Canceled:
-		return e.Msg == "cancelled: Explicit"
+		return e.kind == FFI_KIND_CANCELED
 	case ErrShutdown:
-		// Work cancelled by, or refused because of, gusset_shutdown.
-		return e.Msg == "cancelled: Shutdown" || e.Msg == "gusset runtime is shutting down"
+		return e.kind == FFI_KIND_SHUTDOWN
 	case ErrShutdownIncomplete:
-		return e.Msg == shutdownIncompleteMsg
+		return e.kind == FFI_KIND_SHUTDOWN_INCOMPLETE
 	}
 	return false
 }
@@ -192,6 +221,7 @@ func statusToError(st *C.FfiStatus) error {
 	}
 
 	code := int(st.code)
+	kind := uint32(st.kind)
 	var msg string
 	if st.msg != nil && st.msg_len > 0 {
 		msgLen := min(st.msg_len, 65536)
@@ -214,6 +244,7 @@ func statusToError(st *C.FfiStatus) error {
 		Msg:  msg,
 		File: file,
 		Line: line,
+		kind: kind,
 	}
 }
 
@@ -233,7 +264,7 @@ const AbiTypeCount = 4
 // AbiFieldCount is the number of named fields across those structs, in the
 // same struct order and in each struct's declaration order. It has to match
 // the count Rust returns from gusset_abi_fields; a mismatch is a refused start.
-const AbiFieldCount = 17
+const AbiFieldCount = 18
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -243,6 +274,7 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"CallHeader.flags",
 	"CallHeader.reserved",
 	"FfiStatus.code",
+	"FfiStatus.kind",
 	"FfiStatus.msg",
 	"FfiStatus.msg_len",
 	"FfiStatus.file",
@@ -347,6 +379,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(header.flags)),
 		uint32(unsafe.Offsetof(header.reserved)),
 		uint32(unsafe.Offsetof(status.code)),
+		uint32(unsafe.Offsetof(status.kind)),
 		uint32(unsafe.Offsetof(status.msg)),
 		uint32(unsafe.Offsetof(status.msg_len)),
 		uint32(unsafe.Offsetof(status.file)),
@@ -366,6 +399,7 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(header.flags)),
 		uint32(unsafe.Sizeof(header.reserved)),
 		uint32(unsafe.Sizeof(status.code)),
+		uint32(unsafe.Sizeof(status.kind)),
 		uint32(unsafe.Sizeof(status.msg)),
 		uint32(unsafe.Sizeof(status.msg_len)),
 		uint32(unsafe.Sizeof(status.file)),
@@ -469,7 +503,7 @@ func shutdownError(code int) error {
 	case FFI_OK:
 		return nil
 	case FFI_ERR:
-		return &Error{Code: code, Msg: shutdownIncompleteMsg}
+		return &Error{Code: code, Msg: shutdownIncompleteMsg, kind: FFI_KIND_SHUTDOWN_INCOMPLETE}
 	case FFI_PANIC:
 		return &Error{Code: code, Msg: shutdownPanicMsg}
 	default:

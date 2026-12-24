@@ -25,12 +25,13 @@ import (
 	"slices"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 // protocolVersion is checked in the worker's hello frame. A host and worker
 // built from different revisions refuse each other instead of misreading a
 // frame (the I6 rule, applied to the process contract).
-const protocolVersion = 1
+const protocolVersion = 2
 
 const (
 	opHello  = "hello"
@@ -77,14 +78,15 @@ type response struct {
 }
 
 // wireError carries a worker-side error. A *gusset.Error crosses as its
-// fields, so errors.Is by code, and the cancel-message matches
-// (context.DeadlineExceeded, ErrShutdown), work on the host unchanged.
+// fields plus the runtime kind Rust stamped on it (FFIKind), so errors.Is by
+// code and by runtime sentinel work on the host without reading Msg.
 // Sentinels carries stable tags for every exported gusset and context sentinel
 // matched on the worker, so outer wrappers (such as ErrShutdown on a
 // *gusset.Error) and non-FFI sentinels survive the hop losslessly while
 // keeping v1 JSON fields intact.
 type wireError struct {
 	Code      int      `json:"code,omitempty"`
+	FFIKind   uint32   `json:"ffi_kind,omitempty"`
 	Msg       string   `json:"msg"`
 	File      string   `json:"file,omitempty"`
 	Line      int      `json:"line,omitempty"`
@@ -93,12 +95,13 @@ type wireError struct {
 }
 
 const (
-	kindFFI      = ""
-	kindClosed   = "closed"
-	kindShutdown = "shutdown"
-	kindDeadline = "deadline"
-	kindCanceled = "canceled"
-	kindOther    = "other"
+	kindFFI                = ""
+	kindClosed             = "closed"
+	kindShutdown           = "shutdown"
+	kindShutdownIncomplete = "shutdown_incomplete"
+	kindDeadline           = "deadline"
+	kindCanceled           = "canceled"
+	kindOther              = "other"
 )
 
 type sentinelEntry struct {
@@ -151,6 +154,7 @@ func encodeError(err error) *wireError {
 	if fe, ok := errors.AsType[*gusset.Error](err); ok {
 		return &wireError{
 			Code:      fe.Code,
+			FFIKind:   ffi.ErrorKind(fe),
 			Msg:       fe.Msg,
 			File:      fe.File,
 			Line:      fe.Line,
@@ -162,6 +166,8 @@ func encodeError(err error) *wireError {
 	switch {
 	case errors.Is(err, gusset.ErrClosed):
 		kind = kindClosed
+	case errors.Is(err, gusset.ErrShutdownIncomplete):
+		kind = kindShutdownIncomplete
 	case errors.Is(err, gusset.ErrShutdown):
 		kind = kindShutdown
 	case errors.Is(err, contextDeadlineExceeded):
@@ -191,7 +197,7 @@ func (w *wireError) decode() error {
 	}
 
 	if w.Kind == kindFFI {
-		fe := &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
+		fe := ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
 		if len(matched) == 0 {
 			return fe
 		}
@@ -207,6 +213,8 @@ func (w *wireError) decode() error {
 		kindBase = gusset.ErrClosed
 	case kindShutdown:
 		kindBase = gusset.ErrShutdown
+	case kindShutdownIncomplete:
+		kindBase = gusset.ErrShutdownIncomplete
 	case kindDeadline:
 		kindBase = contextDeadlineExceeded
 	case kindCanceled:

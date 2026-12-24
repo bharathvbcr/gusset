@@ -66,7 +66,10 @@ pub use continuation::{
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use ffi::guard::{guard_ffi_init, guard_ffi_void};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
-pub use ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
+pub use ffi::status::{
+    FFI_BAD_ARG, FFI_ERR, FFI_KIND_CANCELED, FFI_KIND_DEADLINE_EXCEEDED, FFI_KIND_ENGINE,
+    FFI_KIND_SHUTDOWN, FFI_KIND_SHUTDOWN_INCOMPLETE, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus,
+};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use ffi::{AbiLayout, GUSSET_ABI_VERSION, gusset_abi_layout};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]

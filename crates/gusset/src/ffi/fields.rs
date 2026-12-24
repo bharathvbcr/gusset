@@ -24,7 +24,7 @@ use super::{ABI_TYPE_COUNT, AbiLayout};
 
 /// Number of named fields across the four crossing structs, in struct order
 /// `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`.
-pub const ABI_FIELD_COUNT: usize = 17;
+pub const ABI_FIELD_COUNT: usize = 18;
 
 /// `Type.field` in the same order as [`layout`].
 ///
@@ -37,6 +37,7 @@ pub const ABI_FIELD_NAMES: [&str; ABI_FIELD_COUNT] = [
     "CallHeader.flags",
     "CallHeader.reserved",
     "FfiStatus.code",
+    "FfiStatus.kind",
     "FfiStatus.msg",
     "FfiStatus.msg_len",
     "FfiStatus.file",
@@ -73,6 +74,7 @@ pub fn layout() -> ([u32; ABI_FIELD_COUNT], [u32; ABI_FIELD_COUNT]) {
         slot!(CallHeader, flags, u32),
         slot!(CallHeader, reserved, u32),
         slot!(FfiStatus, code, i32),
+        slot!(FfiStatus, kind, u32),
         slot!(FfiStatus, msg, *mut u8),
         slot!(FfiStatus, msg_len, usize),
         slot!(FfiStatus, file, *const u8),

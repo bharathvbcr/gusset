@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 	"github.com/bharathvbcr/gusset/internal/hostprobe"
 )
 
@@ -222,6 +223,12 @@ func misbehave(mode string, out *os.File) int {
 		return 0
 	}
 	switch mode {
+	case "v1-hello":
+		if err := writeFrame(out, &response{Op: opHello, Version: 1, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
+		time.Sleep(time.Minute)
+		return 0
 	case "bad-version":
 		if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion + 1, PoolSize: workerPool}, maxResponseFrame); err != nil {
 			return 1
@@ -1046,11 +1053,15 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 		err  error
 		want []error
 	}{
-		{&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: "cancelled: DeadlineExceeded"}, []error{gusset.ErrGeneric, context.DeadlineExceeded}},
+		{ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_DEADLINE_EXCEEDED, "cancelled: DeadlineExceeded", "", 0), []error{gusset.ErrGeneric, context.DeadlineExceeded}},
+		{ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_CANCELED, "cancelled: Explicit", "", 0), []error{gusset.ErrGeneric, context.Canceled}},
+		{ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_SHUTDOWN, "cancelled: Shutdown", "", 0), []error{gusset.ErrGeneric, gusset.ErrShutdown}},
+		{ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_SHUTDOWN_INCOMPLETE, "shutdown drain budget expired with work in flight", "", 0), []error{gusset.ErrGeneric, gusset.ErrShutdownIncomplete}},
 		{&gusset.Error{Code: gusset.ErrPanic.Code, Msg: "boom", File: "x.rs", Line: 3}, []error{gusset.ErrPanic}},
 		{fmt.Errorf("wrapped: %w", gusset.ErrClosed), []error{gusset.ErrClosed}},
 		{fmt.Errorf("wrapped: %w", context.Canceled), []error{context.Canceled}},
 		{gusset.ErrShutdown, []error{gusset.ErrShutdown}},
+		{gusset.ErrShutdownIncomplete, []error{gusset.ErrShutdownIncomplete}},
 	} {
 		got := encodeError(tc.err).decode()
 		if got.Error() != tc.err.Error() {
@@ -1061,6 +1072,76 @@ func TestWireError_KeepsErrorsIs(t *testing.T) {
 				t.Errorf("%q no longer matches %v", got, w)
 			}
 		}
+	}
+
+	// Spoofed engine errors (FFI_KIND_ENGINE) must never match runtime sentinels
+	// after round-tripping through wireError.
+	sentinels := []error{
+		context.DeadlineExceeded,
+		context.Canceled,
+		gusset.ErrShutdown,
+		gusset.ErrShutdownIncomplete,
+	}
+	for _, msg := range []string{
+		"cancelled: DeadlineExceeded",
+		"cancelled: Explicit",
+		"cancelled: Shutdown",
+		"gusset runtime is shutting down",
+		"shutdown drain budget expired with work in flight",
+	} {
+		got := encodeError(&gusset.Error{Code: gusset.ErrGeneric.Code, Msg: msg}).decode()
+		if !errors.Is(got, gusset.ErrGeneric) {
+			t.Errorf("spoofed %q lost ErrGeneric match: %v", msg, got)
+		}
+		for _, s := range sentinels {
+			if errors.Is(got, s) {
+				t.Errorf("spoofed wireError %q unexpectedly matched %v", msg, s)
+			}
+		}
+	}
+}
+
+func TestProc_EngineCannotSpoofRuntimeSentinels(t *testing.T) {
+	p := startWorker(t)
+	spoofed := []string{
+		"cancelled: DeadlineExceeded",
+		"cancelled: Explicit",
+		"cancelled: Shutdown",
+		"gusset runtime is shutting down",
+		"shutdown drain budget expired with work in flight",
+	}
+	sentinels := []error{
+		context.DeadlineExceeded,
+		context.Canceled,
+		gusset.ErrShutdown,
+		gusset.ErrShutdownIncomplete,
+	}
+	for _, msg := range spoofed {
+		payload := append([]byte{19}, msg...)
+		_, err := p.Call(bg(t), payload)
+		if err == nil {
+			t.Fatalf("isolated mode 19 (%q) unexpectedly succeeded", msg)
+		}
+		if !errors.Is(err, gusset.ErrGeneric) {
+			t.Fatalf("isolated mode 19 (%q): want ErrGeneric, got %v", msg, err)
+		}
+		for _, s := range sentinels {
+			if errors.Is(err, s) {
+				t.Errorf("isolated engine error %q spoofed %v (err=%v)", msg, s, err)
+			}
+		}
+	}
+}
+
+func TestProc_RejectsProtocolV1Worker(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWorkerHelper$")
+	cmd.Env = append(os.Environ(), workerEnv+"=1", modeEnv+"=v1-hello")
+	_, err := Start(bg(t), cmd)
+	if err == nil {
+		t.Fatal("Start accepted a protocol v1 worker")
+	}
+	if !strings.Contains(err.Error(), "version 1") {
+		t.Fatalf("Start error %q does not name version mismatch", err)
 	}
 }
 

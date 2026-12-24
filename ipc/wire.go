@@ -21,11 +21,12 @@ import (
 	"math"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 // protocolVersion is checked in the worker's hello frame. Host and worker built
 // from incompatible revisions refuse each other instead of misreading frames.
-const protocolVersion = 2
+const protocolVersion = 3
 
 const (
 	opHello     = "hello"
@@ -124,13 +125,15 @@ func satAddU64(a, b uint64) uint64 {
 
 // wireError carries a worker-side error across the process boundary while
 // preserving errors.Is targets (*gusset.Error, context errors, ErrClosed,
-// ErrShutdown).
+// ErrShutdown). FFIKind is the runtime kind Rust stamped on a *gusset.Error;
+// without it a cancelled job would stop matching context.Canceled here.
 type wireError struct {
-	Code int    `json:"code,omitempty"`
-	Msg  string `json:"msg"`
-	File string `json:"file,omitempty"`
-	Line int    `json:"line,omitempty"`
-	Kind string `json:"kind,omitempty"`
+	Code    int    `json:"code,omitempty"`
+	FFIKind uint32 `json:"ffi_kind,omitempty"`
+	Msg     string `json:"msg"`
+	File    string `json:"file,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Kind    string `json:"kind,omitempty"`
 }
 
 const (
@@ -147,7 +150,7 @@ func encodeError(err error) *wireError {
 		return nil
 	}
 	if fe, ok := errors.AsType[*gusset.Error](err); ok {
-		return &wireError{Code: fe.Code, Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
+		return &wireError{Code: fe.Code, FFIKind: ffi.ErrorKind(fe), Msg: fe.Msg, File: fe.File, Line: fe.Line, Kind: kindFFI}
 	}
 	kind := kindOther
 	switch {
@@ -166,7 +169,7 @@ func encodeError(err error) *wireError {
 func (w *wireError) decode() error {
 	switch w.Kind {
 	case kindFFI:
-		return &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
+		return ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
 	case kindClosed:
 		return &remoteError{msg: w.Msg, base: gusset.ErrClosed}
 	case kindShutdown:
