@@ -31,7 +31,8 @@ concurrency:
   group: matrix-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Pinned by date per AGENTS.md; bump together with RUST_NIGHTLY in nightly.yml.
+# Pinned by date per AGENTS.md; bump together with RUST_NIGHTLY in nightly.yml
+# and with.rust_nightly on the miri reusable-workflow call below.
 env:
   RUST_NIGHTLY: nightly-2026-12-18
   # Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
@@ -865,6 +866,21 @@ jobs:
       - name: Compile every supported target
         run: make cross
 
+      - name: panic=abort profile override must fail with the R2 error
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "gusset requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile override correctly refused with R2 error"
+
       - name: Windows must fail with a named error, not a symbol cascade
         run: |
           set -euo pipefail
@@ -999,6 +1015,33 @@ jobs:
             exit 1
           fi
           echo "Go correctly refused non-cgo, Windows, WASI, and unsupported unix builds"
+
+      # R2: Cargo omits profile-level panic overrides from CARGO_CFG_PANIC in build.rs,
+      # so crates/gusset/src/lib.rs enforces #[cfg(not(panic = "unwind"))] with compile_error!.
+      # Assert both release and dev profile overrides fail with the declared R2 error.
+      - name: Panic=abort profile overrides must fail with a named error (R2)
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --locked -p gusset --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::release panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          if CARGO_PROFILE_DEV_PANIC=abort cargo check --locked -p gusset 2>err.txt; then
+            echo "::error::CARGO_PROFILE_DEV_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::dev panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile overrides correctly refused with the declared R2 error"
 
   bench:
     name: Benchmarks (R15)
@@ -1241,6 +1284,18 @@ jobs:
             tests/pitfalls/testdata/
             testdata/fuzz/
           if-no-files-found: ignore
+
+  # Shares the Miri invocation with nightly.yml via miri-reusable.yml. PR runs
+  # enforce the same 40-test floor with a 30-minute timeout and a 4-seed
+  # pool::ring smoke; nightly runs the full 32-seed sweep.
+  miri:
+    name: Miri Undefined Behavior Check
+    uses: ./.github/workflows/miri-reusable.yml
+    with:
+      rust_nightly: nightly-2026-12-18
+      timeout_minutes: 30
+      min_passed: 40
+      seed_range: '0..4'
 
   loom:
     name: Loom Model Checking (pool)

@@ -227,6 +227,7 @@ impl ContinuationStore {
         }
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let removed = guard.remove(&token);
+        // The entry holds engine state; its destructor runs after the unlock.
         drop(guard);
         removed.is_some()
     }
