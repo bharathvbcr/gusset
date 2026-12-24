@@ -2,11 +2,11 @@
 
 use super::sys::{self, RawBuffer};
 use super::{
-    lock_recover, reserve_id, Handle, JobResult, PoolError, MAX_BUFFER_BYTES, MAX_INLINE_INPUT,
-    NEXT_BUFFER_ID,
+    Handle, JobResult, MAX_BUFFER_BYTES, MAX_INLINE_INPUT, NEXT_BUFFER_ID, PoolError, lock_recover,
+    reserve_id,
 };
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Smallest pooled buffer bucket (4 KiB = 1 << 12).
 const MIN_POOL_SHIFT: usize = 12;
@@ -289,12 +289,12 @@ impl Handle {
     /// failure on the path that already released the memory.
     pub fn buf_free(&self, id: u64) -> Result<(), String> {
         let removed = lock_recover(&self.buffers).remove(&id);
-        if let Some(slot) = removed {
-            if let Ok(raw_buf) = Arc::try_unwrap(slot.buf) {
-                let mut pool = lock_recover(&self.buffer_pool);
-                if !self.closed.load(Ordering::Acquire) {
-                    pool.put(raw_buf);
-                }
+        if let Some(slot) = removed
+            && let Ok(raw_buf) = Arc::try_unwrap(slot.buf)
+        {
+            let mut pool = lock_recover(&self.buffer_pool);
+            if !self.closed.load(Ordering::Acquire) {
+                pool.put(raw_buf);
             }
         }
         Ok(())

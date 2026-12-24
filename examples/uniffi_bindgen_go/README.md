@@ -151,3 +151,28 @@ The Go test suite covers:
 6. `TestGussetUniFFI_PanicFirewallContainment`: Tests that an induced Rust panic is caught by Gusset, returns `ErrEnginePanic`, poisons the handle, and does not crash the host process.
 7. `TestGussetUniFFI_GussetHandle_RealIntegration`: Runs end-to-end against the real Gusset runtime (`libgusset.a`), testing echo, async submission, deadline enforcement, panic containment, and handle recovery.
 8. `TestGussetUniFFI_HighConcurrency`: Simulates 100 concurrent goroutines submitting requests simultaneously, asserting 100% success with zero thread exhaustion.
+9. `TestYieldResume_HostCallbacks_SequentialAndConcurrent`: Executes 1,000 sequential and 1,000 concurrent Go `HostCallback` turns across 16 goroutines on a 4-worker pool with Go-side sleeps without parking Rust workers or deadlocking.
+10. `TestYieldResume_MidStreamCancelDropsContinuationAndReleasesMemory`: Cancels a Go `context.Context` mid-stream, sends `Cancel(token)`, and verifies `gusset.Stats().LiveBytes` returns to baseline.
+11. `TestYieldResume_PanicOnResumePoisonsHandleAndClearsContinuations`: Panics on a resumed continuation turn, verifying `ErrEnginePanic`, `ErrHandlePoisoned`, and cleanup of all live continuations on that handle.
+12. `TestYieldResume_Stream1MiBReducesPeakBufferAllocation`: Streams 1 MiB in 64 KiB chunks and verifies >= 60% peak Rust buffer allocation reduction relative to single-shot `Handle.CallBuffer`.
+
+---
+
+## 5. Regenerating Bindings (`--transport gusset`)
+
+All Go bindings (`bindings.go`, `client.go`, `rustbuffer.go`, `transport.go`, `engine_link.go`) and Rust scaffolding (`rust/src/scaffolding_gen.rs`) are generated from `#[uniffi::export]` annotations in `rust/src/lib.rs` and `rust/src/yield_resume.rs` using `tools/uniffi-bindgen-go`:
+
+```bash
+go run ./tools/uniffi-bindgen-go \
+  --transport gusset \
+  --source examples/uniffi_bindgen_go/rust/src/lib.rs,examples/uniffi_bindgen_go/rust/src/yield_resume.rs \
+  --go-out examples/uniffi_bindgen_go \
+  --go-package uniffi_bindgen_go \
+  --rust-out examples/uniffi_bindgen_go/rust/src/scaffolding_gen.rs \
+  --namespace uniffi_bindgen_go \
+  --init-symbol init_uniffi_engine \
+  --build-tag gusset_uniffi_engine
+```
+
+Pass `--check` to verify that committed generated files match the generator output without writing.
+

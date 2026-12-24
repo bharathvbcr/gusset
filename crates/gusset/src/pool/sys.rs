@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use crate::alloc::BufferAlloc;
-use crate::alloc::{count_buffer_alloc, count_buffer_dealloc, BUFFER_ALIGN};
+use crate::alloc::{BUFFER_ALIGN, count_buffer_alloc, count_buffer_dealloc};
 use std::alloc::Layout;
 use std::alloc::{GlobalAlloc, System};
 use std::io::{Error, ErrorKind, Result};
@@ -45,7 +45,12 @@ pub struct RawBuffer {
     counted: bool,
 }
 
+// SAFETY: `RawBuffer` exclusively owns its `System`-allocated heap block and
+// exposes only shared immutable slices (`as_slice`) or raw pointers whose
+// synchronization is enforced by the handle's buffer registry mutex.
 unsafe impl Send for RawBuffer {}
+// SAFETY: Shared references to `RawBuffer` only allow reading immutable bytes
+// or inspecting metadata; mutation requires external synchronization.
 unsafe impl Sync for RawBuffer {}
 
 impl RawBuffer {
@@ -79,6 +84,8 @@ impl RawBuffer {
         // System, not the global allocator: buffer memory is counted by Gusset
         // alone (see count_buffer_alloc), so it must not also pass through an
         // installed Counting.
+        // SAFETY: `check_buffer_len(len)` guarantees `len > 0`, so `layout` has
+        // non-zero size as required by `GlobalAlloc::alloc` / `alloc_zeroed`.
         let ptr = unsafe {
             if zeroed {
                 System.alloc_zeroed(layout)
@@ -111,6 +118,8 @@ impl RawBuffer {
     pub(crate) fn from_bytes_with_cap(src: &[u8], cap: usize) -> std::result::Result<Self, String> {
         // Every byte is overwritten below, so zeroing first would be waste.
         let buf = Self::allocate_with_cap(src.len(), cap, false)?;
+        // SAFETY: `buf.ptr` is freshly allocated with capacity `cap >= src.len()` and
+        // cannot overlap `src`; both pointers are valid for `src.len()` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len());
         }
@@ -120,6 +129,7 @@ impl RawBuffer {
     /// Zeroes the active `self.len` bytes of this buffer.
     pub fn zero_fill(&mut self) {
         if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `self.ptr` is valid for writing `self.len <= self.layout.size()` bytes.
             unsafe {
                 std::ptr::write_bytes(self.ptr, 0, self.len);
             }
@@ -136,6 +146,8 @@ impl RawBuffer {
                 self.layout.size()
             ));
         }
+        // SAFETY: `self.ptr` is uniquely owned with capacity `self.layout.size() >= src.len()`,
+        // so it cannot overlap `src`, and both pointers are valid for `src.len()` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len());
         }
@@ -219,6 +231,8 @@ impl RawBuffer {
 
     /// Returns a slice view of the buffer memory.
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to a live, initialized allocation of at
+        // least `self.len` bytes owned by `self` for the lifetime of `&self`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -241,6 +255,9 @@ impl RawBuffer {
 impl Drop for RawBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` is non-null and was allocated from `System`
+            // with `self.layout` (either via `allocate_with` or `BufferAlloc`
+            // adopted in `adopt`), and `Drop` runs at most once.
             unsafe {
                 System.dealloc(self.ptr, self.layout);
             }
@@ -257,6 +274,9 @@ impl Drop for RawBuffer {
 /// (Go's runtime owns it), and only writes from Gusset's own workers need the
 /// EPIPE-instead-of-signal behaviour.
 pub fn block_sigpipe_on_this_thread() -> bool {
+    // SAFETY: `set` is a stack-local `sigset_t` initialized by `sigemptyset`
+    // before `sigaddset` and `pthread_sigmask`; passing a null old-mask pointer
+    // is permitted by POSIX.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -276,6 +296,11 @@ pub struct SigAltStackGuard {
 impl Drop for SigAltStackGuard {
     fn drop(&mut self) {
         if !self.map_base.is_null() {
+            // SAFETY: `self.map_base` and `self.map_len` came from a successful
+            // `mmap` in `install_sigaltstack`. We query the current altstack
+            // first and only call `munmap` if `sigaltstack(SS_DISABLE)`
+            // succeeded on our own mapping, guaranteeing no active signal stack
+            // references it.
             unsafe {
                 // Read before touching anything: disabling first would clobber
                 // an alternate stack something else installed over ours (an
@@ -358,18 +383,19 @@ mod unmapped_record {
 /// which is what makes R8 testable without a musl host.
 pub fn current_thread_stack_size() -> Option<usize> {
     #[cfg(target_vendor = "apple")]
+    // SAFETY: `pthread_self()` returns the calling thread's valid `pthread_t`,
+    // which `pthread_get_stacksize_np` reads without side effects.
     unsafe {
         // Darwin has no pthread_getattr_np; this is the documented equivalent and
         // returns the usable stack size for the calling thread.
         let size = libc::pthread_get_stacksize_np(libc::pthread_self());
-        if size == 0 {
-            None
-        } else {
-            Some(size)
-        }
+        if size == 0 { None } else { Some(size) }
     }
 
     #[cfg(all(unix, not(target_vendor = "apple")))]
+    // SAFETY: `attr` is a local `pthread_attr_t` initialized by
+    // `pthread_getattr_np` for the calling thread; on success we read its stack
+    // size into `size` and unconditionally destroy `attr` before returning.
     unsafe {
         // glibc and musl both provide pthread_getattr_np. The attr owns a cpuset
         // allocation on glibc, so it must be destroyed even on the success path.
@@ -408,6 +434,8 @@ pub const SIGALTSTACK_MIN: usize = 64 * 1024;
 pub fn sigaltstack_size() -> usize {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `getauxval(AT_MINSIGSTKSZ)` is a read-only query of the
+        // kernel auxiliary vector with no pointer arguments.
         let min = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) } as usize;
         // The frame plus room for Go's handler, which needs ~32 KiB below it
         // (needm on a thread Go did not create).
@@ -426,6 +454,11 @@ pub fn sigaltstack_size() -> usize {
 /// Go requires SA_ONSTACK handlers to have an alternate stack on threads it did
 /// not create; see [`sigaltstack_size`] for what that does and does not buy.
 pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
+    // SAFETY: `mmap` creates a private anonymous mapping of `map_len = stack_size + page`
+    // bytes; `mprotect` marks the first page `PROT_NONE` as a guard page, and
+    // `sigaltstack` registers the remaining `stack_size` bytes. On any failure
+    // the mapping is unmapped immediately; on success `SigAltStackGuard` owns
+    // it until thread exit.
     unsafe {
         let page = match libc::sysconf(libc::_SC_PAGESIZE) {
             p if p > 0 => p as usize,
@@ -510,6 +543,9 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
     let mut backoff = std::time::Duration::ZERO;
 
     while !remaining.is_empty() {
+        // SAFETY: `remaining` is a valid slice of `remaining.len()` readable
+        // bytes and `fd >= 0` was checked above; `libc::write` only reads from
+        // `remaining` for the duration of the syscall.
         let n = unsafe {
             libc::write(
                 fd,
@@ -573,6 +609,8 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
 /// the ownership contract for those is checked elsewhere.
 pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
     #[cfg(target_os = "linux")]
+    // SAFETY: `F_GETPIPE_SZ` and `F_SETPIPE_SZ` take integer arguments only and
+    // return an error (`< 0`) if `fd` is invalid or not a pipe.
     unsafe {
         let cur = libc::fcntl(fd, libc::F_GETPIPE_SZ);
         if cur < 0 || cur as usize >= bytes {
@@ -584,7 +622,7 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
                 return Err(format!(
                     "completion pipe capacity {} is not representable",
                     bytes
-                ))
+                ));
             }
         };
         if libc::fcntl(fd, libc::F_SETPIPE_SZ, want) < 0 {
@@ -626,8 +664,11 @@ pub fn check_pipe_write_end(fd: i32) -> Result<()> {
     if flags < 0 {
         return Err(Error::last_os_error());
     }
-    // SAFETY: `st` is a valid out-pointer and fstat only reads the descriptor.
+    // SAFETY: `libc::stat` is a plain C struct for which all-zeroes is a valid
+    // initial value before `fstat` overwrites it.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut st` is a valid writable `libc::stat` out-pointer and
+    // `fstat` only queries metadata for `fd`.
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(Error::last_os_error());
     }
@@ -682,12 +723,7 @@ pub(crate) fn set_nonblocking_with(
     if fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
         return Err(Error::last_os_error());
     }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     {
         // Blocking SIGPIPE in each worker's mask is not enough on Darwin:
         // the macOS "Unit & Pitfalls" job died of SIGPIPE in rust_sigpipe
@@ -877,11 +913,12 @@ mod tests {
             Err(_) => panic!("an aligned, non-empty BufferAlloc vector must be adopted"),
         };
         assert_eq!(buf.as_mut_ptr() as *const u8, ptr, "adoption must not copy");
-        assert!(buf
-            .as_slice()
-            .iter()
-            .copied()
-            .eq((0..100u32).map(|i| i as u8)));
+        assert!(
+            buf.as_slice()
+                .iter()
+                .copied()
+                .eq((0..100u32).map(|i| i as u8))
+        );
         drop(buf);
 
         // Spare capacity is adopted too, and freed with the full layout.
@@ -944,21 +981,11 @@ mod tests {
     /// `F_SETNOSIGPIPE`, after `O_NONBLOCK` is already set. Elsewhere the
     /// Apple call is compiled out, so the flag-changing fcntl is `F_SETFL`.
     fn is_failing_second_call(cmd: libc::c_int) -> bool {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         {
             cmd == libc::F_SETNOSIGPIPE
         }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        )))]
+        #[cfg(not(target_os = "macos"))]
         {
             cmd == libc::F_SETFL
         }
@@ -981,12 +1008,7 @@ mod tests {
             libc::O_NONBLOCK,
             "O_NONBLOCK must be set: before {before:#x}, after {after:#x}"
         );
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         {
             // SAFETY: F_GETNOSIGPIPE reads one flag on a descriptor this test owns.
             let nosig = unsafe { libc::fcntl(w, libc::F_GETNOSIGPIPE) };
@@ -1025,12 +1047,7 @@ mod tests {
         if let Ok(()) = result {
             panic!("a failed second fcntl was reported as success");
         }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         {
             assert!(
                 applied_nonblock,
@@ -1041,12 +1058,7 @@ mod tests {
             let nosig = unsafe { libc::fcntl(w, libc::F_GETNOSIGPIPE) };
             assert_eq!(nosig, 0, "a failed F_SETNOSIGPIPE left NOSIGPIPE set");
         }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        )))]
+        #[cfg(not(target_os = "macos"))]
         {
             assert!(
                 !applied_nonblock,
@@ -1062,30 +1074,15 @@ mod tests {
     }
 
     fn write_errno(value: i32) {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
+        // SAFETY: `__error` returns a valid, non-null pointer to this thread's errno.
         unsafe {
-            // SAFETY: `__error` is this thread's errno address.
             *libc::__error() = value;
         }
         #[cfg(target_os = "linux")]
+        // SAFETY: `__errno_location` returns a valid, non-null pointer to this thread's errno.
         unsafe {
-            // SAFETY: `__errno_location` is this thread's errno address.
             *libc::__errno_location() = value;
-        }
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        )))]
-        {
-            let _ = value;
         }
     }
 
@@ -1095,12 +1092,7 @@ mod tests {
         assert_eq!(rc, 0, "F_SETFL: {}", Error::last_os_error());
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     fn nosigpipe(fd: i32) -> i32 {
         // SAFETY: F_GETNOSIGPIPE reads one flag on a descriptor this test owns.
         unsafe { libc::fcntl(fd, libc::F_GETNOSIGPIPE) }
@@ -1111,12 +1103,7 @@ mod tests {
     /// NOSIGPIPE, and the function must not report success.
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     fn set_nonblocking_restores_preexisting_nonblock_and_append() {
         let (r, w) = pipe_ends();
         let base = status_flags(w);
@@ -1227,12 +1214,7 @@ mod tests {
             Ok(()) => panic!("a failed F_SETFL was reported as success"),
         }
         assert_eq!(status_flags(w), before, "a failed F_SETFL changed flags");
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         assert_eq!(nosigpipe(w), 0, "NOSIGPIPE was set without F_SETNOSIGPIPE");
         close_pair(r, w);
     }
@@ -1241,12 +1223,7 @@ mod tests {
     /// and `O_NONBLOCK` is allowed to remain because the restore did not land.
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     fn set_nonblocking_reports_both_failures_when_restore_fails() {
         let (r, w) = pipe_ends();
         let before = status_flags(w);
@@ -1307,12 +1284,7 @@ mod tests {
     /// teach the production path to invent one.
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "watchos",
-        target_os = "tvos"
-    ))]
+    #[cfg(target_os = "macos")]
     fn set_nonblocking_still_errs_when_injected_failures_leave_errno_at_zero() {
         let (r, w) = pipe_ends();
         write_errno(0);
@@ -1373,12 +1345,7 @@ mod tests {
         let before = status_flags(w);
         assert_ne!(before & libc::O_APPEND, 0, "O_APPEND did not stick");
         assert_eq!(before & libc::O_NONBLOCK, 0, "O_NONBLOCK was already set");
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         assert_eq!(nosigpipe(w), 0, "NOSIGPIPE was already set");
         match set_nonblocking(w) {
             Ok(()) => {}
@@ -1395,12 +1362,7 @@ mod tests {
             before & !libc::O_NONBLOCK,
             "success cleared a status bit other than adding O_NONBLOCK: before {before:#x}, after {after:#x}"
         );
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "watchos",
-            target_os = "tvos"
-        ))]
+        #[cfg(target_os = "macos")]
         assert_eq!(nosigpipe(w), 1, "NOSIGPIPE must be set");
         close_pair(r, w);
     }
@@ -1627,11 +1589,8 @@ mod kernel_tests {
                 }
                 if std::is_x86_feature_detected!("avx512bw") {
                     // SAFETY: guarded by the detection above.
-                    assert_eq!(
-                        unsafe { sum_squares_avx512(&data) },
-                        want,
-                        "avx512, len {len}"
-                    );
+                    let got = unsafe { sum_squares_avx512(&data) };
+                    assert_eq!(got, want, "avx512, len {len}");
                 }
             }
         }

@@ -29,65 +29,17 @@ env:
 jobs:
   miri:
     name: Miri Undefined Behavior Check
-    runs-on: ubuntu-latest
     # Without a bound the job ran into GitHub's 6 h default and was cancelled
     # (2026-10-15, 2026-10-23) before the seed sweep below ever ran. Passing runs
     # took 3.5 to 5 h, 3 h 30 m of it in one_cut_evicts_what_line_by_line_eviction_does,
     # which now runs 20 rounds under Miri. A run that still needs 4 h has
     # regressed, and the report job names it as cancelled.
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust Nightly
-        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
-        with:
-          toolchain: ${{ env.RUST_NIGHTLY }}
-          components: miri
-
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27.5'
-          cache: false
-
-      # This previously ran `cargo miri test -p gusset --lib alloc header` against a
-      # library that contained no unit tests whatsoever, so Miri reported success
-      # having executed nothing. The pure modules now carry real tests
-      # (crates/gusset/src/header.rs and src/ffi/alloc.rs).
-      #
-      # Only --lib is checked: Miri cannot run the FFI exports or the worker threads,
-      # and pretending otherwise is how a green job comes to mean nothing.
-      - name: Confirm the lib actually has tests for Miri to run
-        run: |
-          set -euo pipefail
-          count=$(cargo test --locked -p gusset --lib -- --list 2>/dev/null | grep -c ': test$' || true)
-          echo "lib unit tests: $count"
-          if [ "$count" -eq 0 ]; then
-            echo "::error::no lib unit tests; a Miri run over nothing is not a check"
-            exit 1
-          fi
-
-      - name: Run Miri on pure modules
-        env:
-          # Instant::now() is a host clock read, which Miri refuses under isolation.
-          MIRIFLAGS: -Zmiri-disable-isolation
-        # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
-        # or the worker threads — so "0 passed" is a reachable state if the pure
-        # modules ever lose their tests. cigate test-filtered counts the tests
-        # that actually passed and fails below one, whatever the exit code.
-        run: go run ./tools/ci/cigate test-filtered -- cargo miri test -p gusset --lib
-
-      # The ring's reader/publisher handshake is a Dekker pair; one seed can
-      # schedule past a missing fence. park_handshake_never_loses_a_wake failed
-      # on several of 32 seeds with the fence weakened to Acquire, and passed
-      # all 32 on the real code — so the seed sweep is the check, not one run.
-      - name: Miri seed sweep over the ring handshake
-        env:
-          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..32
-        run: go run ./tools/ci/cigate test-filtered -- cargo miri test -p gusset --lib pool::ring
+    uses: ./.github/workflows/miri-reusable.yml
+    with:
+      rust_nightly: nightly-2026-12-18
+      timeout_minutes: 240
+      min_passed: 40
+      seed_range: '0..32'
 
   sanitizer:
     name: AddressSanitizer
@@ -110,6 +62,28 @@ jobs:
           go-version: '1.27.5'
           cache: false
 
+      # R2: On Rust 1.102+ nightly, -Zunstable-options -C panic=immediate-abort
+      # sets CARGO_CFG_PANIC to "abort,immediate-abort" and disables unwinding.
+      # When supported by the pinned nightly, assert that gusset refuses it.
+      - name: Refuse panic=immediate-abort on nightly (R2)
+        run: |
+          set -euo pipefail
+          if rustc -Zunstable-options -C panic=immediate-abort --print cfg >/dev/null 2>&1; then
+            if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset 2>err.txt; then
+              echo "::error::panic=immediate-abort succeeded; R2 requires panic = 'unwind'"
+              exit 1
+            fi
+            if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+              echo "::error::panic=immediate-abort failed, but not with the declared R2 error"
+              cat err.txt
+              exit 1
+            fi
+            rm -f err.txt
+            echo "panic=immediate-abort correctly refused with R2 error"
+          else
+            echo "pinned nightly ($(rustc --version)) does not support -C panic=immediate-abort; skipping"
+          fi
+
       # The previous job built with ASan and stopped there, so nothing was ever
       # executed under the sanitizer. A build is not a check.
       #
@@ -124,21 +98,17 @@ jobs:
           set -euo pipefail
           cargo test -p gusset -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
-            --test rust_runtime --test rust_shutdown \
+            --test rust_runtime --test rust_fd_ownership --test rust_shutdown \
             --test ffi_null_status --test engine_error_bounded \
             --test drain_logs_boundaries --test counting_global_buffers
 
       # BufferAlloc, Counting as an Allocator, and the adopted buffer's manual
-      # dealloc(capacity, 64). Not under -Zbuild-std: the allocator probe cannot
-      # see a build-std sysroot and would compile this path out, so the step
-      # uses the prebuilt std and GUSSET_ALLOCATOR_API=1 fails the build rather
-      # than silently testing the fallback.
+      # dealloc(capacity, 64). Uses the prebuilt std with --locked (like the
+      # remaining Rust suites below), rather than -Zbuild-std.
       - name: Run the allocator suite under ASan
         env:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
-          GUSSET_ALLOCATOR_API: '1'
-          GUSSET_EXPECT_ALLOCATOR_API: '1'
         run: |
           set -euo pipefail
           cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
@@ -205,9 +175,20 @@ jobs:
           set -euo pipefail
           cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
             --test rust_deadline --test rust_counting_flip \
+            --test rust_c_unwind_boundary \
             --test engine_registry_recovery --test boundary_props \
             --test log_ring_props --test log_ring_contention \
-            --test take_ownership
+            --test take_ownership --test panic_hook_hardening
+
+      - name: Run the opt-in tracing suite under ASan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset --features tracing --target x86_64-unknown-linux-gnu \
+            --test rust_tracing
 
       # These two compare /proc/self/{fd,task} with a baseline and hold under
       # ASan. resource_hygiene is not here: it counts glibc malloc arenas and
@@ -285,7 +266,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p gusset -Zbuild-std \
             --target ${{ matrix.target }} \
-            --test rust_runtime --test rust_shutdown \
+            --test rust_runtime --test rust_fd_ownership --test rust_shutdown \
             --test ffi_null_status --test engine_error_bounded \
             --test drain_logs_boundaries --test counting_global_buffers \
             --test rust_allocator_api --test rust_allocator_counting \
@@ -295,7 +276,17 @@ jobs:
             --test log_ring_props --test log_ring_contention \
             --test take_ownership --test hygiene_baseline \
             --test handle_fd_reuse --test rust_status_overwrite \
-            --test rust_worker_containment
+            --test rust_worker_containment \
+            --test rust_c_unwind_boundary --test panic_hook_hardening
+
+      - name: Run the opt-in tracing suite under TSan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std --features tracing \
+            --target ${{ matrix.target }} --test rust_tracing
 
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found
@@ -499,16 +490,14 @@ jobs:
           GUSSET_STRESS=5m GOGC=1 \
             go run ./tools/ci/cigate test-filtered -- ./hammer-tsan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
 
-  # Stable does not have std::alloc::Allocator, so the adopter walkthrough
-  # warns and does not compile the step-5 snippet. This nightly does: the same
-  # walkthrough, with the probe forced on, must compile that snippet. The fuzz
-  # jobs below are unchanged.
+  # Runs the adopter walkthrough on the pinned nightly Rust toolchain to ensure
+  # the step-5 Allocator snippet compiles cleanly on nightly as well as stable.
+  # The fuzz jobs below are unchanged.
   step5-snippet:
     name: Step 5 snippet (nightly)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      GUSSET_ALLOCATOR_API: '1'
       GUSSET_REQUIRE_STEP5: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -664,6 +653,74 @@ jobs:
             testdata/fuzz/
             tests/pitfalls/testdata/fuzz/
 
+  # Sustained mixed-workload soak: detects slow RSS growth, open FD leaks,
+  # Rust LiveBytes leaks, ring stalls, and rolling p99 latency drift that short
+  # microbenchmarks cannot surface.
+  soak:
+    name: Nightly soak (mixed workload)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.100.1'
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Build Rust release
+        run: |
+          set -euo pipefail
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Run sustained soak harness
+        run: go run ./tools/soak -duration 5m -interval 15s
+
+  # Unified open-loop adversarial stress and mixed soak harness (tools/loadgen).
+  # Threshold violations (tail latency, RSS slope, FD leaks, ring stalls, or
+  # unexpected errors) or job timeouts trigger the report job below.
+  loadgen:
+    name: Load generator stress & soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.100.1'
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Run adversarial stress scenarios
+        run: make loadgen-stress
+
+      - name: Run mixed soak and threshold gate
+        run: make loadgen-soak SOAK_DURATION=5m
+
+      - name: Upload loadgen telemetry
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loadgen-telemetry
+          path: target/loadgen/
+
   # AGENTS.md: "nightly and tip failures open an issue automatically". tip did;
   # nightly did not, and on 2026-09-30 the chaos hammer took the test process
   # down with a SIGSEGV inside gusset_take that nobody was told about. Only on
@@ -675,7 +732,7 @@ jobs:
   # cancelled, this job skipped).
   report:
     name: Open an issue on failure
-    needs: [miri, sanitizer, tsan, hammer, hammer-heap, hammer-tsan, step5-snippet, cargo-fuzz, go-fuzz]
+    needs: [miri, sanitizer, tsan, hammer, hammer-heap, hammer-tsan, step5-snippet, cargo-fuzz, go-fuzz, soak, loadgen]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))

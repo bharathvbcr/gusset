@@ -40,16 +40,19 @@ import (
 	"bufio"
 	"encoding/csv"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/bharathvbcr/gusset/tools/internal/cliexit"
 )
+
+const topUsage = "usage: benchgate allocs|regress ...\n"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -57,24 +60,27 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: benchgate allocs|regress ...")
-		return 2
+		fmt.Fprint(stderr, topUsage)
+		return cliexit.Usage
 	}
 	var err error
 	switch args[0] {
+	case "-h", "-help", "--help":
+		fmt.Fprint(stdout, topUsage)
+		return cliexit.Clean
 	case "allocs":
 		err = runAllocs(args[1:], stdout)
 	case "regress":
 		err = runRegress(args[1:], stdout)
 	default:
-		fmt.Fprintf(stderr, "benchgate: unknown subcommand %q\n", args[0])
-		return 2
+		fmt.Fprintf(stderr, "benchgate: unknown subcommand %q\n%s", args[0], topUsage)
+		return cliexit.Usage
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "benchgate: %v\n", err)
-		return 1
+		return cliexit.Code(err)
 	}
-	return 0
+	return cliexit.Clean
 }
 
 type bounds map[string]float64
@@ -89,6 +95,9 @@ func (b bounds) Set(v string) error {
 	n, err := parseFiniteFloat(num)
 	if err != nil || n < 0 {
 		return fmt.Errorf("-max %q: bound must be a finite non-negative number", v)
+	}
+	if _, dup := b[name]; dup {
+		return fmt.Errorf("-max %q: duplicate bound for %q", v, name)
 	}
 	b[name] = n
 	return nil
@@ -106,14 +115,23 @@ func parseFiniteFloat(s string) (float64, error) {
 }
 
 func runAllocs(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("allocs", flag.ContinueOnError)
+	fs := cliexit.NewFlagSet("allocs")
 	limits := bounds{}
 	fs.Var(limits, "max", "Name=N: the most allocs/op any sample of Name may report (repeatable)")
-	if err := fs.Parse(args); err != nil {
+	usage := func(w io.Writer) {
+		fs.SetOutput(w)
+		fmt.Fprintln(w, "usage: benchgate allocs -max Name=N [...] results.txt")
+		fs.PrintDefaults()
+	}
+	help, err := cliexit.ParseFlags(fs, args, stdout, usage)
+	if help {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || len(limits) == 0 {
-		return errors.New("usage: benchgate allocs -max Name=N [...] results.txt")
+		return cliexit.Usagef("usage: benchgate allocs -max Name=N [...] results.txt")
 	}
 	f, err := os.Open(fs.Arg(0))
 	if err != nil {
@@ -124,9 +142,14 @@ func runAllocs(args []string, stdout io.Writer) error {
 }
 
 // benchLine matches one result row. The trailing -N is GOMAXPROCS.
-var benchLine = regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+.*?([0-9.]+)\s+allocs/op`)
+var benchLine = regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+.*?(\S+)\s+allocs/op`)
 
 func checkAllocs(r io.Reader, limits bounds, stdout io.Writer) error {
+	for name, bound := range limits {
+		if math.IsNaN(bound) || math.IsInf(bound, 0) || bound < 0 {
+			return fmt.Errorf("%s: invalid allocs/op bound %v", name, bound)
+		}
+	}
 	worst := map[string]float64{}
 	samples := map[string]int{}
 	sc := bufio.NewScanner(r)
@@ -164,7 +187,7 @@ func checkAllocs(r io.Reader, limits bounds, stdout io.Writer) error {
 		}
 	}
 	if len(failures) > 0 {
-		return errors.New(strings.Join(sorted(failures), "\n"))
+		return cliexit.Findingsf("%s", strings.Join(sorted(failures), "\n"))
 	}
 	return nil
 }
@@ -178,7 +201,7 @@ func (s nameSet) String() string {
 	for n := range s {
 		names = append(names, n)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return strings.Join(names, ",")
 }
 
@@ -191,22 +214,31 @@ func (s nameSet) Set(v string) error {
 }
 
 func runRegress(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("regress", flag.ContinueOnError)
+	fs := cliexit.NewFlagSet("regress")
 	threshold := fs.Float64("threshold", 10, "percent slower, beyond which a significant row fails")
 	minSamples := fs.Int("min-samples", 6, "fewest samples either side of a compared row may have; below it the gate fails (benchstat cannot give a confidence interval under 6)")
 	allow := nameSet{}
 	fs.Var(allow, "allow-one-sided", "benchmark present on only one side; repeatable, default none (a renamed benchmark fails)")
-	if err := fs.Parse(args); err != nil {
+	usage := func(w io.Writer) {
+		fs.SetOutput(w)
+		fmt.Fprintln(w, "usage: benchgate regress -threshold PCT [-min-samples N] [-allow-one-sided Name]... benchstat.csv")
+		fs.PrintDefaults()
+	}
+	help, err := cliexit.ParseFlags(fs, args, stdout, usage)
+	if help {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: benchgate regress -threshold PCT [-min-samples N] [-allow-one-sided Name]... benchstat.csv")
+		return cliexit.Usagef("usage: benchgate regress -threshold PCT [-min-samples N] [-allow-one-sided Name]... benchstat.csv")
 	}
 	if math.IsNaN(*threshold) || math.IsInf(*threshold, 0) || *threshold < 0 {
 		return fmt.Errorf("-threshold %v: must be a finite non-negative number", *threshold)
 	}
 	if *minSamples < 1 {
-		return fmt.Errorf("-min-samples %d: must be at least 1", *minSamples)
+		return cliexit.Usagef("-min-samples %d: must be at least 1", *minSamples)
 	}
 	f, err := os.Open(fs.Arg(0))
 	if err != nil {
@@ -323,6 +355,9 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 		}
 		oldHigh := oldC * (1 + oldCI/100)
 		newLow := newC * (1 - newCI/100)
+		if math.IsNaN(oldHigh) || math.IsInf(oldHigh, 0) || math.IsNaN(newLow) || math.IsInf(newLow, 0) {
+			return fmt.Errorf("%s: slower by %s but its confidence interval is non-finite (%q, %q)", rec[0], delta, rec[2], rec[4])
+		}
 		if newLow <= oldHigh {
 			fmt.Fprintf(stdout, "noise %s: %s but intervals overlap (old %v ± %v%%, new %v ± %v%%)\n", rec[0], delta, oldC, oldCI, newC, newCI)
 			continue
@@ -333,7 +368,7 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 	// names that benchmark; "no sec/op rows" stays the result when nothing
 	// was classified as a failure and nothing was compared.
 	if len(failures) > 0 {
-		return errors.New(strings.Join(sorted(failures), "\n"))
+		return cliexit.Findingsf("%s", strings.Join(sorted(failures), "\n"))
 	}
 	if rows == 0 {
 		return errors.New("no sec/op rows in the benchstat output; the comparison did not happen")
@@ -428,6 +463,6 @@ func allowed(allow map[string]struct{}, name string) bool {
 }
 
 func sorted(s []string) []string {
-	sort.Strings(s)
+	slices.Sort(s)
 	return s
 }

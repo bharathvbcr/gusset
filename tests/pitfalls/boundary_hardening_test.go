@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -72,7 +73,7 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 
 	const readers = 8
 	const spins = 4000
-	for round := 0; round < 40; round++ {
+	for round := range 40 {
 		buf, err := h.NewBuffer(256)
 		if err != nil {
 			t.Fatalf("round %d: NewBuffer: %v", round, err)
@@ -84,12 +85,10 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
-		for i := 0; i < readers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range readers {
+			wg.Go(func() {
 				<-start
-				for j := 0; j < spins; j++ {
+				for j := range spins {
 					// Length only. Indexing the slice would use Rust memory
 					// Free may already have released, which is a crash rather
 					// than the data race this test exists to catch.
@@ -98,14 +97,12 @@ func TestPitfall_BytesAndFreeDoNotRace(t *testing.T) {
 					}
 					_ = j
 				}
-			}()
+			})
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			_ = buf.Free()
-		}()
+		})
 		close(start)
 		wg.Wait()
 
@@ -164,8 +161,8 @@ func TestPitfall_BoundaryRefusalsAreSentinels(t *testing.T) {
 	_, err = h.Submit(ctx, (*gusset.Buffer)(nil))
 	is("nil Submit buffer", err, gusset.ErrNilBuffer, "gusset: buffer is nil")
 
-	_, err = h.Call(ctx, make([]byte, 4097))
-	is("4097-byte Call", err, gusset.ErrInputTooLarge,
+	_, err = h.Submit(ctx, make([]byte, 4097))
+	is("4097-byte Submit", err, gusset.ErrInputTooLarge,
 		"gusset: []byte input exceeds 4096-byte copy limit; use NewBuffer")
 	if errors.Is(err, gusset.ErrNilBuffer) || errors.Is(err, gusset.ErrClosed) {
 		t.Fatalf("over-limit input matches an unrelated sentinel: %v", err)
@@ -199,8 +196,7 @@ func TestPitfall_GoSideArgumentRefusalsAreBadArg(t *testing.T) {
 		if errors.Is(err, gusset.ErrGeneric) {
 			t.Fatalf("%s: matches ErrGeneric as well as ErrBadArg: %v", what, err)
 		}
-		var ge *gusset.Error
-		if !errors.As(err, &ge) {
+		if _, ok := errors.AsType[*gusset.Error](err); !ok {
 			t.Fatalf("%s: want an *Error, got %T", what, err)
 		}
 		if want := fmt.Sprintf("gusset error [%d]: ", gusset.ErrBadArg.Code); !strings.HasPrefix(err.Error(), want) {
@@ -375,7 +371,7 @@ func TestR6_SubmitCopiesTheInputBeforeItReturns(t *testing.T) {
 			in[i] = 0xEE
 		}
 		in = nil
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			runtime.GC()
 		}
 		junk := make([][]byte, 64)
