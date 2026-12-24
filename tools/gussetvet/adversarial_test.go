@@ -297,7 +297,7 @@ func Init() {
 		})
 		var stdout, stderr strings.Builder
 		code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
-		if code != 1 {
+		if code != 3 {
 			t.Fatalf("unlisted C.hidden_c_fn() bypassed R5! exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 		}
 		got := stderr.String()
@@ -332,7 +332,7 @@ func Init() {
 		})
 		var stdout, stderr strings.Builder
 		code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
-		if code != 1 {
+		if code != 3 {
 			t.Fatalf("unlisted (C.hidden_c_fn)() bypassed exports.txt check! exit=%d stdout=%s", code, stdout.String())
 		}
 		if !strings.Contains(stderr.String(), "unlisted C.hidden_c_fn") {
@@ -368,7 +368,7 @@ func Run() {
 `)
 		var stdout, stderr strings.Builder
 		code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
-		if code != 1 {
+		if code != 3 {
 			t.Fatalf("out-of-targetDir cgo package bypassed R5! exit=%d stdout=%s", code, stdout.String())
 		}
 		got := stderr.String()

@@ -139,15 +139,15 @@ func TestMinSamplesAcceptsSixAndRejectsUnequalSides(t *testing.T) {
 func TestRunMinSamplesFlag(t *testing.T) {
 	path := "testdata/n1_regressed.csv"
 	var stderr bytes.Buffer
-	if code := run([]string{"regress", path}, &bytes.Buffer{}, &stderr); code == 0 || !strings.Contains(stderr.String(), "-min-samples 6") {
-		t.Errorf("default run on n=1: exit %d, stderr %q", code, stderr.String())
+	if code := run([]string{"regress", path}, &bytes.Buffer{}, &stderr); code != 3 || !strings.Contains(stderr.String(), "-min-samples 6") {
+		t.Errorf("default run on n=1: exit %d (want 3), stderr %q", code, stderr.String())
 	}
 	if code := run([]string{"regress", "-min-samples", "1", path}, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
 		t.Errorf("-min-samples 1 on n=1: exit %d, want 0", code)
 	}
 	stderr.Reset()
-	if code := run([]string{"regress", "-min-samples", "0", path}, &bytes.Buffer{}, &stderr); code == 0 || !strings.Contains(stderr.String(), "at least 1") {
-		t.Errorf("-min-samples 0: exit %d, stderr %q", code, stderr.String())
+	if code := run([]string{"regress", "-min-samples", "0", path}, &bytes.Buffer{}, &stderr); code != 2 || !strings.Contains(stderr.String(), "at least 1") {
+		t.Errorf("-min-samples 0: exit %d (want 2), stderr %q", code, stderr.String())
 	}
 }
 

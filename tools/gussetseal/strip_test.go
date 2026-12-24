@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -151,13 +152,13 @@ func TestStageArchive_FailedStripLeavesNothingToLink(t *testing.T) {
 
 func TestStageMain_UsageAndSafetyErrors(t *testing.T) {
 	dir := t.TempDir()
-	if code := stageMain("", []string{"in.a"}); code != 2 {
+	if code := stageMain("", []string{"in.a"}, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
 		t.Errorf("missing -o: exit %d, want 2", code)
 	}
-	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), nil); code != 2 {
+	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), nil, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
 		t.Errorf("missing input: exit %d, want 2", code)
 	}
-	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), []string{"a.a", "b.a"}); code != 2 {
+	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), []string{"a.a", "b.a"}, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
 		t.Errorf("two inputs: exit %d, want 2", code)
 	}
 	// Refusing to stage into the directory containing the input archive.

@@ -589,8 +589,8 @@ func Init() { C.myservice_engine_init() }
 			var stdout, stderr strings.Builder
 			code := realMain([]string{"-tags", tags, "-exports", list, ffi}, &stdout, &stderr)
 			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("-tags %s: exit %d, want 1 (a violation); stderr: %s", tags, code, got)
+			if code != 3 {
+				t.Fatalf("-tags %s: exit %d, want 3 (a violation); stderr: %s", tags, code, got)
 			}
 			if !strings.Contains(got, "shim_pkgconfig.go: missing '#cgo noescape myservice_engine_init'") {
 				t.Errorf("the gated shim's missing noescape is not reported:\n%s", got)
@@ -627,9 +627,9 @@ func Init() { C.myservice_engine_init() }
 `,
 	})
 	var out1, err1 strings.Builder
-	if code := realMain([]string{"-exports", list, ffi}, &out1, &err1); code != 1 ||
+	if code := realMain([]string{"-exports", list, ffi}, &out1, &err1); code != 3 ||
 		!strings.Contains(err1.String(), "R1: export myservice_engine_init has no Go wrapper") {
-		t.Fatalf("default build: want the R1 violation (exit 1), got exit %d: %s", code, err1.String())
+		t.Fatalf("default build: want the R1 violation (exit 3), got exit %d: %s", code, err1.String())
 	}
 	var out2, err2 strings.Builder
 	if code := realMain([]string{"-tags", "gusset_pkgconfig", "-exports", list, ffi}, &out2, &err2); code != 0 {
@@ -676,8 +676,8 @@ func Init() { C.myservice_engine_init() }
 			var stdout, stderr strings.Builder
 			code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
 			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("exit %d, want 1: a reference only in %s satisfied R1\nstdout: %s\nstderr: %s",
+			if code != 3 {
+				t.Fatalf("exit %d, want 3: a reference only in %s satisfied R1\nstdout: %s\nstderr: %s",
 					code, tc.file, stdout.String(), got)
 			}
 			if !strings.Contains(got, "R1: export myservice_engine_init has no Go wrapper") {
@@ -864,7 +864,7 @@ import "C"
 func Run() { C.eng_b_run(1) }
 `)
 	var out4, err4 strings.Builder
-	if code := realMain([]string{"./..."}, &out4, &err4); code != 1 || !strings.Contains(err4.String(), "#cgo nocallback eng_b_run") {
+	if code := realMain([]string{"./..."}, &out4, &err4); code != 3 || !strings.Contains(err4.String(), "#cgo nocallback eng_b_run") {
 		t.Fatalf("./... with violation: exit %d, stderr: %s", code, err4.String())
 	}
 }
@@ -1179,7 +1179,7 @@ func TestScanModuleFlag(t *testing.T) {
 	cfreeDir := mkMod(t, "package main\n\nimport \"C\"\nimport \"unsafe\"\n\nfunc f(p unsafe.Pointer) { C.free(p) }\n")
 	stdout.Reset()
 	stderr.Reset()
-	if code := realMain([]string{"-scan-module", cfreeDir}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "R4: C.free") {
+	if code := realMain([]string{"-scan-module", cfreeDir}, &stdout, &stderr); code != 3 || !strings.Contains(stderr.String(), "R4: C.free") {
 		t.Fatalf("-scan-module missed C.free: exit %d, stderr: %s", code, stderr.String())
 	}
 
@@ -1187,7 +1187,7 @@ func TestScanModuleFlag(t *testing.T) {
 	exportDir := mkMod(t, "package main\n\nimport \"C\"\n\n//export cb\nfunc cb() {}\n")
 	stdout.Reset()
 	stderr.Reset()
-	if code := realMain([]string{"-scan-module", exportDir}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "R5: //export") {
+	if code := realMain([]string{"-scan-module", exportDir}, &stdout, &stderr); code != 3 || !strings.Contains(stderr.String(), "R5: //export") {
 		t.Fatalf("-scan-module missed //export: exit %d, stderr: %s", code, stderr.String())
 	}
 
