@@ -221,7 +221,7 @@ func renderAdversarialMarkdown(storm, stream, panicF, gcF, soak *benchfile.File)
 
 	if storm.Env != nil {
 		fmt.Fprintf(&b, "Recorded by `make bench-adversarial` (`bench/seed/go/cmd/advbench` via `bench/record.sh`, exclusive, CPU idle %.1f%% → %.1f%%) on `%s` (`%s`). Each transport ran in its own fresh child process.\n\n",
-			storm.Env.IdleBefore, storm.Env.IdleAfter, storm.Env.Uname, filepath.Base(storm.Path))
+			storm.Env.IdleBefore, storm.Env.IdleAfter, storm.Env.Raw["uname"], filepath.Base(storm.Path))
 	}
 
 	// 1. Open-loop deadline storm
