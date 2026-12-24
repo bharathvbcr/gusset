@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -407,11 +408,13 @@ func TestPitfall_InlineSliceOver4KiBIsRefused(t *testing.T) {
 
 	over := make([]byte, 4097)
 	over[0] = 0
-	if _, err := h.Call(ctx, over); err == nil {
-		t.Fatal("Call with 4097-byte []byte must be refused (R16); use NewBuffer")
+	if _, err := h.Submit(ctx, over); !errors.Is(err, gusset.ErrInputTooLarge) {
+		t.Fatalf("Submit with 4097-byte []byte must be refused with ErrInputTooLarge (R16), got: %v", err)
 	}
-	if _, err := h.Submit(ctx, over); err == nil {
-		t.Fatal("Submit with 4097-byte []byte must be refused (R16); use NewBuffer")
+	if got, err := h.Call(ctx, over); err != nil {
+		t.Fatalf("Call with 4097-byte []byte must auto-spill via Rust buffer, got: %v", err)
+	} else if len(got) != len(over) {
+		t.Fatalf("Call with 4097-byte []byte returned %d bytes, want %d", len(got), len(over))
 	}
 
 	// 4 KiB is the documented copy ceiling and must still work.
