@@ -45,7 +45,10 @@ func TestCommittedSVGsHaveWhiskersAndValidXML(t *testing.T) {
 	gm := loadTestGlob(t, resultsDir, "scaling-gusset-*.txt").ByName
 	dRaw := loadTestGlob(t, resultsDir, "threads-rawcgo-*.txt").ByName
 	dGus := loadTestGlob(t, resultsDir, "threads-gusset-*.txt").ByName
+	darwinSuite := loadTestGlob(t, darwinResultsDir, "darwin-*.txt").ByName
 
+	vmBefore := loadTestFile(t, filepath.Join(vmResultsDir, "main-before.txt")).ByName
+	vmAfter := loadTestFile(t, filepath.Join(vmResultsDir, "main-after.txt")).ByName
 	scRaw := loadTestFile(t, filepath.Join(vmResultsDir, "scaling-rawcgo.txt")).ByName
 	scBefore := loadTestFile(t, filepath.Join(vmResultsDir, "scaling-gusset-before.txt")).ByName
 	scAfter := loadTestFile(t, filepath.Join(vmResultsDir, "scaling-gusset-after.txt")).ByName
@@ -59,10 +62,13 @@ func TestCommittedSVGsHaveWhiskersAndValidXML(t *testing.T) {
 
 	withWhiskers := map[string]string{
 		"crossover.svg":       crossoverChart(tm, works),
-		"threads.svg":         threadChart(rm, gm, concs),
-		"memory.svg":          memChart(rm, gm, concs, "Peak RSS", "Measured with ps(1)."),
+		"threads.svg":         threadChart(rm, nil, gm, concs),
+		"memory.svg":          memChart(rm, nil, gm, concs, "Peak RSS", "Measured with ps(1)."),
+		"darwin-suite.svg":    darwinSuiteChart(darwinSuite),
+		"vm-suite.svg":        vmSuiteChart(vmBefore, vmAfter),
 		"vm-scaling-time.svg": scalingTimeChart(scRaw, scBefore, scAfter, vmConcs),
-		"vm-memory.svg":       memChart(scRaw, scAfter, vmConcs, "Peak RSS (VM)", "Measured with ps(1)."),
+		"vm-threads.svg":      scalingThreadsChart(scRaw, scBefore, scAfter, vmConcs),
+		"vm-memory.svg":       memChart(scRaw, nil, scAfter, vmConcs, "Peak RSS (VM)", "Measured with ps(1)."),
 	}
 	for name, svg := range withWhiskers {
 		t.Run(name, func(t *testing.T) {
@@ -88,26 +94,10 @@ func TestCommittedSVGsHaveWhiskersAndValidXML(t *testing.T) {
 	})
 }
 
-func TestDocBlocksRenderSpreadAndDetectDrift(t *testing.T) {
-	simd := loadTestFile(t, filepath.Join(vmResultsDir, "simd.txt")).ByName
-	simdMV := loadTestFile(t, filepath.Join(vmResultsDir, "simd-ring-multiversion.txt")).ByName
+func TestVMScalingDocBlockRendersSpreadAndDetectsDrift(t *testing.T) {
 	vmRaw := loadTestFile(t, filepath.Join(vmResultsDir, "scaling-rawcgo.txt")).ByName
 	vmGus := loadTestFile(t, filepath.Join(vmResultsDir, "scaling-gusset-after.txt")).ByName
 	vmConcs := discoverConcurrencies(vmRaw)
-
-	simdTable := renderSIMDTable(simd, "Gusset → Rust (chunked kernel)", "bench/results/linux-amd64-vm/simd.txt")
-	for _, want := range []string{"| 256 B |", "| 4 KB |", "| 64 KiB |", "| 1 MiB |", "IQR ", "95% CI ", "n=6"} {
-		if !strings.Contains(simdTable, want) {
-			t.Errorf("simd table missing %q:\n%s", want, simdTable)
-		}
-	}
-
-	simdMVTable := renderSIMDTable(simdMV, "Gusset → Rust (multiversioned)", "bench/results/linux-amd64-vm/simd-ring-multiversion.txt")
-	for _, want := range []string{"| 256 B |", "| 1 MiB |", "45.97 µs", "69.44 µs", "n=6"} {
-		if !strings.Contains(simdMVTable, want) {
-			t.Errorf("simd-mv table missing %q:\n%s", want, simdMVTable)
-		}
-	}
 
 	vmTable := renderVMScalingBlock(vmRaw, vmGus, vmConcs)
 	for _, want := range []string{"20.1 MiB", "16.3 MiB", "+5.6%", "+23.4%", "IQR ", "95% CI ", "n=6"} {
@@ -116,7 +106,7 @@ func TestDocBlocksRenderSpreadAndDetectDrift(t *testing.T) {
 		}
 	}
 
-	// Verify writeDocBlocks detects drift in -check mode.
+	// Verify writeDocBlock detects drift in -check mode.
 	dir := t.TempDir()
 	p := filepath.Join(dir, "doc.md")
 	begin, end := docblock.Markers(vmBlockScaling)
@@ -124,13 +114,13 @@ func TestDocBlocksRenderSpreadAndDetectDrift(t *testing.T) {
 	if err := os.WriteFile(p, []byte(initial), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !writeDocBlocks(p, []namedBlock{{vmBlockScaling, vmTable}}, true) {
-		t.Fatal("writeDocBlocks(-check) did not detect stale block")
+	if !writeDocBlock(p, vmBlockScaling, vmTable, true) {
+		t.Fatal("writeDocBlock(-check) did not detect stale block")
 	}
-	if writeDocBlocks(p, []namedBlock{{vmBlockScaling, vmTable}}, false) {
-		t.Fatal("writeDocBlocks(write) reported stale=true")
+	if writeDocBlock(p, vmBlockScaling, vmTable, false) {
+		t.Fatal("writeDocBlock(write) reported stale=true")
 	}
-	if writeDocBlocks(p, []namedBlock{{vmBlockScaling, vmTable}}, true) {
-		t.Fatal("writeDocBlocks(-check) reported stale on freshly written block")
+	if writeDocBlock(p, vmBlockScaling, vmTable, true) {
+		t.Fatal("writeDocBlock(-check) reported stale on freshly written block")
 	}
 }

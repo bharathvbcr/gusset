@@ -1,9 +1,9 @@
 //go:build !windows
 
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -21,47 +21,9 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/procstat"
 	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
 )
-
-// countDir counts entries in a directory, or returns -1 on error.
-func countDir(dir string) int {
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return -1
-	}
-	return len(ents)
-}
-
-// countFDs counts the open file descriptors for the current process:
-// /proc/self/fd on Linux, /dev/fd on Darwin.
-func countFDs() int {
-	if n := countDir("/proc/self/fd"); n >= 0 {
-		return n
-	}
-	return countDir("/dev/fd")
-}
-
-// countOSThreads counts the process's total OS threads:
-// /proc/self/task on Linux, "ps -M -p <pid>" on Darwin.
-func countOSThreads() int {
-	if n := countDir("/proc/self/task"); n >= 0 {
-		return n
-	}
-	if runtime.GOOS != "darwin" {
-		return -1
-	}
-	out, err := exec.Command("ps", "-M", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		return -1
-	}
-	// Subtract 1 for the column header line
-	cnt := bytes.Count(out, []byte("\n")) - 1
-	if cnt < 0 {
-		return -1
-	}
-	return cnt
-}
 
 type resourceSample struct {
 	goroutines  int
@@ -74,10 +36,7 @@ type resourceSample struct {
 
 // rustThreads computes the native OS threads that are not Go scheduler Ms.
 func (s resourceSample) rustThreads() int64 {
-	if s.totalTasks < 0 {
-		return -1
-	}
-	return int64(s.totalTasks) - s.goThreads
+	return procstat.NonGoThreads(s.totalTasks, s.goThreads)
 }
 
 func takeResourceSample() resourceSample {
@@ -90,8 +49,8 @@ func takeResourceSample() resourceSample {
 	return resourceSample{
 		goroutines:  runtime.NumGoroutine(),
 		goThreads:   gusset.Threads(),
-		totalTasks:  countOSThreads(),
-		fds:         countFDs(),
+		totalTasks:  procstat.OSThreads(),
+		fds:         procstat.OpenFDs(),
 		rustLive:    gusset.Stats().LiveBytes,
 		leakProfCnt: leakCount,
 	}
@@ -137,7 +96,7 @@ func fdLeaked(base, final int) bool { return final != base }
 // straggler closing two fds turns into -1 is caught by != and missed by >.
 func takeResourceBaseline(t *testing.T) resourceSample {
 	t.Helper()
-	return takeResourceBaselineWith(t, countFDs)
+	return takeResourceBaselineWith(t, procstat.OpenFDs)
 }
 
 // takeResourceBaselineWith is takeResourceBaseline with the fd count read by
@@ -152,7 +111,7 @@ func takeResourceBaselineWith(t *testing.T, readFDs func() int) resourceSample {
 
 // quiescedFDs returns the open-fd count once it has stopped moving (an
 // *os.File dropped without Close is closed later by a GC finalizer), or -1
-// when the platform has no fd directory to count, as countFDs does.
+// when the platform has no fd directory to count, as procstat.OpenFDs does.
 func quiescedFDs(t *testing.T, readFDs func() int) int {
 	t.Helper()
 	if readFDs() < 0 {
@@ -268,7 +227,7 @@ func TestResourceLeak_GoroutinesAndPipesZeroLeakUnderSoak(t *testing.T) {
 			scratch := make([]byte, 1024)
 			discardIn := []byte{0, byte(wid), 1}
 
-			for i := 0; i < perWorker; i++ {
+			for range perWorker {
 				k := r.IntN(100)
 				switch {
 				case k < 50:
@@ -416,7 +375,7 @@ func TestResourceLeak_MultiHandleChurnAndTeardownZeroLeak(t *testing.T) {
 		t.Fatalf("Open warmHandle failed: %v", err)
 	}
 	ctx := context.Background()
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		_, _ = warmHandle.Call(ctx, []byte{0, byte(i)})
 	}
 	_ = warmHandle.Close()
@@ -447,7 +406,7 @@ func TestResourceLeak_MultiHandleChurnAndTeardownZeroLeak(t *testing.T) {
 				defer wg.Done()
 				r := rand.New(rand.NewPCG(uint64(cycle+1), uint64(wid)+1))
 				scratch := make([]byte, 512)
-				for i := 0; i < perWorker; i++ {
+				for i := range perWorker {
 					switch i % 3 {
 					case 0:
 						sz := 16 + r.IntN(256)
@@ -636,7 +595,7 @@ func TestResourceLeak_ThreadCountingFidelityAndActiveStackVerification(t *testin
 
 	// Run some work
 	ctx := context.Background()
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		_, err := h.Call(ctx, []byte{0, byte(i % 16)})
 		if err != nil {
 			t.Fatalf("Call failed: %v", err)
@@ -665,7 +624,7 @@ func TestResourceLeak_ThreadCountingFidelityAndActiveStackVerification(t *testin
 	}
 
 	// Test 10 repeated cycles of 16-worker handles to verify stack reclamation
-	for cycle := 0; cycle < 10; cycle++ {
+	for cycle := range 10 {
 		ch, err := gusset.Open(
 			gusset.WithPoolSize(poolWorkers),
 			gusset.WithDiagnosticEngine(),
@@ -673,7 +632,7 @@ func TestResourceLeak_ThreadCountingFidelityAndActiveStackVerification(t *testin
 		if err != nil {
 			t.Fatalf("Cycle %d Open failed: %v", cycle, err)
 		}
-		for i := 0; i < 20; i++ {
+		for i := range 20 {
 			_, _ = ch.Call(ctx, []byte{0, byte(i)})
 		}
 		if err := ch.Close(); err != nil {
@@ -715,7 +674,7 @@ func TestResourceLeak_ViolentCloseRace_CancellationAndFDZeroLeak(t *testing.T) {
 	base := takeResourceBaseline(t)
 
 	const iterations = 25
-	for iter := 0; iter < iterations; iter++ {
+	for iter := range iterations {
 		h, err := gusset.Open(
 			gusset.WithPoolSize(8),
 			gusset.WithDiagnosticEngine(),
@@ -730,7 +689,7 @@ func TestResourceLeak_ViolentCloseRace_CancellationAndFDZeroLeak(t *testing.T) {
 		)
 
 		const workers = 24
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			wg.Add(1)
 			go func(wid int) {
 				defer wg.Done()
@@ -840,7 +799,7 @@ func TestResourceLeak_KqueueNetpollerRapidChurnStress(t *testing.T) {
 	const churnCycles = 100
 	ctx := context.Background()
 
-	for i := 0; i < churnCycles; i++ {
+	for i := range churnCycles {
 		h, err := gusset.Open(
 			gusset.WithPoolSize(2),
 			gusset.WithDiagnosticEngine(),
@@ -850,7 +809,7 @@ func TestResourceLeak_KqueueNetpollerRapidChurnStress(t *testing.T) {
 		}
 
 		// Perform 5 fast calls
-		for j := 0; j < 5; j++ {
+		for j := range 5 {
 			_, _ = h.Call(ctx, []byte{0, byte(j)})
 		}
 
@@ -929,14 +888,14 @@ func TestResourceLeak_ProlongedSoakWithGoroutineLeakProfileAudit(t *testing.T) {
 	ctx := context.Background()
 	start := time.Now()
 
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(0x5555, uint64(wid)+1))
 			scratch := make([]byte, 1024)
 
-			for i := 0; i < perWorker; i++ {
+			for range perWorker {
 				k := r.IntN(100)
 				switch {
 				case k < 50:

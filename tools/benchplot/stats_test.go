@@ -2,140 +2,124 @@ package main
 
 import (
 	"math"
+	"path/filepath"
 	"testing"
 
 	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
 
-func approxEq(a, b, tol float64) bool {
-	return math.Abs(a-b) <= tol
-}
-
-func TestSummarizeEmptyAndSingleSample(t *testing.T) {
-	if _, ok := summarizeValues(nil); ok {
-		t.Fatal("empty slice returned ok=true")
+func TestMedianCIOrders(t *testing.T) {
+	// Fewer than 6 samples cannot produce a finite 95% confidence interval for
+	// the median (matches benchstat's "need >= 6 samples" threshold).
+	for n := 1; n <= 5; n++ {
+		lo, hi := medianCIOrders(n, 0.95)
+		if lo >= 1 && hi <= n {
+			t.Errorf("medianCIOrders(%d, 0.95) = (%d, %d), expected unbounded bound for n < 6", n, lo, hi)
+		}
 	}
-
-	st, ok := summarizeValues([]float64{42.5})
-	if !ok {
-		t.Fatal("single sample returned ok=false")
-	}
-	if st.N != 1 || st.Median != 42.5 || st.Min != 42.5 || st.Max != 42.5 || st.IQR != 0 {
-		t.Fatalf("unexpected n=1 stats: %+v", st)
-	}
-	if st.HasCI {
-		t.Fatalf("n=1 should not have a 95%% CI: %+v", st)
-	}
-	if _, _, wok := st.whiskerBounds(); wok {
-		t.Fatal("n=1 should not fabricate whisker bounds")
-	}
-}
-
-func TestSummarizeBelowCIThresholdN5(t *testing.T) {
-	// n=5: even [min, max] has coverage 1 - 2/32 = 93.75% < 95%, so HasCI must be false.
-	in := []float64{50, 10, 40, 20, 30}
-	st, ok := summarizeValues(in)
-	if !ok {
-		t.Fatal("summarizeValues(n=5) returned ok=false")
-	}
-	// Verify caller slice was not mutated.
-	if in[0] != 50 || in[1] != 10 {
-		t.Fatalf("caller slice was mutated: %v", in)
-	}
-	if st.N != 5 || st.Min != 10 || st.Max != 50 || st.Median != 30 {
-		t.Fatalf("unexpected n=5 stats: %+v", st)
-	}
-	// Lower half [10, 20] -> Q1=15; upper half [40, 50] -> Q3=45; IQR=30.
-	if st.Q1 != 15 || st.Q3 != 45 || st.IQR != 30 {
-		t.Fatalf("unexpected n=5 quartiles: Q1=%v Q3=%v IQR=%v", st.Q1, st.Q3, st.IQR)
-	}
-	if st.HasCI {
-		t.Fatalf("n=5 should not have a 95%% CI: %+v", st)
-	}
-	lo, hi, wok := st.whiskerBounds()
-	if !wok || lo != 10 || hi != 50 {
-		t.Fatalf("n=5 whiskerBounds = (%v, %v, %v), want (10, 50, true)", lo, hi, wok)
+	// n=6: [1, 6] (min to max); n=10: [2, 9].
+	for _, tc := range []struct {
+		n      int
+		wantLo int
+		wantHi int
+	}{
+		{6, 1, 6},
+		{10, 2, 9},
+	} {
+		lo, hi := medianCIOrders(tc.n, 0.95)
+		if lo != tc.wantLo || hi != tc.wantHi {
+			t.Errorf("medianCIOrders(%d, 0.95) = (%d, %d), want (%d, %d)", tc.n, lo, hi, tc.wantLo, tc.wantHi)
+		}
 	}
 }
 
-func TestSummarizeFixtureN6AndDarwin2048Audit(t *testing.T) {
-	// Exact darwin conc2048 samples from bench/results/crossover/scaling-*.txt (in ns/op).
-	gusSamples := []benchfile.Sample{
-		{"ns/op": 910702986},
-		{"ns/op": 945711847},
-		{"ns/op": 948981389},
-		{"ns/op": 982340583},
-		{"ns/op": 975434806},
-		{"ns/op": 980282458},
+func TestSummarizeAndPctRange(t *testing.T) {
+	// n < 6 yields ± ∞.
+	_, short := ns("short", 100, 102, 104, 106, 108)
+	s := summarize(short, "ns/op")
+	if s.hasCI() {
+		t.Fatalf("expected no finite CI for n=5, got [%v, %v]", s.lo, s.hi)
 	}
-	rawSamples := []benchfile.Sample{
-		{"ns/op": 869090000},
-		{"ns/op": 868972125},
-		{"ns/op": 879660222},
-		{"ns/op": 874031292},
-		{"ns/op": 891166819},
-		{"ns/op": 874963556},
+	if got := fmtWithCI(fmtDur(s.median), s); got != "104.00 ns ± ∞" {
+		t.Errorf("fmtWithCI(n=5) = %q, want %q", got, "104.00 ns ± ∞")
 	}
 
-	gus, ok := summarize(gusSamples, "ns/op")
-	if !ok || !gus.HasCI {
-		t.Fatalf("gus n=6 stats missing CI: %+v", gus)
-	}
-	raw, ok := summarize(rawSamples, "ns/op")
-	if !ok || !raw.HasCI {
-		t.Fatalf("raw n=6 stats missing CI: %+v", raw)
+	// n = 6 identical values yields ± 0%.
+	_, flat := ns("flat", 21, 21, 21, 21, 21, 21)
+	s = summarize(flat, "ns/op")
+	if !s.hasCI() || s.pctRange() != "0%" {
+		t.Errorf("flat n=6: hasCI=%v pctRange=%q, want true, 0%%", s.hasCI(), s.pctRange())
 	}
 
-	// For n=6, exact nonparametric 95% CI is [min, max] (coverage 96.875%).
-	if gus.CILo != 910702986 || gus.CIHi != 982340583 {
-		t.Errorf("gus n=6 95%% CI = [%v, %v], want [910702986, 982340583]", gus.CILo, gus.CIHi)
+	// Zero median with zero bounds yields 0%; sign mismatch yields ?.
+	zero := statSummary{median: 0, lo: 0, hi: 0, n: 6, ok: true}
+	if got := zero.pctRange(); got != "0%" {
+		t.Errorf("zero.pctRange() = %q, want 0%%", got)
 	}
-	if raw.CILo != 868972125 || raw.CIHi != 891166819 {
-		t.Errorf("raw n=6 95%% CI = [%v, %v], want [868972125, 891166819]", raw.CILo, raw.CIHi)
+	mixed := statSummary{median: 5, lo: -1, hi: 10, n: 6, ok: true}
+	if got := mixed.pctRange(); got != "?" {
+		t.Errorf("mixed.pctRange() = %q, want ?", got)
 	}
-
-	// Verify audited darwin conc2048 values:
-	// Gusset 962.21 ms (IQR 34.57 ms) vs RawCgo 874.50 ms (IQR 10.57 ms), 3.27x IQR.
-	if !approxEq(gus.Median/1e6, 962.21, 0.01) {
-		t.Errorf("gus median = %.4f ms, want ~962.21 ms", gus.Median/1e6)
-	}
-	if !approxEq(gus.IQR/1e6, 34.57, 0.01) {
-		t.Errorf("gus IQR = %.4f ms, want ~34.57 ms", gus.IQR/1e6)
-	}
-	if !approxEq(raw.Median/1e6, 874.50, 0.01) {
-		t.Errorf("raw median = %.4f ms, want ~874.50 ms", raw.Median/1e6)
-	}
-	if !approxEq(raw.IQR/1e6, 10.57, 0.01) {
-		t.Errorf("raw IQR = %.4f ms, want ~10.57 ms", raw.IQR/1e6)
-	}
-	if ratio := gus.IQR / raw.IQR; !approxEq(ratio, 3.27, 0.01) {
-		t.Errorf("IQR ratio = %.4f, want ~3.27", ratio)
+	inf := statSummary{median: 5, lo: math.Inf(-1), hi: math.Inf(1), n: 3, ok: true}
+	if got := inf.pctRange(); got != "∞" {
+		t.Errorf("inf.pctRange() = %q, want ∞", got)
 	}
 }
 
-func TestSummarizeFixtureN10(t *testing.T) {
-	// Sorted: 10, 12, 13, 14, 15, 17, 18, 19, 20, 25
-	// Median = (15+17)/2 = 16
-	// Lower half [10, 12, 13, 14, 15] -> Q1 = 13
-	// Upper half [17, 18, 19, 20, 25] -> Q3 = 19, IQR = 6
-	// For n=10, 2*(C(10,0)+C(10,1))/1024 = 22/1024 = 0.02148 <= 0.05,
-	// while k=2 gives 112/1024 = 0.109 > 0.05. So 95% CI = [vs[1], vs[8]] = [12, 20].
-	in := []float64{25, 10, 19, 14, 17, 12, 20, 15, 13, 18}
-	st, ok := summarizeValues(in)
-	if !ok {
-		t.Fatal("summarizeValues(n=10) returned ok=false")
+// Pin our 95% CI formatting directly against benchstat's median ± % output on
+// each platform's committed crossover recording.
+func TestCommittedCrossoverIntervalsMatchBenchstat(t *testing.T) {
+	type want struct {
+		prefix string
+		iters  int
+		want   string
 	}
-	if st.N != 10 || st.Min != 10 || st.Max != 25 || st.Median != 16 {
-		t.Fatalf("unexpected n=10 stats: %+v", st)
+	for dir, cases := range map[string][]want{
+		// benchstat's figures are in bench/results/gp-feat-001/README.md.
+		resultsDir: {
+			{"BenchmarkCrossoverSerial/RawCgo/", 1000, "702.15 ns ± 1%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 1000, "2.17 µs ± 28%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 1000, "44.94 ns ± 6%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 1000, "2.73 µs ± 7%"},
+			{"BenchmarkCrossoverSerial/RawCgo/", 10000, "7.29 µs ± 6%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 10000, "9.04 µs ± 3%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 10000, "495.15 ns ± 9%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 10000, "3.00 µs ± 3%"},
+		},
+		linuxCrossoverDir: {
+			{"BenchmarkCrossoverSerial/RawCgo/", 1000, "1.35 µs ± 2%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 1000, "5.25 µs ± 11%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 1000, "421.50 ns ± 7%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 1000, "2.61 µs ± 7%"},
+			{"BenchmarkCrossoverSerial/RawCgo/", 10000, "12.90 µs ± 4%"},
+			{"BenchmarkCrossoverSerial/Gusset/", 10000, "21.24 µs ± 11%"},
+			{"BenchmarkCrossoverParallel/RawCgo/", 10000, "4.16 µs ± 3%"},
+			{"BenchmarkCrossoverParallel/Gusset/", 10000, "5.71 µs ± 5%"},
+		},
+	} {
+		t.Run(filepath.Base(dir), func(t *testing.T) {
+			f := committedTransport(t, dir)
+			for _, tc := range cases {
+				s := summarizeByIters(f.ByName, tc.prefix, tc.iters, "ns/op")
+				got := fmtWithCI(fmtDur(s.median), s)
+				if got != tc.want {
+					t.Errorf("%s (%dit) = %q, want %q", tc.prefix, tc.iters, got, tc.want)
+				}
+			}
+		})
 	}
-	if st.Q1 != 13 || st.Q3 != 19 || st.IQR != 6 {
-		t.Fatalf("unexpected n=10 quartiles: Q1=%v Q3=%v IQR=%v", st.Q1, st.Q3, st.IQR)
+}
+
+// committedTransport parses the one transport recording committed in dir.
+func committedTransport(t *testing.T, dir string) *benchfile.File {
+	t.Helper()
+	hits, err := filepath.Glob(filepath.Join("..", "..", dir, "transport-*.txt"))
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("want exactly one committed transport recording in %s, got %v (err %v)", dir, hits, err)
 	}
-	if !st.HasCI || st.CILo != 12 || st.CIHi != 20 {
-		t.Fatalf("n=10 95%% CI = (%v, %v, hasCI=%v), want (12, 20, true)", st.CILo, st.CIHi, st.HasCI)
+	f, err := benchfile.Parse(hits[0])
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Symmetric half-width: max(16-12, 20-16)/16 * 100 = 25%.
-	if pct, ok := st.ciHalfPct(); !ok || !approxEq(pct, 25.0, 1e-9) {
-		t.Errorf("ciHalfPct = (%v, %v), want (25, true)", pct, ok)
-	}
+	return f
 }

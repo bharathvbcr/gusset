@@ -52,7 +52,7 @@ output file must be `libgusset.a` no matter what the package is called. That is
 [package]
 name = "myservice-gusset-engine"   # any name you like
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "gusset"                    # <- the output must be libgusset.a
@@ -63,7 +63,7 @@ crate-type = ["staticlib"]
 # crates.io: pin a release tag, or use `path = ".../gusset/crates/gusset"` for a
 # local checkout, as the known adopters do. `Handle.Discard` (step 4) needs v0.0.3
 # or later.
-gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset", tag = "v0.0.3" }
+gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset", tag = "v0.1.0" } # x-release-please-version
 my-engine  = { path = "../my-engine" }
 
 [profile.release]
@@ -71,8 +71,11 @@ codegen-units = 1
 panic = "unwind"                   # R2: catch_unwind cannot catch an abort
 ```
 
-`panic = "unwind"` is required — `build.rs` fails the build under `abort`, because
-the panic firewall silently becomes a no-op. LTO is **your** choice: `lto = "thin"`
+`panic = "unwind"` is required — `crates/gusset` enforces it with a crate-level
+`#[cfg(not(panic = "unwind"))] compile_error!` gate (alongside `build.rs` for
+`RUSTFLAGS="-C panic=abort"`), so profile-level `panic = "abort"` settings and
+`CARGO_PROFILE_RELEASE_PANIC=abort` both fail at compile time instead of silently
+turning the panic firewall into a no-op. LTO is **your** choice: `lto = "thin"`
 and `lto = "fat"` are both fine, and no Gusset invariant depends on either. Note
 that a `fat`-LTO archive holds LLVM bitcode, which a system `nm` from an older LLVM
 cannot read; use the toolchain's `llvm-nm` if you inspect symbols.
@@ -125,25 +128,27 @@ Registration is a Rust API, so the umbrella crate has to export its own entry po
 for Go to call:
 
 ```rust
-use gusset_core::{set_engine_handler, JobContext};
+use gusset_core::{guard_ffi_void, set_engine_handler, JobContext};
 
 /// # Safety
 /// Call once, before the first submission. Safe to call across FFI.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn myservice_engine_init() {
-    set_engine_handler(|ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
-        // Cooperative cancellation between work units (I3, R9). `?` converts
-        // the CancelReason into the message Go maps to context.Canceled /
-        // context.DeadlineExceeded. An Err returned after a failed check is
-        // reported as the cancel whatever its text, so your own wording works too.
-        ctx.check()?;
+    guard_ffi_void(|| {
+        set_engine_handler(|ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
+            // Cooperative cancellation between work units (I3, R9). `?` converts
+            // the CancelReason into the message Go maps to context.Canceled /
+            // context.DeadlineExceeded. An Err returned after a failed check is
+            // reported as the cancel whatever its text, so your own wording works too.
+            ctx.check()?;
 
-        // Validate at the boundary. Return Err for bad input; never panic and
-        // never `from_utf8_unchecked`.
-        let text = std::str::from_utf8(input)
-            .map_err(|e| format!("input is not valid UTF-8: {}", e))?;
+            // Validate at the boundary. Return Err for bad input; never panic and
+            // never `from_utf8_unchecked`.
+            let text = std::str::from_utf8(input)
+                .map_err(|e| format!("input is not valid UTF-8: {}", e))?;
 
-        Ok(my_engine::run(text).into_bytes())
+            Ok(my_engine::run(text).into_bytes())
+        });
     });
 }
 ```
@@ -263,7 +268,7 @@ it exports its init (step 2 above). Have the init and the reset share one
 function that installs every engine:
 
 ```rust
-use gusset_core::{clear_engine_handlers, register_engine, set_engine_handler};
+use gusset_core::{clear_engine_handlers, guard_ffi_init, register_engine, set_engine_handler};
 
 fn install_engines() -> Result<(), String> {
     // Fresh state for every engine, built here and not shared across calls.
@@ -272,10 +277,12 @@ fn install_engines() -> Result<(), String> {
 }
 
 /// Call after Close on a poisoned handle and before the next Open.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn myservice_reset_engines() -> i32 {
-    clear_engine_handlers(); // the global engine AND every opcode entry
-    if install_engines().is_ok() { 0 } else { 1 }
+    guard_ffi_init(|| {
+        clear_engine_handlers(); // the global engine AND every opcode entry
+        if install_engines().is_ok() { 0 } else { 1 }
+    })
 }
 ```
 
@@ -336,6 +343,42 @@ Four things about the reset:
 `a_recovered_handle_runs_the_torn_engine_until_the_adopter_clears_and_reinstalls`
 shows the case above end to end: the recovered handle runs the torn engine until
 the registry is cleared and reinstalled.
+
+### Foreign exceptions, `C-unwind`, and Go-facing exports
+
+Gusset's panic firewall wraps engine execution in `std::panic::catch_unwind`.
+Under [RFC 2945](https://rust-lang.github.io/rfcs/2945-c-unwind-abi.html),
+`catch_unwind` catches unwinding Rust panics — including Rust panics that unwind
+across internal `extern "C-unwind"` frames inside a worker (verified by
+`tests/rust/rust_c_unwind_boundary.rs`) — but leaves **foreign exceptions**
+(such as uncaught C++ exceptions) unwinding into `catch_unwind` as **undefined
+behavior**.
+
+Adopters linking C++ or `extern "C-unwind"` code into an engine must follow two
+rules:
+
+- **Catch C++ exceptions on the C++ side.** Wrap every C++ entry point called
+  from Rust in `try { ... } catch (...)` and translate failures into error codes
+  or status structs before returning into Rust. Never rely on Gusset's worker
+  `catch_unwind` to catch a C++ exception.
+- **Keep `extern "C"` on Go-facing symbols.** Every Go-facing export in your
+  umbrella crate (such as `myservice_engine_init` and `myservice_reset_engines`,
+  alongside Gusset's 17 `extern "C"` exports) must stay `extern "C"`, never
+  `extern "C-unwind"`. Go and cgo cannot unwind Rust frames; since Rust 1.81,
+  any uncaught Rust panic that reaches `extern "C"` aborts cleanly rather than
+  corrupting the Go stack.
+
+Toolchain notes relevant to adopters on recent Rust releases:
+
+- **[Rust 1.99.0](https://blog.rust-lang.org/2026/10/01/Rust-1.99.0/)**
+  stabilized defining C-variadic `extern "C-unwind"` functions. Those remain
+  internal to Rust/C interoperability inside workers and must not be used for
+  Go-facing cgo exports.
+- **[Rust 1.102.0](https://releases.rs/docs/1.102.0/)** lowered `#[no_mangle]`
+  to `#[symbol_name]` and `#[link_name]`. `tests/rust/exports_match.rs` guards
+  Gusset's 17 `extern "C"` symbols against any symbol-lowering regression;
+  adopters checking their own umbrella archive should inspect it with the
+  toolchain's `llvm-nm` as noted in step 1.
 
 ## 3. Link the archive
 
@@ -442,19 +485,104 @@ code blocks from this page, builds a toy adopter against a read-only copy of the
 module that has no `target/` (the module-cache layout), and runs it. CI runs it
 on Linux and macOS (`.github/workflows/adopter.yml`).
 
-### Checking your shim with `gussetvet`
+#### Invalidating Go's build cache when the static archive changes
 
-`make install` puts `gussetvet` in `BINDIR`. Point it at the directory holding your
-cgo shim and at the list of C symbols that shim imports:
+Go's build cache hashes `.go` and `.c`/`.h` source files, not static `.a`
+archives referenced via `#cgo LDFLAGS` or `CGO_LDFLAGS`. If you rebuild
+`libgusset.a` without editing any Go file in your cgo shim package, `go build`
+can serve the previously linked package from cache and keep running old Rust
+code.
 
-```bash
-gussetvet -exports engine-exports.txt ./internal/engine
+Mirror Gusset's own `internal/ffi/gen.go` pattern in your cgo shim package: run
+a small `go:generate` helper after `cargo build` that hashes the linked
+`libgusset.a` and writes a gitignored Go file containing that digest. When the
+archive changes, the generated constant changes, and Go recompiles and relinks
+the package without `go build -a`.
+
+Add the directive to your cgo shim package (for example `internal/engine/archive_hash.go`):
+
+```go
+package engine
+
+//go:generate go run gen_archive_hash.go
 ```
 
-The list is one symbol per line (`#` comments allowed). It checks that each symbol
-carries `#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper, and that
-nothing in your module calls `C.free` or exports a Go callback. An empty or missing
-list is an error: nothing was checked.
+And a tiny `//go:build ignore` generator (`internal/engine/gen_archive_hash.go`):
+
+```go
+//go:build ignore
+
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func main() {
+	archive := filepath.Join("..", "..", "engine", "target", "release", "libgusset.a")
+	data, err := os.ReadFile(archive)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read %s: %v\n", archive, err)
+		os.Exit(1)
+	}
+	out := fmt.Sprintf("// Code generated by go generate; DO NOT EDIT.\n\npackage engine\n\nconst archiveHash = %q\n",
+		fmt.Sprintf("%x", sha256.Sum256(data)))
+	if err := os.WriteFile("zz_archive_hash.go", []byte(out), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write zz_archive_hash.go: %v\n", err)
+		os.Exit(1)
+	}
+}
+```
+
+Add `zz_archive_hash.go` to `.gitignore` and run `go generate ./internal/engine`
+after every `cargo build`.
+
+#### Preventing Go–Rust commit skew in CI (and local sibling checkouts)
+
+Gusset's startup ABI check (I6, ABI v2) verifies struct layouts, sizes,
+alignments, and field offsets, not behavioral or semantic changes between two
+commits that share ABI v2. If your repository tracks Gusset in both `go.mod`
+and a Rust checkout (for example a `third_party/gusset` submodule or sibling
+checkout), add a CI check that compares the 12-character commit prefix in
+`go.mod` against `git rev-parse HEAD` of the Rust checkout:
+
+```bash
+go_rev="$(awk '/github\.com\/bharathvbcr\/gusset / { print $2; exit }' go.mod | awk -F- '{ print $NF }')"
+rs_rev="$(git -C third_party/gusset rev-parse --short=12 HEAD)"
+if [ "$go_rev" != "$rs_rev" ]; then
+  echo "gusset commit skew: go.mod has ${go_rev}, third_party/gusset is at ${rs_rev}" >&2
+  exit 1
+fi
+```
+
+(If `go.mod` pins a release tag such as `v0.0.3` instead of a pseudo-version,
+compare `git -C third_party/gusset describe --tags --exact-match` against that
+tag.)
+
+**Local sibling checkout caveat:** when developing against a local sibling
+checkout via `go.mod` `replace` or Cargo `path = "../gusset/crates/gusset"`,
+matching `HEAD` is not enough if the sibling worktree has uncommitted edits.
+Check `git -C ../gusset status --porcelain` before cutting a reproducible build
+or benchmark so dirty local state does not silently undermine a pinned build.
+
+### Checking your shim with `gussetvet`
+
+`make install` puts `gussetvet` in `BINDIR`. Run it across your module:
+
+```bash
+gussetvet ./...
+```
+
+`gussetvet` walks every package in your module, discovers C function declarations
+from `import "C"` preambles automatically, and checks that each symbol carries
+`#cgo noescape` and `#cgo nocallback` (R5), has a Go wrapper (R1), that nothing
+in your module calls `C.free` (R4) or exports a Go callback (`//export`), and
+that local `NewBuffer`/`CallBuffer`/`Submit` calls follow buffer lifetime and
+ticket rules. Pass `-exports engine-exports.txt` if you want to override symbol
+discovery with an explicit list (one symbol per line, `#` comments allowed).
 
 ## 4. Use the handle
 
@@ -583,8 +711,153 @@ Things worth knowing before you hit them:
   4 KiB, or one the engine returned in a Rust buffer of its own
   (`JobOutput::Buffer` or `JobOutput::Allocated`) at any size, is Rust memory
   (`ID() != 0`) and counts.
+- **Choose inline vs. `Buffer` transport with `gusset.MaxInlineBytes`.** Inline
+  inputs up to `gusset.MaxInlineBytes` (4096 bytes) are copied during `Call` /
+  `Submit`; larger inputs return `ErrInputTooLarge` and must travel in a
+  Rust-owned `*Buffer`. Branch on `gusset.MaxInlineBytes` instead of duplicating
+  `4096` in your caller:
+
+  ```go
+  func invoke(ctx context.Context, h *gusset.Handle, frame []byte) ([]byte, error) {
+      if len(frame) <= gusset.MaxInlineBytes {
+          return h.Call(ctx, frame)
+      }
+      in, err := h.NewBuffer(len(frame))
+      if err != nil {
+          return nil, err
+      }
+      defer in.Free()
+      copy(in.Bytes(), frame)
+
+      out, err := h.CallBuffer(ctx, in)
+      if err != nil {
+          return nil, err
+      }
+      defer out.Free()
+      return append([]byte(nil), out.Bytes()...), nil
+  }
+  ```
+
 - **Trace propagation is explicit.** Attach a value implementing
   `TraceID() [16]byte` / `SpanID() [8]byte` under `gusset.SpanContextKey`.
+
+### Production integration recipes
+
+#### Structured error prefixes over `Result<R, String>`
+
+`gusset_core::set_engine_handler` and `gusset_core::register_engine` return
+`Result<R, String>`, so engine errors cross the C ABI as `*gusset.Error` with
+`Code == gusset.ErrGeneric.Code` and the string in `Msg`. To recover typed
+domain errors in Go without changing the C ABI, prefix every domain error in
+Rust with a stable `CODE: ` tag and split it back out in Go:
+
+```rust
+fn run_domain(input: &[u8]) -> Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Err("INVALID_INPUT: payload must not be empty".to_string());
+    }
+    if input.len() > 64 * 1024 {
+        return Err("PAYLOAD_TOO_LARGE: exceeds 64 KiB domain cap".to_string());
+    }
+    Ok(input.to_vec())
+}
+```
+
+```go
+var (
+	ErrInvalidInput    = errors.New("invalid input")
+	ErrPayloadTooLarge = errors.New("payload too large")
+)
+
+func classifyEngineError(err error) error {
+	var ge *gusset.Error
+	if !errors.As(err, &ge) || ge.Code != gusset.ErrGeneric.Code {
+		return err
+	}
+	code, detail, ok := strings.Cut(ge.Msg, ": ")
+	if !ok {
+		return err
+	}
+	switch code {
+	case "INVALID_INPUT":
+		return fmt.Errorf("%w: %s", ErrInvalidInput, detail)
+	case "PAYLOAD_TOO_LARGE":
+		return fmt.Errorf("%w: %s", ErrPayloadTooLarge, detail)
+	default:
+		return err
+	}
+}
+```
+
+#### `!cgo` wire-parity fallbacks
+
+If your service also builds with `CGO_ENABLED=0` (`!cgo`) using a pure-Go
+fallback engine, run the **same** wire encode, frame-limit validation, and
+decode path around the fallback rather than passing Go structs directly. That
+way malformed payloads, size caps, and round-trip invariants behave identically
+in `cgo` and `!cgo` builds:
+
+```go
+//go:build !cgo
+
+package engine
+
+import "context"
+
+func (e *Engine) Execute(ctx context.Context, req Request) (Response, error) {
+	frame, err := encodeRequest(req)
+	if err != nil {
+		return Response{}, err
+	}
+	if err := validateWireLimits(frame); err != nil {
+		return Response{}, err
+	}
+	rawResp, err := runPureGoFallback(ctx, frame)
+	if err != nil {
+		return Response{}, err
+	}
+	return decodeResponse(rawResp)
+}
+```
+
+#### Dedicated-opcode `SelfTest` panic containment probe
+
+To verify at startup or in deployment smoke tests that the Rust panic firewall
+(I1/I2/R10) is active in the linked binary, register a dedicated nonzero opcode
+that panics on demand, and invoke it on a **throwaway handle** (never a
+production handle, because a caught panic permanently poisons that handle):
+
+```rust
+const OP_SELFTEST: u32 = 0xFFFF;
+
+fn register_selftest() -> Result<(), String> {
+    gusset_core::register_engine(OP_SELFTEST, |_ctx, _input| -> Result<Vec<u8>, String> {
+        panic!("gusset selftest panic probe");
+    })
+}
+```
+
+```go
+const opSelfTest uint32 = 0xFFFF
+
+// SelfTest proves the linked archive catches Rust panics and poisons only the
+// throwaway probe handle.
+func SelfTest(ctx context.Context) error {
+	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithOpcode(opSelfTest))
+	if err != nil {
+		return fmt.Errorf("selftest open: %w", err)
+	}
+	defer h.Close()
+
+	if _, err := h.Call(ctx, []byte("probe")); !errors.Is(err, gusset.ErrPanic) {
+		return fmt.Errorf("selftest expected ErrPanic, got %v", err)
+	}
+	if _, err := h.Call(ctx, []byte("after-panic")); !errors.Is(err, gusset.ErrPoisoned) {
+		return fmt.Errorf("selftest expected ErrPoisoned after panic, got %v", err)
+	}
+	return nil
+}
+```
 
 ## 5. Zero-copy output with the stable `Allocator` trait (Rust 1.100+)
 

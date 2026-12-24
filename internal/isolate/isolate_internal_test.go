@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package isolate
 
 import (
@@ -10,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -51,6 +53,10 @@ const gateFileEnv = "GUSSET_ISOLATE_GATE_FILE"
 const opSlow = 9
 
 const workerPool = 2
+
+// workerPoolEnv optionally overrides workerPool for crossover benchmarks so
+// IsolateIPC matches the host's GOMAXPROCS pool size without altering any test.
+const workerPoolEnv = "GUSSET_ISOLATE_WORKER_POOL"
 
 // Fault bytes: the worker's own process dies the way an uncatchable fault
 // kills it — SIGKILL as the OOM killer or a driver reset delivers it, SIGABRT
@@ -163,12 +169,18 @@ func workerMain() int {
 	if mode == "stray" {
 		fmt.Fprint(os.Stdout, "INFO engine ready\n")
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(workerPool), gusset.WithDiagnosticEngine())
+	pool := workerPool
+	if v := os.Getenv(workerPoolEnv); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= gusset.MaxPoolSize {
+			pool = n
+		}
+	}
+	h, err := gusset.Open(gusset.WithPoolSize(pool), gusset.WithDiagnosticEngine())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "worker open:", err)
 		return 1
 	}
-	serveErr := Serve(os.Stdin, out, faulty{h}, workerPool)
+	serveErr := Serve(os.Stdin, out, faulty{h}, pool)
 	closeErr := h.Close()
 	if err := errors.Join(serveErr, closeErr); err != nil {
 		fmt.Fprintln(os.Stderr, "worker:", err)
@@ -206,6 +218,26 @@ func misbehave(mode string, out *os.File) int {
 	}
 	if mode == "no-hello" {
 		// A loader stall or a deadlocked init: alive, and never announces.
+		time.Sleep(time.Minute)
+		return 0
+	}
+	switch mode {
+	case "bad-version":
+		if err := writeFrame(out, &response{Op: opHello, Version: protocolVersion + 1, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
+		time.Sleep(time.Minute)
+		return 0
+	case "zero-version":
+		if err := writeFrame(out, &response{Op: opHello, Version: 0, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
+		time.Sleep(time.Minute)
+		return 0
+	case "bad-op":
+		if err := writeFrame(out, &response{Op: opSubmit, Version: protocolVersion, PoolSize: workerPool}, maxResponseFrame); err != nil {
+			return 1
+		}
 		time.Sleep(time.Minute)
 		return 0
 	}
@@ -482,7 +514,7 @@ func TestParity_SecondWaiterIsBusy(t *testing.T) {
 		// at once, and the other owns the ticket and gets the result.
 		results := make(chan error, 2)
 		gate := make(chan struct{})
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			go func() {
 				<-gate
 				_, err := c.Wait(bg(t), ticket)
@@ -591,8 +623,8 @@ func TestParity_DiscardSpendsTheTicket(t *testing.T) {
 
 func TestParity_InputLimitAndTypes(t *testing.T) {
 	forEachMode(t, func(t *testing.T, c Caller) {
-		if _, err := c.Call(bg(t), make([]byte, maxInlineInput+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
-			t.Fatalf("Call with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
+		if _, err := c.Submit(bg(t), make([]byte, maxInlineInput+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
+			t.Fatalf("Submit with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
 		}
 		if _, err := c.Submit(bg(t), "text"); err == nil {
 			t.Fatal("Submit of a string succeeded")
@@ -621,6 +653,54 @@ func TestParity_TraceCrossesTheBoundary(t *testing.T) {
 		tid, sid := carrier{}.TraceID(), carrier{}.SpanID()
 		if want := append(tid[:], sid[:]...); !bytes.Equal(out, want) {
 			t.Fatalf("mode 7 echoed %x; want %x", out, want)
+		}
+	})
+}
+
+func TestParity_OpcodeContext(t *testing.T) {
+	type namedOp uint16
+	forEachMode(t, func(t *testing.T, c Caller) {
+		// Opcode 0 reaches the diagnostic engine and echoes payload [0, 42].
+		for _, ctx := range []context.Context{
+			gusset.ContextWithOpcode(bg(t), 0),
+			context.WithValue(bg(t), gusset.OpcodeContextKey, int(0)),
+			context.WithValue(bg(t), gusset.OpcodeContextKey, namedOp(0)),
+		} {
+			out, err := c.Call(ctx, []byte{0, 42})
+			if err != nil || !bytes.Equal(out, []byte{0, 42}) {
+				t.Fatalf("opcode 0 Call = %v, %v; want [0 42], nil", out, err)
+			}
+		}
+
+		// Any integer kind in [0, math.MaxUint32] — including named types and
+		// ContextWithOpcode — dispatches to Rust. No engine is registered for
+		// opcode 7, so Rust refuses it naming opcode 7.
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+		}{
+			{"ContextWithOpcode", gusset.ContextWithOpcode(bg(t), 7)},
+			{"int", context.WithValue(bg(t), gusset.OpcodeContextKey, int(7))},
+			{"uint8", context.WithValue(bg(t), gusset.OpcodeContextKey, uint8(7))},
+			{"uint16", context.WithValue(bg(t), gusset.OpcodeContextKey, uint16(7))},
+			{"uint32", context.WithValue(bg(t), gusset.OpcodeContextKey, uint32(7))},
+			{"uint64", context.WithValue(bg(t), gusset.OpcodeContextKey, uint64(7))},
+			{"named", context.WithValue(bg(t), gusset.OpcodeContextKey, namedOp(7))},
+		} {
+			_, err := c.Call(tc.ctx, []byte{0})
+			if err == nil || !strings.Contains(err.Error(), "opcode 7") {
+				t.Fatalf("%s: expected dispatch to opcode 7, got %v", tc.name, err)
+			}
+		}
+
+		// Negative, overflowing (> math.MaxUint32), and non-integer values must
+		// be refused before dispatch rather than truncating to opcode 0.
+		for _, v := range []any{int(-1), int8(-1), uint64(1 << 32), uint64(1 << 40), "7", 7.0} {
+			ctx := context.WithValue(bg(t), gusset.OpcodeContextKey, v)
+			_, err := c.Call(ctx, []byte{0})
+			if err == nil || strings.Contains(err.Error(), "opcode 7") {
+				t.Fatalf("%T(%v) must be refused before dispatch, got %v", v, v, err)
+			}
 		}
 	})
 }
@@ -759,6 +839,57 @@ func TestStart_RefusesAWorkerThatNeverAnnounces(t *testing.T) {
 	}
 }
 
+func TestStart_RefusesMismatchedHelloVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		version int
+	}{
+		{"higher version", "bad-version", protocolVersion + 1},
+		{"zero version", "zero-version", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "helper.pid")
+			cmd := exec.Command(os.Args[0])
+			cmd.Env = append(os.Environ(), workerEnv+"=1", modeEnv+"="+tc.mode, forkSleepEnv+"="+path)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, err := Start(ctx, cmd)
+			if err == nil {
+				t.Fatalf("Start = nil; want handshake refusal for version %d", tc.version)
+			}
+			wantVersion := fmt.Sprintf("version %d", tc.version)
+			if !strings.Contains(err.Error(), "worker handshake") || !strings.Contains(err.Error(), wantVersion) {
+				t.Fatalf("Start = %v; want error wrapping %q naming %q", err, "worker handshake", wantVersion)
+			}
+			if cmd.ProcessState == nil {
+				t.Fatal("the rejected worker was not reaped")
+			}
+			waitGone(t, helperPID(t, path), "after a mismatched hello version")
+		})
+	}
+}
+
+func TestStart_RefusesNonHelloOp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "helper.pid")
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), workerEnv+"=1", modeEnv+"=bad-op", forkSleepEnv+"="+path)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := Start(ctx, cmd)
+	if err == nil {
+		t.Fatalf("Start = nil; want handshake refusal for op %q", opSubmit)
+	}
+	wantOp := fmt.Sprintf("op %q", opSubmit)
+	if !strings.Contains(err.Error(), "worker handshake") || !strings.Contains(err.Error(), wantOp) {
+		t.Fatalf("Start = %v; want error wrapping %q naming %q", err, "worker handshake", wantOp)
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("the rejected worker was not reaped")
+	}
+	waitGone(t, helperPID(t, path), "after a non-hello handshake frame")
+}
+
 func TestReadFrame_RefusesOversizeBeforeAllocating(t *testing.T) {
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], maxRequestFrame+1)
@@ -772,6 +903,109 @@ func TestReadFrame_RefusesOversizeBeforeAllocating(t *testing.T) {
 	err = readFrame(bufio.NewReader(bytes.NewReader(append(hdr[:], '{'))), maxRequestFrame, &req)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("truncated frame = %v; want ErrUnexpectedEOF", err)
+	}
+}
+
+func TestWriteFrame_EnforcesLimitThroughBoundedWriter(t *testing.T) {
+	// Measure exact marshaled length of a small request.
+	req := request{Op: opSubmit, ID: 7, In: []byte("hello")}
+	var exact bytes.Buffer
+	if err := writeFrame(&exact, &req, maxRequestFrame); err != nil {
+		t.Fatalf("baseline writeFrame = %v", err)
+	}
+	exactBodyLen := int(binary.BigEndian.Uint32(exact.Bytes()[:4]))
+
+	// Exact limit succeeds and round-trips cleanly (no trailing newline left in body).
+	var okBuf bytes.Buffer
+	if err := writeFrame(&okBuf, &req, exactBodyLen); err != nil {
+		t.Fatalf("writeFrame at exact limit %d = %v; want nil", exactBodyLen, err)
+	}
+	var decoded request
+	if err := readFrame(bufio.NewReader(&okBuf), exactBodyLen, &decoded); err != nil {
+		t.Fatalf("readFrame round-trip = %v", err)
+	}
+	if decoded.Op != req.Op || decoded.ID != req.ID || !bytes.Equal(decoded.In, req.In) {
+		t.Fatalf("round-trip = %+v; want %+v", decoded, req)
+	}
+
+	// One byte below exact length fails without writing anything to w.
+	var overBuf bytes.Buffer
+	err := writeFrame(&overBuf, &req, exactBodyLen-1)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("writeFrame over limit = %v; want limit refusal", err)
+	}
+	if overBuf.Len() != 0 {
+		t.Fatalf("writeFrame wrote %d bytes to w on limit error; want 0", overBuf.Len())
+	}
+
+	// Negative limit is refused before writing anything.
+	err = writeFrame(&overBuf, &req, -1)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("writeFrame with negative limit = %v; want limit refusal", err)
+	}
+	if overBuf.Len() != 0 {
+		t.Fatalf("writeFrame wrote %d bytes on negative limit; want 0", overBuf.Len())
+	}
+
+	// boundedFrameWriter itself refuses chunked writes past limit without growing buf.
+	bw := boundedFrameWriter{limit: 8}
+	if n, err := bw.Write([]byte("1234")); err != nil || n != 4 {
+		t.Fatalf("first chunk = %d, %v; want 4, nil", n, err)
+	}
+	if n, err := bw.Write([]byte("56789")); err == nil || !strings.Contains(err.Error(), "exceeds") || n != 0 {
+		t.Fatalf("oversize chunk = %d, %v; want 0, limit error", n, err)
+	}
+	if bw.buf.Len() != 4 {
+		t.Fatalf("boundedFrameWriter buffered %d bytes after refusal; want 4", bw.buf.Len())
+	}
+	// Exact limit plus a single trailing '\n' is accepted (for json.Encoder.Encode).
+	if n, err := bw.Write([]byte("5678\n")); err != nil || n != 5 {
+		t.Fatalf("exact+newline chunk = %d, %v; want 5, nil", n, err)
+	}
+}
+
+// finalChunkErrReader returns the final bytes of data alongside a non-nil error.
+type finalChunkErrReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *finalChunkErrReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		r.done = true
+		return n, r.err
+	}
+	return n, nil
+}
+
+func TestReadFrame_PropagatesFinalChunkReadError(t *testing.T) {
+	var raw bytes.Buffer
+	wantReq := request{Op: opSubmit, ID: 42, In: []byte("payload")}
+	if err := writeFrame(&raw, &wantReq, maxRequestFrame); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("pipe reset on final chunk")
+	r := bufio.NewReaderSize(&finalChunkErrReader{data: raw.Bytes(), err: boom}, 16)
+	var got request
+	err := readFrame(r, maxRequestFrame, &got)
+	if !errors.Is(err, boom) {
+		t.Fatalf("readFrame = %v; want %v", err, boom)
+	}
+	var fe *frameError
+	if !errors.As(err, &fe) {
+		t.Fatalf("readFrame error %T is not *frameError", err)
+	}
+	if !bytes.Equal(fe.consumed, raw.Bytes()) {
+		t.Fatalf("frameError.consumed = %q; want %q", fe.consumed, raw.Bytes())
+	}
+	if got.ID != 0 || got.Op != "" {
+		t.Fatalf("readFrame unmarshaled into v despite read error: %+v", got)
 	}
 }
 
@@ -911,7 +1145,7 @@ func TestProc_StrayStdoutCannotCorruptTheProtocol(t *testing.T) {
 	p := startWorkerMode(t, "stray")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		out, err := p.Call(ctx, []byte{0, byte(i)})
 		if err != nil || !bytes.Equal(out, []byte{0, byte(i)}) {
 			t.Fatalf("Call %d = %v, %v", i, out, err)
@@ -1237,6 +1471,108 @@ type nilReceiverCarrier struct{ id byte }
 
 func (c *nilReceiverCarrier) TraceID() [16]byte { return [16]byte{c.id} }
 func (c *nilReceiverCarrier) SpanID() [8]byte   { return [8]byte{c.id} }
+
+type isolateTraceFlagsCarrier struct {
+	tid   [16]byte
+	sid   [8]byte
+	flags byte
+}
+
+func (c isolateTraceFlagsCarrier) TraceID() [16]byte { return c.tid }
+func (c isolateTraceFlagsCarrier) SpanID() [8]byte   { return c.sid }
+func (c isolateTraceFlagsCarrier) TraceFlags() byte  { return c.flags }
+
+type isolateSampledCarrier struct {
+	tid     [16]byte
+	sid     [8]byte
+	sampled bool
+}
+
+func (c isolateSampledCarrier) TraceID() [16]byte { return c.tid }
+func (c isolateSampledCarrier) SpanID() [8]byte   { return c.sid }
+func (c isolateSampledCarrier) IsSampled() bool   { return c.sampled }
+
+type isolatePanicFlagsCarrier struct{}
+
+func (isolatePanicFlagsCarrier) TraceID() [16]byte { return [16]byte{1} }
+func (isolatePanicFlagsCarrier) SpanID() [8]byte   { return [8]byte{2} }
+func (isolatePanicFlagsCarrier) TraceFlags() byte  { panic("boom in isolate TraceFlags") }
+
+func TestIsolate_TraceFlagsRoundTrip(t *testing.T) {
+	tid := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	sid := [8]byte{17, 18, 19, 20, 21, 22, 23, 24}
+
+	cases := []struct {
+		name      string
+		carrier   gusset.TraceCarrier
+		wantFlags byte
+	}{
+		{
+			name:      "TraceFlagsCarrier sampled and extra bits",
+			carrier:   isolateTraceFlagsCarrier{tid: tid, sid: sid, flags: 0x03},
+			wantFlags: 0x03,
+		},
+		{
+			name:      "TraceFlagsCarrier unsampled",
+			carrier:   isolateTraceFlagsCarrier{tid: tid, sid: sid, flags: 0x00},
+			wantFlags: 0x00,
+		},
+		{
+			name:      "IsSampled true fallback",
+			carrier:   isolateSampledCarrier{tid: tid, sid: sid, sampled: true},
+			wantFlags: 0x01,
+		},
+		{
+			name:      "IsSampled false fallback",
+			carrier:   isolateSampledCarrier{tid: tid, sid: sid, sampled: false},
+			wantFlags: 0x00,
+		},
+		{
+			name:      "plain TraceCarrier",
+			carrier:   &nilReceiverCarrier{id: 0x42},
+			wantFlags: 0x00,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.WithValue(context.Background(), gusset.SpanContextKey, tc.carrier)
+			var req request
+			if err := readContext(ctx, &req); err != nil {
+				t.Fatalf("readContext: %v", err)
+			}
+			if req.Trace == nil {
+				t.Fatal("req.Trace is nil")
+			}
+			if req.TraceFlags != tc.wantFlags {
+				t.Fatalf("req.TraceFlags = %#02x, want %#02x", req.TraceFlags, tc.wantFlags)
+			}
+
+			rctx, cancel := requestContext(req)
+			defer cancel()
+			got, ok := rctx.Value(gusset.SpanContextKey).(gusset.TraceFlagsCarrier)
+			if !ok {
+				t.Fatalf("requestContext value %T does not implement gusset.TraceFlagsCarrier", rctx.Value(gusset.SpanContextKey))
+			}
+			if got.TraceID() != tc.carrier.TraceID() || got.SpanID() != tc.carrier.SpanID() {
+				t.Fatalf("rebuilt IDs mismatch: got (%x, %x), want (%x, %x)",
+					got.TraceID(), got.SpanID(), tc.carrier.TraceID(), tc.carrier.SpanID())
+			}
+			if got.TraceFlags() != tc.wantFlags {
+				t.Fatalf("rebuilt TraceFlags() = %#02x, want %#02x", got.TraceFlags(), tc.wantFlags)
+			}
+		})
+	}
+
+	t.Run("panicking TraceFlags is recovered", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), gusset.SpanContextKey, isolatePanicFlagsCarrier{})
+		var req request
+		err := readContext(ctx, &req)
+		if err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Fatalf("readContext with panicking TraceFlags: got %v, want panic error", err)
+		}
+	})
+}
 
 // Close marks the ticket abandoned and closed under one lock, then waits out
 // its budget. A Wait that enters the lookup in that window must match
@@ -2132,5 +2468,46 @@ func assertFollowingFrameRefused(t *testing.T, payload []byte, dead error, got r
 	}
 	if dead == nil || !strings.Contains(dead.Error(), want) {
 		t.Fatalf("dead = %v; want it to mention %q", dead, want)
+	}
+}
+
+func TestStart_RefusesNilCommand(t *testing.T) {
+	p, err := Start(context.Background(), nil)
+	if p != nil || !errors.Is(err, errNilCommand) {
+		t.Fatalf("Start(ctx, nil) = %v, %v; want nil, %v", p, err, errNilCommand)
+	}
+	//lint:ignore SA1012 intentionally testing nil context guard
+	p, err = Start(nil, nil)
+	if p != nil || !errors.Is(err, gusset.ErrNilContext) {
+		t.Fatalf("Start(nil, nil) = %v, %v; want nil, %v", p, err, gusset.ErrNilContext)
+	}
+}
+
+func TestProc_ZeroValueReturnsErrNilHandle(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		p    *Proc
+	}{
+		{"nil", nil},
+		{"zero", &Proc{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, err := tc.p.Call(ctx, []byte{0}); out != nil || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Call = %v, %v; want nil, ErrNilHandle", out, err)
+			}
+			if id, err := tc.p.Submit(ctx, []byte{0}); id != 0 || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Submit = %d, %v; want 0, ErrNilHandle", id, err)
+			}
+			if out, err := tc.p.Wait(ctx, 1); out != nil || !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Wait = %v, %v; want nil, ErrNilHandle", out, err)
+			}
+			if err := tc.p.Discard(1); !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Discard = %v; want ErrNilHandle", err)
+			}
+			if err := tc.p.Close(); !errors.Is(err, gusset.ErrNilHandle) {
+				t.Fatalf("Close = %v; want ErrNilHandle", err)
+			}
+		})
 	}
 }
