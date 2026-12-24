@@ -49,8 +49,8 @@ read it.
 
 ![Serial and parallel cost against work size](img/crossover.svg)
 
-The same crossover sweep recorded on the Linux VM via `tools/benchrecord`
-(passes the 10% calibration-agreement gate across all four arms):
+The same crossover sweep on the 4-vCPU Linux VM (`bench/results/linux-amd64-vm/transport-after.txt`,
+certified via `tools/benchrecord` and passing the 10% arm calibration tolerance):
 
 ![Serial and parallel cost against work size on the Linux VM](img/vm-crossover.svg)
 
@@ -84,9 +84,11 @@ with concurrency. The recordings do not say why, and this page does not guess.
 transport in its own process. Because Go never destroys an M, a thread count is
 only attributable to the first transport sampled in a process; `tools/benchrecord -fresh-process`
 runs each sample in a fresh OS process (the certified Linux VM `after` and `rawcgo`
-recordings take six independent processes per bar, while earlier darwin and VM
-`before` recordings took one). Read the chart as "bounded against unbounded":
-blocking cgo's count is several times Gusset's regardless of host.
+recordings take six independent processes per bar with 95% confidence intervals,
+while pre-existing single-run recordings are labelled `(n=1)` on the chart until
+re-recorded). Read the chart as "bounded against unbounded": blocking cgo's count
+is several times Gusset's regardless of host. The scaling sweep above, with six
+samples per level, is the better evidence for the before/after comparison.
 
 ![Peak threads at 512 in flight](img/thread-pressure.svg)
 
@@ -99,8 +101,8 @@ blocking cgo's count is several times Gusset's regardless of host.
 | `ThreadScaling` | `bench/seed/go/crossover_test.go` | threads, memory (darwin); threads, memory, wall time (VM) |
 | `ThreadPressure` | `bench/seed/go/crossover_test.go` | peak threads at 512 |
 | `CgoRustNoop`, `CgoCNoop`, `CgoNoopParallel`, `Batch16/256/4096`, `ChannelHop`, `UnbufferedRoundTrip`, `PureGoLoopItem` | `bench/seed/go/ffi_test.go` | none: certified VM file (`seed-micro.txt`) exists, not plotted in the main gallery |
-| `SumSquares` (Go scalar, Go SIMD, Gusset) | `bench/simd_crossover_test.go` | none: certified VM file (`simd-ring-multiversion.txt`) exists, not plotted in the main gallery |
-| `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | none: no committed results file |
+| `SumSquares` (Go scalar, Go SIMD, GussetCopy, GussetZeroCopy) | `bench/simd_crossover_test.go` | generated tables in `docs/choosing.md` and `bench/results/linux-amd64-vm/README.md` (`simd-sse2.txt`, `simd-native.txt`, `simd-ring-multiversion.txt`) |
+| `CompletionTransport` (ring against pipe) | `ring_internal_test.go` | generated table in `bench/results/linux-amd64-vm/README.md` (`completion-transport.txt`) |
 | `CallNoopBare`, `CallNoopTraced` | `handle_internal_test.go` | none: no committed results file |
 | `Plain`, `NoEscape` | `bench/seed/esc/esc_test.go` | none: no committed results file |
 | the r14 two-engine host | `bench/r14/` | none: no committed results file |
@@ -127,6 +129,10 @@ gallery has no chart for one benchmark across builds and GOMAXPROCS values.
 **Archived historical snapshots.** Earlier hand-recorded optimisation-round files
 (`inline-*`, `ring-*`, `waitchan-*`, and pre-ring `simd.txt`) were superseded by
 the certified recordings and moved to `bench/results/linux-amd64-vm/archive/`.
+`simd-sse2.txt`, `simd-native.txt`, `simd-ring-multiversion.txt`, and
+`completion-transport.txt` are certified and rendered as generated tables with
+95% confidence intervals in [`docs/choosing.md`](choosing.md) and
+[`bench/results/linux-amd64-vm/README.md`](../bench/results/linux-amd64-vm/README.md).
 
 **Windows recordings.** `tools/benchrecord` runs natively on Windows (using
 `GetSystemTimes` for CPU idle and Win32 file locking) and `tools/benchplot`
@@ -143,8 +149,8 @@ go run ./tools/benchrecord -out bench/results/windows-amd64/scaling-rawcgo.txt -
 go run ./tools/benchrecord -out bench/results/windows-amd64/scaling-gusset.txt -count 6 -- ./bench/seed/go "^BenchmarkThreadScaling/Gusset$"
 ```
 
-**Never recorded.** `CompletionTransport`, `CallNoopBare`/`CallNoopTraced`, the
-`esc` pair and the r14 host have no committed output at all.
+**Never recorded.** `CallNoopBare`/`CallNoopTraced`, the `esc` pair and the r14
+host have no committed output at all.
 
 **Candidate and baseline recordings in subdirectories.** Baseline recordings for dispatch, deadlines, Discard and Stats sit under [`bench/results/dispatch/`](../bench/results/dispatch/README.md). Coordination overhead profiling and A/B evaluations for candidates R6, R8, R10, R11 and G6–G8 (with R9 profiles) sit under [`bench/results/gp-feat-001/`](../bench/results/gp-feat-001/README.md); R7's records stay on its archived tip, as that README says. Each directory documents its own methodology and is not part of the main comparison gallery.
 

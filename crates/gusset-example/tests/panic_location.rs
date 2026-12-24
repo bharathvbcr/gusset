@@ -70,5 +70,6 @@ fn a_resumed_panic_does_not_inherit_a_handled_panics_location() {
         }
     }
     assert!(h.close().is_ok());
+    // SAFETY: `r` is the pipe read end owned by this test.
     unsafe { libc::close(r) };
 }

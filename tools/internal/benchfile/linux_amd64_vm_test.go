@@ -14,13 +14,16 @@ import (
 // hand-run snapshots live under bench/results/linux-amd64-vm/archive/ and are
 // intentionally excluded from certified provenance claims.
 var activeLinuxVmFiles = []string{
+	"bench/results/linux-amd64-vm/completion-transport.txt",
 	"bench/results/linux-amd64-vm/main-after.txt",
 	"bench/results/linux-amd64-vm/main-before.txt",
 	"bench/results/linux-amd64-vm/scaling-gusset-after.txt",
 	"bench/results/linux-amd64-vm/scaling-gusset-before.txt",
 	"bench/results/linux-amd64-vm/scaling-rawcgo.txt",
 	"bench/results/linux-amd64-vm/seed-micro.txt",
+	"bench/results/linux-amd64-vm/simd-native.txt",
 	"bench/results/linux-amd64-vm/simd-ring-multiversion.txt",
+	"bench/results/linux-amd64-vm/simd-sse2.txt",
 	"bench/results/linux-amd64-vm/threads-gusset-after.txt",
 	"bench/results/linux-amd64-vm/threads-rawcgo.txt",
 	"bench/results/linux-amd64-vm/transport-after.txt",
@@ -47,7 +50,7 @@ func repoRoot(t *testing.T) string {
 func parseProvenanceHeadersOnly(content string) (*benchfile.File, error) {
 	var headerLines []string
 	count, variants := 0, 0
-	for _, line := range strings.Split(content, "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		if strings.HasPrefix(line, "# gusset-bench") {
 			headerLines = append(headerLines, line)
 		}
@@ -145,7 +148,7 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 
 			t.Run("missing_provenance", func(t *testing.T) {
 				var strippedLines []string
-				for _, line := range strings.Split(content, "\n") {
+				for line := range strings.SplitSeq(content, "\n") {
 					if !strings.HasPrefix(line, "# gusset-bench") {
 						strippedLines = append(strippedLines, line)
 					}
@@ -172,7 +175,7 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 
 			t.Run("corrupt_idle_below_floor", func(t *testing.T) {
 				corrupt := content
-				for _, line := range strings.Split(content, "\n") {
+				for line := range strings.SplitSeq(content, "\n") {
 					if strings.HasPrefix(line, "# gusset-bench-cpu-idle-after:") {
 						corrupt = strings.Replace(content, line, "# gusset-bench-cpu-idle-after: 5.0", 1)
 						break
@@ -182,8 +185,67 @@ func TestAdversarial_LinuxVmFilesRejectCorruptedProvenance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Parse failed: %v", err)
 				}
-				if err := f.RequireProvenance(); err == nil || !strings.Contains(err.Error(), "below the") {
-					t.Fatalf("expected 'below the' floor error, got %v", err)
+				if err := f.RequireProvenance(); err == nil {
+					t.Fatalf("RequireProvenance should have rejected idle below floor in %s", rel)
+				} else if !strings.Contains(err.Error(), "below the") {
+					t.Fatalf("Expected 'below the' floor error, got %v", err)
+				}
+			})
+
+			// Attack 4: Remove min-idle floor line
+			t.Run("missing_min_idle_floor", func(t *testing.T) {
+				var strippedLines []string
+				for line := range strings.SplitSeq(content, "\n") {
+					if !strings.HasPrefix(line, "# gusset-bench-min-idle:") {
+						strippedLines = append(strippedLines, line)
+					}
+				}
+				f, err := parseProvenanceHeadersOnly(strings.Join(strippedLines, "\n"))
+				if err != nil {
+					t.Fatalf("Parse failed: %v", err)
+				}
+				if err := f.RequireProvenance(); err == nil {
+					t.Fatalf("RequireProvenance should have rejected missing min-idle floor in %s", rel)
+				} else if !strings.Contains(err.Error(), "does not say what idle floor") {
+					t.Fatalf("Expected 'does not say what idle floor' error, got %v", err)
+				}
+			})
+
+			// Attack 5: Remove cpu-idle-before line
+			t.Run("missing_cpu_idle_before", func(t *testing.T) {
+				var strippedLines []string
+				for line := range strings.SplitSeq(content, "\n") {
+					if !strings.HasPrefix(line, "# gusset-bench-cpu-idle-before:") {
+						strippedLines = append(strippedLines, line)
+					}
+				}
+				f, err := parseProvenanceHeadersOnly(strings.Join(strippedLines, "\n"))
+				if err != nil {
+					t.Fatalf("Parse failed: %v", err)
+				}
+				if err := f.RequireProvenance(); err == nil {
+					t.Fatalf("RequireProvenance should have rejected missing cpu-idle-before in %s", rel)
+				} else if !strings.Contains(err.Error(), "no CPU idle reading") {
+					t.Fatalf("Expected 'no CPU idle reading' error, got %v", err)
+				}
+			})
+
+			// Attack 6: Corrupt cpu-idle-before with non-numeric value
+			t.Run("corrupt_non_numeric_idle", func(t *testing.T) {
+				for line := range strings.SplitSeq(content, "\n") {
+					if strings.HasPrefix(line, "# gusset-bench-cpu-idle-before:") {
+						corrupt := strings.Replace(content, line, "# gusset-bench-cpu-idle-before: notanumber", 1)
+						f, err := parseProvenanceHeadersOnly(corrupt)
+						if err != nil {
+							t.Fatalf("Parse failed: %v", err)
+						}
+						if err := f.RequireProvenance(); err == nil {
+							t.Fatalf("RequireProvenance should have rejected non-numeric idle in %s", rel)
+						} else if !strings.Contains(err.Error(), "no CPU idle reading") {
+							t.Fatalf("Expected 'no CPU idle reading' error, got %v", err)
+						}
+						break
+					}
 				}
 			})
 		})

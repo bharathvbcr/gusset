@@ -44,13 +44,28 @@ func genTree(t *testing.T) (root, pkg string) {
 		}
 		writeFile(t, filepath.Join(pkg, name), data)
 	}
-	// gen.go imports internal/ltostrip, so the tree carries the real package
-	// (not a test double) under the repository's own module path.
+	// gen.go invokes tools/gussetseal -stage (which imports internal/ltostrip),
+	// so the tree carries the real packages (not test doubles) under the
+	// repository's own module path.
 	strip, err := os.ReadFile(filepath.Join("..", "ltostrip", "ltostrip.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(root, "internal", "ltostrip", "ltostrip.go"), strip)
+	sealEntries, err := os.ReadDir(filepath.Join("..", "..", "tools", "gussetseal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range sealEntries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("..", "..", "tools", "gussetseal", e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(root, "tools", "gussetseal", e.Name()), data)
+	}
 	writeFile(t, filepath.Join(root, "go.mod"), []byte("module github.com/bharathvbcr/gusset\n\ngo 1.27\n"))
 	return root, pkg
 }
@@ -165,11 +180,11 @@ func linkDirs(t *testing.T) []string {
 	}
 	const directive = "#cgo !gusset_pkgconfig LDFLAGS:"
 	var dirs []string
-	for _, line := range strings.Split(string(src), "\n") {
+	for line := range strings.SplitSeq(string(src), "\n") {
 		if !strings.HasPrefix(line, directive) {
 			continue
 		}
-		for _, f := range strings.Fields(strings.TrimPrefix(line, directive)) {
+		for f := range strings.FieldsSeq(strings.TrimPrefix(line, directive)) {
 			dir, ok := strings.CutPrefix(f, "-L")
 			if !ok {
 				continue

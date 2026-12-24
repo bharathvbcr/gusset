@@ -29,6 +29,8 @@ fn run(handle: &Handle, read_fd: i32, header: CallHeader, input: &[u8]) -> JobRe
             Ok(v) => v,
             Err(e) => panic!("buf_alloc failed: {}", e),
         };
+        // SAFETY: `buf_alloc` returned a fresh writable buffer of `input.len()` bytes
+        // disjoint from `input`.
         unsafe {
             std::ptr::copy_nonoverlapping(input.as_ptr(), ptr, input.len());
         }
@@ -113,6 +115,7 @@ fn adopter_engine_runs_and_displaces_the_diagnostic_engine() {
                 Err(e) => panic!("buf_get: {e}"),
             };
             assert_eq!(ptr as usize % gusset::BUFFER_ALIGN, 0);
+            // SAFETY: `buf_get` confirmed `ptr` is live for `len` initialized bytes until `buf_free`.
             let got = unsafe { std::slice::from_raw_parts(ptr, len) };
             assert_eq!(got, &[5, 4, 3, 2, 1]);
             assert!(handle.buf_free(id).is_ok());
@@ -180,6 +183,7 @@ fn adopter_engine_runs_and_displaces_the_diagnostic_engine() {
     );
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the pipe read end owned by this test.
     unsafe {
         libc::close(r);
     }

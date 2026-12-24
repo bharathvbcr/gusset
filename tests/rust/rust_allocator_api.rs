@@ -101,6 +101,8 @@ mod on {
             assert!(block.len() >= size);
             assert_eq!(p % BUFFER_ALIGN.max(align), 0, "{size}/{align} misaligned");
             assert_eq!(live(), base + size, "{size} bytes counted once");
+            // SAFETY: `block` was allocated by `BufferAlloc::allocate(layout)` above
+            // and is deallocated once here with the same layout.
             unsafe { BufferAlloc.deallocate(block.cast(), layout) };
             assert_eq!(live(), base, "{size} bytes released");
         }
@@ -109,14 +111,20 @@ mod on {
         let z = Layout::from_size_align(0, 1).must("unwrap");
         let block = BufferAlloc.allocate(z).must("zero-size allocate");
         assert_eq!(live(), base);
+        // SAFETY: `block` was returned by `BufferAlloc::allocate(z)` above and is
+        // deallocated with the same zero-sized layout `z`.
         unsafe { BufferAlloc.deallocate(block.cast(), z) };
         assert_eq!(live(), base);
 
         // Zeroed memory is zeroed.
         let l = Layout::from_size_align(8192, 1).must("unwrap");
         let block = BufferAlloc.allocate_zeroed(l).must("zeroed");
+        // SAFETY: `allocate_zeroed(l)` succeeded and returned at least 8192
+        // zero-initialized readable bytes.
         let bytes = unsafe { std::slice::from_raw_parts(block.cast::<u8>().as_ptr(), 8192) };
         assert!(bytes.iter().all(|&b| b == 0));
+        // SAFETY: `block` was allocated by `BufferAlloc::allocate_zeroed(l)` above
+        // and is deallocated once here with the same layout `l`.
         unsafe { BufferAlloc.deallocate(block.cast(), l) };
 
         // Grow / shrink keep the live total equal to the current capacity and
@@ -198,6 +206,8 @@ mod on {
                 "len {len}: the buffer must be the engine's allocation, not a copy"
             );
             assert_eq!(ptr as usize % BUFFER_ALIGN, 0);
+            // SAFETY: `buf_get(id)` returned a valid pointer to `got_len` initialized
+            // bytes owned by the handle until `buf_free(id)` below.
             let bytes = unsafe { std::slice::from_raw_parts(ptr, got_len) };
             assert!(
                 bytes.iter().copied().eq(pattern(len, seed)),
@@ -226,6 +236,8 @@ mod on {
         match h.take(t).must("take") {
             JobResult::Buffer(id) => {
                 let (ptr, n) = h.buf_get(id).must("buf_get");
+                // SAFETY: `buf_get(id)` returned a valid pointer to `n` initialized
+                // bytes owned by the handle until `buf_free(id)` below.
                 let bytes = unsafe { std::slice::from_raw_parts(ptr, n) };
                 assert!(bytes.iter().copied().eq(pattern(200_000, 0x33)));
                 h.buf_free(id).must("free");
@@ -316,6 +328,8 @@ mod on {
             );
             let (ptr, n) = h.buf_get(id).must("buf_get");
             assert_eq!(n, len);
+            // SAFETY: `buf_get(id)` returned a valid pointer to `n` initialized
+            // bytes owned by the handle until `buf_free(id)` below.
             let bytes = unsafe { std::slice::from_raw_parts(ptr, n) };
             assert!(
                 bytes.iter().copied().eq(pattern(len, seed)),
@@ -337,6 +351,7 @@ mod on {
         }
         h.close().must("close");
         drop(h);
+        // SAFETY: `r` is the test-owned pipe read end closed once here.
         unsafe { libc::close(r) };
         assert_eq!(live(), base, "outputs of a closed handle must be freed");
     }
@@ -354,6 +369,7 @@ mod on {
         stress(&h, r);
         h.close().must("close");
         drop(h);
+        // SAFETY: `r` is the test-owned pipe read end closed once here.
         unsafe { libc::close(r) };
 
         adoption_after_close();

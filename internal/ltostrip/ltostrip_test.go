@@ -3,6 +3,8 @@ package ltostrip
 import (
 	"bytes"
 	"context"
+	"debug/elf"
+	"debug/macho"
 	"debug/pe"
 	"encoding/binary"
 	"fmt"
@@ -455,5 +457,194 @@ func TestCOFFObjectSectionsAndDefinedGlobals(t *testing.T) {
 	// Truncated COFF must fail, not report clean.
 	if _, err := ObjectSections(obj[:30]); err == nil {
 		t.Error("truncated COFF object was accepted")
+	}
+}
+
+// syntheticELF64 builds a minimal valid little-endian 64-bit ELF relocatable
+// object containing one extra section with the given name and type.
+func syntheticELF64(secName string, secType elf.SectionType) []byte {
+	shstrtab := []byte("\x00.shstrtab\x00" + secName + "\x00")
+	nameOff := uint32(len("\x00.shstrtab\x00"))
+	secData := []byte{1, 2, 3, 4}
+
+	const ehdrSize = 64
+	const shdrSize = 64
+	shstrOff := uint64(ehdrSize)
+	dataOff := shstrOff + uint64(len(shstrtab))
+	// Align section header table to 8 bytes.
+	shoff := (dataOff + uint64(len(secData)) + 7) &^ 7
+
+	buf := make([]byte, shoff+3*shdrSize)
+	// ELF header
+	copy(buf[0:4], "\x7fELF")
+	buf[4] = byte(elf.ELFCLASS64)
+	buf[5] = byte(elf.ELFDATA2LSB)
+	buf[6] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(buf[16:18], uint16(elf.ET_REL))
+	binary.LittleEndian.PutUint16(buf[18:20], uint16(elf.EM_X86_64))
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(elf.EV_CURRENT))
+	binary.LittleEndian.PutUint64(buf[40:48], shoff)
+	binary.LittleEndian.PutUint16(buf[52:54], ehdrSize)
+	binary.LittleEndian.PutUint16(buf[58:60], shdrSize)
+	binary.LittleEndian.PutUint16(buf[60:62], 3) // 3 section headers: null, .shstrtab, secName
+	binary.LittleEndian.PutUint16(buf[62:64], 1) // shstrndx = 1
+
+	copy(buf[shstrOff:], shstrtab)
+	copy(buf[dataOff:], secData)
+
+	// Section 1: .shstrtab
+	s1 := buf[shoff+shdrSize:]
+	binary.LittleEndian.PutUint32(s1[0:4], 1)
+	binary.LittleEndian.PutUint32(s1[4:8], uint32(elf.SHT_STRTAB))
+	binary.LittleEndian.PutUint64(s1[24:32], shstrOff)
+	binary.LittleEndian.PutUint64(s1[32:40], uint64(len(shstrtab)))
+
+	// Section 2: secName
+	s2 := buf[shoff+2*shdrSize:]
+	binary.LittleEndian.PutUint32(s2[0:4], nameOff)
+	binary.LittleEndian.PutUint32(s2[4:8], uint32(secType))
+	binary.LittleEndian.PutUint64(s2[24:32], dataOff)
+	binary.LittleEndian.PutUint64(s2[32:40], uint64(len(secData)))
+
+	return buf
+}
+
+// syntheticMachO64 builds a minimal valid little-endian 64-bit Mach-O object
+// with one LC_SEGMENT_64 carrying segName and optional secName (empty means
+// Nsect == 0).
+func syntheticMachO64(segName, secName string) []byte {
+	const (
+		hdrSize = 32
+		segSize = 72
+		secSize = 80
+	)
+	nsect := uint32(0)
+	cmdSize := uint32(segSize)
+	if secName != "" {
+		nsect = 1
+		cmdSize += secSize
+	}
+	buf := make([]byte, hdrSize+cmdSize)
+	binary.LittleEndian.PutUint32(buf[0:4], macho.Magic64)
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(macho.CpuAmd64))
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(macho.TypeObj))
+	binary.LittleEndian.PutUint32(buf[16:20], 1)       // Ncmd
+	binary.LittleEndian.PutUint32(buf[20:24], cmdSize) // Cmdsz
+
+	seg := buf[hdrSize:]
+	binary.LittleEndian.PutUint32(seg[0:4], uint32(macho.LoadCmdSegment64))
+	binary.LittleEndian.PutUint32(seg[4:8], cmdSize)
+	copy(seg[8:24], segName)
+	binary.LittleEndian.PutUint32(seg[64:68], nsect)
+
+	if secName != "" {
+		sec := seg[segSize:]
+		copy(sec[0:16], secName)
+		copy(sec[16:32], segName)
+	}
+	return buf
+}
+
+func TestObjectSections_AllDisallowedVariants(t *testing.T) {
+	elfCases := []struct {
+		name    string
+		secName string
+		secType elf.SectionType
+	}{
+		{"llvm.lto", ".llvm.lto", elf.SHT_PROGBITS},
+		{"gnu.lto_", ".gnu.lto_.inline.1", elf.SHT_PROGBITS},
+		{"gnu.debuglto_", ".gnu.debuglto_.debug_info", elf.SHT_PROGBITS},
+		{"llvmbc", ".llvmbc", elf.SHT_PROGBITS},
+		{"llvmcmd", ".llvmcmd", elf.SHT_PROGBITS},
+		{"SHT_LLVM_LTO", ".custom_lto", shtLLVMLTO},
+	}
+	for _, tc := range elfCases {
+		t.Run("elf/"+tc.name, func(t *testing.T) {
+			got, err := ObjectSections(syntheticELF64(tc.secName, tc.secType))
+			if err != nil || !slices.Equal(got, []string{tc.secName}) {
+				t.Errorf("ObjectSections(%s) = %v, %v; want [%s]", tc.name, got, err, tc.secName)
+			}
+		})
+	}
+
+	machoCases := []struct {
+		name    string
+		segName string
+		secName string
+		want    string
+	}{
+		{"__LLVM,__bitcode", "__LLVM", "__bitcode", "__LLVM,__bitcode"},
+		{"__GNU_LTO,__lto", "__GNU_LTO", "__lto", "__GNU_LTO,__lto"},
+	}
+	for _, tc := range machoCases {
+		t.Run("macho/"+tc.name, func(t *testing.T) {
+			got, err := ObjectSections(syntheticMachO64(tc.segName, tc.secName))
+			if err != nil || !slices.Equal(got, []string{tc.want}) {
+				t.Errorf("ObjectSections(%s) = %v, %v; want [%s]", tc.name, got, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("macho/empty___LLVM", func(t *testing.T) {
+		if _, err := ObjectSections(syntheticMachO64("__LLVM", "")); err == nil || !strings.Contains(err.Error(), "empty LTO segment __LLVM") {
+			t.Errorf("empty __LLVM segment: err = %v; want empty LTO segment error", err)
+		}
+	})
+}
+
+func TestStripObject_RemovesLTOAndPreservesGlobals(t *testing.T) {
+	dir := t.TempDir()
+	in := object(t, dir, "obj", "obj_sym", true)
+	before := read(t, in)
+	out := filepath.Join(dir, "stripped.o")
+
+	res, err := StripObject(context.Background(), in, out)
+	if err != nil {
+		t.Fatalf("StripObject: %v", err)
+	}
+	if res.Members != 1 || res.Stripped != 1 || res.Tool == "" || len(res.Removed) == 0 {
+		t.Errorf("Result = %+v; want 1 member, 1 stripped, non-empty tool and removed", res)
+	}
+	if secs, err := ObjectSections(read(t, out)); err != nil || len(secs) != 0 {
+		t.Errorf("stripped object still has sections %v (err=%v)", secs, err)
+	}
+	if !bytes.Equal(read(t, in), before) {
+		t.Error("StripObject modified its input when writing a separate output")
+	}
+	wasGlobals, _ := definedGlobals(before)
+	nowGlobals, _ := definedGlobals(read(t, out))
+	if !slices.Equal(wasGlobals, nowGlobals) || len(nowGlobals) == 0 {
+		t.Errorf("globals changed: before=%v after=%v", wasGlobals, nowGlobals)
+	}
+
+	// Idempotent in-place: second call needs no objcopy.
+	t.Setenv("OBJCOPY", filepath.Join(dir, "no-such-objcopy"))
+	cleanBefore := read(t, out)
+	res2, err := StripObject(context.Background(), out, out)
+	if err != nil || res2.Stripped != 0 || res2.Tool != "" {
+		t.Fatalf("second StripObject = %+v, %v; want no-op with no tool", res2, err)
+	}
+	if !bytes.Equal(read(t, out), cleanBefore) {
+		t.Error("no-op StripObject changed the object")
+	}
+}
+
+func TestStripObject_VerifiesWhatTheToolDid(t *testing.T) {
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatalf("no true(1) on PATH: %v", err)
+	}
+	dir := t.TempDir()
+	in := object(t, dir, "obj", "obj_sym", true)
+	out := filepath.Join(dir, "out.o")
+	if err := os.WriteFile(out, []byte("previous"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OBJCOPY", truePath)
+	if _, err := StripObject(context.Background(), in, out); err == nil || !strings.Contains(err.Error(), "still has") {
+		t.Fatalf("StripObject with a tool that removes nothing: err = %v; want a 'still has' refusal", err)
+	}
+	if got := string(read(t, out)); got != "previous" {
+		t.Errorf("a refused StripObject replaced the output: %q", got)
 	}
 }

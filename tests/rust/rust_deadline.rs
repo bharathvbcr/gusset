@@ -125,6 +125,7 @@ fn a_deadline_stops_a_multi_unit_job_between_units() {
     );
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -161,5 +162,6 @@ fn an_expired_deadline_never_enters_the_engine() {
     );
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
