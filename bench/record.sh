@@ -79,11 +79,18 @@
 #   nothing) would otherwise be assembled as an empty section behind a header
 #   that says it ran.
 #
-# Two optional environment variables, both off by default:
+# Three optional environment variables, all off by default:
 #
-#   RECORD_CPU       passed to -cpu (e.g. 2,3,4,8). Each benchmark runs once per
-#                    GOMAXPROCS value and carries it as its -N name suffix.
-#   RECORD_VARIANTS  space-separated NAME=DIR pairs: builds of the same
+#   RECORD_CPU          passed to -cpu (e.g. 2,3,4,8). Each benchmark runs once per
+#                       GOMAXPROCS value and carries it as its -N name suffix.
+#   RECORD_ISOLATE_REPS set to 1 to run each repetition of each arm in its own
+#                       fresh `-count=1` process instead of passing `-count=COUNT`
+#                       to a single process. Used by `BenchmarkThreadPressure` so
+#                       Go's non-shrinking OS thread pool never leaks threads from
+#                       one repetition into the next. Cannot be combined with
+#                       `RECORD_VARIANTS` (which already runs `-count=1` per round)
+#                       or `cargo:` arms.
+#   RECORD_VARIANTS     space-separated NAME=DIR pairs: builds of the same
 #                    benchmarks to compare, one checkout each, with DIR in place
 #                    of RECORD_DIR. COUNT becomes a number of rounds, and each
 #                    round runs every arm once (-count=1) in every variant.
@@ -117,12 +124,21 @@ RECORD_VARIANTS=${RECORD_VARIANTS:-}
 RECORD_VARIANT_GO=${RECORD_VARIANT_GO:-}
 RECORD_VARIANT_RUST=${RECORD_VARIANT_RUST:-}
 RECORD_ISOLATE_COUNT=${RECORD_ISOLATE_COUNT:-0}
+RECORD_ISOLATE_REPS=${RECORD_ISOLATE_REPS:-}
 
 # Checked before the lock is taken, so a typo costs nothing and the previous
 # results file is never at risk. A COUNT of 0 or a non-number used to skip the
 # variant loop entirely and move a header-only file over the last good one.
 if ! printf '%s\n' "$COUNT" | grep -Eq '^[1-9][0-9]*$'; then
 	echo "record: COUNT '$COUNT' is not a positive integer" >&2
+	exit 2
+fi
+if [ -n "$RECORD_ISOLATE_REPS" ] && [ "$RECORD_ISOLATE_REPS" != "1" ]; then
+	echo "record: RECORD_ISOLATE_REPS '$RECORD_ISOLATE_REPS' must be empty or 1" >&2
+	exit 2
+fi
+if [ -n "$RECORD_ISOLATE_REPS" ] && [ -n "$RECORD_VARIANTS" ]; then
+	echo "record: RECORD_ISOLATE_REPS=1 cannot be combined with RECORD_VARIANTS (variant mode already runs one process per round)" >&2
 	exit 2
 fi
 for a in "$@"; do
@@ -142,6 +158,10 @@ for a in "$@"; do
 		fi
 		if [ "$RECORD_ISOLATE_COUNT" = "1" ]; then
 			echo "record: arm '$a': a cargo arm cannot be combined with RECORD_ISOLATE_COUNT=1" >&2
+			exit 2
+		fi
+		if [ -n "$RECORD_ISOLATE_REPS" ]; then
+			echo "record: arm '$a': a cargo arm cannot be run with RECORD_ISOLATE_REPS=1" >&2
 			exit 2
 		fi
 		;;
@@ -900,15 +920,15 @@ if [ -z "$RECORD_VARIANTS" ]; then
 		if [ "$n" -gt 1 ]; then
 			require_exclusive "between arms, before $arm"
 		fi
-		if [ "$RECORD_ISOLATE_COUNT" = "1" ]; then
+		if [ "$RECORD_ISOLATE_COUNT" = "1" ] || [ "$RECORD_ISOLATE_REPS" = "1" ]; then
 			: > "$TMP/arm.$n"
-			iter=0
-			while [ "$iter" -lt "$COUNT" ]; do
-				iter=$((iter + 1))
-				if [ "$iter" -gt 1 ]; then
-					require_exclusive "between isolated runs, before run $iter/$COUNT of $arm"
+			rep=0
+			while [ "$rep" -lt "$COUNT" ]; do
+				rep=$((rep + 1))
+				if [ "$rep" -gt 1 ]; then
+					require_exclusive "between isolated repetitions, before rep $rep/$COUNT of $arm"
 				fi
-				echo "record: arm $n/$# (isolated $iter/$COUNT) — $arm"
+				echo "record: arm $n/$# rep $rep/$COUNT (isolated) — $arm"
 				run_arm "$RECORD_DIR" "$arm" 1
 				cat "$TMP/run" >> "$TMP/arm.$n"
 			done
@@ -1020,6 +1040,9 @@ require_idle "after the last arm" "$IDLE_AFTER"
 	echo "# gusset-bench-count: $COUNT"
 	if [ "$RECORD_ISOLATE_COUNT" = "1" ]; then
 		echo "# gusset-bench-isolate-count: yes"
+	fi
+	if [ "$RECORD_ISOLATE_REPS" = "1" ]; then
+		echo "# gusset-bench-isolated-reps: yes"
 	fi
 	echo "# gusset-bench-cpu: ${RECORD_CPU:-default}"
 	if [ -n "$RECORD_VARIANTS" ]; then
