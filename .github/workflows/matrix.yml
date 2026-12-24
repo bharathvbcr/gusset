@@ -79,7 +79,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          RUSTFLAGS="-D rust-2024-compatibility" cargo check --locked --workspace --all-targets
 
       - name: Build Rust static library
         run: cargo build --locked --release
@@ -117,6 +116,14 @@ jobs:
           rm -f err.txt
           echo "panic=abort profile override correctly refused with R2 error"
 
+      # The tarball crates.io would get must build on its own, outside this
+      # workspace. Uploads nothing.
+      - name: Verify crates.io package dry-run
+        run: |
+          set -euo pipefail
+          cargo package --locked --list -p gusset
+          cargo publish --locked --dry-run -p gusset
+
       # examples/uniffi_bindgen_go/rust declares its own [workspace], so the
       # `--workspace` runs above never build it. Without this step a change that
       # stopped lib.rs compiling against gusset, or altered the wire bytes in
@@ -127,7 +134,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets -- -D warnings
-          RUSTFLAGS="-D rust-2024-compatibility" cargo check --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets
           cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 
       # The golden bytes above tie each half to a file, not to each other. This
@@ -161,6 +167,20 @@ jobs:
           go vet ./...
           go test -timeout 10m ./...
           go run ./tools/ci/cigate test-filtered -- go test -run SIMD -count=1 ./bench
+
+      # Tool CLI contract tests run with GOWORK=off and -count=1 so parent
+      # workspace files or cached test results never hide exit-code regressions,
+      # and any skipped compiled-binary test fails the job.
+      - name: Tool CLI contract tests
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          GOWORK=off go test -count=1 -v ./tools/... | tee tools.txt
+          # gussetvet is its own module, so ./tools/... above does not reach it.
+          GOWORK=off go -C tools/gussetvet test -count=1 -v ./... | tee -a tools.txt
+          if grep -q -- '--- SKIP' tools.txt; then
+            echo "::error::a tool test skipped"; exit 1
+          fi
 
       # bench/record.sh is the one way a benchmark figure is recorded, and its
       # guards (the lock and its takeover, signal cleanup, the zero-row and COUNT
@@ -405,6 +425,10 @@ jobs:
       - name: Cargo Deny
         if: success() || failure()
         run: tools/ci/lint.sh cargo-deny
+
+      - name: ShellCheck
+        if: success() || failure()
+        run: tools/ci/lint.sh shellcheck
 
       # DevCouncil 7-layer specification schema and strictness gate. Builds the
       # pinned devcouncil CLI from bharathvbcr/DevCouncil against this checkout
@@ -658,7 +682,7 @@ jobs:
         run: |
           set -euo pipefail
           set -o pipefail
-          go test -count=1 -v ./tools/gussetseal | tee seal.txt
+          GOWORK=off go test -count=1 -v ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
             echo "::error::a gussetseal test skipped"; exit 1
           fi
@@ -761,7 +785,7 @@ jobs:
         run: |
           set -euo pipefail
           set -o pipefail
-          go test -count=1 -v ./tools/gussetseal | tee seal.txt
+          GOWORK=off go test -count=1 -v ./tools/gussetseal | tee seal.txt
           if grep -q -- '--- SKIP' seal.txt; then
             echo "::error::a gussetseal test skipped"; exit 1
           fi
@@ -1338,7 +1362,6 @@ jobs:
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: '1.100.1'
-
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:

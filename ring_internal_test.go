@@ -11,18 +11,16 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 // rawRingHandle opens a one-worker handle with a completion ring, outside
 // the Handle machinery, so a test can hold completions unread.
-func rawRingHandle(t *testing.T) (unsafe.Pointer, ffi.Ring, *os.File) {
+func rawRingHandle(t *testing.T) (ffi.Handle, ffi.Ring, *os.File) {
 	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -47,7 +45,7 @@ func rawRingHandle(t *testing.T) (unsafe.Pointer, ffi.Ring, *os.File) {
 	}
 	t.Cleanup(func() {
 		_ = ffi.HandleClose(h)
-		ffi.RingRelease(ring.Owner)
+		ring.Release()
 		_ = r.Close()
 	})
 	return h, ring, r
@@ -73,12 +71,8 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 	if ring.Capacity != 2 {
 		t.Fatalf("capacity %d, want 2 (pool 1 rounded up)", ring.Capacity)
 	}
-	overflow := (*uint64)(unsafe.Add(ring.Shared, ffi.RingOffOverflow))
-	slotSeq := func(i uintptr) uint64 {
-		return atomic.LoadUint64((*uint64)(unsafe.Add(ring.Slots, i*ffi.RingSlotBytes)))
-	}
 	var want []uint64
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		tk, err := ffi.Submit(h, inlineEcho, []byte{0, byte(i)}, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -86,13 +80,15 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 		want = append(want, tk)
 		switch i {
 		case 0, 1:
-			eventually(t, "ring publish", func() bool { return slotSeq(uintptr(i)) == uint64(i)+1 })
+			eventually(t, "ring publish", func() bool { return ring.SlotSequence(uint64(i)) == uint64(i)+1 })
 		case 2:
-			eventually(t, "overflow", func() bool { return atomic.LoadUint64(overflow) == 1 })
+			eventually(t, "overflow", func() bool { return ring.Overflow() == 1 })
 		}
 	}
 	tr := newTicketReader(r)
-	tr.attachRing(ring)
+	if err := tr.attachRing(ring); err != nil {
+		t.Fatal(err)
+	}
 	for i, tk := range want {
 		got, data, inline, err := tr.next()
 		if err != nil {
@@ -113,8 +109,10 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 	h, ring, r := rawRingHandle(t)
 	tr := newTicketReader(r)
-	tr.attachRing(ring)
-	for round := 0; round < 3; round++ {
+	if err := tr.attachRing(ring); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 3 {
 		type res struct {
 			t   uint64
 			err error
@@ -125,8 +123,7 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 			tk, _, _, err := tr.next()
 			done <- res{tk, err}
 		}()
-		waiting := (*uint32)(unsafe.Add(ring.Shared, ffi.RingOffWaiting))
-		eventually(t, "reader to announce it is parking", func() bool { return atomic.LoadUint32(waiting) == 1 })
+		eventually(t, "reader to announce it is parking", func() bool { return ring.Waiting() == 1 })
 		time.Sleep(time.Millisecond) // let it reach the netpoller
 		tk, err := ffi.Submit(h, inlineEcho, []byte{0}, 0)
 		if err != nil {
@@ -177,17 +174,17 @@ func TestPipeOnlyAndRingTransportsAgree(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (h.state.ring.Owner != nil) != (len(opts) == 0) {
+		if h.state.ring.Attached() != (len(opts) == 0) {
 			t.Fatal("withPipeOnly did not control the ring")
 		}
 		ctx := context.Background()
 		var wg sync.WaitGroup
 		errs := make(chan error, 16)
-		for g := 0; g < 16; g++ {
+		for g := range 16 {
 			wg.Add(1)
 			go func(g int) {
 				defer wg.Done()
-				for i := 0; i < 300; i++ {
+				for i := range 300 {
 					n := 1 + (g*31+i)%80 // both sides of the 48-byte inline limit
 					in := bytes.Repeat([]byte{byte(g + 1)}, n)
 					in[0] = 0
@@ -247,7 +244,7 @@ func TestSpinBudgetFollowsRecentCompletionGaps(t *testing.T) {
 	// figure's share (10 us), and one undisturbed attempt must land within
 	// 20 us. A wrong weight misses the window on every attempt.
 	var moved time.Duration
-	for attempt := 0; attempt < 1000; attempt++ {
+	for range 1000 {
 		tr = &ticketReader{}
 		tr.completed()
 		tr.lastTicket = time.Now().Add(-80 * time.Microsecond)
@@ -278,20 +275,19 @@ func TestCloseWhileReaderIsParkedOnTheRing(t *testing.T) {
 	spin := []byte{11, 0, 0, 0, 0}
 	binary.LittleEndian.PutUint32(spin[1:], 2_000_000) // a few ms
 	base := runtime.NumGoroutine()
-	for round := 0; round < 40; round++ {
+	for round := range 40 {
 		h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if h.state.ring.Owner == nil {
+		if !h.state.ring.Attached() {
 			t.Fatal("no ring attached")
 		}
 		ctx := context.Background()
 		if _, err := h.Call(ctx, []byte{0}); err != nil {
 			t.Fatal(err)
 		}
-		waiting := (*uint32)(unsafe.Add(h.state.ring.Shared, ffi.RingOffWaiting))
-		eventually(t, "reader to park", func() bool { return atomic.LoadUint32(waiting) == 1 })
+		eventually(t, "reader to park", func() bool { return h.state.ring.Waiting() == 1 })
 
 		var waitErr chan error
 		if round%2 == 1 {

@@ -27,7 +27,7 @@
 //! The layout is part of the C ABI and is spelled out in `gusset.h`
 //! (`GUSSET_RING_*`); `tests/rust/constants_match.rs` checks the offsets.
 
-use super::sync::{fence, AtomicU32, AtomicU64, Ordering};
+use super::sync::{AtomicU32, AtomicU64, Ordering, fence};
 
 use super::INLINE_RECORD_MAX;
 
@@ -439,10 +439,9 @@ mod kani_proofs {
         assert_eq!(r.slots[idx].seq.load(Ordering::Relaxed), slot_seq);
     }
 }
-
 #[cfg(all(test, loom))]
 mod loom_tests {
-    use super::super::sync::{fence, Arc, AtomicBool, AtomicUsize, Ordering};
+    use super::super::sync::{Arc, AtomicBool, AtomicUsize, Ordering, fence};
     use super::*;
 
     fn rec(t: u64) -> [u8; 8] {
@@ -452,8 +451,8 @@ mod loom_tests {
     /// Deterministic model check of the Dekker park handshake between Rust's
     /// `try_publish` + `take_waiter` and Go's `waitRing` (`ticket_reader.go`).
     ///
-    /// Go's `atomic.SwapUint32(waiting, 1)` emits `SWPALW` on ARM64 (RCsc
-    /// sequentially consistent swap), modeled here as `swap(1, AcqRel)` plus
+    /// Go's `atomic.OrUint32(waiting, 1)` emits `LDSETALW` on ARM64 (RCsc
+    /// sequentially consistent RMW), modeled here as `fetch_or(1, AcqRel)` plus
     /// `fence(SeqCst)` before reading the slot sequence (`ringReady`).
     /// Weakening `fence(Ordering::SeqCst)` in `Ring::take_waiter` allows
     /// StoreLoad reordering and fails this test deterministically.
@@ -475,7 +474,7 @@ mod loom_tests {
 
             // Reader (Go's waitRing): announce waiting with an AcqRel swap
             // and sequential-consistency barrier, then re-check the ring.
-            r.shared().waiting.swap(1, Ordering::AcqRel);
+            r.shared().waiting.fetch_or(1, Ordering::AcqRel);
             fence(Ordering::SeqCst);
             let parks = r.slots[0].seq.load(Ordering::Acquire) != 1;
             let took = if parks {
@@ -484,11 +483,11 @@ mod loom_tests {
                 if producer.join().is_err() {
                     panic!("producer panicked");
                 }
-                r.shared().waiting.swap(0, Ordering::AcqRel) == 0
+                r.shared().waiting.swap(0, Ordering::AcqRel) & 1 == 0
             } else {
                 // Reader observed the completion and skips parking, clearing
                 // `waiting` concurrently with the producer's `take_waiter`.
-                let took = r.shared().waiting.swap(0, Ordering::AcqRel) == 0;
+                let took = r.shared().waiting.swap(0, Ordering::AcqRel) & 1 == 0;
                 if producer.join().is_err() {
                     panic!("producer panicked");
                 }
@@ -589,7 +588,7 @@ mod loom_tests {
 
             // Reader checks overflowPending() after announcing waiting, as in
             // Go's waitRing.
-            r.shared().waiting.swap(1, Ordering::AcqRel);
+            r.shared().waiting.fetch_or(1, Ordering::AcqRel);
             fence(Ordering::SeqCst);
             let ov = r.shared().overflow.load(Ordering::Acquire);
             if ov > 0 {

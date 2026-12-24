@@ -16,7 +16,7 @@
 #[path = "../../../tests/rust/common/mod.rs"]
 mod common;
 
-use common::{make_pipe, Must};
+use common::{Must, make_pipe};
 use gusset::pool::Handle;
 
 /// True when `write_fd` is still the write end of the pipe whose read end is

@@ -30,7 +30,7 @@ func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error) {
 }
 
 func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
-	if len(in) <= inlineResultBytes {
+	if len(in) <= MaxInlineBytes {
 		ticket, err := s.submitInput(ctx, in, nil, 0)
 		if err != nil {
 			return nil, err
@@ -40,7 +40,7 @@ func (s *handleState) call(ctx context.Context, in []byte) ([]byte, error) {
 	return s.callSpill(ctx, in)
 }
 
-// callSpill handles synchronous Call inputs above inlineResultBytes (4 KiB) up
+// callSpill handles synchronous Call inputs above MaxInlineBytes (4 KiB) up
 // to MaxBufferBytes by allocating a temporary Rust buffer via ffi.BufAlloc,
 // copying in on the Go goroutine under cgoMu.RLock (R16), submitting by buffer
 // ID, waiting for the result, and freeing the temporary buffer without creating
@@ -76,12 +76,12 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 		s.releaseBudget(charge)
 		return nil, errHandlePoisoned
 	}
-	bufID, slice, err := ffi.BufAlloc(s.ptr, n)
+	bufID, slice, err := bufAllocFn(s.ptr, n)
 	if err != nil {
 		s.cgoMu.RUnlock()
 		s.releaseBudget(charge)
-		if errors.Is(err, ErrPoisoned) {
-			s.poisoned.Store(true)
+		if errors.Is(err, ErrPanic) || errors.Is(err, ErrPoisoned) {
+			s.latchPoisoned()
 		}
 		return nil, err
 	}
@@ -221,7 +221,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	if spillBufID != 0 {
 		bufferID = spillBufID
 	} else if buf == nil {
-		if len(raw) > inlineResultBytes {
+		if len(raw) > MaxInlineBytes {
 			return 0, ErrInputTooLarge
 		}
 		rawInput = raw
@@ -255,7 +255,7 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 			// *Buffer escape, which boxed every Submit input on the heap
 			// (SubmitWait 2 -> 3 allocs/op).
 			data := v.data
-			if len(data) > inlineResultBytes {
+			if len(data) > MaxInlineBytes {
 				return 0, errBufferInputTooLarge
 			}
 			rawInput = data
@@ -278,10 +278,18 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 	// Acquire semaphore slot and enforce maxUncollected backpressure without
 	// holding a pool permit across an unbounded uncollected wait. stopCh closes
 	// on handle close, poison, or completion-reader exit.
+	//
+	// woken is set once this submitter has taken the one uncollectedCh signal.
+	// If its context then ends before it is admitted, it passes the signal on:
+	// the slot is still free, and no later claim may come to wake the next one.
+	woken := false
 	for {
 		select {
 		case s.sem <- struct{}{}:
 		case <-ctx.Done():
+			if woken {
+				s.passOnUncollected()
+			}
 			return 0, ctx.Err()
 		case <-s.stopCh:
 			if s.closed.Load() || s.drainExited.Load() {
@@ -294,6 +302,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 		// If the context is already cancelled or expired, fail fast and release permit.
 		if err := ctx.Err(); err != nil {
 			<-s.sem
+			if woken {
+				s.passOnUncollected()
+			}
 			return 0, err
 		}
 
@@ -341,7 +352,14 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 			}
 			select {
 			case <-s.uncollectedCh:
+				woken = true
 			case <-ctx.Done():
+				// woken here means an earlier signal was spent on a slot that
+				// another submitter took first, so there may be none to pass on;
+				// a spare signal only makes one parked submitter look again.
+				if woken {
+					s.passOnUncollected()
+				}
 				return 0, fmt.Errorf("%w: %w", ErrTooManyUncollected, ctx.Err())
 			case <-s.stopCh:
 				if s.closed.Load() || s.drainExited.Load() {

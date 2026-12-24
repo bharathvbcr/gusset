@@ -18,14 +18,13 @@ fn main() {
     // CARGO_CFG_PANIC; crates/gusset/src/lib.rs holds the authoritative
     // `#[cfg(not(panic = "unwind"))]` compile_error! gate.
     // Kani compiles harnesses with -C panic=abort for formal verification only.
-    if env::var_os("CARGO_CFG_KANI").is_none() {
-        if let Ok(panic_strategy) = env::var("CARGO_CFG_PANIC") {
-            if panic_strategy != "unwind" {
-                panic!(
-                    "gusset requires panic = 'unwind'. Found panic = '{panic_strategy}', which disables the panic firewall (R2)."
-                );
-            }
-        }
+    if env::var_os("CARGO_CFG_KANI").is_none()
+        && let Ok(panic_strategy) = env::var("CARGO_CFG_PANIC")
+        && panic_strategy != "unwind"
+    {
+        panic!(
+            "gusset requires panic = 'unwind'. Found panic = '{panic_strategy}', which disables the panic firewall (R2)."
+        );
     }
 
     // `std::alloc::Allocator` is always available under `rust-version = "1.100"`.

@@ -1,6 +1,6 @@
 //! Completion records: building, writing and publishing them (I4).
 
-use super::{lock_recover, ring, sys, Handle, JobResult};
+use super::{Handle, JobResult, lock_recover, ring, sys};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 

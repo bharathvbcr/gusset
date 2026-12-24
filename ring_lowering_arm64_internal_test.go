@@ -11,24 +11,23 @@ import (
 	"testing"
 )
 
-// waitRingSwapLine returns the ticket_reader.go line of waitRing's
-// `atomic.OrUint32(waiting, 1)` (or `atomic.SwapUint32(waiting, 1)`), the
-// acquire-release RMW the park handshake depends on.
-func waitRingSwapLine(src string) (int, error) {
+// orWaitingLine returns the internal/ffi/ffi.go line of Ring.OrWaiting's
+// atomic.OrUint32, the acquire-release RMW the park handshake depends on.
+func orWaitingLine(src string) (int, error) {
 	in := false
 	for i, l := range strings.Split(src, "\n") {
-		if strings.HasPrefix(l, "func (tr *ticketReader) waitRing(") {
+		if strings.HasPrefix(l, "func (r *Ring) OrWaiting(") {
 			in = true
 			continue
 		}
 		if in && strings.HasPrefix(l, "}") {
 			break
 		}
-		if in && (strings.Contains(l, "atomic.OrUint32(waiting, 1)") || strings.Contains(l, "atomic.SwapUint32(waiting, 1)")) {
+		if in && strings.Contains(l, "atomic.OrUint32(") {
 			return i + 1, nil
 		}
 	}
-	return 0, fmt.Errorf("ticket_reader.go: waitRing has no `atomic.OrUint32(waiting, 1)` or `atomic.SwapUint32(waiting, 1)` line")
+	return 0, fmt.Errorf("ffi.go: Ring.OrWaiting has no atomic.OrUint32 line")
 }
 
 // TestWaitRing_ARM64Lowering confirms on real arm64 binaries that
@@ -39,14 +38,15 @@ func waitRingSwapLine(src string) (int, error) {
 // running test binary: `go test` links its binary without a symbol table, so
 // `go tool objdump -s` finds nothing in it (Go 1.27.5, darwin/arm64), which
 // #132's original form of this test reported as a failure. The instructions
-// are then picked by source line, the swap's line in ticket_reader.go, so
-// the check holds wherever the compiler inlines waitRing.
+// are then picked by source line, the atomic's line in internal/ffi/ffi.go, so
+// the check holds wherever the compiler inlines waitRing. If OrWaiting itself
+// stops being inlined into the reader, no line matches and the test fails.
 func TestWaitRing_ARM64Lowering(t *testing.T) {
-	src, err := os.ReadFile("ticket_reader.go")
+	src, err := os.ReadFile("internal/ffi/ffi.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	line, err := waitRingSwapLine(string(src))
+	line, err := orWaitingLine(string(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestWaitRing_ARM64Lowering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("go tool objdump: %v\n%s", err, out)
 	}
-	at := fmt.Sprintf("ticket_reader.go:%d", line)
+	at := fmt.Sprintf("ffi.go:%d", line)
 	var picked []string
 	for _, l := range strings.Split(string(out), "\n") {
 		if f := strings.Fields(l); len(f) > 0 && f[0] == at {

@@ -82,14 +82,21 @@ func (s *handleState) newBuffer(n int) (*Buffer, error) {
 	return s.allocBuffer(n)
 }
 
+// bufAllocFn is ffi.BufAlloc, replaceable in internal tests to exercise
+// ErrPanic / ErrPoisoned latching without destabilizing the Rust handle.
+var bufAllocFn = ffi.BufAlloc
+
 // reserveBudget claims n bytes of the handle's buffer budget, if one is set.
 func (s *handleState) reserveBudget(n int64) bool {
-	if s.bufBudget <= 0 {
+	if n < 0 {
+		return false
+	}
+	if n == 0 || s.bufBudget <= 0 {
 		return true
 	}
 	for {
 		cur := s.bufBytes.Load()
-		if cur+n > s.bufBudget {
+		if cur < 0 || cur > s.bufBudget || n > s.bufBudget-cur {
 			return false
 		}
 		if s.bufBytes.CompareAndSwap(cur, cur+n) {
@@ -113,10 +120,6 @@ func (s *handleState) releaseBudget(n int64) {
 // buffer of the handle under cgoMu held exclusively, so a write made after
 // this returns could land after Close and hit freed allocator memory (I1).
 // The caller fills it through Bytes, which refuses once the handle is closed.
-// bufAllocFn is ffi.BufAlloc, replaceable in internal tests to exercise
-// ErrPanic / ErrPoisoned latching without destabilizing the Rust handle.
-var bufAllocFn = ffi.BufAlloc
-
 func (s *handleState) allocBuffer(n int) (*Buffer, error) {
 	if n <= 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: "buffer size must be greater than zero"}
@@ -194,6 +197,7 @@ const heapBufferAlign = 64
 func newHeapBuffer(s *handleState, data []byte) *Buffer {
 	backing := make([]byte, len(data)+heapBufferAlign-1)
 	off := 0
+	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
 	if rem := int(uintptr(unsafe.Pointer(unsafe.SliceData(backing))) % heapBufferAlign); rem != 0 {
 		off = heapBufferAlign - rem
 	}
@@ -218,6 +222,7 @@ func newHeapBuffer(s *handleState, data []byte) *Buffer {
 // reallocates rather than writing past the result.
 func adoptHeapBuffer(s *handleState, data []byte) *Buffer {
 	n := len(data)
+	//gosree:unsafe inspect slice backing address for 64-byte alignment; pointer is never dereferenced or retained
 	if n > 0 && uintptr(unsafe.Pointer(unsafe.SliceData(data)))%heapBufferAlign == 0 {
 		return &Buffer{state: s, data: data[:n:n]}
 	}

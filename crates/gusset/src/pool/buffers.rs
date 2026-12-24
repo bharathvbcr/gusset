@@ -2,11 +2,11 @@
 
 use super::sys::{self, RawBuffer};
 use super::{
-    lock_recover, reserve_id, Handle, JobResult, PoolError, MAX_BUFFER_BYTES, MAX_INLINE_INPUT,
-    NEXT_BUFFER_ID,
+    Handle, JobResult, MAX_BUFFER_BYTES, MAX_INLINE_INPUT, NEXT_BUFFER_ID, PoolError, lock_recover,
+    reserve_id,
 };
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Ownership flags for a [`BufferSlot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 pub use yield_resume::{
-    invoke_host_callbacks, panic_on_resume, single_shot_bytes, stream_bytes,
-    stream_with_retained_state, HostCallback,
+    HostCallback, invoke_host_callbacks, panic_on_resume, single_shot_bytes, stream_bytes,
+    stream_with_retained_state,
 };
 
 static OPERATIONS_COUNTER: AtomicI64 = AtomicI64::new(0);
@@ -80,27 +80,27 @@ pub fn calculate(req: CalculateRequest) -> Result<CalculateResponse, MathError> 
         MathOperation::Subtract => req.a - req.b,
         MathOperation::Multiply => req.a * req.b,
         MathOperation::Divide if req.b == 0.0 => {
-            return err(MathErrorCode::DivisionByZero, "division by zero".into())
+            return err(MathErrorCode::DivisionByZero, "division by zero".into());
         }
         MathOperation::Divide => req.a / req.b,
         MathOperation::Sqrt if req.a < 0.0 => {
             return err(
                 MathErrorCode::NegativeRoot,
                 "cannot compute square root of negative number".into(),
-            )
+            );
         }
         MathOperation::Sqrt => req.a.sqrt(),
         MathOperation::Power => {
             return err(
                 MathErrorCode::UnknownOp,
                 "unsupported operation: Power".into(),
-            )
+            );
         }
         MathOperation::Other(o) => {
             return err(
                 MathErrorCode::UnknownOp,
                 format!("unsupported operation: {o}"),
-            )
+            );
         }
     };
     Ok(CalculateResponse {
