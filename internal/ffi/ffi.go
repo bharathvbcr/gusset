@@ -315,6 +315,10 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagTelemetry asks workers to write per-call timings into the completion
+// ring slot. See GUSSET_FLAG_TELEMETRY in gusset.h.
+const FlagTelemetry uint32 = C.GUSSET_FLAG_TELEMETRY
+
 // FlagTraceFlagsShift is the bit offset of the 8-bit W3C trace-flags byte in
 // CallHeader.flags. See GUSSET_FLAG_TRACE_FLAGS_SHIFT in gusset.h.
 const FlagTraceFlagsShift uint32 = C.GUSSET_FLAG_TRACE_FLAGS_SHIFT
@@ -589,13 +593,27 @@ type Ring struct {
 
 // Completion ring layout (gusset.h).
 const (
-	RingOffCapacity      = uintptr(C.GUSSET_RING_OFF_CAPACITY)
-	RingOffSlotBytes     = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
-	RingOffWaiting       = uintptr(C.GUSSET_RING_OFF_WAITING)
-	RingOffOverflow      = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
-	RingSlotBytes        = uintptr(C.GUSSET_RING_SLOT_BYTES)
-	RingSlotOffTelemetry = uintptr(C.GUSSET_RING_SLOT_OFF_TELEMETRY)
-	RingSlotOffRecord    = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingOffCapacity         = uintptr(C.GUSSET_RING_OFF_CAPACITY)
+	RingOffSlotBytes        = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
+	RingOffWaiting          = uintptr(C.GUSSET_RING_OFF_WAITING)
+	RingOffOverflow         = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
+	RingSlotBytes           = uintptr(C.GUSSET_RING_SLOT_BYTES)
+	RingSlotOffQueueDelayNS = uintptr(C.GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS)
+	RingSlotOffExecNS       = uintptr(C.GUSSET_RING_SLOT_OFF_EXEC_NS)
+	RingSlotOffWorkerID     = uintptr(C.GUSSET_RING_SLOT_OFF_WORKER_ID)
+	RingSlotOffOutcomeFlags = uintptr(C.GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS)
+	RingSlotOffRecord       = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+)
+
+// Outcome bits in SlotTelemetry.OutcomeFlags (gusset.h).
+const (
+	TelemetryOutcomeOK        uint32 = C.GUSSET_TELEMETRY_OUTCOME_OK
+	TelemetryOutcomeBuffer    uint32 = C.GUSSET_TELEMETRY_OUTCOME_BUFFER
+	TelemetryOutcomeErr       uint32 = C.GUSSET_TELEMETRY_OUTCOME_ERR
+	TelemetryOutcomePanic     uint32 = C.GUSSET_TELEMETRY_OUTCOME_PANIC
+	TelemetryOutcomeCancelled uint32 = C.GUSSET_TELEMETRY_OUTCOME_CANCELLED
+	TelemetryOutcomeDeadline  uint32 = C.GUSSET_TELEMETRY_OUTCOME_DEADLINE
+	TelemetryOutcomeInline    uint32 = C.GUSSET_TELEMETRY_OUTCOME_INLINE
 )
 
 const inlineHeaderBytes = InlineRecordMax - InlineResultMax
@@ -630,6 +648,38 @@ func (r *Ring) slot(head, mask uint64) unsafe.Pointer {
 // Ready reports whether the slot at head is published.
 func (r *Ring) Ready(head, mask uint64) bool {
 	return atomic.LoadUint64((*uint64)(r.slot(head, mask))) == head+1
+}
+
+// SlotTelemetry is what a worker writes into a ring slot for a job submitted
+// with FlagTelemetry.
+type SlotTelemetry struct {
+	QueueDelayNS uint64
+	ExecNS       uint64
+	WorkerID     uint32
+	OutcomeFlags uint32
+}
+
+// Telemetry reads the telemetry of the published slot at head. Call it between
+// Ready and Pop: Pop hands the slot back, and a worker may then rewrite it. It
+// is meaningful only for a job submitted with FlagTelemetry.
+func (r *Ring) Telemetry(head, mask uint64) SlotTelemetry {
+	slot := r.slot(head, mask)
+	return SlotTelemetry{
+		QueueDelayNS: atomic.LoadUint64((*uint64)(unsafe.Add(slot, RingSlotOffQueueDelayNS))),
+		ExecNS:       atomic.LoadUint64((*uint64)(unsafe.Add(slot, RingSlotOffExecNS))),
+		WorkerID:     atomic.LoadUint32((*uint32)(unsafe.Add(slot, RingSlotOffWorkerID))),
+		OutcomeFlags: atomic.LoadUint32((*uint32)(unsafe.Add(slot, RingSlotOffOutcomeFlags))),
+	}
+}
+
+// SetTelemetryForTest overwrites the telemetry of slot idx, so a test can tell
+// a worker that wrote it from one that did not.
+func (r *Ring) SetTelemetryForTest(idx uint64, t SlotTelemetry) {
+	slot := unsafe.Add(r.slots, uintptr(idx)*RingSlotBytes)
+	atomic.StoreUint64((*uint64)(unsafe.Add(slot, RingSlotOffQueueDelayNS)), t.QueueDelayNS)
+	atomic.StoreUint64((*uint64)(unsafe.Add(slot, RingSlotOffExecNS)), t.ExecNS)
+	atomic.StoreUint32((*uint32)(unsafe.Add(slot, RingSlotOffWorkerID)), t.WorkerID)
+	atomic.StoreUint32((*uint32)(unsafe.Add(slot, RingSlotOffOutcomeFlags)), t.OutcomeFlags)
 }
 
 // Pop takes the published slot at head and hands it back to the producers.

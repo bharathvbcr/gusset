@@ -70,9 +70,13 @@ extern "C" {
  * bare ticket for any job, including when the pipe could not be grown to hold
  * pool_size records of GUSSET_INLINE_RECORD_MAX bytes. */
 #define GUSSET_FLAG_INLINE_COMPLETION 2u
+/* Bit 2: the caller wants per-call worker timings in the completion ring slot
+ * (bytes 8..32, see GussetRing). When clear, workers skip the end-of-execution
+ * clock read and store nothing there. */
+#define GUSSET_FLAG_TELEMETRY 4u
 /* Bits 8..15: W3C Trace Context 8-bit trace-flags byte (bit 8 is sampled, 0x01). */
-/* Bits 2..5 are assigned and refused until this library implements them:
- * 2 telemetry, 3 inline error completions, 4 streaming, 5 copy-out take. */
+/* Bits 3..5 are assigned and refused until this library implements them:
+ * 3 inline error completions, 4 streaming, 5 copy-out take. */
 #define GUSSET_FLAG_TRACE_FLAGS_SHIFT 8u
 #define GUSSET_FLAG_TRACE_FLAGS_MASK (255u << 8)
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
@@ -155,16 +159,18 @@ typedef struct GussetHandle GussetHandle;
  *
  * Once attached, completions are published into slots instead of the pipe.
  * Slot i (at slots + i * GUSSET_RING_SLOT_BYTES) starts with a native-endian
- * u64 sequence number, then three u64 telemetry words at
- * GUSSET_RING_SLOT_OFF_TELEMETRY (zero unless documented otherwise), then, at
- * GUSSET_RING_SLOT_OFF_RECORD, one completion record in the pipe format (a bare
- * ticket, or an inline record) of at most GUSSET_RING_RECORD_MAX bytes. Check
+ * u64 sequence number, then the job's telemetry: u64 queue_delay_ns, u64
+ * exec_ns, u32 worker_id and u32 outcome_flags, at the offsets below. It is
+ * written only for a job submitted with GUSSET_FLAG_TELEMETRY; for any other it
+ * holds whatever an earlier job left. Then, at GUSSET_RING_SLOT_OFF_RECORD, one
+ * completion record in the pipe format (a bare ticket, or an inline record) of
+ * at most GUSSET_RING_RECORD_MAX bytes. Check
  * the u64 at shared + GUSSET_RING_OFF_SLOT_BYTES against GUSSET_RING_SLOT_BYTES
  * before reading a slot.
  * The single reader keeps a private position `head`, starting at 0:
  *   slot = slots[head & (capacity - 1)]
  *   if atomic_load_acquire(slot.seq) == head + 1:
- *       read the record, then atomic_store_release(slot.seq, head + capacity)
+ *       read the record and any telemetry, then atomic_store_release(slot.seq, head + capacity)
  *       and head += 1
  *   otherwise the ring is empty.
  * `waiting` (u32 at shared + GUSSET_RING_OFF_WAITING) holds a parked flag in
@@ -189,8 +195,20 @@ typedef struct GussetRing GussetRing;
 #define GUSSET_RING_OFF_WAITING 64u
 #define GUSSET_RING_OFF_OVERFLOW 128u
 #define GUSSET_RING_SLOT_BYTES 128u
-#define GUSSET_RING_SLOT_OFF_TELEMETRY 8u
+#define GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS 8u
+#define GUSSET_RING_SLOT_OFF_EXEC_NS 16u
+#define GUSSET_RING_SLOT_OFF_WORKER_ID 24u
+#define GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS 28u
 #define GUSSET_RING_SLOT_OFF_RECORD 32u
+
+/* Outcome bits in a slot's outcome_flags (GUSSET_FLAG_TELEMETRY). */
+#define GUSSET_TELEMETRY_OUTCOME_OK 1u
+#define GUSSET_TELEMETRY_OUTCOME_BUFFER 2u
+#define GUSSET_TELEMETRY_OUTCOME_ERR 4u
+#define GUSSET_TELEMETRY_OUTCOME_PANIC 8u
+#define GUSSET_TELEMETRY_OUTCOME_CANCELLED 16u
+#define GUSSET_TELEMETRY_OUTCOME_DEADLINE 32u
+#define GUSSET_TELEMETRY_OUTCOME_INLINE 64u
 
 void gusset_abi_layout(AbiLayout* out);
 /* Named-field offsets and sizes of the four structs above, in declaration

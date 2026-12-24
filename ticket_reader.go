@@ -40,6 +40,13 @@ const ticketReaderSpin = 50 * time.Microsecond
 // It is the ceiling, not a fixed window: see ticketReader.gapEWMA.
 const ticketReaderSpinBusy = 200 * time.Microsecond
 
+// slotTelemetry is the worker telemetry of one completion. available is false
+// for a completion that came through the pipe, which carries none.
+type slotTelemetry struct {
+	ffi.SlotTelemetry
+	available bool
+}
+
 // ticketReader reads completion records, several per system call.
 //
 // It used to be one io.ReadFull of 8 bytes per ticket, which under parallel
@@ -89,6 +96,12 @@ type ticketReader struct {
 	// yieldEachPoll reports whether a poll must yield its P (see pollPause).
 	// nil means always, for a reader that is not attached to a handle.
 	yieldEachPoll func() bool
+	// readTelemetry is true when the handle has a CallObserver configured
+	// (GUSSET_FLAG_TELEMETRY). When false, popRing never loads a slot's
+	// telemetry.
+	readTelemetry bool
+	// lastTelemetry holds the telemetry for the most recently returned record.
+	lastTelemetry slotTelemetry
 }
 
 // readOnce behaviours on EAGAIN.
@@ -141,6 +154,9 @@ func (tr *ticketReader) next() (ticket uint64, data []byte, inline bool, err err
 				continue
 			}
 			tr.overflowSeen++
+			if tr.readTelemetry {
+				tr.lastTelemetry = slotTelemetry{}
+			}
 			tr.completed()
 			return t, d, in, nil
 		}
@@ -173,6 +189,9 @@ func (tr *ticketReader) ringReady() bool {
 // popRing takes the published slot at the reader's position and hands it
 // back to the producers.
 func (tr *ticketReader) popRing() (uint64, []byte, bool, error) {
+	if tr.readTelemetry {
+		tr.lastTelemetry = slotTelemetry{tr.ring.Telemetry(tr.head, tr.mask), true}
+	}
 	w, data, inline, err := tr.ring.Pop(tr.head, tr.mask, tr.ringData[:])
 	if err != nil {
 		return 0, nil, false, err
@@ -310,6 +329,9 @@ func (tr *ticketReader) nextPipe() (ticket uint64, data []byte, inline bool, err
 				return 0, nil, false, fmt.Errorf("gusset: corrupt completion record (ticket 0)")
 			}
 			tr.start += size
+			if tr.readTelemetry {
+				tr.lastTelemetry = slotTelemetry{}
+			}
 			tr.completed()
 			return t, d, in, nil
 		}

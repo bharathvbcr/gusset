@@ -148,7 +148,7 @@ impl Handle {
     #[cfg(test)]
     pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
         let published = AtomicBool::new(false);
-        self.complete_tracked(ticket, result, wants_inline, &published);
+        self.complete_tracked(ticket, result, wants_inline, None, &published);
     }
 
     /// Hands a finished job's outcome to the reader: in the ring if one is
@@ -159,14 +159,26 @@ impl Handle {
     ///
     /// Sets `published` once the completion record has landed in the ring or
     /// pipe so panic guards know whether a fallback panic completion is needed.
+    ///
+    /// `telemetry` carries the timings of a job whose caller set
+    /// `GUSSET_FLAG_TELEMETRY`. Its outcome bits are derived here, from the
+    /// result that is announced: the worker's own view is stale once a large
+    /// result has become a buffer, or a fault has replaced it. Such a job must
+    /// always pass `Some`, because the reader takes the fields of every ring
+    /// slot it reads and a slot keeps those of the job before it.
     pub(super) fn complete_tracked(
         &self,
         ticket: u64,
         result: JobResult,
         wants_inline: bool,
+        telemetry: Option<ring::SlotTelemetry>,
         published: &AtomicBool,
     ) {
         let ring = self.ring.get();
+        let mut telemetry = telemetry.map(|t| ring::SlotTelemetry {
+            outcome_flags: ring::outcome_flags(&result),
+            ..t
+        });
         let mut record = [0u8; RING_RECORD_MAX];
         let (len, stored) = match result {
             // A ring slot holds a full record whatever the pipe could, so the
@@ -176,6 +188,9 @@ impl Handle {
                     && (self.inline_ok || ring.is_some())
                     && data.len() <= INLINE_RESULT_MAX =>
             {
+                if let Some(ref mut t) = telemetry {
+                    t.outcome_flags |= ring::TELEMETRY_OUTCOME_INLINE;
+                }
                 (inline_record(&mut record, ticket, data), Some(result))
             }
             other => {
@@ -190,7 +205,7 @@ impl Handle {
             }
             return;
         };
-        if r.try_publish(&record[..len]) {
+        if r.try_publish(&record[..len], telemetry) {
             published.store(true, Ordering::Release);
             if r.take_waiter() {
                 // Ticket 0 is never issued: the reader drops it as a wake.
@@ -205,7 +220,8 @@ impl Handle {
         }
         // Full, which the Go side's permits rule out: fall back to the pipe.
         // An inline record the pipe was not sized for, or that only a slot can
-        // hold, becomes a stored result.
+        // hold, becomes a stored result. The pipe carries no telemetry, and the
+        // Go side reports it as unavailable for that call.
         let landed = if len > 8 && (!self.inline_ok || len > INLINE_RECORD_MAX) {
             if let Some(res) = stored {
                 lock_recover(&self.results).insert(ticket, res);

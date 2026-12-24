@@ -65,8 +65,8 @@ fn constants_agree_across_rust_c_and_go() {
         FFI_KIND_SHUTDOWN, FFI_KIND_SHUTDOWN_INCOMPLETE, FFI_OK, FFI_PANIC, FFI_POISONED,
     };
     use gusset::header::{
-        GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TRACE_FLAGS_MASK,
-        GUSSET_FLAG_TRACE_FLAGS_SHIFT,
+        GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TELEMETRY,
+        GUSSET_FLAG_TRACE_FLAGS_MASK, GUSSET_FLAG_TRACE_FLAGS_SHIFT,
     };
     use gusset::pool::{
         INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, MAX_BUFFER_BYTES,
@@ -103,6 +103,7 @@ fn constants_agree_across_rust_c_and_go() {
             "GUSSET_FLAG_INLINE_COMPLETION",
             GUSSET_FLAG_INLINE_COMPLETION as u64,
         ),
+        ("GUSSET_FLAG_TELEMETRY", GUSSET_FLAG_TELEMETRY as u64),
         (
             "GUSSET_FLAG_TRACE_FLAGS_SHIFT",
             GUSSET_FLAG_TRACE_FLAGS_SHIFT as u64,
@@ -124,12 +125,52 @@ fn constants_agree_across_rust_c_and_go() {
         ("GUSSET_RING_SLOT_BYTES", ring::RING_SLOT_BYTES as u64),
         ("GUSSET_RING_RECORD_MAX", RING_RECORD_MAX as u64),
         (
-            "GUSSET_RING_SLOT_OFF_TELEMETRY",
-            ring::RING_SLOT_OFF_TELEMETRY as u64,
-        ),
-        (
             "GUSSET_RING_SLOT_OFF_RECORD",
             ring::RING_SLOT_OFF_RECORD as u64,
+        ),
+        (
+            "GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS",
+            ring::RING_SLOT_OFF_QUEUE_DELAY_NS as u64,
+        ),
+        (
+            "GUSSET_RING_SLOT_OFF_EXEC_NS",
+            ring::RING_SLOT_OFF_EXEC_NS as u64,
+        ),
+        (
+            "GUSSET_RING_SLOT_OFF_WORKER_ID",
+            ring::RING_SLOT_OFF_WORKER_ID as u64,
+        ),
+        (
+            "GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS",
+            ring::RING_SLOT_OFF_OUTCOME_FLAGS as u64,
+        ),
+        (
+            "GUSSET_TELEMETRY_OUTCOME_OK",
+            ring::TELEMETRY_OUTCOME_OK as u64,
+        ),
+        (
+            "GUSSET_TELEMETRY_OUTCOME_BUFFER",
+            ring::TELEMETRY_OUTCOME_BUFFER as u64,
+        ),
+        (
+            "GUSSET_TELEMETRY_OUTCOME_ERR",
+            ring::TELEMETRY_OUTCOME_ERR as u64,
+        ),
+        (
+            "GUSSET_TELEMETRY_OUTCOME_PANIC",
+            ring::TELEMETRY_OUTCOME_PANIC as u64,
+        ),
+        (
+            "GUSSET_TELEMETRY_OUTCOME_CANCELLED",
+            ring::TELEMETRY_OUTCOME_CANCELLED as u64,
+        ),
+        (
+            "GUSSET_TELEMETRY_OUTCOME_DEADLINE",
+            ring::TELEMETRY_OUTCOME_DEADLINE as u64,
+        ),
+        (
+            "GUSSET_TELEMETRY_OUTCOME_INLINE",
+            ring::TELEMETRY_OUTCOME_INLINE as u64,
         ),
     ];
     for &(name, want) in rust_c {
