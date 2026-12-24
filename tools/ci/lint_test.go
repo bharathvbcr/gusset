@@ -14,6 +14,7 @@ import (
 const (
 	linkname      = "//go:" + "link" + "name"
 	asmTrampoline = "asmcgo" + "call"
+	cgoFreePkg    = "pure" + "go"
 	cgocheck      = "cgocheck" + "=0"
 	invalidptr    = "invalidptr" + "=0"
 	nolint        = "//" + "nolint"
@@ -79,8 +80,10 @@ func lintScriptWith(t *testing.T, script string, files map[string]string, env []
 // reach it -- which was none, because staticcheck broke first and skipped it.
 func TestForbiddenAuditIgnoresProseAboutTheRule(t *testing.T) {
 	out, err := lint(t, map[string]string{
-		"a.go": "package a\n\n// Not a cgo-free trampoline (like purego or\n// " + asmTrampoline + "), and not an IPC bus.\nfunc F() {}\n",
-		"b.rs": "// " + asmTrampoline + " is refused\nfn main() {}\n",
+		"a.go":      "package a\n\n// Not a cgo-free trampoline (like " + cgoFreePkg + " or\n// " + asmTrampoline + "), and not an IPC bus.\nfunc F() {}\n",
+		"b.rs":      "// " + asmTrampoline + " and " + cgoFreePkg + " are refused\nfn main() {}\n",
+		"go.mod":    "module example.com/a\n\n// " + cgoFreePkg + " is refused (R13)\ngo 1.27\n",
+		"README.md": "No " + cgoFreePkg + " or " + asmTrampoline + " in this repo.\n",
 	}, nil, "forbidden-patterns")
 	if err != nil {
 		t.Fatalf("a comment naming the rule failed the audit: %v\n%s", err, out)
@@ -91,15 +94,30 @@ func TestForbiddenAuditIgnoresProseAboutTheRule(t *testing.T) {
 }
 
 func TestForbiddenAuditCatchesRealUses(t *testing.T) {
-	for name, src := range map[string]string{
-		"trampoline call": "package a\nfunc F() { " + asmTrampoline + "(nil, nil) }\n",
-		"trailing":        "package a\nvar x = 1 // " + asmTrampoline + "\nfunc G() { " + asmTrampoline + "() }\n",
-		"linkname":        "package a\n" + linkname + " f runtime.f\nfunc f()\n",
-		"cgocheck":        "package a\nconst e = \"GODEBUG=" + cgocheck + "\"\n",
-		"invalidptr":      "package a\nconst e = \"" + invalidptr + "\"\n",
-		"nolint":          "package a\nfunc F() {} " + nolint + ":all\n",
+	for name, files := range map[string]map[string]string{
+		"trampoline call": {"a.go": "package a\nfunc F() { " + asmTrampoline + "(nil, nil) }\n"},
+		"trailing":        {"a.go": "package a\nvar x = 1 // " + asmTrampoline + "\nfunc G() { " + asmTrampoline + "() }\n"},
+		"linkname":        {"a.go": "package a\n" + linkname + " f runtime.f\nfunc f()\n"},
+		"cgocheck":        {"a.go": "package a\nconst e = \"GODEBUG=" + cgocheck + "\"\n"},
+		"invalidptr":      {"a.go": "package a\nconst e = \"" + invalidptr + "\"\n"},
+		"nolint":          {"a.go": "package a\nfunc F() {} " + nolint + ":all\n"},
+		cgoFreePkg + " import": {
+			"a.go": "package a\nimport _ \"github.com/ebitengine/" + cgoFreePkg + "\"\n",
+		},
+		cgoFreePkg + " call": {
+			"a.go": "package a\nfunc F() { " + cgoFreePkg + ".RegisterLibFunc(nil, 0, \"f\") }\n",
+		},
+		cgoFreePkg + " rust": {
+			"b.rs": "fn main() { let _ = \"" + cgoFreePkg + "\"; }\n",
+		},
+		cgoFreePkg + " root go.mod": {
+			"go.mod": "module example.com/a\n\ngo 1.27\n\nrequire github.com/ebitengine/" + cgoFreePkg + " v0.8.0\n",
+		},
+		cgoFreePkg + " nested go.mod": {
+			"sub/go.mod": "module example.com/sub\n\ngo 1.27\n\nrequire github.com/ebitengine/" + cgoFreePkg + " v0.8.0\n",
+		},
 	} {
-		out, err := lint(t, map[string]string{"a.go": src}, nil, "forbidden-patterns")
+		out, err := lint(t, files, nil, "forbidden-patterns")
 		if err == nil {
 			t.Errorf("%s: the audit passed:\n%s", name, out)
 		}
