@@ -53,7 +53,7 @@ func TestMakefile_RedirectedTargetDirIsRefused(t *testing.T) {
 	elsewhere := t.TempDir()
 	built := filepath.Join(elsewhere, "release", "libgusset.a")
 
-	for _, goal := range []string{"build", "test", "bench", "bench-crossover", "bench-scaling", "bench-wasm", "ci-local"} {
+	for _, goal := range []string{"build", "test", "bench", "bench-crossover", "bench-scaling", "bench-wasm", "bench-adversarial", "soak", "ci-local"} {
 		t.Run(goal+"/refused", func(t *testing.T) {
 			out, err := makeDry(t, makePath, goal, elsewhere)
 			if err == nil {

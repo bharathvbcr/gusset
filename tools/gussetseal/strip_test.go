@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -151,13 +152,13 @@ func TestStageArchive_FailedStripLeavesNothingToLink(t *testing.T) {
 
 func TestStageMain_UsageAndSafetyErrors(t *testing.T) {
 	dir := t.TempDir()
-	if code := stageMain("", []string{"in.a"}); code != 2 {
+	if code := stageMain("", []string{"in.a"}, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
 		t.Errorf("missing -o: exit %d, want 2", code)
 	}
-	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), nil); code != 2 {
+	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), nil, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
 		t.Errorf("missing input: exit %d, want 2", code)
 	}
-	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), []string{"a.a", "b.a"}); code != 2 {
+	if code := stageMain(filepath.Join(dir, "staged", "libgusset.a"), []string{"a.a", "b.a"}, io.Discard, io.Discard, func(io.Writer) {}); code != 2 {
 		t.Errorf("two inputs: exit %d, want 2", code)
 	}
 	// Refusing to stage into the directory containing the input archive.
@@ -167,5 +168,23 @@ func TestStageMain_UsageAndSafetyErrors(t *testing.T) {
 	}
 	if _, err := stageArchive(context.Background(), in, filepath.Join(dir, "libout.a")); err == nil || !strings.Contains(err.Error(), "resides inside staging directory") {
 		t.Errorf("staging into input dir: err = %v, want refusal", err)
+	}
+}
+
+func TestStripLTOMain_DashPrefixedRelativeOutputDir(t *testing.T) {
+	need(t, "cc", "ar")
+	dir := t.TempDir()
+	in := archive(t, dir, ltoSource("sym_a"))
+	t.Chdir(dir)
+
+	if err := os.MkdirAll("--inert-opt-dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join("--inert-opt-dir", "out.a")
+	if code := stripLTOMain(out, "", []string{filepath.Base(in)}); code != 0 {
+		t.Fatalf("exit %d, want 0", code)
+	}
+	if found, err := ltostrip.Scan(out); err != nil || len(found) != 0 {
+		t.Fatalf("Scan(%q) = %v, %v; want clean", out, found, err)
 	}
 }

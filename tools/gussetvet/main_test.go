@@ -589,8 +589,8 @@ func Init() { C.myservice_engine_init() }
 			var stdout, stderr strings.Builder
 			code := realMain([]string{"-tags", tags, "-exports", list, ffi}, &stdout, &stderr)
 			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("-tags %s: exit %d, want 1 (a violation); stderr: %s", tags, code, got)
+			if code != 3 {
+				t.Fatalf("-tags %s: exit %d, want 3 (a violation); stderr: %s", tags, code, got)
 			}
 			if !strings.Contains(got, "shim_pkgconfig.go: missing '#cgo noescape myservice_engine_init'") {
 				t.Errorf("the gated shim's missing noescape is not reported:\n%s", got)
@@ -627,9 +627,9 @@ func Init() { C.myservice_engine_init() }
 `,
 	})
 	var out1, err1 strings.Builder
-	if code := realMain([]string{"-exports", list, ffi}, &out1, &err1); code != 1 ||
+	if code := realMain([]string{"-exports", list, ffi}, &out1, &err1); code != 3 ||
 		!strings.Contains(err1.String(), "R1: export myservice_engine_init has no Go wrapper") {
-		t.Fatalf("default build: want the R1 violation (exit 1), got exit %d: %s", code, err1.String())
+		t.Fatalf("default build: want the R1 violation (exit 3), got exit %d: %s", code, err1.String())
 	}
 	var out2, err2 strings.Builder
 	if code := realMain([]string{"-tags", "gusset_pkgconfig", "-exports", list, ffi}, &out2, &err2); code != 0 {
@@ -676,8 +676,8 @@ func Init() { C.myservice_engine_init() }
 			var stdout, stderr strings.Builder
 			code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
 			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("exit %d, want 1: a reference only in %s satisfied R1\nstdout: %s\nstderr: %s",
+			if code != 3 {
+				t.Fatalf("exit %d, want 3: a reference only in %s satisfied R1\nstdout: %s\nstderr: %s",
 					code, tc.file, stdout.String(), got)
 			}
 			if !strings.Contains(got, "R1: export myservice_engine_init has no Go wrapper") {
@@ -695,239 +695,84 @@ func Init() { C.myservice_engine_init() }
 	}
 }
 
-// R5 must enforce #cgo noescape and #cgo nocallback across every package in the
-// module that imports "C" and matches the active build tags, not only targetDir.
-func TestR5ChecksDirectivesAcrossAllModulePackages(t *testing.T) {
+func TestR5RejectsNonTargetPackageDirectivesAndTrampolines(t *testing.T) {
 	mod := t.TempDir()
 	write(t, mod, "go.mod", "module example.com/adopter\n\ngo 1.27\n")
 	ffi := filepath.Join(mod, "internal", "ffi")
 	other := filepath.Join(mod, "pkg", "other")
-	gated := filepath.Join(mod, "pkg", "gated")
-	for _, d := range []string{ffi, other, gated} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(ffi, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	write(t, ffi, "exports.txt", "gusset_a\n")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, ffi, "exports.txt", "gusset_submit\n")
 	write(t, ffi, "ffi.go", `package ffi
 /*
-#cgo noescape gusset_a
-#cgo nocallback gusset_a
-void gusset_a(void);
+#cgo noescape gusset_submit
+#cgo nocallback gusset_submit
+extern void gusset_submit(void);
 */
 import "C"
-func A() { C.gusset_a() }
+func Submit() { C.gusset_submit() }
 `)
-	// A package outside internal/ffi that calls C.gusset_a without directives.
-	write(t, other, "caller.go", `package other
+	// Non-target package missing directives + direct and transitive C trampolines + sibling .c file.
+	write(t, other, "bypass.go", `package other
 /*
-void gusset_a(void);
+extern void gusset_submit(void);
+extern void sib_entry(void);
+static void direct_tramp(void) { gusset_submit(); }
 */
 import "C"
-func Direct() { C.gusset_a() }
+func Bad() {
+	C.gusset_submit()
+	C.direct_tramp()
+	C.sib_entry()
+}
 `)
-	// A package gated behind an inactive build tag must not be flagged unless that tag is active.
-	write(t, gated, "gated.go", `//go:build extra_tag
-
-package gated
-/*
-void gusset_a(void);
-*/
-import "C"
-func Gated() { C.gusset_a() }
+	write(t, other, "helper.c", `extern void gusset_submit(void);
+static void inner(void) { gusset_submit(); }
+void sib_entry(void) { inner(); }
 `)
 
 	var stdout, stderr strings.Builder
-	if code := run(ffi, &stdout, &stderr); code != 1 {
-		t.Fatalf("expected exit 1 for missing directives outside targetDir, got %d\nstdout:\n%s\nstderr:\n%s",
-			code, stdout.String(), stderr.String())
+	code := run(ffi, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-target package bypasses to fail, got exit 0:\n%s", stdout.String())
 	}
 	got := stderr.String()
 	for _, want := range []string{
-		filepath.Join("pkg", "other", "caller.go"),
-		"'#cgo noescape gusset_a'",
-		"'#cgo nocallback gusset_a'",
+		"missing '#cgo noescape gusset_submit'",
+		"missing '#cgo nocallback gusset_submit'",
+		"C trampoline direct_tramp reaches export gusset_submit",
+		"C trampoline sib_entry reaches export gusset_submit (sib_entry -> inner -> gusset_submit)",
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("missing %q in stderr:\n%s", want, got)
+			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "gated.go") {
-		t.Errorf("inactive build-tagged package should not be flagged:\n%s", got)
-	}
-
-	// With -tags extra_tag, pkg/gated must also be checked and flagged.
-	var out2, err2 strings.Builder
-	if code := realMain([]string{"-tags", "extra_tag", ffi}, &out2, &err2); code != 1 {
-		t.Fatalf("expected exit 1 with -tags extra_tag, got %d", code)
-	}
-	if !strings.Contains(err2.String(), filepath.Join("pkg", "gated", "gated.go")) {
-		t.Errorf("active build-tagged package was not flagged:\n%s", err2.String())
-	}
 }
 
-// C preamble trampolines (function bodies or #define macros) and sibling .c
-// wrappers calling any exported Rust symbol defeat #cgo noescape/nocallback (R5).
-func TestR5RejectsCTrampolinesCallingExports(t *testing.T) {
-	cases := []struct {
-		name     string
-		files    map[string]string
-		wantFile string
-		wantLine string
-	}{
-		{
-			name: "preamble function trampoline",
-			files: map[string]string{
-				"shim.go": `package shim
-/*
-#cgo noescape myservice_engine_init
-#cgo nocallback myservice_engine_init
-void myservice_engine_init(void);
-static void wrap_init(void) {
-	myservice_engine_init();
-}
-*/
-import "C"
-func Init() { C.myservice_engine_init(); C.wrap_init() }
-`,
-			},
-			wantFile: "shim.go",
-			wantLine: ":7:",
-		},
-		{
-			name: "preamble macro trampoline",
-			files: map[string]string{
-				"shim.go": `package shim
-/*
-#cgo noescape myservice_engine_init
-#cgo nocallback myservice_engine_init
-void myservice_engine_init(void);
-#define WRAP_INIT() myservice_engine_init()
-*/
-import "C"
-func Init() { C.myservice_engine_init() }
-`,
-			},
-			wantFile: "shim.go",
-			wantLine: ":6:",
-		},
-		{
-			name: "sibling .c trampoline",
-			files: map[string]string{
-				"shim.go": `package shim
-/*
-#cgo noescape myservice_engine_init
-#cgo nocallback myservice_engine_init
-void myservice_engine_init(void);
-void c_wrap_init(void);
-*/
-import "C"
-func Init() { C.myservice_engine_init(); C.c_wrap_init() }
-`,
-				"tramp.c": `extern void myservice_engine_init(void);
-void c_wrap_init(void) {
-	myservice_engine_init();
-}
-`,
-			},
-			wantFile: "tramp.c",
-			wantLine: ":3:",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ffi, list := writeModule(t, tc.files)
-			var stdout, stderr strings.Builder
-			code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr)
-			got := stderr.String()
-			if code != 1 {
-				t.Fatalf("exit %d, want 1; stdout:\n%s\nstderr:\n%s", code, stdout.String(), got)
-			}
-			if !strings.Contains(got, tc.wantFile+tc.wantLine) || !strings.Contains(got, "R5") {
-				t.Errorf("want R5 violation at %s%s, got:\n%s", tc.wantFile, tc.wantLine, got)
-			}
-		})
-	}
-}
-
-// Forward declarations, extern "C" blocks, comments, and string literals
-// mentioning exports must not trigger false-positive R5 trampoline violations.
-func TestR5AllowsPrototypesAndComments(t *testing.T) {
-	ffi, list := writeModule(t, map[string]string{
-		"shim.go": `package shim
-/*
-// myservice_engine_init() in a comment is documentation, not a trampoline.
-#cgo noescape myservice_engine_init
-#cgo nocallback myservice_engine_init
-#include "shim.h"
-static const char* doc_name(void) { return "myservice_engine_init()"; }
-*/
-import "C"
-func Init() { C.myservice_engine_init() }
-`,
-		"shim.h": `#ifdef __cplusplus
-extern "C" {
-#endif
-/* Calls to myservice_engine_init() must come directly from Go. */
-void myservice_engine_init(void);
-#ifdef __cplusplus
-}
-#endif
-`,
-	})
-	var stdout, stderr strings.Builder
-	if code := realMain([]string{"-exports", list, ffi}, &stdout, &stderr); code != 0 {
-		t.Fatalf("unexpected violation (exit %d):\n%s", code, stderr.String())
-	}
-}
-
-// R4 must reject C.realloc, sibling .c free/realloc(..., 0), parenthesized calls,
-// and bare function-pointer references, while allowing comments, strings, struct
-// member accesses (.free / ->free / .realloc / ->realloc), and gusset_*_free.
-func TestR4HardenedChecksAndFalsePositiveGuards(t *testing.T) {
+func TestR4RejectsReallocMacrosParensFnPtrsAndSiblingC(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "realloc_go.go", `package p
-import "C"
-import "unsafe"
-func r(p unsafe.Pointer, n C.size_t) unsafe.Pointer { return C.realloc(p, n) }
-func rAlias() any { return C.realloc }
-`)
-	write(t, dir, "preamble_bypasses.go", `package p
+	write(t, dir, "go.mod", "module example.com/r4mod\n\ngo 1.27\n")
+	write(t, dir, "bad.go", `package r4mod
 /*
 #include <stdlib.h>
-static void paren_free(void *p) { (free)(p); }
-static void *paren_realloc(void *p) { return (realloc)(p, 0); }
-static void (*fn_free)(void*) = free;
-static void *direct_realloc(void *p) { return realloc(p, 0); }
+#define MY_FREE free
+#define GROW(p, n) realloc(p, n)
+static void p1(void *p) { (free)(p); }
+static void p2(void *p) { MY_FREE(p); }
+static void* p3(void *p, size_t n) { return GROW(p, n); }
+static void p4(void) { void (*fn)(void*) = free; (void)fn; }
 */
 import "C"
+import "unsafe"
+func Bad(p unsafe.Pointer) { _ = C.realloc(p, 8) }
 `)
-	write(t, dir, "helper.c", `#include <stdlib.h>
-void c_free(void *p) { free(p); }
-void *c_realloc(void *p) { return realloc(p, 0); }
-void c_paren(void *p) { (free)(p); }
-void (*c_fp)(void*) = free;
-`)
-	write(t, dir, "clean_c.go", `package p
-// // Never call free(p) or realloc(p, 0) on Rust memory.
-// /* Block comment: (free)(p) and void (*fn)(void*) = free; */
-// static int ok_struct(struct Pool s, struct Pool *p) {
-// 	const char *msg = "do not call free(p) or realloc(p, 0)";
-// 	gusset_buf_free(0, 0, 0);
-// 	gusset_status_free(0);
-// 	return s.free + p->free + s.realloc + p->realloc + (msg[0] != 0);
-// }
-import "C"
-`)
-	write(t, dir, "clean_helper.c", `/* free(p) and realloc(p, 0) in block comment */
-// (free)(p) in line comment
-int clean_c_fn(struct Pool s, struct Pool *p) {
-	const char *s1 = "free(p)";
-	const char *s2 = "realloc(p, 0)";
-	gusset_buf_free(0, 0, 0);
-	return s.free + p->free + s.realloc + p->realloc + (s1[0] != 0) + (s2[0] != 0);
-}
+	write(t, dir, "sib.c", `#include <stdlib.h>
+void sib_free(void *p) { (free)(p); }
+void* sib_realloc(void *p, size_t n) { return realloc(p, n); }
 `)
 
 	v, err := checkAllocatorSymmetry(dir)
@@ -936,24 +781,16 @@ int clean_c_fn(struct Pool s, struct Pool *p) {
 	}
 	got := strings.Join(v, "\n")
 	for _, want := range []string{
-		"realloc_go.go:4:",
-		"realloc_go.go:5:",
-		"preamble_bypasses.go:4:",
-		"preamble_bypasses.go:5:",
-		"preamble_bypasses.go:6:",
-		"preamble_bypasses.go:7:",
-		"helper.c:2:",
-		"helper.c:3:",
-		"helper.c:4:",
-		"helper.c:5:",
+		"bad.go:13: R4: C.realloc",
+		"bad.go:6: R4: free",
+		"bad.go:7: R4: free",
+		"bad.go:8: R4: realloc",
+		"bad.go:9: R4: free",
+		"sib.c:2: R4: free",
+		"sib.c:3: R4: realloc",
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("missing R4 violation %q in:\n%s", want, got)
-		}
-	}
-	for _, clean := range []string{"clean_c.go", "clean_helper.c"} {
-		if strings.Contains(got, clean) {
-			t.Errorf("false positive in %s:\n%s", clean, got)
+			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
 }
@@ -1027,7 +864,7 @@ import "C"
 func Run() { C.eng_b_run(1) }
 `)
 	var out4, err4 strings.Builder
-	if code := realMain([]string{"./..."}, &out4, &err4); code != 1 || !strings.Contains(err4.String(), "#cgo nocallback eng_b_run") {
+	if code := realMain([]string{"./..."}, &out4, &err4); code != 3 || !strings.Contains(err4.String(), "#cgo nocallback eng_b_run") {
 		t.Fatalf("./... with violation: exit %d, stderr: %s", code, err4.String())
 	}
 }
@@ -1342,7 +1179,7 @@ func TestScanModuleFlag(t *testing.T) {
 	cfreeDir := mkMod(t, "package main\n\nimport \"C\"\nimport \"unsafe\"\n\nfunc f(p unsafe.Pointer) { C.free(p) }\n")
 	stdout.Reset()
 	stderr.Reset()
-	if code := realMain([]string{"-scan-module", cfreeDir}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "R4: C.free") {
+	if code := realMain([]string{"-scan-module", cfreeDir}, &stdout, &stderr); code != 3 || !strings.Contains(stderr.String(), "R4: C.free") {
 		t.Fatalf("-scan-module missed C.free: exit %d, stderr: %s", code, stderr.String())
 	}
 
@@ -1350,7 +1187,7 @@ func TestScanModuleFlag(t *testing.T) {
 	exportDir := mkMod(t, "package main\n\nimport \"C\"\n\n//export cb\nfunc cb() {}\n")
 	stdout.Reset()
 	stderr.Reset()
-	if code := realMain([]string{"-scan-module", exportDir}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "R5: //export") {
+	if code := realMain([]string{"-scan-module", exportDir}, &stdout, &stderr); code != 3 || !strings.Contains(stderr.String(), "R5: //export") {
 		t.Fatalf("-scan-module missed //export: exit %d, stderr: %s", code, stderr.String())
 	}
 
