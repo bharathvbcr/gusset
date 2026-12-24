@@ -68,7 +68,10 @@ func TestPitfall_EqualWidthFieldSwapKeepsSizeAndBreaksNamedOffsets(t *testing.T)
 			rustOff, rustSz, localOff, localSz)
 	}
 
-	structSize := map[string]uint32{}
+	structSize := map[string]uint32{
+		"RingShared": 256,
+		"Slot":       uint32(ffi.RingSlotBytes),
+	}
 	sizes, _ := ffi.LocalLayout()
 	for i, name := range ffi.AbiTypeNames {
 		structSize[name] = sizes[i]

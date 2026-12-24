@@ -261,10 +261,12 @@ type CallHeader struct {
 // Order: CallHeader, FfiStatus, AbiLayout, AllocStats.
 const AbiTypeCount = 4
 
-// AbiFieldCount is the number of named fields across those structs, in the
-// same struct order and in each struct's declaration order. It has to match
-// the count Rust returns from gusset_abi_fields; a mismatch is a refused start.
-const AbiFieldCount = 18
+// AbiFieldCount is the number of named fields across all repr(C) structs
+// crossing the boundary, in struct order (CallHeader, FfiStatus, AbiLayout,
+// AllocStats, RingShared, Slot) and declaration order within each struct. It
+// has to match the count Rust returns from gusset_abi_fields; a mismatch is a
+// refused start.
+const AbiFieldCount = 24
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -286,6 +288,12 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"AllocStats.live_bytes",
 	"AllocStats.peak_bytes",
 	"AllocStats.alloc_count",
+	"RingShared.capacity",
+	"RingShared.slot_bytes",
+	"RingShared.waiting",
+	"RingShared.overflow",
+	"Slot.seq",
+	"Slot.words",
 }
 
 // FlagDiagnosticEngine opts a submission into the built-in diagnostic engine.
@@ -391,6 +399,12 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(stats.live_bytes)),
 		uint32(unsafe.Offsetof(stats.peak_bytes)),
 		uint32(unsafe.Offsetof(stats.alloc_count)),
+		uint32(RingOffCapacity),
+		uint32(RingOffSlotBytes),
+		uint32(RingOffWaiting),
+		uint32(RingOffOverflow),
+		0,
+		uint32(RingSlotOffRecord),
 	}
 	sizes = [AbiFieldCount]uint32{
 		uint32(unsafe.Sizeof(header.trace_id)),
@@ -411,6 +425,12 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(stats.live_bytes)),
 		uint32(unsafe.Sizeof(stats.peak_bytes)),
 		uint32(unsafe.Sizeof(stats.alloc_count)),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint32(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(InlineRecordMax),
 	}
 	return offsets, sizes
 }
@@ -716,7 +736,39 @@ func HandleRing(h Handle) (Ring, error) {
 		r.Release()
 		return Ring{}, err
 	}
+	if err := validateRingHeader(r); err != nil {
+		r.Release()
+		return Ring{}, err
+	}
 	return r, nil
+}
+
+// validateRingHeader checks the two words Rust wrote at the start of the ring
+// header against what this package was compiled for. It reads ring memory, so
+// it runs only after ValidateRing, and before any slot is read: a stride the
+// two sides disagree on would put every slot after the first in the wrong place.
+func validateRingHeader(r Ring) error {
+	slotBytes := atomic.LoadUint64((*uint64)(unsafe.Add(r.shared, RingOffSlotBytes)))
+	if slotBytes != uint64(RingSlotBytes) {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: slot_bytes is %d, expected %d",
+				slotBytes, RingSlotBytes,
+			),
+		}
+	}
+	sharedCap := atomic.LoadUint64((*uint64)(unsafe.Add(r.shared, RingOffCapacity)))
+	if sharedCap != r.Capacity {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: header capacity %d does not match returned capacity %d",
+				sharedCap, r.Capacity,
+			),
+		}
+	}
+	return nil
 }
 
 // Release drops the reference HandleRing returned. Nothing may read the ring
