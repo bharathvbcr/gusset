@@ -40,7 +40,7 @@ func TestBug_HandleCloseLeak(t *testing.T) {
 	t.Logf("initial OS threads: %d", initialThreads)
 
 	// Rapidly open and close 20 handles with pool size 4
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("Open failed: %v", err)
@@ -276,11 +276,11 @@ func TestStress_HeavyConcurrentLoadAndPoisoning(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < 20; i++ {
+			for i := range 20 {
 				var payload []byte
 				if id == 42 && i == 0 {
 					// Inject deliberate panic in default_dispatch (Mode 1)
@@ -334,11 +334,11 @@ func TestStress_HighVolumeBufferAllocFreeCycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	for g := 0; g < 10; g++ {
+	for g := range 10 {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			for i := 0; i < iterations/10; i++ {
+			for i := range iterations / 10 {
 				size := 8192 + (i % 8192)
 				buf, err := h.NewBuffer(size)
 				if err != nil {
@@ -401,7 +401,7 @@ func TestStress_AggressiveTimeoutDraining(t *testing.T) {
 	var wg sync.WaitGroup
 	var timeoutCount atomic.Int32
 
-	for i := 0; i < numCallers; i++ {
+	for range numCallers {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
 			defer cancel()
@@ -425,7 +425,7 @@ func TestStress_AggressiveTimeoutDraining(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		res, err := h.Call(ctx, []byte{0, byte(i)})
 		if err != nil {
 			t.Fatalf("subsequent Call failed on iteration %d: %v", i, err)
@@ -442,7 +442,7 @@ func TestStress_RapidHandleLifecycle(t *testing.T) {
 	initialThreads := procstat.RequireOSThreads(t)
 	t.Logf("initial OS threads: %d", initialThreads)
 
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		h, err := gusset.Open(gusset.WithPoolSize(8), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("Open failed: %v", err)
@@ -482,7 +482,7 @@ func TestStress_UnclosedHandleGCAddCleanup(t *testing.T) {
 	t.Logf("initial OS threads: %d", initialThreads)
 
 	// Allocate 10 handles in a loop without calling Close()
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		func() {
 			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 			if err != nil {
@@ -559,7 +559,7 @@ func TestStress_WaitAfterCloseNoHang(t *testing.T) {
 // Submits, and Buffer operations while another goroutine randomly closes the handle.
 // Asserts zero crashes, zero data corruption, and zero panics.
 func TestStress_ConcurrentCallAndCloseRace(t *testing.T) {
-	for trial := 0; trial < 5; trial++ {
+	for trial := range 5 {
 		h, err := gusset.Open(gusset.WithPoolSize(8), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("trial %d: Open failed: %v", trial, err)
@@ -572,11 +572,11 @@ func TestStress_ConcurrentCallAndCloseRace(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 
-		for g := 0; g < numGoroutines; g++ {
+		for g := range numGoroutines {
 			wg.Add(1)
 			go func(gid int) {
 				defer wg.Done()
-				for i := 0; i < 30; i++ {
+				for i := range 30 {
 					// Alternately use small Call or large Buffer
 					if (gid+i)%2 == 0 {
 						res, err := h.Call(ctx, []byte{0, byte(gid), byte(i)})
@@ -652,7 +652,7 @@ func TestStress_ConcurrentCallAndCloseRace(t *testing.T) {
 // *Buffer or fails cleanly with ErrClosed/canceled, and that a view is never corrupted: a
 // Close that lands afterwards withdraws it (Bytes returns nil), per the Bytes contract.
 func TestStress_ConcurrentZeroCopyEgressAndCloseRace(t *testing.T) {
-	for trial := 0; trial < 5; trial++ {
+	for trial := range 5 {
 		h, err := gusset.Open(gusset.WithPoolSize(8), gusset.WithDiagnosticEngine())
 		if err != nil {
 			t.Fatalf("trial %d: Open failed: %v", trial, err)
@@ -665,11 +665,11 @@ func TestStress_ConcurrentZeroCopyEgressAndCloseRace(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 
-		for g := 0; g < numGoroutines; g++ {
+		for g := range numGoroutines {
 			wg.Add(1)
 			go func(gid int) {
 				defer wg.Done()
-				for i := 0; i < 25; i++ {
+				for i := range 25 {
 					payload := []byte{0, byte(gid), byte(i)}
 					ticket, err := h.Submit(ctx, payload)
 					if err != nil {
@@ -735,11 +735,11 @@ func TestStress_MultiEngineConcurrentSaturation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				// Alternately send opcode 0 (diagnostic echo) or opcode > 0 (unregistered engine)
 				if (gid+i)%2 == 0 {
 					callCtx := gusset.ContextWithOpcode(ctx, 0)
@@ -797,11 +797,11 @@ func TestStress_UnifiedCallAndSubmitWaitEquivalence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	for g := 0; g < numWorkers; g++ {
+	for g := range numWorkers {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			for i := 0; i < opsPerWorker; i++ {
+			for i := range opsPerWorker {
 				payload := []byte{0, byte(gid), byte(i)}
 				if (gid+i)%2 == 0 {
 					// Use synchronous Call
@@ -861,11 +861,11 @@ func TestStress_AdversarialContextCancelStorm(t *testing.T) {
 	var cancelledCount atomic.Int64
 	var completedCount atomic.Int64
 
-	for g := 0; g < numGoroutines; g++ {
+	for g := range numGoroutines {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				// Random jitter timeout between 500us and 15ms
 				timeout := time.Duration(500+((gid*17+i*31)%15000)) * time.Microsecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)

@@ -8,16 +8,16 @@
 
 #![allow(unsafe_code)]
 
-use gusset::header::{CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
+use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, JobContext};
 use gusset::pool::{
-    clear_engine_handlers, has_engine_handler, register_engine, set_engine_handler, Handle,
-    JobResult,
+    Handle, JobResult, clear_engine_handlers, has_engine_handler, register_engine,
+    set_engine_handler,
 };
 use std::sync::{Arc, Mutex};
 
 #[path = "../../../tests/rust/common/mod.rs"]
 mod common;
-use common::{make_pipe, read_ticket, Must};
+use common::{Must, make_pipe, read_ticket};
 
 /// Serialises the tests in this binary: the registry is one map for the process.
 static REGISTRY: Mutex<()> = Mutex::new(());

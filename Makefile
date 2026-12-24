@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -85,7 +85,7 @@ install: $(INSTALL_BUILD)
 		case "$$d" in *[[:space:]]*) echo "install: '$$d' contains whitespace; pkg-config cannot use it" >&2; exit 1;; esac; \
 	done; \
 	[ -f $(call shq,$(ARCHIVE)) ] || { echo "install: archive $(call shq,$(ARCHIVE)) does not exist" >&2; exit 1; }; \
-	go build -o $(call shq,$(TARGET_DIR))/gussetvet ./tools/gussetvet || exit 1; \
+	go -C tools/gussetvet build -o $(call shq,$(abspath $(TARGET_DIR)))/gussetvet . || exit 1; \
 	install -d $(call shq,$(DESTDIR)$(LIBDIR)) $(call shq,$(DESTDIR)$(INCLUDEDIR)) \
 		$(call shq,$(DESTDIR)$(BINDIR)) $(call shq,$(DESTDIR)$(PKGCONFIGDIR)) || exit 1; \
 	stage_dir=$$(mktemp -d) || exit 1; \
@@ -114,6 +114,7 @@ test: linked-target-dir
 	cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go generate ./internal/ffi
 	go test -v ./...
+	go -C tools/gussetvet test -v ./...
 
 # Fail-closed tiered E2E acceptance suite (tests/e2e, tiers 1-5).
 acceptance:
@@ -155,7 +156,7 @@ UNIFFI_STAGED := $(UNIFFI_STAGED_DIR)/libgusset.a
 
 test-uniffi-link:
 	cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
-	go run ./tools/gussetvet -tags gusset_uniffi_engine examples/uniffi_bindgen_go
+	go -C tools/gussetvet run . -tags gusset_uniffi_engine "$(CURDIR)/examples/uniffi_bindgen_go"
 	umbrella_sha=$$(go run ./tools/gussetseal -stage -o $(UNIFFI_STAGED) $(UNIFFI_UMBRELLA)); \
 	test $${#umbrella_sha} -eq 64 || { echo "cannot stage $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
 	CGO_LDFLAGS="-L$(CURDIR)/$(UNIFFI_STAGED_DIR)" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
@@ -195,7 +196,7 @@ BENCH_RESULTS ?= bench/results/$(shell go env GOOS)-$(shell go env GOARCH)-go$(s
 bench: linked-target-dir
 	cargo build --locked --release
 	go generate ./internal/ffi
-	RECORD_DIR=. RECORD_PKG=./bench/... bench/record.sh $(BENCH_RESULTS) 1s $(BENCH_COUNT) .
+	RECORD_DIR=. RECORD_PKG=./bench bench/record.sh $(BENCH_RESULTS) 1s $(BENCH_COUNT) .
 
 # Raw blocking cgo versus Gusset on byte-identical work.
 #
@@ -210,10 +211,16 @@ bench: linked-target-dir
 # The thread-pressure half runs a fixed iteration count rather than a time
 # budget: each iteration dispatches 512 concurrent calls, so a 1s budget would
 # take minutes to no extra effect.
+BENCHTIME ?= 1s
 CROSS_SUFFIX ?= $(shell go env GOOS)-$(shell go env GOARCH)-go$(shell go env GOVERSION | sed 's/^go//')-rust$(shell rustc --version | cut -d' ' -f2).txt
+# One directory per platform: benchplot charts exactly one recording from each and
+# refuses two in one place. darwin/arm64 is the top level; anything else gets its
+# own folder, of which benchplot reads linux-amd64.
+CROSS_PLATFORM := $(shell go env GOOS)-$(shell go env GOARCH)
+CROSS_DIR ?= bench/results/crossover$(if $(filter-out darwin-arm64,$(CROSS_PLATFORM)),/$(CROSS_PLATFORM))
 bench-crossover: linked-target-dir
-	cargo build --locked --release
-	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	cargo build --locked --release -p gusset
+	CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
 	go generate ./internal/ffi
 	@# Each (shape, transport) arm in its own process.
 	@#
@@ -225,11 +232,15 @@ bench-crossover: linked-target-dir
 	@# unattributable. The isolation stays because the cost is one process per
 	@# arm and the alternative is unfalsifiable.
 	@#
-	@# One output file rather than four because benchplot and benchstat both take
-	@# a set of benchmarks; record.sh assembles the arms after they all pass.
-	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
-		CrossoverSerial/RawCgo CrossoverSerial/Gusset \
-		CrossoverParallel/RawCgo CrossoverParallel/Gusset
+	@# One output file for the in-process arms in bench/seed/go, and one for the
+	@# out-of-process IsolateIPC arm in internal/isolate (keeping internal/isolate
+	@# behind Go's internal package boundary); record.sh assembles each file's
+	@# arms after they all pass.
+	bench/record.sh $(CROSS_DIR)/transport-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+		CrossoverSerial/PureGo CrossoverSerial/RawCgo CrossoverSerial/SemCgo CrossoverSerial/Gusset \
+		CrossoverParallel/PureGo CrossoverParallel/RawCgo CrossoverParallel/SemCgo CrossoverParallel/Gusset
+	RECORD_DIR=. RECORD_PKG=./internal/isolate bench/record.sh $(CROSS_DIR)/isolate-$(CROSS_SUFFIX) $(BENCHTIME) $(BENCH_COUNT) \
+		CrossoverSerial/IsolateIPC CrossoverParallel/IsolateIPC
 	@# One transport per file, and one isolated -count=1 process per repetition.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
@@ -240,9 +251,11 @@ bench-crossover: linked-target-dir
 	@# predecessor made. RECORD_ISOLATE_REPS=1 spawns PRESSURE_COUNT separate
 	@# single-count processes per transport and assembles them into one certified
 	@# recording with repeat-run spread.
-	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-rawcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/RawCgo'
-	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-semcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
+		'ThreadPressure/10000000it/SemCgo'
+	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/Gusset'
 
 # Spin-policy comparison: SpinBalanced (default) versus SpinLowCPU across
@@ -261,20 +274,19 @@ bench-spin-policy: linked-target-dir
 # The concurrency sweep the thread-cost chart is drawn from.
 #
 # bench-crossover answers "does blocking cgo grow the thread pool" at one
-# concurrency level. The curve is what tells the two shapes apart: blocking cgo
-# tracking concurrency against Gusset tracking the pool. `tools/benchplot` reads
-# exactly these two files, and named this target in three of its error messages
-# while the target did not exist — so the committed chart data had no documented
-# way to be regenerated.
+# concurrency level. The curve is what tells the shapes apart: blocking cgo
+# tracking concurrency against SemCgo and Gusset tracking the pool. `tools/benchplot`
+# reads these files.
 #
-# Isolation matters more here than anywhere else. Both transports in one process
-# makes every row report the same inherited high-water mark, and the chart then
-# draws two identical flat lines, which reads as "cgo is fine". The benchmark
-# withholds its absolute peak once it sees a second transport in the process, so
-# a contaminated run now fails benchplot rather than charting a false result.
+# Isolation matters more here than anywhere else. Multiple transports in one
+# process make every row report the same inherited high-water mark, and the
+# chart then draws identical flat lines, which reads as "cgo is fine". The
+# benchmark withholds its absolute peak once it sees a second transport in the
+# process, so a contaminated run now fails benchplot rather than charting a
+# false result.
 bench-scaling: linked-target-dir
-	cargo build --locked --release
-	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	cargo build --locked --release -p gusset
+	CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
 	go generate ./internal/ffi
 	@# Repeated, unlike the thread-pressure target's -count=1.
 	@#
@@ -292,9 +304,11 @@ bench-scaling: linked-target-dir
 	@# "need >= 6 samples" for every row of this sweep. A median with no
 	@# dispersion behind it is the defect BENCH_COUNT already exists to prevent,
 	@# reintroduced in the target that was added later.
-	bench/record.sh bench/results/crossover/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	bench/record.sh $(CROSS_DIR)/scaling-rawcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/RawCgo'
-	bench/record.sh bench/results/crossover/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+	bench/record.sh $(CROSS_DIR)/scaling-semcgo-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
+		'ThreadScaling/SemCgo'
+	bench/record.sh $(CROSS_DIR)/scaling-gusset-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'ThreadScaling/Gusset'
 
 # Raw blocking cgo, native Gusset, and pure-Go Wasm (wazero) on byte-identical
@@ -303,7 +317,7 @@ bench-scaling: linked-target-dir
 # tools/benchdoc still sees a single top-level results file in bench/results/.
 bench-wasm: linked-target-dir
 	cargo build --locked --release
-	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p ffibench --target-dir bench/seed/rs/target
 	rustup target add wasm32-unknown-unknown
 	cargo build --locked --release --target wasm32-unknown-unknown --manifest-path bench/wasm/rs/Cargo.toml
 	go generate ./internal/ffi
@@ -332,6 +346,58 @@ bench-dispatch:
 bench-alloc-counters:
 	RECORD_DIR=. bench/record.sh bench/results/alloc-counters/$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		cargo:gusset/alloc_counters
+
+# Tier 1 adversarial benchmarks: oversubscribed tail latency, concurrent
+# deadline storms, panic-firewall overhead under contention, 1-64 MiB payload
+# transfers, and GOMEMLIMIT/GC pacing. Each arm runs in its own process via
+# bench/record.sh and writes into bench/results/adversarial/ so tools/benchdoc
+# never sees extra top-level .txt files. ADVERSARIAL_COUNT defaults to 6 so
+# benchstat quotes confidence intervals.
+ADVERSARIAL_COUNT ?= 6
+ADVERSARIAL_BENCHTIME ?= 500ms
+bench-adversarial: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	RECORD_DIR=. RECORD_PKG=./bench/adversarial bench/record.sh \
+		bench/results/adversarial/adversarial-$(CROSS_SUFFIX) \
+		$(ADVERSARIAL_BENCHTIME) $(ADVERSARIAL_COUNT) \
+		BenchmarkAdversarialTailLatency \
+		BenchmarkAdversarialDeadlineStorm \
+		BenchmarkAdversarialPanicFirewall \
+		BenchmarkAdversarialLargePayload \
+		BenchmarkAdversarialMemLimitGC
+
+# Tier 2 standalone soak harness: sustained mixed-workload traffic checking RSS
+# growth, open FD leaks, Rust LiveBytes growth, ring stalls, and rolling p99
+# latency drift.
+SOAK_DURATION ?= 30s
+soak: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	go run ./tools/soak -duration $(SOAK_DURATION)
+
+# Open-loop adversarial stress and soak harness (tools/loadgen).
+# Writes JSON time-series reports into target/loadgen/ so bench/results/*.txt
+# and tools/benchdoc / tools/benchplot stay untouched.
+LOADGEN_DIR ?= target/loadgen
+LOADGEN_STRESS_DURATION ?= 5s
+
+loadgen-stress: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	@mkdir -p $(LOADGEN_DIR)
+	@for s in oversubscribed deadline-storm panic-storm large-transfer memlimit; do \
+		echo "== loadgen stress: $$s ($(LOADGEN_STRESS_DURATION))"; \
+		go run ./tools/loadgen run --scenario=$$s --duration=$(LOADGEN_STRESS_DURATION) --out=$(LOADGEN_DIR)/$$s.json || exit 1; \
+		go run ./tools/loadgen compare --max-rss-slope-mib-per-min=0 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/$$s.json || exit 1; \
+	done
+
+loadgen-soak: linked-target-dir
+	cargo build --locked --release
+	go generate ./internal/ffi
+	@mkdir -p $(LOADGEN_DIR)
+	go run ./tools/loadgen run --scenario=soak-mixed --duration=$(SOAK_DURATION) --out=$(LOADGEN_DIR)/soak.json
+	go run ./tools/loadgen compare --max-rss-slope-mib-per-min=32 --max-fd-delta=16 --max-ring-stalls=0 --max-unexpected-errors=0 $(LOADGEN_DIR)/soak.json
 
 # Supported platform set, compile-verified. Gusset is unix-only by construction
 # (POSIX pipe, sigaltstack, pthread stack accounting); lib.rs fails the build on a
@@ -374,7 +440,7 @@ fuzz:
 # One pipeline, shared with the CI "Lint & Boundary Audits" job: gofmt, go vet,
 # gussetvet, staticcheck, govulncheck, the forbidden-pattern audit, version parity, clippy
 # (--all-targets, so the R3 disallowed-method rules reach test code), cargo fmt
-# and cargo-deny over both the root and fuzz/ workspaces. A missing or wrongly
+# and cargo-deny across every Go module and Cargo workspace. A missing or wrongly
 # versioned tool fails the step with the command that installs it; see
 # tools/ci/lint.sh and tools/ci/versions.env.
 lint:
@@ -401,7 +467,7 @@ check-specs:
 	devcouncil spec validate --all --strict
 
 ci-local: build test test-uniffi-link lint docs-check check-specs
-	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench/... > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
+	go test -run '^$$' -bench . -skip '^(BenchmarkHandleChurn)$$' -benchtime=100ms -benchmem ./bench > $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	go test -run '^$$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$$' -benchtime=100ms -benchmem . >> $(ALLOC_FILE) || { cat $(ALLOC_FILE); exit 1; }
 	@cat $(ALLOC_FILE)
 	$(MAKE) alloc-gate
@@ -430,6 +496,6 @@ docs-check:
 
 clean:
 	cargo clean
-	rm -rf examples/uniffi_bindgen_go/rust/target fuzz/target
+	rm -rf examples/uniffi_bindgen_go/rust/target fuzz/target bench/seed/rs/target
 	rm -f bench/results/tmp* bench/results/*.tmp internal/ffi/zz_archive_hash.go
 

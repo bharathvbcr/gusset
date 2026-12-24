@@ -11,13 +11,19 @@ import (
 
 // drainPipe reads completion records from the pipe and routes each result.
 func drainPipe(s *handleState) {
-	defer close(s.drainDone)
+	defer func() {
+		s.signalStop()
+		close(s.drainDone)
+	}()
 	tr := newTicketReader(s.pipe)
-	if s.ring.Owner != nil {
-		tr.attachRing(s.ring)
+	if s.ring.Attached() {
 		// Runs before drainDone closes: close waits on drainDone, so by the
 		// time it returns nothing reads the ring any more.
-		defer ffi.RingRelease(s.ring.Owner)
+		defer s.ring.Release()
+		if err := tr.attachRing(s.ring); err != nil {
+			s.exitDrain(err)
+			return
+		}
 	}
 	switch s.spinPolicy {
 	case SpinLowCPU:
@@ -70,41 +76,7 @@ func drainPipe(s *handleState) {
 			s.lastProcs.Store(int32(procs))
 		}
 		if err != nil {
-			// Close sets closed before it stops the reader, so an error with
-			// the handle still open is the reader failing, not being stopped.
-			waiterErr := errDrainClosed
-			var exit *drainExitError
-			if !s.closed.Load() {
-				exit = &drainExitError{prefix: ErrClosed.Error(), cause: err}
-				s.drainErr.Store(exit)
-				waiterErr = &drainExitError{prefix: errDrainClosed.Error(), cause: err}
-			}
-			s.mu.Lock()
-			for t, ch := range s.pending {
-				if ch != nil { // nil: already delivered, its waiter is collecting
-					s.pending[t] = nil
-					ch <- callResult{err: waiterErr}
-				}
-			}
-			var toFree []uint64
-			if !s.closed.Load() {
-				toFree = s.takeUnclaimedLocked()
-			}
-			s.drainExited.Store(true)
-			// Permits held by abandoned tickets are returned by close, which
-			// drains every entry in semTickets. Clearing the set here only stops
-			// a late completion from being treated as abandoned after the drain
-			// reader has already given up on the pipe.
-			s.abandoned = make(map[uint64]struct{})
-			s.mu.Unlock()
-
-			if exit != nil {
-				slog.Warn("gusset: completion reader stopped while the handle was open; "+
-					"its waiters and every later call fail with ErrClosed", "err", exit.cause)
-			}
-			for _, id := range toFree {
-				_ = s.bufFree(id)
-			}
+			s.exitDrain(err)
 			return
 		}
 
@@ -112,6 +84,10 @@ func drainPipe(s *handleState) {
 		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
 		// the reader's buffer, so they are copied out before the next read.
 		if inline {
+			if s.closed.Load() {
+				handOff(ticket, callResult{err: errDrainClosed}, 0)
+				continue
+			}
 			var out []byte
 			if len(inlineData) > 0 {
 				out = make([]byte, len(inlineData))
@@ -140,10 +116,10 @@ func drainPipe(s *handleState) {
 		switch {
 		case takeErr != nil:
 			if errors.Is(takeErr, ErrPanic) {
-				s.poisoned.Store(true)
+				s.latchPoisoned()
 			}
 			res = callResult{err: takeErr}
-		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > inlineResultBytes):
+		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > MaxInlineBytes):
 			// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
 			// wraps with no Go copy; Wait copies out and frees. Wrapping here
 			// forced every Wait of a large result to allocate a *Buffer it
@@ -165,6 +141,46 @@ func drainPipe(s *handleState) {
 		s.cgoMu.RUnlock()
 
 		handOff(ticket, res, takeID)
+	}
+}
+
+// exitDrain records a drain-reader failure, wakes any pending waiters, and
+// releases unclaimed buffers before drainPipe returns.
+func (s *handleState) exitDrain(err error) {
+	// Close sets closed before it stops the reader, so an error with
+	// the handle still open is the reader failing, not being stopped.
+	waiterErr := errDrainClosed
+	var exit *drainExitError
+	if !s.closed.Load() {
+		exit = &drainExitError{prefix: ErrClosed.Error(), cause: err}
+		s.drainErr.Store(exit)
+		waiterErr = &drainExitError{prefix: errDrainClosed.Error(), cause: err}
+	}
+	s.mu.Lock()
+	for t, ch := range s.pending {
+		if ch != nil { // nil: already delivered, its waiter is collecting
+			s.pending[t] = nil
+			ch <- callResult{err: waiterErr}
+		}
+	}
+	var toFree []uint64
+	if !s.closed.Load() {
+		toFree = s.takeUnclaimedLocked()
+	}
+	s.drainExited.Store(true)
+	// Permits held by abandoned tickets are returned by close, which
+	// drains every entry in semTickets. Clearing the set here only stops
+	// a late completion from being treated as abandoned after the drain
+	// reader has already given up on the pipe.
+	s.abandoned = make(map[uint64]struct{})
+	s.mu.Unlock()
+
+	if exit != nil {
+		slog.Warn("gusset: completion reader stopped while the handle was open; "+
+			"its waiters and every later call fail with ErrClosed", "err", exit.cause)
+	}
+	for _, id := range toFree {
+		_ = s.bufFree(id)
 	}
 }
 

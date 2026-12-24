@@ -11,6 +11,7 @@ const ExpectedStatusAlign
 const ExpectedStatusSize
 const MaxBufferBytes
 const MaxDrain
+const MaxInlineBytes
 const MaxPoolSize
 const SpinBalanced SpinPolicy
 const SpinLowCPU
@@ -22,7 +23,9 @@ func (b *Buffer) Read(fn func([]byte) error) error
 func (b *Buffer) Write(fn func([]byte) error) error
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
+func (h *Handle) Cancel(ticket uint64) error
 func (h *Handle) Close() error
+func (h *Handle) CloseContext(ctx context.Context) error
 func (h *Handle) Discard(ticket uint64) error
 func (h *Handle) NewBuffer(n int) (*Buffer, error)
 func (h *Handle) Submit(ctx context.Context, in any) (uint64, error)

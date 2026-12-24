@@ -16,7 +16,7 @@ func TestTake_RejectsOverflowAndNilPointerOutput(t *testing.T) {
 		cTake = func(unsafe.Pointer, uint64) (uint64, unsafe.Pointer, uint64, error) {
 			return 7, unsafe.Pointer(&dummy), uint64(math.MaxInt) + 1, nil
 		}
-		bufID, slice, err := Take(nil, 1)
+		bufID, slice, err := Take(Handle{}, 1)
 		if !errors.Is(err, ErrGeneric) {
 			t.Fatalf("got (%d, %v, %v), want ErrGeneric", bufID, slice, err)
 		}
@@ -29,7 +29,7 @@ func TestTake_RejectsOverflowAndNilPointerOutput(t *testing.T) {
 		cTake = func(unsafe.Pointer, uint64) (uint64, unsafe.Pointer, uint64, error) {
 			return 9, nil, 16, nil
 		}
-		bufID, slice, err := Take(nil, 2)
+		bufID, slice, err := Take(Handle{}, 2)
 		if !errors.Is(err, ErrGeneric) {
 			t.Fatalf("got (%d, %v, %v), want ErrGeneric", bufID, slice, err)
 		}
@@ -42,7 +42,7 @@ func TestTake_RejectsOverflowAndNilPointerOutput(t *testing.T) {
 		cTake = func(unsafe.Pointer, uint64) (uint64, unsafe.Pointer, uint64, error) {
 			return 11, nil, 0, nil
 		}
-		bufID, slice, err := Take(nil, 3)
+		bufID, slice, err := Take(Handle{}, 3)
 		if err != nil || bufID != 11 || slice != nil {
 			t.Fatalf("got (%d, %v, %v), want (11, nil, nil)", bufID, slice, err)
 		}
@@ -59,7 +59,7 @@ func TestBufAlloc_RejectsNonPositiveLengthAndNilPointer(t *testing.T) {
 			called = true
 			return 1, nil, nil
 		}
-		id, slice, err := BufAlloc(nil, length)
+		id, slice, err := BufAlloc(Handle{}, length)
 		if called {
 			t.Fatalf("BufAlloc(%d) entered Rust instead of rejecting non-positive length", length)
 		}
@@ -75,7 +75,7 @@ func TestBufAlloc_RejectsNonPositiveLengthAndNilPointer(t *testing.T) {
 		cBufAlloc = func(unsafe.Pointer, int) (uint64, unsafe.Pointer, error) {
 			return 42, nil, nil
 		}
-		id, slice, err := BufAlloc(nil, 64)
+		id, slice, err := BufAlloc(Handle{}, 64)
 		if !errors.Is(err, ErrGeneric) {
 			t.Fatalf("got (%d, %v, %v), want ErrGeneric", id, slice, err)
 		}
@@ -104,27 +104,27 @@ func TestHandleRing_RejectsInvalidMetadataAndReleasesOwner(t *testing.T) {
 	}{
 		{
 			name:        "nil owner",
-			ring:        Ring{Owner: nil, Shared: validShared, Slots: validSlots, Capacity: 4},
+			ring:        Ring{owner: nil, shared: validShared, slots: validSlots, Capacity: 4},
 			wantRelease: false,
 		},
 		{
 			name:        "nil shared",
-			ring:        Ring{Owner: validOwner, Shared: nil, Slots: validSlots, Capacity: 4},
+			ring:        Ring{owner: validOwner, shared: nil, slots: validSlots, Capacity: 4},
 			wantRelease: true,
 		},
 		{
 			name:        "nil slots",
-			ring:        Ring{Owner: validOwner, Shared: validShared, Slots: nil, Capacity: 4},
+			ring:        Ring{owner: validOwner, shared: validShared, slots: nil, Capacity: 4},
 			wantRelease: true,
 		},
 		{
 			name:        "zero capacity",
-			ring:        Ring{Owner: validOwner, Shared: validShared, Slots: validSlots, Capacity: 0},
+			ring:        Ring{owner: validOwner, shared: validShared, slots: validSlots, Capacity: 0},
 			wantRelease: true,
 		},
 		{
 			name:        "non-power-of-two capacity",
-			ring:        Ring{Owner: validOwner, Shared: validShared, Slots: validSlots, Capacity: 3},
+			ring:        Ring{owner: validOwner, shared: validShared, slots: validSlots, Capacity: 3},
 			wantRelease: true,
 		},
 	}
@@ -141,7 +141,7 @@ func TestHandleRing_RejectsInvalidMetadataAndReleasesOwner(t *testing.T) {
 				released = owner
 			}
 
-			got, err := HandleRing(nil)
+			got, err := HandleRing(Handle{})
 			if !errors.Is(err, ErrGeneric) {
 				t.Fatalf("got (%+v, %v), want ErrGeneric", got, err)
 			}
@@ -149,8 +149,8 @@ func TestHandleRing_RejectsInvalidMetadataAndReleasesOwner(t *testing.T) {
 				t.Fatalf("expected zero Ring on error, got %+v", got)
 			}
 			if tc.wantRelease {
-				if releaseCalls != 1 || released != tc.ring.Owner {
-					t.Fatalf("expected ringRelease(%p) once, got %d calls (%p)", tc.ring.Owner, releaseCalls, released)
+				if releaseCalls != 1 || released != tc.ring.owner {
+					t.Fatalf("expected ringRelease(%p) once, got %d calls (%p)", tc.ring.owner, releaseCalls, released)
 				}
 			} else if releaseCalls != 0 {
 				t.Fatalf("expected no ringRelease when owner is nil, got %d calls", releaseCalls)

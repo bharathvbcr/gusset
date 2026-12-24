@@ -87,7 +87,7 @@ func TestSpinPolicy_AllPoliciesDeliverSerialAndConcurrent(t *testing.T) {
 
 			ctx := context.Background()
 			// Serial calls with idle gaps so workers cross park/wake boundaries.
-			for i := 0; i < 50; i++ {
+			for i := range 50 {
 				in := []byte{0, byte(i), byte(i >> 1)}
 				out, err := h.Call(ctx, in)
 				if err != nil {
@@ -105,11 +105,11 @@ func TestSpinPolicy_AllPoliciesDeliverSerialAndConcurrent(t *testing.T) {
 			const goroutines = 8
 			const callsPerG = 40
 			var wg sync.WaitGroup
-			for g := 0; g < goroutines; g++ {
+			for g := range goroutines {
 				wg.Add(1)
 				go func(id int) {
 					defer wg.Done()
-					for i := 0; i < callsPerG; i++ {
+					for i := range callsPerG {
 						in := []byte{0, byte(id), byte(i)}
 						out, err := h.Call(ctx, in)
 						if err != nil {

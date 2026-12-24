@@ -80,6 +80,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -193,20 +194,14 @@ func statusToError(st *C.FfiStatus) error {
 	code := int(st.code)
 	var msg string
 	if st.msg != nil && st.msg_len > 0 {
-		msgLen := st.msg_len
-		if msgLen > 65536 {
-			msgLen = 65536
-		}
+		msgLen := min(st.msg_len, 65536)
 		b := C.GoBytes(unsafe.Pointer(st.msg), C.int(msgLen))
 		msg = string(b)
 	}
 
 	var file string
 	if st.file != nil && st.file_len > 0 {
-		fileLen := st.file_len
-		if fileLen > 4096 {
-			fileLen = 4096
-		}
+		fileLen := min(st.file_len, 4096)
 		b := C.GoBytes(unsafe.Pointer(st.file), C.int(fileLen))
 		file = string(b)
 	}
@@ -415,7 +410,7 @@ func GetAbiLayout() AbiLayout {
 	var cLayout C.AbiLayout
 	C.gusset_abi_layout(&cLayout)
 	out := AbiLayout{Version: uint32(cLayout.version)}
-	for i := 0; i < AbiTypeCount; i++ {
+	for i := range AbiTypeCount {
 		out.Sizes[i] = uint32(cLayout.sizes[i])
 		out.Aligns[i] = uint32(cLayout.aligns[i])
 	}
@@ -486,30 +481,39 @@ func shutdownError(code int) error {
 	}
 }
 
+// Handle is an opaque Rust handle returned by HandleOpen.
+type Handle struct {
+	ptr unsafe.Pointer
+}
+
+// Valid reports whether h holds a non-nil Rust handle.
+func (h Handle) Valid() bool {
+	return h.ptr != nil
+}
+
 // HandleOpen opens a new Rust handle.
-func HandleOpen(poolSize uint32, pipeWriteFD int) (unsafe.Pointer, error) {
+func HandleOpen(poolSize uint32, pipeWriteFD int) (Handle, error) {
 	var cHandle *C.GussetHandle
 	var st C.FfiStatus
 	code := C.gusset_handle_open(C.uint32_t(poolSize), C.int32_t(pipeWriteFD), &cHandle, &st)
 	if code != C.FFI_OK {
-		return nil, statusToError(&st)
+		return Handle{}, statusToError(&st)
 	}
-	return unsafe.Pointer(cHandle), nil
+	return Handle{ptr: unsafe.Pointer(cHandle)}, nil
 }
 
 // HandleClose closes a Rust handle.
-func HandleClose(h unsafe.Pointer) error {
+func HandleClose(h Handle) error {
 	var st C.FfiStatus
-	return checkStatus(C.gusset_handle_close((*C.GussetHandle)(h), &st), &st)
+	return checkStatus(C.gusset_handle_close((*C.GussetHandle)(h.ptr), &st), &st)
 }
 
 // Ring is an attached completion ring (gusset_handle_ring). Every pointer is
-// Rust memory that stays valid until RingRelease(Owner), whatever happens to
-// the handle.
+// Rust memory that stays valid until Release, whatever happens to the handle.
 type Ring struct {
-	Owner    unsafe.Pointer
-	Shared   unsafe.Pointer
-	Slots    unsafe.Pointer
+	owner    unsafe.Pointer
+	shared   unsafe.Pointer
+	slots    unsafe.Pointer
 	Capacity uint64
 }
 
@@ -523,6 +527,98 @@ const (
 	RingSlotOffRecord = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
 )
 
+const inlineHeaderBytes = InlineRecordMax - InlineResultMax
+
+var errCorruptRingZeroTicket = errors.New("gusset: corrupt ring record (ticket 0)")
+
+func corruptRingLengthError(n uint64) error {
+	return fmt.Errorf("gusset: corrupt ring record (length %d)", n)
+}
+
+// NewTestRing builds a Ring backed by Go slices laid out as gusset.h describes.
+// A nil slice gives a nil pointer, which ValidateRing refuses. Intended for
+// tests only; Release must not be called on a test ring.
+func NewTestRing(shared, slots []uint64, capacity uint64) Ring {
+	return Ring{
+		owner:    unsafe.Pointer(unsafe.SliceData(shared)),
+		shared:   unsafe.Pointer(unsafe.SliceData(shared)),
+		slots:    unsafe.Pointer(unsafe.SliceData(slots)),
+		Capacity: capacity,
+	}
+}
+
+// Attached reports whether r refers to an attached completion ring.
+func (r *Ring) Attached() bool {
+	return r.owner != nil
+}
+
+func (r *Ring) slot(head, mask uint64) unsafe.Pointer {
+	return unsafe.Add(r.slots, uintptr(head&mask)*RingSlotBytes)
+}
+
+// Ready reports whether the slot at head is published.
+func (r *Ring) Ready(head, mask uint64) bool {
+	return atomic.LoadUint64((*uint64)(r.slot(head, mask))) == head+1
+}
+
+// Pop takes the published slot at head and hands it back to the producers.
+// For an inline record, the payload is copied into dst and returned as a
+// subslice of dst.
+func (r *Ring) Pop(head, mask uint64, dst []byte) (uint64, []byte, bool, error) {
+	slot := r.slot(head, mask)
+	rec := unsafe.Add(slot, RingSlotOffRecord)
+	w := atomic.LoadUint64((*uint64)(rec))
+	var data []byte
+	inline := w&InlineRecordFlag != 0
+	if inline {
+		n := atomic.LoadUint64((*uint64)(unsafe.Add(rec, 8)))
+		if n > uint64(InlineResultMax) || n > uint64(len(dst)) {
+			return 0, nil, false, corruptRingLengthError(n)
+		}
+		// Ordered after the acquire load of the sequence in Ready.
+		copy(dst[:n], unsafe.Slice((*byte)(unsafe.Add(rec, inlineHeaderBytes)), n))
+		data = dst[:n]
+		w &^= InlineRecordFlag
+	}
+	if w == 0 {
+		// Tickets start at 1 and a ring slot never carries a wake token, so a
+		// zero id is a corrupt slot, not a completion.
+		return 0, nil, false, errCorruptRingZeroTicket
+	}
+	atomic.StoreUint64((*uint64)(slot), head+r.Capacity)
+	return w, data, inline, nil
+}
+
+// Overflow returns the ring's overflow counter.
+func (r *Ring) Overflow() uint64 {
+	return atomic.LoadUint64((*uint64)(unsafe.Add(r.shared, RingOffOverflow)))
+}
+
+// Waiting returns the ring's waiting word: bit 0 is the parked flag, bits 1..31
+// count wake tokens whose pipe write failed.
+func (r *Ring) Waiting() uint32 {
+	return atomic.LoadUint32((*uint32)(unsafe.Add(r.shared, RingOffWaiting)))
+}
+
+// OrWaiting atomically sets bits in the ring's waiting word and returns the
+// previous value. atomic.OrUint32 is an acquire-release RMW on ARM64 (LDSETALW),
+// so a reader that marks itself parked cannot read a slot sequence before the
+// mark is visible; TestWaitRing_ARM64Lowering checks the emitted instruction.
+func (r *Ring) OrWaiting(bits uint32) uint32 {
+	return atomic.OrUint32((*uint32)(unsafe.Add(r.shared, RingOffWaiting)), bits)
+}
+
+// SwapWaiting atomically replaces the ring's waiting word and returns the
+// previous value.
+func (r *Ring) SwapWaiting(v uint32) uint32 {
+	return atomic.SwapUint32((*uint32)(unsafe.Add(r.shared, RingOffWaiting)), v)
+}
+
+// SlotSequence returns the sequence word of slot idx.
+func (r *Ring) SlotSequence(idx uint64) uint64 {
+	return atomic.LoadUint64((*uint64)(unsafe.Add(r.slots, uintptr(idx)*RingSlotBytes)))
+}
+
 var (
 	cHandleRing = func(h unsafe.Pointer) (Ring, error) {
 		var st C.FfiStatus
@@ -534,49 +630,81 @@ var (
 			return Ring{}, statusToError(&st)
 		}
 		return Ring{
-			Owner:    unsafe.Pointer(owner),
-			Shared:   unsafe.Pointer(shared),
-			Slots:    unsafe.Pointer(slots),
+			owner:    unsafe.Pointer(owner),
+			shared:   unsafe.Pointer(shared),
+			slots:    unsafe.Pointer(slots),
 			Capacity: uint64(capacity),
 		}, nil
 	}
-	ringRelease = RingRelease
+	ringRelease = func(owner unsafe.Pointer) {
+		C.gusset_ring_release((*C.GussetRing)(owner))
+	}
 )
 
-// HandleRing attaches a completion ring to the handle.
-func HandleRing(h unsafe.Pointer) (Ring, error) {
-	r, err := cHandleRing(h)
+// ValidateRing checks r without reading ring memory: non-nil pointers, a
+// power-of-two capacity of at least 2, and slot offsets that cannot overflow
+// uintptr.
+func ValidateRing(r Ring) error {
+	if r.owner == nil || r.shared == nil || r.slots == nil {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: null ring memory pointer (owner=%t shared=%t slots=%t capacity=%d)",
+				r.owner != nil, r.shared != nil, r.slots != nil, r.Capacity,
+			),
+		}
+	}
+	if r.Capacity < 2 || r.Capacity&(r.Capacity-1) != 0 {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: capacity %d is not a power of two >= 2",
+				r.Capacity,
+			),
+		}
+	}
+	if r.Capacity > uint64(^uintptr(0)/RingSlotBytes) {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: capacity %d overflows slot offset arithmetic",
+				r.Capacity,
+			),
+		}
+	}
+	return nil
+}
+
+// HandleRing attaches a completion ring to the handle and checks the returned
+// pointers and capacity before any caller uses them.
+func HandleRing(h Handle) (Ring, error) {
+	r, err := cHandleRing(h.ptr)
 	if err != nil {
 		return Ring{}, err
 	}
-	if r.Owner == nil || r.Shared == nil || r.Slots == nil || r.Capacity == 0 || r.Capacity&(r.Capacity-1) != 0 {
-		if r.Owner != nil {
-			ringRelease(r.Owner)
-		}
-		return Ring{}, &Error{
-			Code: FFI_ERR,
-			Msg: fmt.Sprintf(
-				"handle ring returned invalid metadata (owner=%t shared=%t slots=%t capacity=%d)",
-				r.Owner != nil, r.Shared != nil, r.Slots != nil, r.Capacity,
-			),
-		}
+	if err := ValidateRing(r); err != nil {
+		r.Release()
+		return Ring{}, err
 	}
 	return r, nil
 }
 
-// RingRelease drops the reference HandleRing returned. Nothing may read the
-// ring afterwards.
-func RingRelease(owner unsafe.Pointer) {
-	C.gusset_ring_release((*C.GussetRing)(owner))
+// Release drops the reference HandleRing returned. Nothing may read the ring
+// afterwards.
+func (r *Ring) Release() {
+	if r.owner != nil {
+		ringRelease(r.owner)
+		r.owner = nil
+	}
 }
 
 // Submit submits a task.
-func Submit(h unsafe.Pointer, header CallHeader, input []byte, bufferID uint64) (uint64, error) {
+func Submit(h Handle, header CallHeader, input []byte, bufferID uint64) (uint64, error) {
 	var cHeader C.CallHeader
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		cHeader.trace_id[i] = C.uint8_t(header.TraceID[i])
 	}
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		cHeader.span_id[i] = C.uint8_t(header.SpanID[i])
 	}
 	cHeader.timeout_ns = C.uint64_t(header.TimeoutNS)
@@ -593,7 +721,7 @@ func Submit(h unsafe.Pointer, header CallHeader, input []byte, bufferID uint64) 
 	var ticket C.uint64_t
 	var st C.FfiStatus
 	code := C.gusset_submit(
-		(*C.GussetHandle)(h),
+		(*C.GussetHandle)(h.ptr),
 		&cHeader,
 		inPtr,
 		inLen,
@@ -605,6 +733,27 @@ func Submit(h unsafe.Pointer, header CallHeader, input []byte, bufferID uint64) 
 		return 0, statusToError(&st)
 	}
 	return uint64(ticket), nil
+}
+
+// takeSlice validates the output pointer and length returned by gusset_take
+// before constructing a Go slice over Rust memory.
+func takeSlice(outPtr unsafe.Pointer, outLen uint64) ([]byte, error) {
+	if outLen == 0 {
+		return nil, nil
+	}
+	if outLen > uint64(math.MaxInt) {
+		return nil, &Error{
+			Code: FFI_ERR,
+			Msg:  fmt.Sprintf("take returned length %d exceeding max int", outLen),
+		}
+	}
+	if outPtr == nil {
+		return nil, &Error{
+			Code: FFI_ERR,
+			Msg:  fmt.Sprintf("take returned nil pointer with length %d", outLen),
+		}
+	}
+	return unsafe.Slice((*byte)(outPtr), int(outLen)), nil
 }
 
 var cTake = func(h unsafe.Pointer, ticket uint64) (uint64, unsafe.Pointer, uint64, error) {
@@ -628,42 +777,33 @@ var cTake = func(h unsafe.Pointer, ticket uint64) (uint64, unsafe.Pointer, uint6
 }
 
 // Take retrieves a job result.
-func Take(h unsafe.Pointer, ticket uint64) (uint64, []byte, error) {
-	bufID, outPtr, outLen, err := cTake(h, ticket)
+func Take(h Handle, ticket uint64) (uint64, []byte, error) {
+	bufID, outPtr, outLen, err := cTake(h.ptr, ticket)
 	if err != nil {
 		return 0, nil, err
 	}
-	if outLen == 0 {
-		return bufID, nil, nil
-	}
-	if outLen > uint64(math.MaxInt) {
-		return 0, nil, &Error{
-			Code: FFI_ERR,
-			Msg:  fmt.Sprintf("take returned length %d exceeding max int", outLen),
+	slice, err := takeSlice(outPtr, outLen)
+	if err != nil {
+		// The result is refused, so nothing else will free its buffer (R4).
+		if id := bufID &^ TakeOwnedFlag; id != 0 {
+			_ = BufFree(h, id)
 		}
+		return 0, nil, err
 	}
-	if outPtr == nil {
-		return 0, nil, &Error{
-			Code: FFI_ERR,
-			Msg:  fmt.Sprintf("take returned nil pointer with length %d", outLen),
-		}
-	}
-
-	slice := unsafe.Slice((*byte)(outPtr), int(outLen))
 	return bufID, slice, nil
 }
 
 // Cancel cancels a task by ticket. A nil error does not mean the ticket was
 // live: gusset_cancel does not report whether it found one.
-func Cancel(h unsafe.Pointer, ticket uint64) error {
+func Cancel(h Handle, ticket uint64) error {
 	var st C.FfiStatus
-	return checkStatus(C.gusset_cancel((*C.GussetHandle)(h), C.uint64_t(ticket), &st), &st)
+	return checkStatus(C.gusset_cancel((*C.GussetHandle)(h.ptr), C.uint64_t(ticket), &st), &st)
 }
 
 // CancelAll cancels all tasks on handle. How many it cancelled is not reported.
-func CancelAll(h unsafe.Pointer) error {
+func CancelAll(h Handle) error {
 	var st C.FfiStatus
-	return checkStatus(C.gusset_cancel_all((*C.GussetHandle)(h), &st), &st)
+	return checkStatus(C.gusset_cancel_all((*C.GussetHandle)(h.ptr), &st), &st)
 }
 
 // AllocStats retrieves allocator statistics.
@@ -695,6 +835,24 @@ func DrainLogs(buf []byte) int {
 	return int(written)
 }
 
+// bufAllocSlice validates the pointer and length of a Rust-allocated buffer
+// before constructing a Go slice over it.
+func bufAllocSlice(ptr unsafe.Pointer, length int) ([]byte, error) {
+	if length <= 0 {
+		return nil, &Error{
+			Code: FFI_BAD_ARG,
+			Msg:  "buffer length must be greater than zero",
+		}
+	}
+	if ptr == nil {
+		return nil, &Error{
+			Code: FFI_ERR,
+			Msg:  "buffer allocation succeeded with nil pointer",
+		}
+	}
+	return unsafe.Slice((*byte)(ptr), length), nil
+}
+
 var cBufAlloc = func(h unsafe.Pointer, length int) (uint64, unsafe.Pointer, error) {
 	var id C.uint64_t
 	var ptr *C.uint8_t
@@ -708,7 +866,7 @@ var cBufAlloc = func(h unsafe.Pointer, length int) (uint64, unsafe.Pointer, erro
 }
 
 // BufAlloc allocates a 64-byte aligned buffer in Rust memory.
-func BufAlloc(h unsafe.Pointer, length int) (uint64, []byte, error) {
+func BufAlloc(h Handle, length int) (uint64, []byte, error) {
 	if length <= 0 {
 		return 0, nil, &Error{
 			Code: FFI_BAD_ARG,
@@ -716,23 +874,22 @@ func BufAlloc(h unsafe.Pointer, length int) (uint64, []byte, error) {
 		}
 	}
 
-	id, ptr, err := cBufAlloc(h, length)
+	id, ptr, err := cBufAlloc(h.ptr, length)
 	if err != nil {
 		return 0, nil, err
 	}
-	if ptr == nil {
-		return 0, nil, &Error{
-			Code: FFI_ERR,
-			Msg:  "buffer allocation succeeded with nil pointer",
+	slice, err := bufAllocSlice(ptr, length)
+	if err != nil {
+		if id != 0 {
+			_ = BufFree(h, id)
 		}
+		return 0, nil, err
 	}
-
-	slice := unsafe.Slice((*byte)(ptr), length)
 	return id, slice, nil
 }
 
 // BufFree frees a Rust-owned buffer by id.
-func BufFree(h unsafe.Pointer, id uint64) error {
+func BufFree(h Handle, id uint64) error {
 	var st C.FfiStatus
-	return checkStatus(C.gusset_buf_free((*C.GussetHandle)(h), C.uint64_t(id), &st), &st)
+	return checkStatus(C.gusset_buf_free((*C.GussetHandle)(h.ptr), C.uint64_t(id), &st), &st)
 }

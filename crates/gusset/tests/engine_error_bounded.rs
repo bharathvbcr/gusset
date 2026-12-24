@@ -11,12 +11,12 @@
 
 #![allow(unsafe_code)]
 
-use gusset::ffi::status::{FfiStatus, FFI_ERR, FFI_OK};
+use gusset::ffi::status::{FFI_ERR, FFI_OK, FfiStatus};
 use gusset::ffi::{
     gusset_handle_close, gusset_handle_open, gusset_status_free, gusset_submit, gusset_take,
 };
 use gusset::header::CallHeader;
-use gusset::{set_engine_handler, Handle};
+use gusset::{Handle, set_engine_handler};
 use std::ptr;
 
 #[path = "../../../tests/rust/common/mod.rs"]
