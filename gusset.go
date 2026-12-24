@@ -24,12 +24,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
-	"reflect"
 	"runtime/metrics"
+	"slices"
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/gusset/internal/callctx"
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
@@ -97,6 +97,9 @@ var (
 	// ErrTooManyUncollected reports that Submit cannot proceed because the
 	// number of uncollected results has reached the configured ceiling.
 	ErrTooManyUncollected = errors.New("gusset: too many uncollected results")
+	// ErrOpcodeNotAllowed reports that a call's context specified an opcode
+	// outside the handle's WithAllowedOpcodes allowlist.
+	ErrOpcodeNotAllowed = errors.New("gusset: opcode not allowed")
 )
 
 // errDrainClosed is the error a waiter gets when the completion reader ends
@@ -422,6 +425,19 @@ type TraceCarrier interface {
 	SpanID() [8]byte
 }
 
+// TraceFlagsCarrier is an optional extension of TraceCarrier that also carries
+// the W3C Trace Context 8-bit trace-flags byte (bit 0 = sampled, 0x01) packed
+// into CallHeader.flags bits 8 through 15 (R9).
+//
+// Callers that only implement TraceCarrier continue to work unchanged and
+// transmit 0x00 unless they also implement IsSampled() bool (as OpenTelemetry's
+// trace.SpanContext does), in which case bit 0x01 is set when IsSampled() is true.
+type TraceFlagsCarrier interface {
+	TraceCarrier
+	// TraceFlags returns the W3C trace-flags byte packed into CallHeader.flags.
+	TraceFlags() byte
+}
+
 // OpcodeContextKey is the context key for attaching an engine dispatch opcode (R9).
 var OpcodeContextKey = opcodeContextKey{}
 
@@ -446,7 +462,7 @@ func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 //
 // An opcode that does not fit in the header's u32 is an error. Narrowing it
 // used to store the low 32 bits, and `1<<32` became 0 — the diagnostic engine.
-func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi.CallHeader, error) {
+func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, allowedOpcodes []uint32) (ffi.CallHeader, error) {
 	header := ffi.CallHeader{
 		Flags:    flags,
 		Reserved: defaultOpcode,
@@ -467,10 +483,28 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi
 		if err != nil {
 			return header, err
 		}
+		if len(allowedOpcodes) > 0 && !opcodeAllowed(allowedOpcodes, op) {
+			return header, fmt.Errorf("%w: opcode %d", ErrOpcodeNotAllowed, op)
+		}
 		header.Reserved = op
 	}
 
 	return header, nil
+}
+
+// opcodeAllowed reports whether op is present in the sorted, deduplicated
+// allowlist. Lock-free and allocation-free on the hot path.
+func opcodeAllowed(allowed []uint32, op uint32) bool {
+	if len(allowed) <= 16 {
+		for _, a := range allowed {
+			if a == op {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := slices.BinarySearch(allowed, op)
+	return ok
 }
 
 // stampTimeout sets the header's relative timeout from the context deadline.
@@ -478,19 +512,7 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32) (ffi
 // Submit calls it after the permit wait, so time spent queued on a full pool
 // is not handed to Rust as time the job may still run (R9, I3).
 func stampTimeout(ctx context.Context, header *ffi.CallHeader) {
-	if ctx == nil {
-		return
-	}
-	if err := ctx.Err(); err != nil {
-		header.TimeoutNS = 1 // Already expired or cancelled
-	} else if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining > 0 {
-			header.TimeoutNS = uint64(remaining.Nanoseconds())
-		} else {
-			header.TimeoutNS = 1 // Already expired
-		}
-	}
+	header.TimeoutNS = callctx.RelativeTimeoutNS(ctx)
 }
 
 // readTraceCarrier copies the carrier's ids into the header, turning a panic in
@@ -503,41 +525,17 @@ func stampTimeout(ctx context.Context, header *ffi.CallHeader) {
 // reflect would refuse carriers whose methods are nil-safe; recovering keeps
 // those working and costs nothing unless a carrier is present. The defer is
 // open-coded, so the hot path stays allocation-free.
-func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("gusset: trace carrier %T panicked: %v", sc, r)
-		}
-	}()
-	header.TraceID = sc.TraceID()
-	header.SpanID = sc.SpanID()
+func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) error {
+	tid, sid, flags, err := callctx.ReadTraceCarrier(sc)
+	if err != nil {
+		return err
+	}
+	header.TraceID = tid
+	header.SpanID = sid
+	header.Flags = (header.Flags &^ ffi.FlagTraceFlagsMask) | (uint32(flags) << ffi.FlagTraceFlagsShift)
 	return nil
 }
 
 func opcodeFromContext(opVal any) (uint32, error) {
-	const reject = "gusset: opcode does not fit in uint32"
-	if v, ok := opVal.(uint32); ok { // ContextWithOpcode's type: no reflection
-		return v, nil
-	}
-	// Any integer kind, named types included (`type Op uint16`). The explicit
-	// type switch this replaced accepted int/int32/int64/uint/uint64 only, so
-	// a uint8, uint16 or a named opcode type was refused with an error that
-	// said "must be a 32-bit unsigned integer" about a value that was one.
-	rv := reflect.ValueOf(opVal)
-	switch rv.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n := rv.Int()
-		if n < 0 || n > math.MaxUint32 {
-			return 0, errors.New(reject)
-		}
-		return uint32(n), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		n := rv.Uint()
-		if n > math.MaxUint32 {
-			return 0, errors.New(reject)
-		}
-		return uint32(n), nil
-	default:
-		return 0, fmt.Errorf("gusset: opcode context value must be an integer, got %T", opVal)
-	}
+	return callctx.ParseOpcode(opVal)
 }

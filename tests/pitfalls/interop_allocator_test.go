@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -282,12 +283,10 @@ func TestInterop_ConcurrentCloseWaitsForTheFirst(t *testing.T) {
 
 	var firstDone atomic.Int64
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = h.Close()
 		firstDone.Store(time.Now().UnixNano())
-	}()
+	})
 	time.Sleep(50 * time.Millisecond)
 	_ = h.Close()
 	second := time.Now().UnixNano()
@@ -393,7 +392,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	}
 	stacks := make([]byte, 1<<20)
 	stacks = stacks[:runtime.Stack(stacks, true)]
-	for _, g := range strings.Split(string(stacks), "\n\n") {
+	for g := range strings.SplitSeq(string(stacks), "\n\n") {
 		if strings.Contains(g, "bufFreeCleanup") {
 			t.Fatalf("a forgotten buffer's cleanup is parked while Close joins the engine (a blocked cleanup stalls the queue behind it):\n%s", g)
 		}
