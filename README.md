@@ -1,3 +1,11 @@
+> **DEPRECATED — Repository Consolidated into `bharathvbcr/DevCouncil`**
+>
+> This standalone repository is deprecated and archived for reference. Gusset has been consolidated into the unified [`bharathvbcr/DevCouncil`](https://github.com/bharathvbcr/DevCouncil) monorepo under [`gusset/`](https://github.com/bharathvbcr/DevCouncil/tree/main/gusset) with full Git history preserved.
+>
+> - **Go import path**: replace `github.com/bharathvbcr/gusset` with `github.com/bharathvbcr/DevCouncil/gusset`
+> - **Rust crate path**: `gusset/crates/gusset` in the root `Cargo.toml` workspace of `bharathvbcr/DevCouncil`
+> - See [`MIGRATION.md`](MIGRATION.md) for the complete migration guide.
+
 <p align="center">
   <img src="docs/assets/logo.png" alt="Gusset Logo" width="144" height="144" />
 </p>

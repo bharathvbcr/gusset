@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package e2e_test
 
 import (
@@ -6,7 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -41,7 +42,7 @@ func TestTier5_Adversarial_AsyncCancellation_RingSaturationStorm(t *testing.T) {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(gid*7919 + 1)))
+			rng := rand.New(rand.NewPCG(uint64(gid)*7919+1, 1))
 
 			for i := 0; i < iterationsPerGoroutine; i++ {
 				var ctx context.Context
@@ -49,7 +50,7 @@ func TestTier5_Adversarial_AsyncCancellation_RingSaturationStorm(t *testing.T) {
 
 				// 50% of jobs have an extremely tight timeout to race with completion delivery
 				if rng.Float32() < 0.50 {
-					timeout := time.Duration(rng.Intn(1500)+10) * time.Microsecond
+					timeout := time.Duration(rng.IntN(1500)+10) * time.Microsecond
 					ctx, cancel = context.WithTimeout(context.Background(), timeout)
 				} else {
 					ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
@@ -824,12 +825,17 @@ func TestTier5_Adversarial_ZeroAndOneByteEdgeCases(t *testing.T) {
 	requireNoError(t, err, "Call exact 4096-byte payload")
 	assertBytesEqual(t, resExact, exactInline, "4096-byte echo")
 
-	// 4. Exact 4097-byte payload must be rejected as ErrInputTooLarge
+	// 4. Exact 4097-byte raw Submit payload must be rejected as ErrInputTooLarge,
+	// while synchronous Call auto-spills via a temporary Rust buffer.
 	exceedInline := make([]byte, 4097)
-	_, errExceed := h.Call(ctx, exceedInline)
+	exceedInline[0] = 0
+	_, errExceed := h.Submit(ctx, exceedInline)
 	if !errors.Is(errExceed, gusset.ErrInputTooLarge) {
-		t.Fatalf("expected ErrInputTooLarge on 4097-byte payload, got: %v", errExceed)
+		t.Fatalf("expected ErrInputTooLarge on 4097-byte Submit payload, got: %v", errExceed)
 	}
+	resExceed, errCallExceed := h.Call(ctx, exceedInline)
+	requireNoError(t, errCallExceed, "Call 4097-byte auto-spill payload")
+	assertBytesEqual(t, resExceed, exceedInline, "4097-byte auto-spill echo")
 
 	// 5. Zero-byte buffer wait
 	stagingZero, err := h.NewStagingBuffer(64)
