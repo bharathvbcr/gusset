@@ -116,7 +116,7 @@ func TestCallAndSubmitWithAllowedOpcodes_NoExtraAllocs(t *testing.T) {
 	payload := []byte{0}
 
 	// Warm up pool and waitChan cache.
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		if _, err := h.Call(ctx, payload); err != nil {
 			t.Fatalf("warmup Call failed: %v", err)
 		}

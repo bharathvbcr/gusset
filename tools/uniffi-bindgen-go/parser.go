@@ -260,8 +260,8 @@ func parseRustSource(src, namespace, initSymbol string) (*ComponentMetadata, err
 }
 
 func stripLineComment(line string) string {
-	if idx := strings.Index(line, "//"); idx >= 0 {
-		return line[:idx]
+	if before, _, ok := strings.Cut(line, "//"); ok {
+		return before
 	}
 	return line
 }
