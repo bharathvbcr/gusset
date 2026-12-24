@@ -10,7 +10,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -86,7 +86,7 @@ func publicSurface(dir string) (string, error) {
 			}
 		}
 	}
-	sort.Strings(entries)
+	slices.Sort(entries)
 	return "// Exported surface of package gusset. Generated: see public_api_test.go.\n" + strings.Join(entries, "\n") + "\n", nil
 }
 
@@ -157,19 +157,19 @@ func render(fset *token.FileSet, node any) string {
 func lineDiff(want, got string) string {
 	count := func(s string) map[string]int {
 		m := map[string]int{}
-		for _, l := range strings.Split(s, "\n") {
+		for l := range strings.SplitSeq(s, "\n") {
 			m[l]++
 		}
 		return m
 	}
 	w, g := count(want), count(got)
 	var b strings.Builder
-	for _, l := range strings.Split(want, "\n") {
+	for l := range strings.SplitSeq(want, "\n") {
 		if w[l] > g[l] {
 			b.WriteString("  removed: " + l + "\n")
 		}
 	}
-	for _, l := range strings.Split(got, "\n") {
+	for l := range strings.SplitSeq(got, "\n") {
 		if g[l] > w[l] {
 			b.WriteString("  added:   " + l + "\n")
 		}
