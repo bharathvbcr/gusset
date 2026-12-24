@@ -13,6 +13,9 @@ publish = false
 # staticlib beside libgusset.a is the R14 failure this crate must not be.
 crate-type = ["rlib"]
 
+[lints]
+workspace = true
+
 [dependencies]
 gusset = { path = "../gusset" }
 
