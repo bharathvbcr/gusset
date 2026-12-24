@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -31,10 +32,11 @@ type callResult struct {
 // Keeping state decoupled from Handle ensures runtime.AddCleanup on Handle
 // can collect unreachable handles without a reference cycle with the drainPipe goroutine.
 type handleState struct {
-	ptr           unsafe.Pointer
-	callFlags     uint32
-	defaultOpcode uint32
-	sem           chan struct{}
+	ptr            unsafe.Pointer
+	callFlags      uint32
+	defaultOpcode  uint32
+	allowedOpcodes []uint32
+	sem            chan struct{}
 	// ring is the attached completion ring, if any (Owner nil when not).
 	// drainPipe releases it once it has stopped reading.
 	ring      ffi.Ring
@@ -93,6 +95,12 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
+	// inFlightIDs and inFlightIDCounts track in-flight jobs for Rust-backed
+	// *Buffers by buffer ID (avoiding both *Buffer escape on Submit and any
+	// lock/allocation in NewBuffer or Free).
+	inFlightIDs      map[uint64]uint64
+	inFlightIDCounts map[uint64]int32
+	hasInFlightIDs   atomic.Bool
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCh is signaled when completed results are claimed or discarded.
@@ -156,6 +164,19 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}
+	var allowedOpcodes []uint32
+	if cfg.allowedOpcodesSet {
+		if len(cfg.allowedOpcodes) == 0 {
+			return nil, &Error{Code: ErrBadArg.Code, Msg: "allowed opcodes must not be empty"}
+		}
+		allowedOpcodes = make([]uint32, len(cfg.allowedOpcodes))
+		copy(allowedOpcodes, cfg.allowedOpcodes)
+		slices.Sort(allowedOpcodes)
+		allowedOpcodes = slices.Compact(allowedOpcodes)
+		if !opcodeAllowed(allowedOpcodes, cfg.defaultOpcode) {
+			return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("default opcode %d is not in allowed opcodes", cfg.defaultOpcode)}
+		}
+	}
 
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -209,21 +230,22 @@ func Open(opts ...Option) (*Handle, error) {
 	}
 
 	state := &handleState{
-		ptr:           hPtr,
-		callFlags:     cfg.callFlags | ffi.FlagInlineCompletion,
-		defaultOpcode: cfg.defaultOpcode,
-		bufBudget:     cfg.bufferBudget,
-		sem:           make(chan struct{}, cfg.poolSize),
-		ring:          ring,
-		pipe:          r,
-		drainDone:     make(chan struct{}),
-		closeDone:     make(chan struct{}),
-		pending:       make(map[uint64]chan callResult),
-		waitChans:     make([]chan callResult, 0, cfg.poolSize),
-		completed:     make(map[uint64]callResult),
-		semTickets:    make(map[uint64]struct{}),
-		abandoned:     make(map[uint64]struct{}),
-		takeIDs:       make(map[uint64]uint64),
+		ptr:            hPtr,
+		callFlags:      cfg.callFlags | ffi.FlagInlineCompletion,
+		defaultOpcode:  cfg.defaultOpcode,
+		allowedOpcodes: allowedOpcodes,
+		bufBudget:      cfg.bufferBudget,
+		sem:            make(chan struct{}, cfg.poolSize),
+		ring:           ring,
+		pipe:           r,
+		drainDone:      make(chan struct{}),
+		closeDone:      make(chan struct{}),
+		pending:        make(map[uint64]chan callResult),
+		waitChans:      make([]chan callResult, 0, cfg.poolSize),
+		completed:      make(map[uint64]callResult),
+		semTickets:     make(map[uint64]struct{}),
+		abandoned:      make(map[uint64]struct{}),
+		takeIDs:        make(map[uint64]uint64),
 		maxUncollected: func() int {
 			if cfg.maxUncollectedSet {
 				return cfg.maxUncollected
@@ -333,6 +355,9 @@ func (s *handleState) close() error {
 		delete(s.semTickets, ticket)
 		<-s.sem
 	}
+	clear(s.inFlightIDs)
+	clear(s.inFlightIDCounts)
+	s.hasInFlightIDs.Store(false)
 	s.mu.Unlock()
 
 	return err
@@ -349,6 +374,16 @@ func shutdownCause(ctx context.Context, err error) error {
 		return fmt.Errorf("%w (%v)", ErrShutdown, err)
 	}
 	return err
+}
+
+func (s *handleState) isBufInFlight(id uint64) bool {
+	if !s.hasInFlightIDs.Load() {
+		return false
+	}
+	s.mu.Lock()
+	n := s.inFlightIDCounts[id]
+	s.mu.Unlock()
+	return n > 0
 }
 
 // enterCgo takes cgoMu for reading without ever blocking, and only while the

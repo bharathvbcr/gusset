@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -346,7 +346,7 @@ func fuzzSetViolations(found map[string][]string, vars map[string][]string) []st
 	for d := range dirs {
 		sorted = append(sorted, d)
 	}
-	sort.Strings(sorted)
+	slices.Sort(sorted)
 	for _, d := range sorted {
 		if _, ok := listed[d]; !ok {
 			out = append(out, d+" has Fuzz targets "+strings.Join(found[d], ", ")+" and no Makefile list fuzzes that directory")
@@ -373,7 +373,7 @@ func fuzzSetViolations(found map[string][]string, vars map[string][]string) []st
 			}
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -504,7 +504,7 @@ func rustTestBinaries(t *testing.T) []string {
 	for n := range set {
 		out = append(out, n)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -566,7 +566,7 @@ func sanitizerCoverageViolations(jobLabel, excludedName string, binaries []strin
 			out = append(out, excludedName+" names "+b+", which is no test binary of crates/gusset")
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

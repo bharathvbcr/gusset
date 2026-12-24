@@ -77,8 +77,8 @@ func renderConcurrencyTable(f *benchfile.File, concs []int, works []workPoint) s
 	m := f.ByName
 	var b strings.Builder
 	uname := ""
-	if f.Env != nil && f.Env.Uname != "" {
-		uname = fmt.Sprintf(" Recorded on `%s`.", f.Env.Uname)
+	if f.Env != nil && f.Env.Raw["uname"] != "" {
+		uname = fmt.Sprintf(" Recorded on `%s`.", f.Env.Raw["uname"])
 	}
 	b.WriteString("\n**Concurrency sweep and CPU-time cost (`cpu-ns/op`).** " +
 		"Wall-clock latency (`ns/op`) and process CPU time (`cpu-ns/op`, via `getrusage(RUSAGE_SELF)`) " +

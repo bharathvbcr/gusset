@@ -9,7 +9,7 @@ import (
 
 func TestRenderConcurrencyTableAndChart(t *testing.T) {
 	f := &benchfile.File{
-		Env: &benchfile.Env{Uname: "Linux 6.18 x86_64"},
+		Env: &benchfile.Env{Raw: map[string]string{"uname": "Linux 6.18 x86_64"}},
 		ByName: map[string][]benchfile.Sample{
 			"BenchmarkCrossoverConcurrency/RawCgo/conc1/noop":           {{"ns/op": 50, "cpu-ns/op": 50}},
 			"BenchmarkCrossoverConcurrency/Gusset/conc1/noop":           {{"ns/op": 4000, "cpu-ns/op": 11000}},

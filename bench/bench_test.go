@@ -1,11 +1,64 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package bench_test
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bharathvbcr/gusset"
 )
+
+func verifyNoopEcho(res []byte) error {
+	if len(res) != 1 || res[0] != 0 {
+		return fmt.Errorf("noop echo result = %x (len %d), want [00]", res, len(res))
+	}
+	return nil
+}
+
+func verifyLargeEcho(res []byte, wantLen int) error {
+	if len(res) != wantLen {
+		return fmt.Errorf("large echo length = %d, want %d", len(res), wantLen)
+	}
+	if res[0] != 0 || res[1] != 1 || res[wantLen/2] != byte(wantLen/2) || res[wantLen-1] != byte(wantLen-1) {
+		return fmt.Errorf("large echo sentinel bytes mismatch: [0]=%#x [1]=%#x [mid]=%#x [last]=%#x",
+			res[0], res[1], res[wantLen/2], res[wantLen-1])
+	}
+	return nil
+}
+
+func TestEchoParityHelpers(t *testing.T) {
+	if err := verifyNoopEcho([]byte{0}); err != nil {
+		t.Fatalf("valid noop echo rejected: %v", err)
+	}
+	if err := verifyNoopEcho(nil); err == nil {
+		t.Fatal("empty noop echo was accepted")
+	}
+	if err := verifyNoopEcho([]byte{1}); err == nil {
+		t.Fatal("wrong noop echo byte was accepted")
+	}
+	if err := verifyNoopEcho([]byte{0, 0}); err == nil {
+		t.Fatal("oversized noop echo was accepted")
+	}
+
+	const bufSize = 64 * 1024
+	buf := make([]byte, bufSize)
+	for i := range buf {
+		buf[i] = byte(i)
+	}
+	buf[0] = 0
+	if err := verifyLargeEcho(buf, bufSize); err != nil {
+		t.Fatalf("valid large echo rejected: %v", err)
+	}
+	if err := verifyLargeEcho(buf[:bufSize-1], bufSize); err == nil {
+		t.Fatal("truncated large echo was accepted")
+	}
+	buf[bufSize-1] ^= 0xff
+	if err := verifyLargeEcho(buf, bufSize); err == nil {
+		t.Fatal("corrupted large echo tail byte was accepted")
+	}
+}
 
 func BenchmarkGussetCallNoop(b *testing.B) {
 	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
@@ -26,7 +79,9 @@ func BenchmarkGussetCallNoop(b *testing.B) {
 		if err != nil {
 			b.Fatalf("Call failed: %v", err)
 		}
-		_ = res
+		if len(res) != 1 || res[0] != 0 {
+			b.Fatalf("Call parity mismatch: %v", verifyNoopEcho(res))
+		}
 	}
 	b.StopTimer()
 	reportCPUTime(b, cpuStart)
@@ -53,7 +108,10 @@ func BenchmarkGussetCallParallel(b *testing.B) {
 				b.Errorf("Call failed: %v", err)
 				return
 			}
-			_ = res
+			if len(res) != 1 || res[0] != 0 {
+				b.Errorf("Call parity mismatch: %v", verifyNoopEcho(res))
+				return
+			}
 		}
 	})
 	b.StopTimer()
@@ -83,7 +141,9 @@ func BenchmarkGussetSubmitWait(b *testing.B) {
 		if err != nil {
 			b.Fatalf("Wait failed: %v", err)
 		}
-		_ = res
+		if len(res) != 1 || res[0] != 0 {
+			b.Fatalf("Wait parity mismatch: %v", verifyNoopEcho(res))
+		}
 	}
 	b.StopTimer()
 	reportCPUTime(b, cpuStart)
@@ -114,6 +174,20 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 	data[0] = 0
 
 	ctx := context.Background()
+	// Full byte-for-byte parity check once before timing; inside the timed loop
+	// we check exact length and sentinel echo bytes to keep overhead O(1) and
+	// zero-alloc.
+	warmTicket, err := h.Submit(ctx, buf)
+	if err != nil {
+		b.Fatalf("warm-up Submit failed: %v", err)
+	}
+	warmRes, err := h.Wait(ctx, warmTicket)
+	if err != nil {
+		b.Fatalf("warm-up Wait failed: %v", err)
+	}
+	if !bytes.Equal(warmRes, data) {
+		b.Fatalf("warm-up Wait echo mismatch: len=%d, want %d", len(warmRes), bufSize)
+	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -128,7 +202,9 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 		if err != nil {
 			b.Fatalf("Wait failed: %v", err)
 		}
-		_ = res
+		if len(res) != bufSize || res[0] != 0 || res[1] != 1 || res[bufSize/2] != byte((bufSize/2)&0xff) || res[bufSize-1] != byte((bufSize-1)&0xff) {
+			b.Fatalf("Wait parity mismatch: %v", verifyLargeEcho(res, bufSize))
+		}
 	}
 	b.StopTimer()
 	reportCPUTime(b, cpuStart)
@@ -159,6 +235,21 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 	data[0] = 0
 
 	ctx := context.Background()
+	warmTicket, err := h.Submit(ctx, buf)
+	if err != nil {
+		b.Fatalf("warm-up Submit failed: %v", err)
+	}
+	warmOut, err := h.WaitBuffer(ctx, warmTicket)
+	if err != nil {
+		b.Fatalf("warm-up WaitBuffer failed: %v", err)
+	}
+	if !bytes.Equal(warmOut.Bytes(), data) {
+		_ = warmOut.Free()
+		b.Fatalf("warm-up WaitBuffer echo mismatch: len=%d, want %d", len(warmOut.Bytes()), bufSize)
+	}
+	if err := warmOut.Free(); err != nil {
+		b.Fatalf("warm-up Free failed: %v", err)
+	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -173,8 +264,15 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 		if err != nil {
 			b.Fatalf("WaitBuffer failed: %v", err)
 		}
-		_ = outBuf.Bytes()
-		_ = outBuf.Free()
+		res := outBuf.Bytes()
+		if len(res) != bufSize || res[0] != 0 || res[1] != 1 || res[bufSize/2] != byte((bufSize/2)&0xff) || res[bufSize-1] != byte((bufSize-1)&0xff) {
+			err := verifyLargeEcho(res, bufSize)
+			_ = outBuf.Free()
+			b.Fatalf("WaitBuffer parity mismatch: %v", err)
+		}
+		if err := outBuf.Free(); err != nil {
+			b.Fatalf("Free failed: %v", err)
+		}
 	}
 	b.StopTimer()
 	reportCPUTime(b, cpuStart)
