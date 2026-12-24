@@ -77,24 +77,28 @@ func nsToDuration(ns uint64) time.Duration {
 	return time.Duration(ns)
 }
 
-// AllocStats represents memory statistics exported by the Rust allocator.
+// AllocStats is the process's memory outside the Go heap, as Rust reports it.
 type AllocStats struct {
-	LiveBytes  uint64
-	PeakBytes  uint64
+	// LiveBytes is allocated now on the Rust heap, Gusset buffers included.
+	LiveBytes uint64
+	// PeakBytes is the highest LiveBytes since the process started.
+	PeakBytes uint64
+	// AllocCount is the number of allocations made.
 	AllocCount uint64
+	// DeviceLiveBytes is live in device memory, which no allocator sees. It is
+	// what the engine's set_external_memory_hook reports, and 0 without one.
+	DeviceLiveBytes uint64
+	// UnifiedDeviceBytes is the part of DeviceLiveBytes that shares physical
+	// RAM with the host (Apple Silicon, integrated GPUs).
+	UnifiedDeviceBytes uint64
 }
 
-// Stats returns the current memory allocation statistics from Rust.
+// Stats returns the current memory statistics from Rust.
 //
-// The figures are process-global: they count the Rust allocations of every
-// handle in the process, not of one handle.
+// The figures are process-global: they count the memory of every handle in the
+// process, not of one handle.
 func Stats() AllocStats {
-	raw := ffi.GetAllocStats()
-	return AllocStats{
-		LiveBytes:  raw.LiveBytes,
-		PeakBytes:  raw.PeakBytes,
-		AllocCount: raw.AllocCount,
-	}
+	return AllocStats(ffi.GetAllocStats())
 }
 
 func clampUint64ToInt64(v uint64) int64 {
@@ -104,71 +108,49 @@ func clampUint64ToInt64(v uint64) int64 {
 	return int64(v)
 }
 
-// AdviseMemoryLimit adjusts Go's runtime memory limit based on total budget and Rust live memory.
-// Calls debug.SetMemoryLimit(max(total - rustLive, floor)).
+// memoryLimitFor is total less the RAM in use outside the Go heap: the Rust
+// heap, unified device memory and extra. Discrete device memory takes no host
+// RAM. The sum saturates, and the result is never below 16 MiB.
+func memoryLimitFor(total int64, st AllocStats, extra ...uint64) int64 {
+	const floor = 16 * 1024 * 1024
+	left := total
+	for _, used := range append([]uint64{st.LiveBytes, st.UnifiedDeviceBytes}, extra...) {
+		if left < floor || used > uint64(left-floor) {
+			return floor
+		}
+		left -= int64(used)
+	}
+	return max(left, floor)
+}
+
+// AdviseMemoryLimit sets Go's runtime memory limit to what is left of total
+// once the RAM Rust and its engines hold is taken off:
+// debug.SetMemoryLimit(max(total - (rustLive + unifiedDevice), floor)).
 // If total < 0, queries the current limit non-destructively.
 //
 // It returns the limit that was in force before the call, as
-// debug.SetMemoryLimit does. A total of 0, or any total at or below rustLive,
-// makes the target negative or zero, which is raised to the 16 MiB floor: 0
-// sets a 16 MiB limit, it does not remove the limit.
+// debug.SetMemoryLimit does. A total of 0, or any total at or below what is
+// held, is raised to the 16 MiB floor: 0 sets a 16 MiB limit, it does not
+// remove the limit.
 //
-// rustLive is what Gusset's counting allocator and its buffers report. Memory
-// allocated outside that — a Metal heap, an mmap the engine made itself — is
-// invisible here. Callers that park GPU or file mappings must subtract those
-// themselves; this function does not grow an API to observe them.
+// rustLive is what Gusset's counting allocator and its buffers report.
+// unifiedDevice is AllocStats.UnifiedDeviceBytes, which is 0 unless an engine
+// installed set_external_memory_hook. Any other memory, such as an mmap the
+// engine made itself, is invisible here: subtract it from total, or pass it to
+// [AdviseMemoryLimitWithExtra].
 func AdviseMemoryLimit(total int64) int64 {
-	if total < 0 {
-		return debug.SetMemoryLimit(-1)
-	}
-
-	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
-	st := Stats()
-	rustLive := clampUint64ToInt64(st.LiveBytes)
-
-	target := max(total-rustLive, floor)
-
-	return debug.SetMemoryLimit(target)
+	return AdviseMemoryLimitWithExtra(total)
 }
 
-// AdviseMemoryLimitWithExtra adjusts Go's runtime memory limit based on total
-// budget, Gusset's Rust live memory, and any caller-supplied extra live byte
-// counts (such as heaps from R14 sealed engines whose allocators are invisible
-// to Stats).
+// AdviseMemoryLimitWithExtra is [AdviseMemoryLimit] with further live byte
+// counts taken off total, such as the heaps of R14 sealed engines, whose
+// allocators Stats does not see. Do not pass bytes the external memory hook
+// already reports as unified.
 //
-// Calls debug.SetMemoryLimit(max(total - (rustLive + sum(extraLiveBytes)), floor)).
-// If total < 0, queries the current limit non-destructively.
-//
-// Overflow when summing LiveBytes and extraLiveBytes saturates at math.MaxInt64
-// so the target clamps safely to the 16 MiB floor instead of wrapping.
+// The sum saturates, so an oversized count gives the 16 MiB floor.
 func AdviseMemoryLimitWithExtra(total int64, extraLiveBytes ...uint64) int64 {
 	if total < 0 {
 		return debug.SetMemoryLimit(-1)
 	}
-
-	const floor = int64(16 * 1024 * 1024) // 16 MiB floor
-	st := Stats()
-	live := st.LiveBytes
-	saturated := live > uint64(math.MaxInt64)
-	for _, extra := range extraLiveBytes {
-		if saturated {
-			break
-		}
-		if extra > uint64(math.MaxInt64)-live {
-			saturated = true
-			break
-		}
-		live += extra
-	}
-
-	var used int64
-	if saturated {
-		used = math.MaxInt64
-	} else {
-		used = int64(live)
-	}
-
-	target := max(total-used, floor)
-
-	return debug.SetMemoryLimit(target)
+	return debug.SetMemoryLimit(memoryLimitFor(total, Stats(), extraLiveBytes...))
 }

@@ -959,7 +959,7 @@ func CancelAll(h Handle) error {
 	return checkStatus(C.gusset_cancel_all((*C.GussetHandle)(h.ptr), &st), &st)
 }
 
-// AllocStats retrieves allocator statistics.
+// GetAllocStats retrieves the allocator and device memory statistics.
 func GetAllocStats() AllocStats {
 	var cStats C.AllocStats
 	C.gusset_alloc_stats(&cStats)

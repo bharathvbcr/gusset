@@ -712,6 +712,7 @@ pub unsafe extern "C" fn gusset_take(
                     Err(FfiError {
                         code: FFI_ERR,
                         kind,
+                        domain_code: 0,
                         msg,
                         file: None,
                         line: 0,

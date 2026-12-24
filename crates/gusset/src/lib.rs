@@ -57,7 +57,10 @@ pub mod pool;
 
 // Convenient re-exports
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
-pub use alloc::{ALLOCATOR_API, AllocStats, BUFFER_ALIGN, BufferAlloc, Counting, get_alloc_stats};
+pub use alloc::{
+    ALLOCATOR_API, AllocStats, BUFFER_ALIGN, BufferAlloc, Counting, ExternalMemoryStats,
+    get_alloc_stats, host_live_bytes, set_external_memory_hook,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use continuation::{
     Continuation, ContinuationStore, TurnOutput, component_opcode, dispatch_framed,

@@ -798,6 +798,35 @@ func classifyEngineError(err error) error {
 `DomainCode` is 0 for a plain `String` error, a panic, a refusal and a
 cancellation, so do not use 0 for a domain error of your own.
 
+#### Device memory
+
+No Rust allocator sees a Metal heap or a Vulkan allocation, so an engine that
+holds device memory reports it through one process-wide hook:
+
+```rust
+use gusset_core::{ExternalMemoryStats, set_external_memory_hook};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static DEVICE_BYTES: AtomicUsize = AtomicUsize::new(0); // kept by the engine
+
+fn install() {
+    set_external_memory_hook(Some(|| {
+        let bytes = DEVICE_BYTES.load(Ordering::Relaxed);
+        ExternalMemoryStats {
+            device_live_bytes: bytes,
+            unified_device_bytes: bytes, // 0 on a card with its own memory
+        }
+    }));
+}
+```
+
+Go reads the figures as `Stats().DeviceLiveBytes` and `UnifiedDeviceBytes`, and
+`AdviseMemoryLimit` takes the unified part off Go's limit, because it is the
+same RAM. Leave staging buffers a Rust allocator already counts out of the
+unified figure, or they are taken off twice. The hook runs on every `Stats` call,
+so return a counter rather than querying the driver. A `GlobalAlloc` wrapper that
+enforces a ceiling must read `host_live_bytes()`, which never runs the hook.
+
 #### `!cgo` wire-parity fallbacks
 
 If your service also builds with `CGO_ENABLED=0` (`!cgo`) using a pure-Go
