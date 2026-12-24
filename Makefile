@@ -394,7 +394,7 @@ loadgen-soak: linked-target-dir
 # call it supported; it was the one claim `make cross` never compiled. Adding a
 # target that cannot be installed is an error, not a skip: a platform that was
 # not compiled must not read as one that was.
-CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin
+CROSS_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin
 cross:
 	@for t in $(CROSS_TARGETS); do \
 		echo "== cargo check --target $$t"; \
