@@ -11,7 +11,7 @@
 
 mod props;
 
-use props::{check_log_ring, iters, Rng};
+use props::{Rng, check_log_ring, iters};
 
 #[test]
 fn log_ring_matches_its_model() {

@@ -103,7 +103,7 @@ func TestShutdown_DrainsInFlightWorkThenRefusesSubmissions(t *testing.T) {
 	// cancellation Shutdown issues can actually land and the drain can be clean.
 	// 8 units of 10 ms each.
 	tickets := make([]uint64, 0, 4)
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		ticket, err := h.Submit(ctx, []byte{5, 8})
 		cancel()

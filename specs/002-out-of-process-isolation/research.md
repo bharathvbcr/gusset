@@ -22,7 +22,7 @@
 ## 4. Unverified
 
 - `go test ./internal/isolate/` was not run (needs the built Rust archive; this checkout has no `target/`). The 93 is a function count.
-- No test named for the hello-frame version refusal was found; the check exists at `internal/isolate/proc.go` line 240 only.
+- The hello-frame version and opcode refusal at `internal/isolate/proc.go` line 240 is now verified by `TestStart_RefusesMismatchedHelloVersion` and `TestStart_RefusesNonHelloOp` in `internal/isolate/isolate_internal_test.go`.
 - That `ErrBudgetExhausted` is what the supervisor returns once restarts are spent is taken from `internal/isolate/supervisor.go` comments and `TestSupervisor_BudgetStopsAtMaxRestarts`'s name, not from a run.
 - The Phase 4 exit criterion (a GPU engine surviving an induced Metal fault behind a daemon) has no record in this repository.
 - The upstream iceoryx2 Go binding's current state was not re-checked; `docs/ipc.md` dates its claims 2026-09-18 and 2026-10-24.
