@@ -9,17 +9,17 @@
 //! without draining anything, cancelling anything, or refusing anything, while the
 //! README advertised "graceful shutdown and worker drain".
 
+use gusset::FFI_ERR;
 use gusset::ffi::status::FfiStatus;
 use gusset::ffi::{gusset_shutdown, gusset_status_free, gusset_take};
-use gusset::header::{CallHeader, JobContext, GUSSET_FLAG_DIAGNOSTIC_ENGINE};
+use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, JobContext};
 use gusset::pool::{self, Handle};
-use gusset::FFI_ERR;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 mod common;
-use common::{make_pipe, read_ticket, Must};
+use common::{Must, make_pipe, read_ticket};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -106,6 +106,7 @@ fn spawn_drainer(fd: i32) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8];
         loop {
+            // SAFETY: `fd` is the test-owned pipe read end and `buf` is writable for `buf.len()` bytes.
             let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n <= 0 {
                 return;
@@ -182,6 +183,7 @@ fn shutdown_drains_in_flight_work_and_then_refuses_submissions() {
 
     assert!(handle.close().is_ok());
     let _ = drainer.join();
+    // SAFETY: `r` is the test-owned pipe read end closed once here after the drainer thread exits.
     unsafe {
         libc::close(r);
     }

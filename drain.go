@@ -11,12 +11,15 @@ import (
 
 // drainPipe reads completion records from the pipe and routes each result.
 func drainPipe(s *handleState) {
-	defer close(s.drainDone)
+	defer func() {
+		s.signalStop()
+		close(s.drainDone)
+	}()
 	tr := newTicketReader(s.pipe)
-	if s.ring.Owner != nil {
+	if s.ring.Attached() {
 		// Runs before drainDone closes: close waits on drainDone, so by the
 		// time it returns nothing reads the ring any more.
-		defer ffi.RingRelease(s.ring.Owner)
+		defer s.ring.Release()
 		if err := tr.attachRing(s.ring); err != nil {
 			s.exitDrain(err)
 			return
@@ -55,6 +58,10 @@ func drainPipe(s *handleState) {
 		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
 		// the reader's buffer, so they are copied out before the next read.
 		if inline {
+			if s.closed.Load() {
+				handOff(ticket, callResult{err: errDrainClosed}, 0)
+				continue
+			}
 			var out []byte
 			if len(inlineData) > 0 {
 				out = make([]byte, len(inlineData))
@@ -83,10 +90,10 @@ func drainPipe(s *handleState) {
 		switch {
 		case takeErr != nil:
 			if errors.Is(takeErr, ErrPanic) {
-				s.poisoned.Store(true)
+				s.latchPoisoned()
 			}
 			res = callResult{err: takeErr}
-		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > inlineResultBytes):
+		case (bufID&ffi.TakeOwnedFlag) != 0 || (bufID > 0 && len(outBytes) > MaxInlineBytes):
 			// Keep take()'s Rust buffer until a waiter consumes it. WaitBuffer
 			// wraps with no Go copy; Wait copies out and frees. Wrapping here
 			// forced every Wait of a large result to allocate a *Buffer it

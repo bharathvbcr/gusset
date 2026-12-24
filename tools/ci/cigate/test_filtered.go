@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -123,13 +124,7 @@ type passResult struct {
 func missingRequiredPasses(required patternList, names []string) []*regexp.Regexp {
 	var missing []*regexp.Regexp
 	for _, re := range required {
-		found := false
-		for _, n := range names {
-			if re.MatchString(n) {
-				found = true
-				break
-			}
-		}
+		found := slices.ContainsFunc(names, re.MatchString)
 		if !found {
 			missing = append(missing, re)
 		}
@@ -288,7 +283,15 @@ func countGoBinPassed(r io.Reader) (passResult, error) {
 }
 
 var (
-	cargoResultRe = regexp.MustCompile(`test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;`)
+	// libtest writes "test result: ", "ok", and ". N passed; M failed; I ignored;
+	// M measured; F filtered out" as three separate write() calls. Under
+	// MIRIFLAGS=-Zmiri-many-seeds=..., parallel Miri processes share stdout and
+	// interleave those chunks across lines (and can place two summaries on one
+	// line). Each ". N passed; ... filtered out" fragment is a single < PIPE_BUF
+	// write, so matching either a contiguous "test result: ok. N passed; 0 failed;"
+	// or the full libtest summary fragment with FindAllStringSubmatchIndex counts
+	// every passing seed while ignoring FAILED summaries.
+	cargoResultRe = regexp.MustCompile(`test result:\s+ok\.\s+(\d+)\s+passed;\s+0\s+failed;|\.\s+(\d+)\s+passed;\s+0\s+failed;\s+\d+\s+ignored;\s+\d+\s+measured;\s+\d+\s+filtered out`)
 	// libtest (and cargo miri, which runs it) prints one line per test.
 	cargoPassRe = regexp.MustCompile(`^test (\S+) \.\.\. ok$`)
 )
@@ -323,20 +326,26 @@ func countCargoPassed(r io.Reader) (passResult, error) {
 			res.names = append(res.names, m[1])
 			continue
 		}
-		m := cargoResultRe.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		if n, err := strconv.Atoi(m[1]); err == nil {
-			res.count += n
+		for _, idx := range cargoResultRe.FindAllStringSubmatchIndex(line, -1) {
+			if idx[0] >= len("FAILED") && line[idx[0]-len("FAILED"):idx[0]] == "FAILED" {
+				continue
+			}
+			var numStr string
+			if idx[2] >= 0 {
+				numStr = line[idx[2]:idx[3]]
+			} else if idx[4] >= 0 {
+				numStr = line[idx[4]:idx[5]]
+			}
+			if n, err := strconv.Atoi(numStr); err == nil {
+				res.count += n
+			}
 		}
 	}
 	return res, sc.Err()
 }
 
 func exitCodeOf(err error) int {
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		return ee.ExitCode()
 	}
 	return 1

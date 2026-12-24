@@ -12,9 +12,9 @@ import (
 func TestValidateRing_RejectsMalformedOutputs(t *testing.T) {
 	var owner, shared, slots byte
 	valid := Ring{
-		Owner:    unsafe.Pointer(&owner),
-		Shared:   unsafe.Pointer(&shared),
-		Slots:    unsafe.Pointer(&slots),
+		owner:    unsafe.Pointer(&owner),
+		shared:   unsafe.Pointer(&shared),
+		slots:    unsafe.Pointer(&slots),
 		Capacity: 4,
 	}
 	if err := ValidateRing(valid); err != nil {
@@ -32,31 +32,31 @@ func TestValidateRing_RejectsMalformedOutputs(t *testing.T) {
 	}{
 		{
 			name: "nil owner",
-			ring: Ring{Owner: nil, Shared: valid.Shared, Slots: valid.Slots, Capacity: 4},
+			ring: Ring{owner: nil, shared: valid.shared, slots: valid.slots, Capacity: 4},
 		},
 		{
 			name: "nil shared",
-			ring: Ring{Owner: valid.Owner, Shared: nil, Slots: valid.Slots, Capacity: 4},
+			ring: Ring{owner: valid.owner, shared: nil, slots: valid.slots, Capacity: 4},
 		},
 		{
 			name: "nil slots",
-			ring: Ring{Owner: valid.Owner, Shared: valid.Shared, Slots: nil, Capacity: 4},
+			ring: Ring{owner: valid.owner, shared: valid.shared, slots: nil, Capacity: 4},
 		},
 		{
 			name: "zero capacity",
-			ring: Ring{Owner: valid.Owner, Shared: valid.Shared, Slots: valid.Slots, Capacity: 0},
+			ring: Ring{owner: valid.owner, shared: valid.shared, slots: valid.slots, Capacity: 0},
 		},
 		{
 			name: "non-power-of-two capacity 3",
-			ring: Ring{Owner: valid.Owner, Shared: valid.Shared, Slots: valid.Slots, Capacity: 3},
+			ring: Ring{owner: valid.owner, shared: valid.shared, slots: valid.slots, Capacity: 3},
 		},
 		{
 			name: "non-power-of-two capacity 6",
-			ring: Ring{Owner: valid.Owner, Shared: valid.Shared, Slots: valid.Slots, Capacity: 6},
+			ring: Ring{owner: valid.owner, shared: valid.shared, slots: valid.slots, Capacity: 6},
 		},
 		{
 			name: "slot offset overflow capacity",
-			ring: Ring{Owner: valid.Owner, Shared: valid.Shared, Slots: valid.Slots, Capacity: overflowCap},
+			ring: Ring{owner: valid.owner, shared: valid.shared, slots: valid.slots, Capacity: overflowCap},
 		},
 	}
 
@@ -149,18 +149,18 @@ func TestTakeSlice_BoundsAndNilGuards(t *testing.T) {
 
 func TestBufAlloc_Guards(t *testing.T) {
 	for _, length := range []int{0, -1, math.MinInt} {
-		id, slice, err := BufAlloc(nil, length)
+		id, slice, err := BufAlloc(Handle{}, length)
 		if err == nil {
-			t.Fatalf("BufAlloc(nil, %d) succeeded", length)
+			t.Fatalf("BufAlloc(Handle{}, %d) succeeded", length)
 		}
 		if id != 0 || slice != nil {
-			t.Fatalf("BufAlloc(nil, %d) returned non-zero outputs (%d, %v)", length, id, slice)
+			t.Fatalf("BufAlloc(Handle{}, %d) returned non-zero outputs (%d, %v)", length, id, slice)
 		}
 		if !errors.Is(err, ErrBadArg) {
-			t.Fatalf("BufAlloc(nil, %d): want ErrBadArg, got %v", length, err)
+			t.Fatalf("BufAlloc(Handle{}, %d): want ErrBadArg, got %v", length, err)
 		}
 		if !strings.Contains(err.Error(), "greater than zero") {
-			t.Fatalf("BufAlloc(nil, %d): want error containing %q, got %q", length, "greater than zero", err.Error())
+			t.Fatalf("BufAlloc(Handle{}, %d): want error containing %q, got %q", length, "greater than zero", err.Error())
 		}
 	}
 

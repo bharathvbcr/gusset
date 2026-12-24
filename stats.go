@@ -56,10 +56,7 @@ func AdviseMemoryLimit(total int64) int64 {
 	st := Stats()
 	rustLive := clampUint64ToInt64(st.LiveBytes)
 
-	target := total - rustLive
-	if target < floor {
-		target = floor
-	}
+	target := max(total-rustLive, floor)
 
 	return debug.SetMemoryLimit(target)
 }
@@ -101,10 +98,7 @@ func AdviseMemoryLimitWithExtra(total int64, extraLiveBytes ...uint64) int64 {
 		used = int64(live)
 	}
 
-	target := total - used
-	if target < floor {
-		target = floor
-	}
+	target := max(total-used, floor)
 
 	return debug.SetMemoryLimit(target)
 }

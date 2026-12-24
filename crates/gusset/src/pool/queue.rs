@@ -13,7 +13,7 @@
 //! while any worker is polling. An idle pool polls once for that window and
 //! then sleeps exactly as before, so it costs no CPU at rest.
 
-use super::sync::{lock_recover, thread, Arc, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering};
+use super::sync::{Arc, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering, lock_recover, thread};
 use std::collections::VecDeque;
 use std::time::Duration;
 #[cfg(not(loom))]
@@ -147,8 +147,10 @@ impl<T> JobQueue<T> {
             // another worker taking a unit right now is fine: poll again
             // rather than queue behind it.
             if self.queued.load(Ordering::Acquire) > 0 {
-                if let Ok(mut st) = self.state.try_lock() {
-                    if let Some(item) = st.items.pop_front() {
+                let lock_res = self.state.try_lock();
+                if let Ok(mut st) = lock_res {
+                    let popped = st.items.pop_front();
+                    if let Some(item) = popped {
                         self.queued.store(st.items.len(), Ordering::Release);
                         // Stop counting as a poller before unlocking. `push`
                         // reads `spinning` under this lock to decide whether a

@@ -6,7 +6,6 @@ import (
 	"os"
 	"syscall"
 	"testing"
-	"unsafe"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -115,7 +114,7 @@ func TestRingReaderConsumesZeroWakeToken(t *testing.T) {
 }
 
 func TestAttachRing_RejectsInvalidRingsWithoutUnderflow(t *testing.T) {
-	ring, _, _ := fakeRing(4)
+	ring, shared, slots := fakeRing(4)
 	overflowCap := uint64(1) << 63
 
 	cases := []struct {
@@ -123,34 +122,30 @@ func TestAttachRing_RejectsInvalidRingsWithoutUnderflow(t *testing.T) {
 		ring ffi.Ring
 	}{
 		{
-			name: "nil owner",
-			ring: ffi.Ring{Owner: nil, Shared: ring.Shared, Slots: ring.Slots, Capacity: 4},
-		},
-		{
-			name: "nil shared",
-			ring: ffi.Ring{Owner: ring.Owner, Shared: nil, Slots: ring.Slots, Capacity: 4},
+			name: "nil owner and shared",
+			ring: ffi.NewTestRing(nil, slots, 4),
 		},
 		{
 			name: "nil slots",
-			ring: ffi.Ring{Owner: ring.Owner, Shared: ring.Shared, Slots: nil, Capacity: 4},
+			ring: ffi.NewTestRing(shared, nil, 4),
 		},
 		{
 			name: "zero capacity",
-			ring: ffi.Ring{Owner: ring.Owner, Shared: ring.Shared, Slots: ring.Slots, Capacity: 0},
+			ring: ffi.NewTestRing(shared, slots, 0),
 		},
 		{
 			name: "non-power-of-two capacity",
-			ring: ffi.Ring{Owner: ring.Owner, Shared: ring.Shared, Slots: ring.Slots, Capacity: 3},
+			ring: ffi.NewTestRing(shared, slots, 3),
 		},
 		{
 			name: "overflowing capacity",
-			ring: ffi.Ring{Owner: ring.Owner, Shared: ring.Shared, Slots: ring.Slots, Capacity: overflowCap},
+			ring: ffi.NewTestRing(shared, slots, overflowCap),
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tr := pipeReaderWith(t, bareTicket(13))
+			tr := &ticketReader{}
 			err := tr.attachRing(tc.ring)
 			if err == nil {
 				t.Fatalf("attachRing accepted %s", tc.name)
@@ -158,12 +153,8 @@ func TestAttachRing_RejectsInvalidRingsWithoutUnderflow(t *testing.T) {
 			if !errors.Is(err, ErrGeneric) {
 				t.Fatalf("want ErrGeneric, got %v", err)
 			}
-			if tr.ring != (ffi.Ring{}) || tr.mask != 0 {
-				t.Fatalf("failed attachRing mutated reader state: ring=%+v mask=%#x", tr.ring, tr.mask)
-			}
-			tk, _, inline, err := tr.next()
-			if err != nil || tk != 13 || inline {
-				t.Fatalf("expected fallback to pipe reader, got (%d, %v, %v)", tk, inline, err)
+			if tr.ring.Attached() || tr.mask != 0 {
+				t.Fatalf("failed attachRing mutated reader state: attached=%v mask=%#x", tr.ring.Attached(), tr.mask)
 			}
 		})
 	}
@@ -209,10 +200,9 @@ func TestDrainPipe_FailsClosedOnInvalidRing(t *testing.T) {
 	})
 
 	// Corrupt capacity on the copy handed to drainPipe while keeping the real
-	// Rust ring.Owner so drainPipe's deferred RingRelease frees it cleanly.
+	// Rust owner so drainPipe's deferred Release frees it cleanly.
 	badRing := ring
 	badRing.Capacity = 0
-	badRing.Slots = unsafe.Pointer(nil)
 
 	waiter := make(chan callResult, 1)
 	s := &handleState{

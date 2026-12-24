@@ -19,12 +19,12 @@
 use gusset::header::{CallHeader, CancelReason};
 use gusset::pool::{Handle, JobResult};
 use gusset::register_engine;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{make_pipe, read_ticket_within, Must};
+use common::{Must, make_pipe, read_ticket_within};
 
 /// One engine unit: the engine sleeps this long between `ctx.check()` calls.
 const UNIT: Duration = Duration::from_millis(10);
@@ -123,6 +123,7 @@ fn a_deadline_stops_a_multi_unit_job_between_units() {
     );
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
 
@@ -159,5 +160,6 @@ fn an_expired_deadline_never_enters_the_engine() {
     );
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 }
