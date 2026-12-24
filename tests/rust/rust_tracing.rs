@@ -178,6 +178,7 @@ fn worker_enters_gusset_job_span_and_contains_subscriber_panics() {
     assert_eq!(job_span.bool_fields.get("sampled"), Some(&true));
 
     assert!(handle.close().is_ok());
+    // SAFETY: `r` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r) };
 
     // 2. Verify a panicking tracing subscriber is caught inside the worker
@@ -215,5 +216,6 @@ fn worker_enters_gusset_job_span_and_contains_subscriber_panics() {
     );
 
     assert!(handle2.close().is_ok());
+    // SAFETY: `r2` is the test-owned pipe read end closed once here.
     unsafe { libc::close(r2) };
 }

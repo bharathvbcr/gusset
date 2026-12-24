@@ -9,7 +9,11 @@ fn main() {
         return;
     }
 
-    // R2: Ensure panic strategy is "unwind". Anything else silently disables the panic firewall.
+    // R2 (defense-in-depth): Reject target-level panic = "abort" early in build.rs.
+    // Cargo does not propagate profile-level panic overrides (such as
+    // CARGO_PROFILE_RELEASE_PANIC=abort or `[profile.release] panic = "abort"`) into
+    // CARGO_CFG_PANIC; crates/gusset/src/lib.rs holds the authoritative
+    // `#[cfg(not(panic = "unwind"))]` compile_error! gate.
     if let Ok(panic_strategy) = env::var("CARGO_CFG_PANIC") {
         if panic_strategy != "unwind" {
             panic!(

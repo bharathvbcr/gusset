@@ -37,7 +37,8 @@ compile_error!(
 
 // R2: Enforce panic = "unwind" at compile time.
 // Cargo omits profile-level panic overrides (e.g. CARGO_PROFILE_RELEASE_PANIC=abort)
-// from CARGO_CFG_PANIC in build.rs, so build.rs alone cannot catch them.
+// from CARGO_CFG_PANIC in build.rs, so this cfg(panic = "unwind") guard is the
+// authoritative compile-time check while build.rs still catches RUSTFLAGS="-C panic=abort" early.
 #[cfg(not(panic = "unwind"))]
 compile_error!(
     "gusset requires panic = 'unwind'; building without stack unwinding disables the panic firewall (R2)."
@@ -62,6 +63,8 @@ pub use continuation::{
     component_opcode, dispatch_framed, encode_turn_output, Continuation, ContinuationStore,
     TurnOutput,
 };
+#[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
+pub use ffi::guard::{guard_ffi_init, guard_ffi_void};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
 pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), panic = "unwind"))]
