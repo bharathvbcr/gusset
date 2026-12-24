@@ -99,7 +99,7 @@ func TestStall_ProgressEveryWindowIsNotRetired(t *testing.T) {
 	p.strand(1)
 	p.strand(2)
 	next := uint64(3)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		time.Sleep(stall / 2)
 		p.answer(next - 2)
 		p.strand(next)

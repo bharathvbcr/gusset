@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -410,8 +411,8 @@ func reusableCallerInputs(allWorkflows map[string]string, targetRel, inputName s
 				indent := len(jl) - len(strings.TrimLeft(jl, " "))
 				if indent == 4 {
 					inWith = false
-					if strings.HasPrefix(trimmed, "uses:") {
-						usesVal = toolchainValue(strings.TrimPrefix(trimmed, "uses:"))
+					if after, ok := strings.CutPrefix(trimmed, "uses:"); ok {
+						usesVal = toolchainValue(after)
 					} else if trimmed == "with:" {
 						inWith = true
 					}
@@ -419,8 +420,8 @@ func reusableCallerInputs(allWorkflows map[string]string, targetRel, inputName s
 				}
 				if inWith && indent == 6 {
 					prefix := inputName + ":"
-					if strings.HasPrefix(trimmed, prefix) {
-						withVal = toolchainValue(strings.TrimPrefix(trimmed, prefix))
+					if after, ok := strings.CutPrefix(trimmed, prefix); ok {
+						withVal = toolchainValue(after)
 						withPresent = true
 					}
 				}
@@ -567,12 +568,7 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 }
 
 func contains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, s)
 }
 
 func main() {

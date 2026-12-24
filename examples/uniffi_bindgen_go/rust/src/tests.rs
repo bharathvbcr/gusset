@@ -1,11 +1,11 @@
 use super::scaffolding_gen::{
-    dispatch_direct, COMPONENT_OPCODE, FN_CALCULATE, FN_EXECUTE_SLOW_JOB, FN_TRANSFORM_TEXT,
-    FN_TRIGGER_PANIC, STATUS_SUCCESS,
+    COMPONENT_OPCODE, FN_CALCULATE, FN_EXECUTE_SLOW_JOB, FN_TRANSFORM_TEXT, FN_TRIGGER_PANIC,
+    STATUS_SUCCESS, dispatch_direct,
 };
-use super::{init_uniffi_engine, OPERATIONS_COUNTER};
-use gusset_core::{clear_engine_handlers, CallHeader, JobContext, JobOutput};
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::{OPERATIONS_COUNTER, init_uniffi_engine};
+use gusset_core::{CallHeader, JobContext, JobOutput, clear_engine_handlers};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const GOLDEN: &str = include_str!("../../testdata/golden.txt");
 
@@ -95,7 +95,9 @@ fn negative_string_length_is_underflow_not_a_huge_read() {
 fn slow_job_completes_and_honours_cancel() {
     let out = run(&[FN_EXECUTE_SLOW_JOB, 0, 0, 0, 0]);
     assert_eq!(out[0], STATUS_SUCCESS);
-    assert!(out.ends_with(&[0, 0, 0, 9, b'c', b'o', b'm', b'p', b'l', b'e', b't', b'e', b'd']));
+    assert!(out.ends_with(&[
+        0, 0, 0, 9, b'c', b'o', b'm', b'p', b'l', b'e', b't', b'e', b'd'
+    ]));
 
     let flag = Arc::new(AtomicBool::new(true));
     let cancelled = JobContext::new(CallHeader::default(), flag);

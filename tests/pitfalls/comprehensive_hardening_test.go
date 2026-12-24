@@ -71,7 +71,7 @@ func TestHardening_PreCancelledContextFastRejection(t *testing.T) {
 	defer h.Close()
 
 	// Rapidly fire 500 pre-cancelled requests
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // Cancel before submission
 
@@ -82,7 +82,7 @@ func TestHardening_PreCancelledContextFastRejection(t *testing.T) {
 	}
 
 	// Rapidly fire 500 pre-expired requests
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-1*time.Second))
 		defer cancel()
 
@@ -96,7 +96,7 @@ func TestHardening_PreCancelledContextFastRejection(t *testing.T) {
 	normalCtx, normalCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer normalCancel()
 
-	for i := 0; i < poolSize*2; i++ {
+	for i := range poolSize * 2 {
 		res, err := h.Call(normalCtx, []byte{0, byte(i)})
 		if err != nil {
 			t.Fatalf("normal call %d failed after cancelled requests: %v", i, err)
@@ -233,9 +233,9 @@ func TestHardening_ConcurrentLogContention(t *testing.T) {
 	// Concurrently submit log bursts (Mode 14)
 	const workers = 8
 	const burstsPerWorker = 20
-	for w := 0; w < workers; w++ {
+	for range workers {
 		workersWg.Go(func() {
-			for i := 0; i < burstsPerWorker; i++ {
+			for range burstsPerWorker {
 				_, err := h.Call(ctx, []byte{14, 5})
 				if err != nil && !errors.Is(err, context.Canceled) {
 					t.Errorf("log burst call failed: %v", err)
@@ -264,11 +264,11 @@ func TestStress_MultiGoroutineHardeningChaosAssault(t *testing.T) {
 	const iterations = 25
 	var wg sync.WaitGroup
 
-	for w := 0; w < numWorkers; w++ {
+	for w := range numWorkers {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				step := (workerID + i) % 4
 				switch step {
 				case 0:
@@ -421,11 +421,11 @@ func TestDisrupt_ConcurrentPoisonChurnAssault(t *testing.T) {
 	const roundsPerRoutine = 10
 	var wg sync.WaitGroup
 
-	for r := 0; r < routines; r++ {
+	for r := range routines {
 		wg.Add(1)
 		go func(routineID int) {
 			defer wg.Done()
-			for round := 0; round < roundsPerRoutine; round++ {
+			for round := range roundsPerRoutine {
 				h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
 				if err != nil {
 					t.Errorf("routine %d round %d: Open failed: %v", routineID, round, err)
@@ -466,7 +466,7 @@ func TestDisrupt_ConcurrentPoisonChurnAssault(t *testing.T) {
 				}
 
 				// Handle MUST be permanently poisoned now (I2)
-				for i := 0; i < 5; i++ {
+				for range 5 {
 					_, postErr := h.Call(ctx, []byte{0, 99})
 					if !errors.Is(postErr, gusset.ErrPoisoned) {
 						cancel()
@@ -569,7 +569,7 @@ func TestDisrupt_NonCooperativeEngineAbandonmentUnderHighConcurrency(t *testing.
 	var wg sync.WaitGroup
 	var timeoutCount atomic.Int32
 
-	for i := 0; i < calls; i++ {
+	for i := range calls {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -599,7 +599,7 @@ func TestDisrupt_NonCooperativeEngineAbandonmentUnderHighConcurrency(t *testing.
 	normalCtx, normalCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer normalCancel()
 
-	for i := 0; i < poolSize*2; i++ {
+	for i := range poolSize * 2 {
 		res, err := h.Call(normalCtx, []byte{0, byte(i)})
 		if err != nil {
 			t.Fatalf("post-abandonment call %d failed: %v", i, err)

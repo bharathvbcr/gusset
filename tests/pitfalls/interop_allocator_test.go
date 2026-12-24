@@ -118,12 +118,12 @@ func TestInterop_AllocatorStress(t *testing.T) {
 	var ok, timedOut atomic.Int64
 	var wg sync.WaitGroup
 	errs := make(chan error, goroutines)
-	for g := 0; g < goroutines; g++ {
+	for g := range goroutines {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
 			rng := rand.New(rand.NewPCG(uint64(g), 1))
-			for i := 0; i < perG; i++ {
+			for range perG {
 				n := 1 + rng.IntN(512*1024)
 				seed := byte(rng.IntN(256))
 				in := allocatedInput(n, seed)
@@ -212,7 +212,7 @@ func TestInterop_BufferKeepsHandleAlive(t *testing.T) {
 		return b, b.Bytes() // h is unreachable from here on, except through b
 	}()
 
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -362,7 +362,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	// buffer's has to come first; left to the collector, the unrelated ones
 	// could all run ahead of it and the test would pass on the defect.
 	bufs := make([]*gusset.Buffer, 0, 20)
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		b, err := h.NewBuffer(4096)
 		if err != nil {
 			t.Fatal(err)
@@ -375,7 +375,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // Close holds the lock for the join by now
 	runtime.KeepAlive(bufs)           // the slice is live up to here, not just to its last append
 	bufs = nil
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		runtime.GC()
 	}
 	time.Sleep(100 * time.Millisecond) // the buffer cleanups run, or park
@@ -400,7 +400,7 @@ func TestInterop_ForgottenBufferCleanupDoesNotStallDuringClose(t *testing.T) {
 
 	fired := make(chan struct{}, 100)
 	func() {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			obj := new([64]byte)
 			runtime.AddCleanup(obj, func(ch chan struct{}) { ch <- struct{}{} }, fired)
 		}
@@ -658,7 +658,7 @@ func TestInterop_NewBufferIsZeroed(t *testing.T) {
 	}
 	defer h.Close()
 	for _, n := range []int{64, 4096, 100_000, 1 << 20} {
-		for round := 0; round < 4; round++ {
+		for round := range 4 {
 			b, err := h.NewBuffer(n)
 			if err != nil {
 				t.Fatal(err)
