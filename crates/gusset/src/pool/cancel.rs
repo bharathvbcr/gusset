@@ -87,26 +87,6 @@ impl CancelTable {
         None
     }
 
-    /// Marks the slot at `slot_idx` cancelled if it still belongs to `ticket`.
-    pub(crate) fn mark_cancelled(&self, slot_idx: usize, ticket: u64) {
-        let slot = &self.slots[slot_idx];
-        let mut cur = slot.ticket.load(Ordering::Acquire);
-        loop {
-            if (cur & TICKET_MASK) != ticket || (cur & CANCELLED_BIT) != 0 {
-                return;
-            }
-            match slot.ticket.compare_exchange_weak(
-                cur,
-                cur | CANCELLED_BIT,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
     /// Reports whether `slot_idx` is currently cancelled for `ticket`.
     #[inline]
     pub(crate) fn is_cancelled(&self, slot_idx: usize, ticket: u64) -> bool {

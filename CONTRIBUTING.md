@@ -21,8 +21,8 @@ Every contribution must preserve the six core runtime invariants:
 
 ## Toolchain & Prerequisites
 
-Gusset floors Go at 1.27 (owner decision of 2026-11-16) and Rust at 1.100 (owner decision of 2026-11-12); both are in `DECISIONS.md`:
-- **Go:** `1.27+` (developed on `1.27.x`; CI runs a `go-floor` job on 1.27.0)
+Gusset floors Go at 1.27.5 (owner decision of 2026-11-16, patch raised 2026-12-19) and Rust at 1.100 (owner decision of 2026-11-12); both are in `DECISIONS.md`:
+- **Go:** `1.27.5+` (developed on `1.27.5`; every CI job pins `1.27.5`, and the `go-floor` job runs it with `GOTOOLCHAIN=local`)
 - **Rust:** `1.100+` (developed on the current stable; CI uses `stable`, plus a `rust-floor` job on 1.100)
 - **Supported Platforms:** Linux and macOS only (`linux-gnu`, `linux-musl`, `darwin/arm64`, `darwin/amd64`). Every other target, Windows and the other unix systems included, is refused by a `compile_error!` (`docs/platforms.md`).
 
@@ -69,7 +69,7 @@ make docs         # Regenerates the README benchmark table using tools/benchdoc
 2. **Break It Before You Fix It:** Every bug fix must include a test in `tests/panic_zoo/` or `tests/pitfalls/` that reproduces the failure on unmodified code before the fix lands.
 3. **No Go Runtime Internals:** `//go:linkname`, `asmcgocall`, `purego`, and private runtime symbol tampering are prohibited.
 4. **No New Dependencies Without Discussion:** External dependencies add maintenance burden and potential security attack surface. Propose additions in an issue first.
-5. **Panic Profile is Strictly Unwind:** `panic = "abort"` is forbidden in all profiles, because `catch_unwind` cannot catch an abort (Rule R2, enforced by `build.rs`).
+5. **Panic Profile is Strictly Unwind:** `panic = "abort"` is forbidden in all profiles, because `catch_unwind` cannot catch an abort (Rule R2, enforced by `#[cfg(not(panic = "unwind"))] compile_error!` in `crates/gusset/src/lib.rs`, `build.rs`, and the CI check in `.github/workflows/matrix.yml`).
 
 ---
 
