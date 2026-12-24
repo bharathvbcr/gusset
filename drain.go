@@ -49,7 +49,7 @@ func drainPipe(s *handleState) {
 	var procsAt time.Time
 
 	for {
-		ticket, inlineData, inline, err := tr.next()
+		rec, err := tr.next()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
 			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -59,20 +59,26 @@ func drainPipe(s *handleState) {
 			return
 		}
 
-		// A small success arrived whole in its record: no gusset_take, no
-		// registry buffer, no gusset_buf_free, and no cgoMu. The bytes alias
-		// the reader's buffer, so they are copied out before the next read.
-		if inline {
-			if s.closed.Load() {
-				handOff(ticket, callResult{err: errDrainClosed}, 0)
-				continue
+		ticket := rec.Ticket
+
+		// A small success or engine error arrived whole in its record: no
+		// gusset_take, no registry buffer or status to free, and no cgoMu. The
+		// bytes alias the reader's buffer, so they are copied out before the
+		// next read.
+		if rec.Inline {
+			var res callResult
+			switch {
+			case s.closed.Load():
+				res.err = errDrainClosed
+			case rec.IsErr:
+				// What gusset_take reports for a JobError. The kind stays zero,
+				// FFI_KIND_ENGINE, so it can match no runtime sentinel.
+				res.err = &ffi.Error{Code: ffi.FFI_ERR, DomainCode: rec.DomainCode, Msg: string(rec.Data)}
+			case len(rec.Data) > 0:
+				res.data = make([]byte, len(rec.Data))
+				copy(res.data, rec.Data)
 			}
-			var out []byte
-			if len(inlineData) > 0 {
-				out = make([]byte, len(inlineData))
-				copy(out, inlineData)
-			}
-			handOff(ticket, callResult{data: out}, 0)
+			handOff(ticket, res, 0)
 			continue
 		}
 

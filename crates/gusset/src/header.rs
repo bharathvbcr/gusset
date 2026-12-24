@@ -51,6 +51,16 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
+/// Header flag: the caller reads inline error records.
+///
+/// An engine error whose message is at most
+/// [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX) bytes then travels in
+/// the completion record, marked with
+/// [`INLINE_ERROR_FLAG`](crate::pool::INLINE_ERROR_FLAG), and is never stored
+/// for `gusset_take`. Longer errors, panics and cancellations stay bare
+/// tickets, as does every error when this bit is clear.
+pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 3;
+
 /// Header flag: the caller wants per-call worker timings written into the
 /// completion ring slot (bytes 8..32: `queue_delay_ns`, `exec_ns`,
 /// `worker_id`, `outcome_flags`).
@@ -74,6 +84,7 @@ pub const GUSSET_FLAG_TRACE_FLAGS_MASK: u32 = 255 << GUSSET_FLAG_TRACE_FLAGS_SHI
 pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE
     | GUSSET_FLAG_INLINE_COMPLETION
     | GUSSET_FLAG_TELEMETRY
+    | GUSSET_FLAG_INLINE_ERROR
     | GUSSET_FLAG_TRACE_FLAGS_MASK;
 
 /// Cancellation or timeout reason.
@@ -334,6 +345,7 @@ mod tests {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
         assert_eq!(GUSSET_FLAG_TELEMETRY, 4);
+        assert_eq!(GUSSET_FLAG_INLINE_ERROR, 8);
         assert_eq!(GUSSET_FLAG_TRACE_FLAGS_SHIFT, 8);
         assert_eq!(GUSSET_FLAG_TRACE_FLAGS_MASK, 255 << 8);
         assert_eq!(
@@ -341,11 +353,12 @@ mod tests {
             GUSSET_FLAG_DIAGNOSTIC_ENGINE
                 | GUSSET_FLAG_INLINE_COMPLETION
                 | GUSSET_FLAG_TELEMETRY
+                | GUSSET_FLAG_INLINE_ERROR
                 | GUSSET_FLAG_TRACE_FLAGS_MASK
         );
         // Anything outside the known mask must be detectable as unknown:
-        // bits 3..=7 and bits 16..=31.
-        for bit in (3..=7).chain(16..=31) {
+        // bits 4..=7 and bits 16..=31.
+        for bit in (4..=7).chain(16..=31) {
             assert_ne!(
                 (1u32 << bit) & !GUSSET_FLAGS_KNOWN,
                 0,

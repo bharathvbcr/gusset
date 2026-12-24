@@ -153,7 +153,7 @@ sequenceDiagram
         Note over Pool: Runs under catch_unwind (I2) with explicit 8 MiB stack (I5)
         Pool->>Pool: ctx.check() (timeout & cancel flag)
         Pool->>Pool: Execute registered engine
-        Pool->>Ring: Publish completion record (inline when the success is ≤ 48 bytes)
+        Pool->>Ring: Publish completion record (inline when the success or error message is ≤ 48 bytes)
         opt Reader has parked
             Pool->>Pipe: Write one wake token (8 zero bytes)
         end
@@ -167,9 +167,9 @@ sequenceDiagram
         Reader->>Handle: Dispatch completion to ticket channel
     end
 
-    alt Small inline success
+    alt Small inline success or engine error
         Note over Handle: Bytes already in the record, so no gusset_take
-    else Larger result, error, or panic
+    else Larger result or error, cancellation, or panic
         Handle->>CGO: gusset_take(handle, ticket, &out, &len)
         Note over CGO: Result moved out exactly once
         CGO-->>Handle: Return result bytes

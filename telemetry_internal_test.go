@@ -190,18 +190,42 @@ func TestTelemetry_ObserverReceivesTimingsOutcomesAndGauges(t *testing.T) {
 	}
 
 	// 4b. A deadline that expires inside the engine (mode 5 polls ctx.check()).
-	mode5Ctx, mode5Cancel := context.WithTimeout(ctx, 15*time.Millisecond)
-	defer mode5Cancel()
-	_, err = h.Call(mode5Ctx, []byte{5})
-	if err == nil {
-		t.Fatal("expected deadline error from mode 5")
+	// Nobody waits on the ticket until it has completed, so Go never cancels it
+	// and only Rust's own deadline can stop the job.
+	unwaitedCtx, unwaitedCancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	defer unwaitedCancel()
+	t2, err := h.Submit(unwaitedCtx, []byte{5})
+	if err != nil {
+		t.Fatalf("Submit mode 5: %v", err)
+	}
+	st = waitObs()
+	if !st.TelemetryAvailable {
+		t.Fatal("expected TelemetryAvailable=true on deadline completion")
+	}
+	deadlineFlags := TelemetryOutcomeCancelled | TelemetryOutcomeDeadline
+	if st.OutcomeFlags != deadlineFlags {
+		t.Fatalf("deadline outcome flags = %#x, want %#x", st.OutcomeFlags, deadlineFlags)
+	}
+	if _, err := h.Wait(ctx, t2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Wait mode 5: %v, want context.DeadlineExceeded", err)
+	}
+
+	// 4c. A waiting caller also cancels the ticket when its context expires, and
+	// either signal can reach the engine first: the deadline bit may be absent,
+	// the cancelled bit may not.
+	waitedCtx, waitedCancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	defer waitedCancel()
+	_, err = h.Call(waitedCtx, []byte{5})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Call mode 5: %v, want context.DeadlineExceeded", err)
 	}
 	st = waitObs()
 	if !st.TelemetryAvailable {
 		t.Fatal("expected TelemetryAvailable=true on cancelled completion")
 	}
-	if want := TelemetryOutcomeCancelled | TelemetryOutcomeDeadline; st.OutcomeFlags != want {
-		t.Fatalf("deadline outcome flags = %#x, want %#x", st.OutcomeFlags, want)
+	if st.OutcomeFlags != TelemetryOutcomeCancelled && st.OutcomeFlags != deadlineFlags {
+		t.Fatalf("waited deadline outcome flags = %#x, want %#x or %#x",
+			st.OutcomeFlags, TelemetryOutcomeCancelled, deadlineFlags)
 	}
 
 	// 5. Panic call sets OutcomeFlags = TelemetryOutcomePanic and Poisoned = true.

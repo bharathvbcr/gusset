@@ -1,6 +1,7 @@
 //! Worker threads: running a unit behind its firewall, and respawning (I2, I4, I5).
 
 use super::buffers::materialize_result;
+use super::completion::InlineWants;
 use super::engine::default_dispatch;
 use super::ring::SlotTelemetry;
 use super::{
@@ -204,7 +205,7 @@ fn deliver(
     weak: &Weak<Handle>,
     ticket: u64,
     result: JobResult,
-    wants_inline: bool,
+    wants: InlineWants,
     telemetry: Option<SlotTelemetry>,
     published: &AtomicBool,
     #[cfg(test)] trace: [u8; 16],
@@ -236,7 +237,7 @@ fn deliver(
         if trace == super::tests::COMPLETE_PANIC_TRACE {
             panic!("injected complete panic (test)");
         }
-        h.complete_tracked(ticket, result, wants_inline, telemetry, published)
+        h.complete_tracked(ticket, result, wants, telemetry, published)
     })) {
         let panic_res = caught_panic(weak, payload, |msg| {
             format!("worker fault publishing completion: {}", msg)
@@ -250,7 +251,7 @@ fn deliver(
         }
         if !published.load(Ordering::Acquire) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                h.complete_tracked(ticket, panic_res, false, telemetry, published)
+                h.complete_tracked(ticket, panic_res, InlineWants::NONE, telemetry, published)
             }));
         }
     }
@@ -481,8 +482,7 @@ impl Handle {
                         #[cfg(test)]
                         let trace = unit.ctx.header().trace_id;
                         let flags = unit.ctx.header().flags;
-                        let wants_inline =
-                            flags & crate::header::GUSSET_FLAG_INLINE_COMPLETION != 0;
+                        let wants = InlineWants::from_flags(flags);
                         // Present on every path that completes this ticket, a
                         // fault included (see `Handle::complete_tracked`).
                         let mut telemetry = (flags & crate::header::GUSSET_FLAG_TELEMETRY != 0)
@@ -525,7 +525,7 @@ impl Handle {
                                 &weak_clone,
                                 ticket,
                                 result,
-                                wants_inline,
+                                wants,
                                 telemetry,
                                 &published,
                                 #[cfg(test)]
@@ -548,7 +548,11 @@ impl Handle {
                                 if !published.load(Ordering::Acquire) {
                                     let _ = catch_unwind(AssertUnwindSafe(|| {
                                         h.complete_tracked(
-                                            ticket, panic_res, false, telemetry, &published,
+                                            ticket,
+                                            panic_res,
+                                            InlineWants::NONE,
+                                            telemetry,
+                                            &published,
                                         )
                                     }));
                                 }

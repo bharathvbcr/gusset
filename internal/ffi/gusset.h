@@ -74,12 +74,22 @@ extern "C" {
  * (bytes 8..32, see GussetRing). When clear, workers skip the end-of-execution
  * clock read and store nothing there. */
 #define GUSSET_FLAG_TELEMETRY 4u
+/* Bit 3: the caller reads inline error records. With it set, an engine error whose
+ * message is at most GUSSET_INLINE_RESULT_MAX bytes arrives in the record, in
+ * the pipe or a ring slot, and is never stored for gusset_take:
+ *   word 0: ticket | GUSSET_INLINE_RECORD_FLAG | GUSSET_INLINE_ERROR_FLAG
+ *   word 1: domain_code in the high 32 bits, message length n in the low 32
+ *   then n message bytes, zero-padded to a multiple of 8
+ * It stands for FFI_ERR with FFI_KIND_ENGINE, as gusset_take would report it.
+ * Longer errors, panics and cancellations stay bare tickets. */
+#define GUSSET_FLAG_INLINE_ERROR 8u
 /* Bits 8..15: W3C Trace Context 8-bit trace-flags byte (bit 8 is sampled, 0x01). */
-/* Bits 3..5 are assigned and refused until this library implements them:
- * 3 inline error completions, 4 streaming, 5 copy-out take. */
+/* Bits 4 and 5 are assigned and refused until this library implements them:
+ * 4 streaming, 5 copy-out take. */
 #define GUSSET_FLAG_TRACE_FLAGS_SHIFT 8u
 #define GUSSET_FLAG_TRACE_FLAGS_MASK (255u << 8)
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
+#define GUSSET_INLINE_ERROR_FLAG (1ull << 62)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
 /* Largest record a ring slot holds. GUSSET_INLINE_RECORD_MAX stays the pipe's. */
@@ -104,7 +114,7 @@ extern "C" {
  * is freed the same way (see gusset_take). */
 #define GUSSET_TAKE_OWNED_FLAG (1ull << 63)
 /* Ticket and buffer ids stay below 2^62. Bit 62 of a record's ticket word is
- * reserved for inline errors. */
+ * GUSSET_INLINE_ERROR_FLAG. */
 
 /* CallHeader. The field is named `reserved` but it is the engine dispatch opcode (0 = global handler).
  * Unknown flag bits are refused. */

@@ -218,7 +218,7 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	h, _, _ := rawRingHandle(t)
 
 	t.Run("unknown flag bits", func(t *testing.T) {
-		for _, bit := range []uint32{3, 4, 5, 7, 16, 31} {
+		for _, bit := range []uint32{4, 5, 7, 16, 31} {
 			header := ffi.CallHeader{Flags: ffi.FlagDiagnosticEngine | (1 << bit)}
 			_, err := ffi.Submit(h, header, []byte{0}, 0)
 			wantBadArg(t, fmt.Sprintf("Submit with unknown flag bit %d", bit), err, "unknown CallHeader flag")

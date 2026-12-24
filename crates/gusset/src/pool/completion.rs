@@ -1,6 +1,6 @@
 //! Completion records: building, writing and publishing them (I4).
 
-use super::{Handle, JobResult, lock_recover, ring, sys};
+use super::{Handle, JobError, JobResult, lock_recover, ring, sys};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -81,6 +81,35 @@ pub const INLINE_RESULT_MAX: usize = 48;
 /// below 2^62 (`ID_CEILING`), so the bit never collides with a ticket.
 pub const INLINE_RECORD_FLAG: u64 = 1 << 63;
 
+/// Set with [`INLINE_RECORD_FLAG`] when the record carries an engine error
+/// rather than a result. `ID_CEILING` keeps tickets clear of this bit too.
+pub const INLINE_ERROR_FLAG: u64 = 1 << 62;
+
+const _: () = assert!(super::ID_CEILING == INLINE_ERROR_FLAG);
+
+/// Which outcomes a job's caller reads inside the completion record.
+#[derive(Clone, Copy)]
+pub(super) struct InlineWants {
+    result: bool,
+    error: bool,
+}
+
+impl InlineWants {
+    /// Every outcome is stored for `take` and announced by a bare ticket.
+    pub(super) const NONE: Self = Self {
+        result: false,
+        error: false,
+    };
+
+    /// The wants a submission's `flags` declare.
+    pub(super) fn from_flags(flags: u32) -> Self {
+        Self {
+            result: flags & crate::header::GUSSET_FLAG_INLINE_COMPLETION != 0,
+            error: flags & crate::header::GUSSET_FLAG_INLINE_ERROR != 0,
+        }
+    }
+}
+
 /// Largest completion record the pipe carries: ticket word, length word, payload
 /// padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
@@ -98,8 +127,27 @@ const _: () = assert!(RING_RECORD_MAX >= INLINE_RECORD_MAX);
 /// Layout, native-endian u64 words: `ticket | INLINE_RECORD_FLAG`, `len`, then
 /// `len` bytes zero-padded to a multiple of 8.
 fn inline_record(buf: &mut [u8; RING_RECORD_MAX], ticket: u64, data: &[u8]) -> usize {
-    buf[..8].copy_from_slice(&(ticket | INLINE_RECORD_FLAG).to_ne_bytes());
-    buf[8..16].copy_from_slice(&(data.len() as u64).to_ne_bytes());
+    fill_record(buf, ticket | INLINE_RECORD_FLAG, data.len() as u64, data)
+}
+
+/// Builds an inline error record into `buf`, returning its length.
+///
+/// Word 0 is `ticket | INLINE_RECORD_FLAG | INLINE_ERROR_FLAG`; word 1 holds
+/// `domain_code` in its high 32 bits and the message length in its low 32. The
+/// message follows, zero-padded to a multiple of 8.
+fn inline_error_record(buf: &mut [u8; RING_RECORD_MAX], ticket: u64, err: &JobError) -> usize {
+    let msg = err.message.as_bytes();
+    fill_record(
+        buf,
+        ticket | INLINE_RECORD_FLAG | INLINE_ERROR_FLAG,
+        (u64::from(err.domain_code) << 32) | msg.len() as u64,
+        msg,
+    )
+}
+
+fn fill_record(buf: &mut [u8; RING_RECORD_MAX], word0: u64, word1: u64, data: &[u8]) -> usize {
+    buf[..8].copy_from_slice(&word0.to_ne_bytes());
+    buf[8..16].copy_from_slice(&word1.to_ne_bytes());
     let padded = data.len().div_ceil(8) * 8;
     buf[16..16 + data.len()].copy_from_slice(data);
     buf[16 + data.len()..16 + padded].fill(0);
@@ -148,14 +196,18 @@ impl Handle {
     #[cfg(test)]
     pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
         let published = AtomicBool::new(false);
-        self.complete_tracked(ticket, result, wants_inline, None, &published);
+        let wants = InlineWants {
+            result: wants_inline,
+            error: false,
+        };
+        self.complete_tracked(ticket, result, wants, None, &published);
     }
 
     /// Hands a finished job's outcome to the reader: in the ring if one is
-    /// attached and has room, else through the pipe. A success small enough,
-    /// for a caller that asked for inline records, travels in the record and
-    /// is never stored; anything else is stored for `take` and announced by
-    /// a bare ticket.
+    /// attached and has room, else through the pipe. A success or an engine
+    /// error small enough, for a caller that asked for it inline, travels in
+    /// the record and is never stored; anything else is stored for `take` and
+    /// announced by a bare ticket. Panics and cancellations are never inline.
     ///
     /// Sets `published` once the completion record has landed in the ring or
     /// pipe so panic guards know whether a fallback panic completion is needed.
@@ -170,7 +222,7 @@ impl Handle {
         &self,
         ticket: u64,
         result: JobResult,
-        wants_inline: bool,
+        wants: InlineWants,
         telemetry: Option<ring::SlotTelemetry>,
         published: &AtomicBool,
     ) {
@@ -180,24 +232,31 @@ impl Handle {
             ..t
         });
         let mut record = [0u8; RING_RECORD_MAX];
-        let (len, stored) = match result {
-            // A ring slot holds a full record whatever the pipe could, so the
-            // ring does not depend on inline_ok; only its overflow does.
+        // A ring slot holds a full record whatever the pipe could, so the ring
+        // does not depend on inline_ok; only its overflow does.
+        let records = self.inline_ok || ring.is_some();
+        let inline_len = match result {
             JobResult::Ok(ref data)
-                if wants_inline
-                    && (self.inline_ok || ring.is_some())
-                    && data.len() <= INLINE_RESULT_MAX =>
+                if records && wants.result && data.len() <= INLINE_RESULT_MAX =>
             {
-                if let Some(ref mut t) = telemetry {
-                    t.outcome_flags |= ring::TELEMETRY_OUTCOME_INLINE;
-                }
-                (inline_record(&mut record, ticket, data), Some(result))
+                Some(inline_record(&mut record, ticket, data))
             }
-            other => {
-                lock_recover(&self.results).insert(ticket, other);
-                record[..8].copy_from_slice(&ticket.to_ne_bytes());
-                (8, None)
+            JobResult::Err(ref err)
+                if records && wants.error && err.message.len() <= INLINE_RESULT_MAX =>
+            {
+                Some(inline_error_record(&mut record, ticket, err))
             }
+            _ => None,
+        };
+        let (len, stored) = if let Some(len) = inline_len {
+            if let Some(ref mut t) = telemetry {
+                t.outcome_flags |= ring::TELEMETRY_OUTCOME_INLINE;
+            }
+            (len, Some(result))
+        } else {
+            lock_recover(&self.results).insert(ticket, result);
+            record[..8].copy_from_slice(&ticket.to_ne_bytes());
+            (8, None)
         };
         let Some(r) = ring else {
             if self.publish_completion(ticket, &record[..len]) {

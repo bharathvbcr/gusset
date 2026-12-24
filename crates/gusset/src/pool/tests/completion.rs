@@ -959,3 +959,129 @@ fn telemetry_survives_every_delivery_fault() {
         );
     }
 }
+
+/// GUSSET_FLAG_INLINE_ERROR: typed errors up to INLINE_RESULT_MAX bytes arrive
+/// inline with domain_code in the high 32 bits of word 1 and are never stored;
+/// 49-byte errors, hosts without GUSSET_FLAG_INLINE_ERROR, cancellations, and
+/// panics fall back to bare tickets and `handle.take`.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn inline_error_records_carry_small_typed_errors_and_preserve_large_ones() {
+    use crate::header::{GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR};
+    use crate::pool::{INLINE_ERROR_FLAG, JobError};
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    assert!(
+        handle.inline_ok,
+        "a 1-worker pool always fits inline records"
+    );
+
+    let inline_err_hdr = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE
+            | GUSSET_FLAG_INLINE_COMPLETION
+            | GUSSET_FLAG_INLINE_ERROR,
+        ..Default::default()
+    };
+    let no_inline_err_hdr = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
+        ..Default::default()
+    };
+
+    let typed_error = |code: u32, msg: &str| -> Vec<u8> {
+        let mut v = Vec::with_capacity(5 + msg.len());
+        v.push(20); // DIAG_MODE_TYPED_ERROR
+        v.extend_from_slice(&code.to_le_bytes());
+        v.extend_from_slice(msg.as_bytes());
+        v
+    };
+
+    for (idx, len) in [0usize, 1, 7, 8, 9, 32, INLINE_RESULT_MAX]
+        .into_iter()
+        .enumerate()
+    {
+        let code = 100 + idx as u32;
+        let msg = "e".repeat(len);
+        let input = typed_error(code, &msg);
+        let ticket = handle.submit(inline_err_hdr, &input, 0).must("submit");
+        let head = read_exact_fd(r, 16);
+        assert_eq!(
+            word(&head),
+            ticket | INLINE_RECORD_FLAG | INLINE_ERROR_FLAG,
+            "len {len}"
+        );
+        let meta = word(&head[8..]);
+        assert_eq!((meta >> 32) as u32, code, "domain_code len {len}");
+        assert_eq!((meta & 0xFFFF_FFFF) as usize, len, "msg len {len}");
+        let padded = len.div_ceil(8) * 8;
+        if padded > 0 {
+            let body = read_exact_fd(r, padded);
+            assert_eq!(&body[..len], msg.as_bytes(), "body len {len}");
+            assert!(body[len..].iter().all(|&b| b == 0), "padding is zeroed");
+        }
+        assert!(
+            handle.take(ticket).is_err(),
+            "inline error must not be stored"
+        );
+    }
+
+    // 49 bytes (one byte over INLINE_RESULT_MAX): bare ticket + take preserves domain_code.
+    let big_msg = "x".repeat(INLINE_RESULT_MAX + 1);
+    let big_input = typed_error(4242, &big_msg);
+    let t_big = handle
+        .submit(inline_err_hdr, &big_input, 0)
+        .must("submit big");
+    assert_eq!(word(&read_exact_fd(r, 8)), t_big, "49B error must be bare");
+    match handle.take(t_big).must("take big") {
+        JobResult::Err(err) => assert_eq!(err, JobError::new(4242, big_msg)),
+        other => panic!("expected JobResult::Err, got {other:?}"),
+    }
+
+    // Host without GUSSET_FLAG_INLINE_ERROR gets a bare ticket even for a 16B error.
+    let small_input = typed_error(77, "legacy host err!");
+    let t_legacy = handle
+        .submit(no_inline_err_hdr, &small_input, 0)
+        .must("submit legacy");
+    assert_eq!(
+        word(&read_exact_fd(r, 8)),
+        t_legacy,
+        "host without GUSSET_FLAG_INLINE_ERROR must receive bare ticket"
+    );
+    match handle.take(t_legacy).must("take legacy") {
+        JobResult::Err(err) => assert_eq!(err, JobError::new(77, "legacy host err!")),
+        other => panic!("expected JobResult::Err, got {other:?}"),
+    }
+
+    // Cooperative cancellation stays a bare ticket even with GUSSET_FLAG_INLINE_ERROR.
+    let t_cancel = handle
+        .submit(inline_err_hdr, &[5, 50], 0)
+        .must("submit cancel");
+    handle.cancel(t_cancel);
+    assert_eq!(
+        word(&read_exact_fd(r, 8)),
+        t_cancel,
+        "cancellation must be a bare ticket"
+    );
+    assert!(matches!(
+        handle.take(t_cancel).must("take cancel"),
+        JobResult::Cancelled(_)
+    ));
+
+    // Panic stays a bare ticket even with GUSSET_FLAG_INLINE_ERROR (last: poisons handle).
+    let t_panic = handle.submit(inline_err_hdr, &[1], 0).must("submit panic");
+    assert_eq!(
+        word(&read_exact_fd(r, 8)),
+        t_panic,
+        "panic must be a bare ticket"
+    );
+    assert!(matches!(
+        handle.take(t_panic).must("take panic"),
+        JobResult::Panic { .. }
+    ));
+
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}

@@ -19,7 +19,9 @@ pub(crate) mod sync;
 pub mod sys;
 mod worker;
 
-pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, RING_RECORD_MAX};
+pub use completion::{
+    INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, RING_RECORD_MAX,
+};
 pub use diagnostic::{DIAG_MODE_ALLOCATED, DIAG_MODE_TYPED_ERROR, diagnostic_dispatch};
 pub use engine::{
     EngineFn, clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,

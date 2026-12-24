@@ -21,7 +21,9 @@ const (
 	TelemetryOutcomePanic uint32 = ffi.TelemetryOutcomePanic
 	// TelemetryOutcomeCancelled indicates the job was cancelled before or during execution.
 	TelemetryOutcomeCancelled uint32 = ffi.TelemetryOutcomeCancelled
-	// TelemetryOutcomeDeadline indicates cancellation was caused by deadline expiry.
+	// TelemetryOutcomeDeadline indicates the engine saw the deadline expire. A
+	// waiting caller also cancels the job when its context expires; if that
+	// arrives first, only TelemetryOutcomeCancelled is set.
 	TelemetryOutcomeDeadline uint32 = ffi.TelemetryOutcomeDeadline
 	// TelemetryOutcomeInline indicates a small result was carried inline in the ring slot.
 	TelemetryOutcomeInline uint32 = ffi.TelemetryOutcomeInline

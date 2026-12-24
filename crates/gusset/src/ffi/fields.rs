@@ -27,7 +27,7 @@ use super::{ABI_TYPE_COUNT, AbiLayout};
 /// Number of named fields across all `#[repr(C)]` structs crossing the boundary,
 /// in struct order `CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`,
 /// `RingShared`, `Slot`.
-pub const ABI_FIELD_COUNT: usize = 27;
+pub const ABI_FIELD_COUNT: usize = 31;
 
 /// `Type.field` in the same order as [`layout`].
 ///
@@ -60,6 +60,10 @@ pub const ABI_FIELD_NAMES: [&str; ABI_FIELD_COUNT] = [
     "RingShared.waiting",
     "RingShared.overflow",
     "Slot.seq",
+    "Slot.queue_delay_ns",
+    "Slot.exec_ns",
+    "Slot.worker_id",
+    "Slot.outcome_flags",
     "Slot.words",
 ];
 
@@ -106,6 +110,10 @@ pub fn layout() -> ([u32; ABI_FIELD_COUNT], [u32; ABI_FIELD_COUNT]) {
         slot!(RingShared, waiting, AtomicU32),
         slot!(RingShared, overflow, AtomicU64),
         slot!(Slot, seq, AtomicU64),
+        slot!(Slot, queue_delay_ns, AtomicU64),
+        slot!(Slot, exec_ns, AtomicU64),
+        slot!(Slot, worker_id, AtomicU32),
+        slot!(Slot, outcome_flags, AtomicU32),
         slot!(Slot, words, [AtomicU64; RECORD_WORDS]),
     ];
     let mut offsets = [0u32; ABI_FIELD_COUNT];
@@ -367,8 +375,12 @@ mod tests {
             .unwrap_or(after_struct_kw.len());
         let name = &after_struct_kw[..name_end];
         let marker = format!("struct {name}");
-        let start = match src.find(&marker) {
-            Some(i) => i,
+        // The whole name: `struct Slot` is also a prefix of `struct SlotTelemetry`.
+        let whole = |i: usize| {
+            !src[i + marker.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        };
+        let start = match src.match_indices(&marker).find(|&(i, _)| whole(i)) {
+            Some((i, _)) => i,
             None => panic!("cannot find {marker} after its repr(C) attribute"),
         };
         let brace = match src[start..].find('{') {

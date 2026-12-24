@@ -95,13 +95,15 @@ pub struct SlotTelemetry {
 pub struct Slot {
     /// Sequence number synchronizing producer and consumer.
     pub seq: AtomicU64,
-    /// Per-job telemetry, written only for a job that set
-    /// `GUSSET_FLAG_TELEMETRY`. Outside the field table: the
-    /// `RING_SLOT_OFF_*` constants pin these four.
-    queue_delay_ns: AtomicU64,
-    exec_ns: AtomicU64,
-    worker_id: AtomicU32,
-    outcome_flags: AtomicU32,
+    /// See [`SlotTelemetry::queue_delay_ns`]. This and the next three are
+    /// written only for a job that set `GUSSET_FLAG_TELEMETRY`.
+    pub queue_delay_ns: AtomicU64,
+    /// See [`SlotTelemetry::exec_ns`].
+    pub exec_ns: AtomicU64,
+    /// See [`SlotTelemetry::worker_id`].
+    pub worker_id: AtomicU32,
+    /// See [`SlotTelemetry::outcome_flags`].
+    pub outcome_flags: AtomicU32,
     /// Completion record words in the pipe protocol format.
     pub words: [AtomicU64; RECORD_WORDS],
 }

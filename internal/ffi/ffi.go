@@ -274,7 +274,7 @@ const AbiTypeCount = 4
 // AllocStats, RingShared, Slot) and declaration order within each struct. It
 // has to match the count Rust returns from gusset_abi_fields; a mismatch is a
 // refused start.
-const AbiFieldCount = 27
+const AbiFieldCount = 31
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -304,6 +304,10 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"RingShared.waiting",
 	"RingShared.overflow",
 	"Slot.seq",
+	"Slot.queue_delay_ns",
+	"Slot.exec_ns",
+	"Slot.worker_id",
+	"Slot.outcome_flags",
 	"Slot.words",
 }
 
@@ -314,6 +318,10 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // FlagInlineCompletion asks for small successful results inside the
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
+
+// FlagInlineError asks for engine errors with small messages inside the
+// completion record. See GUSSET_FLAG_INLINE_ERROR in gusset.h.
+const FlagInlineError uint32 = C.GUSSET_FLAG_INLINE_ERROR
 
 // FlagTelemetry asks workers to write per-call timings into the completion
 // ring slot. See GUSSET_FLAG_TELEMETRY in gusset.h.
@@ -330,6 +338,7 @@ const FlagTraceFlagsMask uint32 = C.GUSSET_FLAG_TRACE_FLAGS_MASK
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
+	InlineErrorFlag  uint64 = C.GUSSET_INLINE_ERROR_FLAG
 	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
 	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
 	RingRecordMax           = int(C.GUSSET_RING_RECORD_MAX)
@@ -425,6 +434,10 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(RingOffWaiting),
 		uint32(RingOffOverflow),
 		0,
+		uint32(RingSlotOffQueueDelayNS),
+		uint32(RingSlotOffExecNS),
+		uint32(RingSlotOffWorkerID),
+		uint32(RingSlotOffOutcomeFlags),
 		uint32(RingSlotOffRecord),
 	}
 	sizes = [AbiFieldCount]uint32{
@@ -454,6 +467,10 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(uint32(0))),
 		uint32(unsafe.Sizeof(uint64(0))),
 		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint32(0))),
+		uint32(unsafe.Sizeof(uint32(0))),
 		uint32(RingRecordMax),
 	}
 	return offsets, sizes
@@ -620,8 +637,12 @@ const inlineHeaderBytes = InlineRecordMax - InlineResultMax
 
 var errCorruptRingZeroTicket = errors.New("gusset: corrupt ring record (ticket 0)")
 
-func corruptRingLengthError(n uint64) error {
-	return fmt.Errorf("gusset: corrupt ring record (length %d)", n)
+// errCorruptBareError refuses InlineErrorFlag without InlineRecordFlag: Rust
+// announces a stored error by its ticket alone.
+var errCorruptBareError = errors.New("gusset: corrupt completion record (error flag on a bare ticket)")
+
+func corruptRecordLengthError(n uint64) error {
+	return fmt.Errorf("gusset: corrupt completion record (length %d)", n)
 }
 
 // NewTestRing builds a Ring backed by Go slices laid out as gusset.h describes.
@@ -682,32 +703,71 @@ func (r *Ring) SetTelemetryForTest(idx uint64, t SlotTelemetry) {
 	atomic.StoreUint32((*uint32)(unsafe.Add(slot, RingSlotOffOutcomeFlags)), t.OutcomeFlags)
 }
 
+// Record is one decoded completion record, from a ring slot or the pipe. Data
+// aliases the reader's buffer and holds the result, or the message when IsErr.
+type Record struct {
+	Ticket     uint64
+	Data       []byte
+	DomainCode uint32
+	Inline     bool
+	IsErr      bool
+}
+
+// DecodeRecordHeader reads a record's two header words (word1 is meaningless,
+// and may be 0, for a bare ticket) and returns the record without its data, and
+// the data's length. It refuses a length over InlineResultMax and an error flag
+// on a bare ticket, which Rust never writes. What ticket 0 means is the
+// caller's to say: bare, it is a wake token on the pipe of a ring reader.
+func DecodeRecordHeader(word0, word1 uint64) (Record, int, error) {
+	rec := Record{
+		Ticket: word0 &^ (InlineRecordFlag | InlineErrorFlag),
+		Inline: word0&InlineRecordFlag != 0,
+		IsErr:  word0&InlineErrorFlag != 0,
+	}
+	if !rec.Inline {
+		if rec.IsErr {
+			return Record{}, 0, errCorruptBareError
+		}
+		return rec, 0, nil
+	}
+	n := word1
+	if rec.IsErr {
+		rec.DomainCode = uint32(word1 >> 32)
+		n = word1 & (1<<32 - 1)
+	}
+	if n > uint64(InlineResultMax) {
+		return Record{}, 0, corruptRecordLengthError(n)
+	}
+	return rec, int(n), nil
+}
+
 // Pop takes the published slot at head and hands it back to the producers.
 // For an inline record, the payload is copied into dst and returned as a
-// subslice of dst.
-func (r *Ring) Pop(head, mask uint64, dst []byte) (uint64, []byte, bool, error) {
+// subslice of dst, which must hold InlineResultMax bytes.
+func (r *Ring) Pop(head, mask uint64, dst []byte) (Record, error) {
 	slot := r.slot(head, mask)
-	rec := unsafe.Add(slot, RingSlotOffRecord)
-	w := atomic.LoadUint64((*uint64)(rec))
-	var data []byte
-	inline := w&InlineRecordFlag != 0
-	if inline {
-		n := atomic.LoadUint64((*uint64)(unsafe.Add(rec, 8)))
-		if n > uint64(InlineResultMax) || n > uint64(len(dst)) {
-			return 0, nil, false, corruptRingLengthError(n)
-		}
-		// Ordered after the acquire load of the sequence in Ready.
-		copy(dst[:n], unsafe.Slice((*byte)(unsafe.Add(rec, inlineHeaderBytes)), n))
-		data = dst[:n]
-		w &^= InlineRecordFlag
+	src := unsafe.Add(slot, RingSlotOffRecord)
+	word0 := atomic.LoadUint64((*uint64)(src))
+	var word1 uint64
+	if word0&InlineRecordFlag != 0 {
+		word1 = atomic.LoadUint64((*uint64)(unsafe.Add(src, 8)))
 	}
-	if w == 0 {
+	rec, n, err := DecodeRecordHeader(word0, word1)
+	if err != nil {
+		return Record{}, err
+	}
+	if rec.Ticket == 0 {
 		// Tickets start at 1 and a ring slot never carries a wake token, so a
 		// zero id is a corrupt slot, not a completion.
-		return 0, nil, false, errCorruptRingZeroTicket
+		return Record{}, errCorruptRingZeroTicket
+	}
+	if rec.Inline {
+		// Ordered after the acquire load of the sequence in Ready.
+		copy(dst[:n], unsafe.Slice((*byte)(unsafe.Add(src, inlineHeaderBytes)), n))
+		rec.Data = dst[:n]
 	}
 	atomic.StoreUint64((*uint64)(slot), head+r.Capacity)
-	return w, data, inline, nil
+	return rec, nil
 }
 
 // Overflow returns the ring's overflow counter.
