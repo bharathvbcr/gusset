@@ -21,6 +21,7 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn pipe_fds() -> (RawFd, RawFd) {
     let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a valid two-element array of `i32` for `pipe(2)` to populate.
     #[allow(unsafe_code)]
     let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
     assert_eq!(rc, 0, "pipe(2) failed");
@@ -28,6 +29,7 @@ fn pipe_fds() -> (RawFd, RawFd) {
 }
 
 fn close_fd(fd: RawFd) {
+    // SAFETY: `fd` is a live file descriptor created by `pipe_fds` and closed once.
     #[allow(unsafe_code)]
     unsafe {
         libc::close(fd);
@@ -38,6 +40,7 @@ fn read_ticket(read_fd: RawFd) -> u64 {
     let mut buf = [0u8; 8];
     let mut got = 0;
     while got < 8 {
+        // SAFETY: `buf[got..]` is valid for writing `8 - got` bytes from `read_fd`.
         #[allow(unsafe_code)]
         let n = unsafe {
             libc::read(

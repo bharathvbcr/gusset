@@ -125,7 +125,7 @@ func (s *handleState) openStream(ctx context.Context, owner *Handle, in any) (*S
 		return nil, err
 	}
 
-	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
+	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +304,7 @@ func (s *handleState) submitStreamNext(ctx context.Context, streamID uint64) (ui
 		return 0, errHandlePoisoned
 	}
 
-	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode)
+	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes)
 	if err != nil {
 		return 0, err
 	}

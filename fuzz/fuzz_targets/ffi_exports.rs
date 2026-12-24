@@ -12,9 +12,11 @@
 //! NULL where NULL is documented as refused, descriptors that are not a pipe
 //! write end) is fair game.
 //!
-//! One handle (pool of 2) per input, opened and closed through the exports. A
-//! panic that poisons it ends that handle's life and the next call opens a
-//! fresh one, so a poisoned handle cannot hide the rest of the sequence.
+//! Two handles (pool of 1 each, keeping total workers at two) per input, opened
+//! and closed through the exports, plus one bounded concurrent burst per input
+//! via `std::thread::scope`. A panic that poisons a handle ends that handle's
+//! life and the loop opens a fresh one after all scoped threads have joined, so
+//! a poisoned handle cannot hide the rest of the sequence.
 #![no_main]
 #![allow(unsafe_code, clippy::disallowed_methods)]
 
@@ -22,7 +24,8 @@ use gusset::ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FF
 use gusset::ffi::{
     gusset_abi_fields, gusset_abi_layout, gusset_alloc_stats, gusset_buf_alloc, gusset_buf_free,
     gusset_cancel, gusset_cancel_all, gusset_drain_logs, gusset_handle_close, gusset_handle_open,
-    gusset_handle_ring, gusset_ring_release, gusset_status_free, gusset_submit, gusset_take,
+    gusset_handle_ring, gusset_init, gusset_ring_release, gusset_shutdown, gusset_status_free,
+    gusset_stream_close, gusset_stream_next, gusset_stream_open, gusset_submit, gusset_take,
     AbiLayout,
 };
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_INLINE_COMPLETION};
@@ -89,7 +92,22 @@ struct Rig {
     ring: *const Ring,
     tickets: Vec<u64>,
     buffers: Vec<u64>,
+    streams: Vec<u64>,
 }
+
+/// Every code `gusset_init` or `gusset_shutdown` may return.
+fn lifecycle_code(code: i32) -> bool {
+    matches!(code, FFI_OK | FFI_ERR | FFI_PANIC)
+}
+
+/// Wrapper allowing a live `*mut Handle` to be shared across scoped threads.
+///
+/// SAFETY: `Handle` is `Send + Sync`, and `std::thread::scope` guarantees all
+/// threads join before any `gusset_handle_close` or reopen runs on the pointer.
+#[derive(Copy, Clone)]
+struct SendHandle(*mut Handle);
+unsafe impl Send for SendHandle {}
+unsafe impl Sync for SendHandle {}
 
 /// Every code an export may return.
 fn documented(code: i32) -> bool {
@@ -128,7 +146,7 @@ fn with_status(null_status: bool, call: impl FnOnce(*mut FfiStatus) -> i32) -> i
 }
 
 impl Rig {
-    fn open() -> Option<Rig> {
+    fn open(pool_size: u32) -> Option<Rig> {
         let (r, w) = pipe();
         // SAFETY: r is a valid descriptor.
         unsafe {
@@ -137,7 +155,7 @@ impl Rig {
         }
         let mut handle: *mut Handle = ptr::null_mut();
         let code = with_status(false, |st| unsafe {
-            gusset_handle_open(2, w, &mut handle, st)
+            gusset_handle_open(pool_size, w, &mut handle, st)
         });
         if code != FFI_OK {
             close_fd(r);
@@ -150,6 +168,7 @@ impl Rig {
             ring: ptr::null(),
             tickets: Vec::new(),
             buffers: Vec::new(),
+            streams: Vec::new(),
         })
     }
 
@@ -164,28 +183,44 @@ impl Rig {
         close_fd(self.read_fd);
     }
 
-    /// A ticket: one this rig issued, or one it never did.
-    fn ticket(&self, c: &mut Cursor) -> u64 {
+    /// A ticket: one this rig issued, one the peer handle issued, or one neither did.
+    fn ticket(&self, peer: &Rig, c: &mut Cursor) -> u64 {
         let pick = c.u8() as usize;
-        match (c.u8() % 4, self.tickets.is_empty()) {
-            (0, _) | (_, true) => c.u64(),
-            (1, false) => 0,
-            _ => self.tickets[pick % self.tickets.len()],
+        match c.u8() % 5 {
+            0 => c.u64(),
+            1 => 0,
+            2 if !peer.tickets.is_empty() => peer.tickets[pick % peer.tickets.len()],
+            _ if !self.tickets.is_empty() => self.tickets[pick % self.tickets.len()],
+            _ => c.u64(),
         }
     }
 
-    /// A buffer id: one this rig holds, or one it never did.
-    fn buffer_id(&self, c: &mut Cursor) -> u64 {
+    /// A buffer id: one this rig holds, one the peer handle holds, or one neither did.
+    fn buffer_id(&self, peer: &Rig, c: &mut Cursor) -> u64 {
         let pick = c.u8() as usize;
-        match (c.u8() % 4, self.buffers.is_empty()) {
-            (0, _) | (_, true) => c.u64(),
-            (1, false) => 0,
-            _ => self.buffers[pick % self.buffers.len()],
+        match c.u8() % 5 {
+            0 => c.u64(),
+            1 => 0,
+            2 if !peer.buffers.is_empty() => peer.buffers[pick % peer.buffers.len()],
+            _ if !self.buffers.is_empty() => self.buffers[pick % self.buffers.len()],
+            _ => c.u64(),
         }
     }
 
-    fn step(&mut self, c: &mut Cursor, payload: &[u8]) {
-        let op = c.u8() % 13;
+    /// A stream id: one this rig opened, one the peer handle opened, or one neither did.
+    fn stream_id(&self, peer: &Rig, c: &mut Cursor) -> u64 {
+        let pick = c.u8() as usize;
+        match c.u8() % 5 {
+            0 => c.u64(),
+            1 => 0,
+            2 if !peer.streams.is_empty() => peer.streams[pick % peer.streams.len()],
+            _ if !self.streams.is_empty() => self.streams[pick % self.streams.len()],
+            _ => c.u64(),
+        }
+    }
+
+    fn step(&mut self, peer: &Rig, c: &mut Cursor, payload: &[u8]) {
+        let op = c.u8() % 17;
         let null_status = c.u8().is_multiple_of(8);
         // SAFETY: self.handle is live (see `close`); every other pointer below
         // is a local valid for the length claimed, or NULL where the export
@@ -241,7 +276,7 @@ impl Rig {
                             0,
                         ),
                         4 => (backing.as_ptr(), c.u32() as usize % 4097, 0),
-                        _ => (input.as_ptr(), 64, self.buffer_id(c)),
+                        _ => (input.as_ptr(), 64, self.buffer_id(peer, c)),
                     };
                     let header_ptr = if c.u8().is_multiple_of(16) {
                         ptr::null()
@@ -265,7 +300,7 @@ impl Rig {
                     }
                 }
                 1 => {
-                    let ticket = self.ticket(c);
+                    let ticket = self.ticket(peer, c);
                     let (mut id, mut p, mut len) = (0u64, ptr::null_mut::<u8>(), 0usize);
                     let code = with_status(null_status, |st| {
                         gusset_take(self.handle, ticket, &mut id, &mut p, &mut len, st)
@@ -302,14 +337,14 @@ impl Rig {
                     }
                 }
                 3 => {
-                    let id = self.buffer_id(c);
+                    let id = self.buffer_id(peer, c);
                     let code = with_status(null_status, |st| gusset_buf_free(self.handle, id, st));
                     if code == FFI_OK {
                         self.buffers.retain(|b| *b != id);
                     }
                 }
                 4 => {
-                    let ticket = self.ticket(c);
+                    let ticket = self.ticket(peer, c);
                     let code =
                         with_status(null_status, |st| gusset_cancel(self.handle, ticket, st));
                     assert!(code == FFI_OK || code == FFI_POISONED || code == FFI_PANIC);
@@ -462,24 +497,326 @@ impl Rig {
                     }
                 }
                 11 => {
-                    // NULL handles are refused, not dereferenced.
-                    let mut t = 0u64;
-                    let code = with_status(null_status, |st| gusset_cancel(ptr::null_mut(), 1, st));
-                    assert_eq!(code, FFI_BAD_ARG);
-                    let code =
-                        with_status(null_status, |st| gusset_cancel_all(ptr::null_mut(), st));
-                    assert_eq!(code, FFI_BAD_ARG);
-                    let code =
-                        with_status(null_status, |st| gusset_buf_free(ptr::null_mut(), 1, st));
-                    assert_eq!(code, FFI_BAD_ARG);
-                    let code = with_status(null_status, |st| {
-                        gusset_submit(ptr::null_mut(), ptr::null(), ptr::null(), 0, 0, &mut t, st)
-                    });
-                    assert_eq!(code, FFI_BAD_ARG);
-                    let code =
-                        with_status(null_status, |st| gusset_handle_close(ptr::null_mut(), st));
-                    assert_eq!(code, FFI_BAD_ARG);
+                    // NULL handles and individual NULL out-pointers are refused
+                    // with FFI_BAD_ARG under both non-null and null FfiStatus.
+                    let header = CallHeader {
+                        trace_id: [0u8; 16],
+                        span_id: [0u8; 8],
+                        timeout_ns: 0,
+                        flags: 0,
+                        reserved: 0,
+                    };
+                    for null_st in [false, true] {
+                        let mut t = 0u64;
+                        let mut buf_id = 0u64;
+                        let mut buf_ptr = ptr::null_mut::<u8>();
+                        let mut buf_len = 0usize;
+                        let mut ring = ptr::null::<Ring>();
+                        let mut shared = ptr::null::<u8>();
+                        let mut slots = ptr::null::<u8>();
+                        let mut cap = 0u64;
+
+                        // Null handle checks across all handle-taking exports.
+                        assert_eq!(
+                            with_status(null_st, |st| gusset_cancel(ptr::null_mut(), 1, st)),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| gusset_cancel_all(ptr::null_mut(), st)),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| gusset_buf_free(ptr::null_mut(), 1, st)),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_submit(
+                                    ptr::null_mut(),
+                                    &header,
+                                    ptr::null(),
+                                    0,
+                                    0,
+                                    &mut t,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_take(
+                                    ptr::null_mut(),
+                                    1,
+                                    &mut buf_id,
+                                    &mut buf_ptr,
+                                    &mut buf_len,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_buf_alloc(ptr::null_mut(), 64, &mut buf_id, &mut buf_ptr, st)
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_handle_ring(
+                                    ptr::null_mut(),
+                                    &mut ring,
+                                    &mut shared,
+                                    &mut slots,
+                                    &mut cap,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| gusset_handle_close(ptr::null_mut(), st)),
+                            FFI_BAD_ARG
+                        );
+
+                        // Individual NULL out-pointer permutations on a live handle.
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_submit(
+                                    self.handle,
+                                    &header,
+                                    ptr::null(),
+                                    0,
+                                    0,
+                                    ptr::null_mut(),
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_submit(
+                                    self.handle,
+                                    ptr::null(),
+                                    ptr::null(),
+                                    0,
+                                    0,
+                                    &mut t,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_take(
+                                    self.handle,
+                                    1,
+                                    ptr::null_mut(),
+                                    &mut buf_ptr,
+                                    &mut buf_len,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_take(
+                                    self.handle,
+                                    1,
+                                    &mut buf_id,
+                                    ptr::null_mut(),
+                                    &mut buf_len,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_take(
+                                    self.handle,
+                                    1,
+                                    &mut buf_id,
+                                    &mut buf_ptr,
+                                    ptr::null_mut(),
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_buf_alloc(self.handle, 64, ptr::null_mut(), &mut buf_ptr, st)
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_buf_alloc(self.handle, 64, &mut buf_id, ptr::null_mut(), st)
+                            }),
+                            FFI_BAD_ARG
+                        );
+
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_handle_ring(
+                                    self.handle,
+                                    ptr::null_mut(),
+                                    &mut shared,
+                                    &mut slots,
+                                    &mut cap,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_handle_ring(
+                                    self.handle,
+                                    &mut ring,
+                                    ptr::null_mut(),
+                                    &mut slots,
+                                    &mut cap,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_handle_ring(
+                                    self.handle,
+                                    &mut ring,
+                                    &mut shared,
+                                    ptr::null_mut(),
+                                    &mut cap,
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                        assert_eq!(
+                            with_status(null_st, |st| {
+                                gusset_handle_ring(
+                                    self.handle,
+                                    &mut ring,
+                                    &mut shared,
+                                    &mut slots,
+                                    ptr::null_mut(),
+                                    st,
+                                )
+                            }),
+                            FFI_BAD_ARG
+                        );
+                    }
                     gusset_ring_release(ptr::null());
+                }
+                12 => {
+                    // Process-wide lifecycle transitions with capped drain budget.
+                    if c.u8().is_multiple_of(2) {
+                        let drain_ms = u32::from(c.u8() % 6);
+                        let code = gusset_shutdown(drain_ms);
+                        assert!(
+                            lifecycle_code(code),
+                            "gusset_shutdown returned unexpected code {code}"
+                        );
+                    } else {
+                        let code = gusset_init();
+                        assert!(
+                            lifecycle_code(code),
+                            "gusset_init returned unexpected code {code}"
+                        );
+                    }
+                }
+                13 => {
+                    // Stream open with diagnostic stream flags or hostile pointers.
+                    let header = CallHeader {
+                        trace_id: [c.u8(); 16],
+                        span_id: [c.u8(); 8],
+                        timeout_ns: if c.u8().is_multiple_of(2) {
+                            0
+                        } else {
+                            u64::from(c.u32() % 5_000_000)
+                        },
+                        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+                        reserved: c.u32(),
+                    };
+                    let mut input = [0u8; 9];
+                    input[0] = c.u8() % 4;
+                    input[1..5].copy_from_slice(&(u32::from(c.u8() % 4)).to_le_bytes());
+                    input[5..9].copy_from_slice(&(u32::from(c.u8() % 64)).to_le_bytes());
+                    let header_ptr = if c.u8().is_multiple_of(16) {
+                        ptr::null()
+                    } else {
+                        &header as *const _
+                    };
+                    let mut stream_id = 0u64;
+                    let out_ptr = if c.u8().is_multiple_of(16) {
+                        ptr::null_mut()
+                    } else {
+                        &mut stream_id as *mut _
+                    };
+                    let code = with_status(null_status, |st| {
+                        gusset_stream_open(
+                            self.handle,
+                            header_ptr,
+                            input.as_ptr(),
+                            input.len(),
+                            0,
+                            out_ptr,
+                            st,
+                        )
+                    });
+                    if code == FFI_OK && !out_ptr.is_null() {
+                        self.streams.push(stream_id);
+                    }
+                }
+                14 => {
+                    // Stream next pull on a live, peer, or fabricated stream id.
+                    let stream_id = self.stream_id(peer, c);
+                    let header = CallHeader {
+                        trace_id: [c.u8(); 16],
+                        span_id: [c.u8(); 8],
+                        timeout_ns: if c.u8().is_multiple_of(2) {
+                            0
+                        } else {
+                            u64::from(c.u32() % 5_000_000)
+                        },
+                        flags: GUSSET_FLAG_INLINE_COMPLETION,
+                        reserved: c.u32(),
+                    };
+                    let header_ptr = if c.u8().is_multiple_of(16) {
+                        ptr::null()
+                    } else {
+                        &header as *const _
+                    };
+                    let mut ticket = 0u64;
+                    let out_ptr = if c.u8().is_multiple_of(16) {
+                        ptr::null_mut()
+                    } else {
+                        &mut ticket as *mut _
+                    };
+                    let code = with_status(null_status, |st| {
+                        gusset_stream_next(self.handle, stream_id, header_ptr, out_ptr, st)
+                    });
+                    if code == FFI_OK && !out_ptr.is_null() {
+                        self.tickets.push(ticket);
+                    }
+                }
+                15 => {
+                    // Stream close on a live, peer, or fabricated stream id.
+                    let stream_id = self.stream_id(peer, c);
+                    let _ = with_status(null_status, |st| {
+                        gusset_stream_close(self.handle, stream_id, st)
+                    });
+                    self.streams.retain(|&id| id != stream_id);
                 }
                 _ => {
                     // Reap what is ready so the pipe never fills.
@@ -489,6 +826,289 @@ impl Rig {
             }
         }
     }
+}
+
+/// Runs one bounded concurrent burst of thread-safe exports across two scoped
+/// threads, returning the total number of sub-steps executed (charged against
+/// `MAX_OPS`). All threads are joined before this function returns.
+fn run_burst(
+    rig_a: &mut Rig,
+    rig_b: &mut Rig,
+    c: &mut Cursor,
+    data: &[u8],
+    remaining_ops: usize,
+) -> usize {
+    let per_thread = (1 + usize::from(c.u8() % 4)).min(remaining_ops / 2);
+    if per_thread == 0 {
+        return 0;
+    }
+    let handles = [SendHandle(rig_a.handle), SendHandle(rig_b.handle)];
+    let known_tickets: Vec<u64> = rig_a
+        .tickets
+        .iter()
+        .chain(rig_b.tickets.iter())
+        .copied()
+        .collect();
+    let known_buffers: Vec<u64> = rig_a
+        .buffers
+        .iter()
+        .chain(rig_b.buffers.iter())
+        .copied()
+        .collect();
+
+    // Carve two small input slices for the two scoped threads.
+    let slice_len = 32usize;
+    let start0 = c.at.min(data.len());
+    let end0 = (start0 + slice_len).min(data.len());
+    let start1 = end0;
+    let end1 = (start1 + slice_len).min(data.len());
+    c.at = end1;
+    let slices = [&data[start0..end0], &data[start1..end1]];
+
+    let mut out_tickets = [Vec::new(), Vec::new()];
+    let mut out_buffers = [Vec::new(), Vec::new()];
+
+    std::thread::scope(|scope| {
+        let mut join_handles = Vec::with_capacity(2);
+        for (tid, slice) in slices.into_iter().enumerate() {
+            let known_tickets = &known_tickets;
+            let known_buffers = &known_buffers;
+            join_handles.push(scope.spawn(move || {
+                let mut tc = Cursor { data: slice, at: 0 };
+                let mut created_tickets: Vec<(usize, u64)> = Vec::new();
+                let mut created_buffers: Vec<(usize, u64)> = Vec::new();
+
+                for _ in 0..per_thread {
+                    let h_idx = usize::from((tc.u8() ^ (tid as u8)) & 1);
+                    let handle = handles[h_idx].0;
+                    let op = tc.u8() % 11;
+                    let null_status = tc.u8().is_multiple_of(8);
+
+                    // SAFETY: both handles stay live until `std::thread::scope`
+                    // joins every thread, and no handle close or shared ring
+                    // release runs during the burst.
+                    unsafe {
+                        match op {
+                            0 => {
+                                let flags = match tc.u8() % 4 {
+                                    0 => 0,
+                                    1 => GUSSET_FLAG_DIAGNOSTIC_ENGINE,
+                                    2 => {
+                                        GUSSET_FLAG_DIAGNOSTIC_ENGINE
+                                            | GUSSET_FLAG_INLINE_COMPLETION
+                                    }
+                                    _ => GUSSET_FLAG_INLINE_COMPLETION,
+                                };
+                                let header = CallHeader {
+                                    trace_id: [tc.u8(); 16],
+                                    span_id: [tc.u8(); 8],
+                                    timeout_ns: if tc.u8().is_multiple_of(2) {
+                                        0
+                                    } else {
+                                        u64::from(tc.u32() % 5_000_000)
+                                    },
+                                    flags,
+                                    reserved: tc.u32(),
+                                };
+                                let mut input = [0u8; 64];
+                                input[0] = [0u8, 1, 7, 8, 16, 5][(tc.u8() % 6) as usize];
+                                input[1..5]
+                                    .copy_from_slice(&(tc.u32() % MAX_JOB_OUTPUT).to_le_bytes());
+                                if input[0] == 5 {
+                                    input[1] %= 3;
+                                }
+                                let buffer_id =
+                                    if tc.u8().is_multiple_of(4) && !known_buffers.is_empty() {
+                                        known_buffers[usize::from(tc.u8()) % known_buffers.len()]
+                                    } else {
+                                        0
+                                    };
+                                let mut ticket = 0u64;
+                                let code = with_status(null_status, |st| {
+                                    gusset_submit(
+                                        handle,
+                                        &header,
+                                        input.as_ptr(),
+                                        input.len(),
+                                        buffer_id,
+                                        &mut ticket,
+                                        st,
+                                    )
+                                });
+                                if code == FFI_OK {
+                                    created_tickets.push((h_idx, ticket));
+                                }
+                            }
+                            1 => {
+                                let ticket =
+                                    if !known_tickets.is_empty() && !tc.u8().is_multiple_of(4) {
+                                        known_tickets[usize::from(tc.u8()) % known_tickets.len()]
+                                    } else {
+                                        tc.u64()
+                                    };
+                                let (mut id, mut p, mut len) =
+                                    (0u64, ptr::null_mut::<u8>(), 0usize);
+                                let code = with_status(null_status, |st| {
+                                    gusset_take(handle, ticket, &mut id, &mut p, &mut len, st)
+                                });
+                                if code == FFI_OK && id != 0 {
+                                    let bytes = std::slice::from_raw_parts(p, len);
+                                    std::hint::black_box(bytes.iter().fold(0u8, |a, b| a ^ b));
+                                    let freed = with_status(null_status, |st| {
+                                        gusset_buf_free(handle, id & !TAKE_OWNED_FLAG, st)
+                                    });
+                                    assert_eq!(freed, FFI_OK, "an owned take buffer must free");
+                                }
+                            }
+                            2 => {
+                                let len = buf_alloc_len(tc.u8(), tc.u64());
+                                let (mut id, mut p) = (0u64, ptr::null_mut::<u8>());
+                                let code = with_status(null_status, |st| {
+                                    gusset_buf_alloc(handle, len, &mut id, &mut p, st)
+                                });
+                                if code == FFI_OK {
+                                    assert!(
+                                        len <= MAX_REAL_BUFFER,
+                                        "committed a {len}-byte buffer, above MAX_REAL_BUFFER"
+                                    );
+                                    if len > 0 {
+                                        ptr::write(p, 1);
+                                        ptr::write(p.add(len - 1), 2);
+                                    }
+                                    created_buffers.push((h_idx, id));
+                                }
+                            }
+                            3 => {
+                                // Only pass pre-burst buffer IDs, 0, or high-bit
+                                // invalid IDs so this thread cannot free a buffer
+                                // whose raw pointer the sibling thread just got
+                                // from buf_alloc or take.
+                                let id = match tc.u8() % 3 {
+                                    0 => 0,
+                                    1 if !known_buffers.is_empty() => {
+                                        known_buffers[usize::from(tc.u8()) % known_buffers.len()]
+                                    }
+                                    _ => tc.u64() | TAKE_OWNED_FLAG,
+                                };
+                                with_status(null_status, |st| gusset_buf_free(handle, id, st));
+                            }
+                            4 => {
+                                let ticket =
+                                    if !known_tickets.is_empty() && !tc.u8().is_multiple_of(3) {
+                                        known_tickets[usize::from(tc.u8()) % known_tickets.len()]
+                                    } else {
+                                        tc.u64()
+                                    };
+                                let code = with_status(null_status, |st| {
+                                    gusset_cancel(handle, ticket, st)
+                                });
+                                assert!(
+                                    code == FFI_OK || code == FFI_POISONED || code == FFI_PANIC
+                                );
+                            }
+                            5 => {
+                                with_status(null_status, |st| gusset_cancel_all(handle, st));
+                            }
+                            6 => {
+                                let (mut ring, mut shared, mut slots, mut cap) = (
+                                    ptr::null::<Ring>(),
+                                    ptr::null::<u8>(),
+                                    ptr::null::<u8>(),
+                                    0u64,
+                                );
+                                let code = with_status(null_status, |st| {
+                                    gusset_handle_ring(
+                                        handle,
+                                        &mut ring,
+                                        &mut shared,
+                                        &mut slots,
+                                        &mut cap,
+                                        st,
+                                    )
+                                });
+                                if code == FFI_OK {
+                                    assert!(
+                                        !ring.is_null() && !shared.is_null() && !slots.is_null()
+                                    );
+                                    assert!(cap.is_power_of_two());
+                                    gusset_ring_release(ring);
+                                } else {
+                                    assert!(
+                                        ring.is_null(),
+                                        "a refused attach wrote a ring pointer"
+                                    );
+                                }
+                            }
+                            7 => {
+                                if tc.u8().is_multiple_of(2) {
+                                    let drain_ms = u32::from(tc.u8() % 6);
+                                    let code = gusset_shutdown(drain_ms);
+                                    assert!(
+                                        lifecycle_code(code),
+                                        "gusset_shutdown returned unexpected code {code}"
+                                    );
+                                } else {
+                                    let code = gusset_init();
+                                    assert!(
+                                        lifecycle_code(code),
+                                        "gusset_init returned unexpected code {code}"
+                                    );
+                                }
+                            }
+                            8 => {
+                                let mut stats = std::mem::MaybeUninit::<AllocStats>::zeroed();
+                                gusset_alloc_stats(stats.as_mut_ptr());
+                                let mut layout = std::mem::MaybeUninit::<AbiLayout>::zeroed();
+                                gusset_abi_layout(layout.as_mut_ptr());
+                            }
+                            9 => {
+                                let mut buf = [0xEEu8; 65];
+                                let mut written = usize::MAX;
+                                gusset_drain_logs(buf.as_mut_ptr(), 64, &mut written);
+                                assert!(written <= 64);
+                                assert_eq!(buf[64], 0xEE);
+                            }
+                            _ => {
+                                let n =
+                                    gusset_abi_fields(ptr::null_mut(), ptr::null_mut(), tc.u32());
+                                assert!(n > 0);
+                            }
+                        }
+                    }
+                }
+                (created_tickets, created_buffers)
+            }));
+        }
+
+        for (i, jh) in join_handles.into_iter().enumerate() {
+            let joined = jh.join();
+            if let Ok((tickets, buffers)) = joined {
+                out_tickets[i] = tickets;
+                out_buffers[i] = buffers;
+            }
+        }
+    });
+
+    for list in out_tickets {
+        for (h_idx, ticket) in list {
+            if h_idx == 0 {
+                rig_a.tickets.push(ticket);
+            } else {
+                rig_b.tickets.push(ticket);
+            }
+        }
+    }
+    for list in out_buffers {
+        for (h_idx, buf_id) in list {
+            if h_idx == 0 {
+                rig_a.buffers.push(buf_id);
+            } else {
+                rig_b.buffers.push(buf_id);
+            }
+        }
+    }
+
+    per_thread * 2
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -504,17 +1124,46 @@ fuzz_target!(|data: &[u8]| {
     );
 });
 
+fn rearm_after_run() {
+    // SAFETY: gusset_init is safe to call across FFI and resets SHUTTING_DOWN
+    // so shutdown state never leaks into subsequent fuzz inputs.
+    let code = unsafe { gusset_init() };
+    assert!(
+        lifecycle_code(code),
+        "gusset_init returned unexpected code {code}"
+    );
+}
+
 fn run(c: &mut Cursor, data: &[u8], live_before: usize) {
-    let Some(mut rig) = Rig::open() else {
+    let Some(mut rig_a) = Rig::open(1) else {
+        rearm_after_run();
         return;
     };
-    for _ in 0..MAX_OPS {
-        if c.done() {
-            break;
+    let Some(mut rig_b) = Rig::open(1) else {
+        rig_a.close();
+        rearm_after_run();
+        return;
+    };
+
+    let mut remaining_ops = MAX_OPS;
+    let mut burst_done = false;
+    while remaining_ops > 0 && !c.done() {
+        if !burst_done && remaining_ops >= 2 && c.u8().is_multiple_of(8) {
+            burst_done = true;
+            let spent = run_burst(&mut rig_a, &mut rig_b, c, data, remaining_ops);
+            remaining_ops = remaining_ops.saturating_sub(spent);
+        } else {
+            let active_b = (c.u8() & 1) == 1;
+            let payload_at = c.at.min(data.len());
+            let payload = &data[payload_at..(payload_at + 8).min(data.len())];
+            if active_b {
+                rig_b.step(&rig_a, c, payload);
+            } else {
+                rig_a.step(&rig_b, c, payload);
+            }
+            remaining_ops -= 1;
         }
-        let payload_at = c.at.min(data.len());
-        let payload = &data[payload_at..(payload_at + 8).min(data.len())];
-        rig.step(c, payload);
+
         let live = gusset::get_alloc_stats()
             .live_bytes
             .saturating_sub(live_before);
@@ -522,16 +1171,34 @@ fn run(c: &mut Cursor, data: &[u8], live_before: usize) {
             live <= MAX_LIVE_BYTES,
             "one input holds {live} buffer bytes live, above MAX_LIVE_BYTES"
         );
-        // SAFETY: the handle is live until `close`.
-        if unsafe { &*rig.handle }.is_poisoned() {
-            // A poisoned handle refuses new work (that is I2); start over so
-            // the rest of the sequence still exercises live paths.
-            rig.close();
-            match Rig::open() {
-                Some(next) => rig = next,
-                None => return,
+
+        // SAFETY: both handles are live and all scoped threads have joined.
+        if unsafe { &*rig_a.handle }.is_poisoned() {
+            rig_a.close();
+            match Rig::open(1) {
+                Some(next) => rig_a = next,
+                None => {
+                    rig_b.close();
+                    rearm_after_run();
+                    return;
+                }
+            }
+        }
+        // SAFETY: rig_b is live and all scoped threads have joined.
+        if unsafe { &*rig_b.handle }.is_poisoned() {
+            rig_b.close();
+            match Rig::open(1) {
+                Some(next) => rig_b = next,
+                None => {
+                    rig_a.close();
+                    rearm_after_run();
+                    return;
+                }
             }
         }
     }
-    rig.close();
+
+    rig_a.close();
+    rig_b.close();
+    rearm_after_run();
 }

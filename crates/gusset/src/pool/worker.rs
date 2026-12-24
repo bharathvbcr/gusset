@@ -2,8 +2,11 @@
 
 use super::buffers::materialize_result;
 use super::engine::{default_dispatch, lookup_async_dispatch, OpenedStream};
-use super::{lock_recover, sys, Handle, JobOutput, JobResult, StreamEntry, TaskPayload, WorkKind};
-use crate::ffi::guard::{drop_panic_payload, extract_panic_payload, take_panic_location};
+use super::{
+    join_ignoring_panic, lock_recover, sys, Handle, JobOutput, JobResult, StreamEntry, TaskPayload,
+    WorkKind,
+};
+use crate::ffi::guard::{extract_panic_payload, take_panic_location};
 use crate::header::{CancelReason, JobContext};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -31,6 +34,17 @@ pub(super) struct Startup {
     thread: thread::ThreadId,
     worker_id: u64,
     ready: std::sync::mpsc::Receiver<Result<(), String>>,
+}
+
+#[cfg(feature = "tracing")]
+fn encode_hex<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; M];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[2 * i] = HEX[(b >> 4) as usize];
+        out[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
 }
 
 /// Converts a successful [`JobOutput`] into a [`JobResult`], enforcing R16
@@ -124,7 +138,25 @@ fn execute_sync_job(
     // `resume_unwind` (rayon, cross-thread joins) never runs the hook, so the
     // stale entry was reported as this job's panic site.
     let _ = take_panic_location();
-    let dispatch_res = catch_unwind(AssertUnwindSafe(|| default_dispatch(ctx, slice)));
+    let dispatch_res = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(feature = "tracing")]
+        let _span = {
+            let trace_id_buf = encode_hex::<16, 32>(&ctx.trace_id());
+            let span_id_buf = encode_hex::<8, 16>(&ctx.span_id());
+            let trace_id = std::str::from_utf8(&trace_id_buf).unwrap_or("");
+            let span_id = std::str::from_utf8(&span_id_buf).unwrap_or("");
+            tracing::info_span!(
+                "gusset.job",
+                opcode = ctx.opcode(),
+                trace_id = trace_id,
+                span_id = span_id,
+                trace_flags = ctx.trace_flags(),
+                sampled = ctx.is_sampled(),
+            )
+            .entered()
+        };
+        default_dispatch(ctx, slice)
+    }));
 
     match dispatch_res {
         Ok(outcome) => map_engine_outcome(weak, ctx, outcome, input_buffer_id),
@@ -430,10 +462,11 @@ impl Handle {
     /// wait is bounded by one shared deadline for the whole batch, not one per
     /// worker (a pool of 1024 would otherwise serialise 1024 thread start-ups).
     pub(super) fn spawn_workers(&self, count: usize) -> Result<(), String> {
-        let starting = {
+        let mut starting = Vec::with_capacity(count);
+        {
             let mut workers = lock_recover(&self.workers);
-            self.spawn_workers_locked(&mut workers, count)?
-        };
+            self.spawn_workers_locked(&mut workers, count, &mut starting)?;
+        }
         self.await_ready(starting)
     }
 
@@ -480,9 +513,7 @@ impl Handle {
                     .map(|at| workers.swap_remove(at))
             };
             if let Some(h) = removed {
-                if let Err(payload) = h.join() {
-                    drop_panic_payload(payload);
-                }
+                join_ignoring_panic(h);
                 self.exited.fetch_sub(1, Ordering::AcqRel);
             }
             self.respawn_pending.store(true, Ordering::Release);
@@ -495,9 +526,10 @@ impl Handle {
         &self,
         workers: &mut Vec<thread::JoinHandle<()>>,
         count: usize,
-    ) -> Result<Vec<Startup>, String> {
+        starting: &mut Vec<Startup>,
+    ) -> Result<(), String> {
         let weak_handle = lock_recover(&self.self_weak).clone();
-        let mut starting = Vec::with_capacity(count);
+        starting.reserve(count);
 
         for _ in 0..count {
             // Deterministic trigger for the failure path below. The fd-ownership
@@ -522,7 +554,7 @@ impl Handle {
 
             let weak_clone = weak_handle.clone();
             let exited = Arc::clone(&self.exited);
-            let receiver_clone = Arc::clone(&self.receiver);
+            let receiver_clone = super::sync::Arc::clone(&self.receiver);
             // Monotonic, so a respawned worker never reuses a retired worker's name
             // in a thread dump (workers.len() shrinks when dead entries are reaped).
             let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
@@ -667,77 +699,83 @@ impl Handle {
                                         TaskPayload::Inline(vec) => vec.as_slice(),
                                         TaskPayload::Shared(buf) => buf.as_slice(),
                                     };
-                                    if let Some((spawner, async_fn)) =
-                                        lookup_async_dispatch(&unit.ctx, slice)
-                                    {
-                                        // Spawn onto the runtime-agnostic AsyncSpawner without
-                                        // blocking this 8 MiB worker thread.
-                                        if let Some(h) = weak_clone.upgrade() {
-                                            let input_vec = slice.to_vec();
-                                            drop(payload);
-                                            h.active_async.fetch_add(1, Ordering::AcqRel);
-                                            let weak_for_fut = weak_clone.clone();
-                                            let ctx = unit.ctx;
-                                            let inner_fut = async move {
-                                                let outcome =
-                                                    async_fn(ctx.clone(), input_vec).await;
-                                                map_engine_outcome(
-                                                    &weak_for_fut,
-                                                    &ctx,
-                                                    outcome,
+                                    let async_dispatch = lookup_async_dispatch(&unit.ctx, slice);
+                                    match async_dispatch {
+                                        Some((spawner, async_fn)) => {
+                                            // Spawn onto the runtime-agnostic AsyncSpawner without
+                                            // blocking this 8 MiB worker thread.
+                                            let upgraded = weak_clone.upgrade();
+                                            if let Some(h) = upgraded {
+                                                let input_vec = slice.to_vec();
+                                                drop(payload);
+                                                h.active_async.fetch_add(1, Ordering::AcqRel);
+                                                let weak_for_fut = weak_clone.clone();
+                                                let ctx = unit.ctx;
+                                                let inner_fut = async move {
+                                                    let outcome =
+                                                        async_fn(ctx.clone(), input_vec).await;
+                                                    map_engine_outcome(
+                                                        &weak_for_fut,
+                                                        &ctx,
+                                                        outcome,
+                                                        input_buffer_id,
+                                                    )
+                                                };
+                                                let wrapped = CatchUnwindFuture::new(
+                                                    Box::pin(inner_fut),
+                                                    weak_clone.clone(),
+                                                    ticket,
+                                                    wants_inline,
+                                                    #[cfg(test)]
+                                                    trace,
+                                                );
+                                                let _ = take_panic_location();
+                                                if let Err(panic_payload) =
+                                                    catch_unwind(AssertUnwindSafe(move || {
+                                                        spawner.spawn(Box::pin(wrapped));
+                                                    }))
+                                                {
+                                                    let _ = caught_panic(
+                                                        &weak_clone,
+                                                        panic_payload,
+                                                        |msg| {
+                                                            format!(
+                                                                "async spawner panicked: {}",
+                                                                msg
+                                                            )
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            let result = match catch_unwind(AssertUnwindSafe(|| {
+                                                execute_sync_job(
+                                                    &weak_clone,
+                                                    &unit.ctx,
+                                                    payload,
                                                     input_buffer_id,
                                                 )
+                                            })) {
+                                                Ok(r) => r,
+                                                Err(panic_payload) => {
+                                                    caught_panic(&weak_clone, panic_payload, |msg| {
+                                                        format!(
+                                                            "worker fault outside the engine call: {}",
+                                                            msg
+                                                        )
+                                                    })
+                                                }
                                             };
-                                            let wrapped = CatchUnwindFuture::new(
-                                                Box::pin(inner_fut),
-                                                weak_clone.clone(),
+                                            deliver_guarded(
+                                                &weak_clone,
                                                 ticket,
+                                                result,
                                                 wants_inline,
                                                 #[cfg(test)]
                                                 trace,
                                             );
-                                            let _ = take_panic_location();
-                                            if let Err(panic_payload) =
-                                                catch_unwind(AssertUnwindSafe(move || {
-                                                    spawner.spawn(Box::pin(wrapped));
-                                                }))
-                                            {
-                                                let _ = caught_panic(
-                                                    &weak_clone,
-                                                    panic_payload,
-                                                    |msg| {
-                                                        format!("async spawner panicked: {}", msg)
-                                                    },
-                                                );
-                                            }
                                         }
-                                    } else {
-                                        let result = match catch_unwind(AssertUnwindSafe(|| {
-                                            execute_sync_job(
-                                                &weak_clone,
-                                                &unit.ctx,
-                                                payload,
-                                                input_buffer_id,
-                                            )
-                                        })) {
-                                            Ok(r) => r,
-                                            Err(panic_payload) => {
-                                                caught_panic(&weak_clone, panic_payload, |msg| {
-                                                    format!(
-                                                        "worker fault outside the engine call: {}",
-                                                        msg
-                                                    )
-                                                })
-                                            }
-                                        };
-                                        deliver_guarded(
-                                            &weak_clone,
-                                            ticket,
-                                            result,
-                                            wants_inline,
-                                            #[cfg(test)]
-                                            trace,
-                                        );
                                     }
                                 }
                             }
@@ -849,87 +887,94 @@ impl Handle {
                                             spawner,
                                             mut stream,
                                         }) => {
-                                            if let Some(h) = weak_clone.upgrade() {
-                                                h.active_async.fetch_add(1, Ordering::AcqRel);
-                                                let weak_for_fut = weak_clone.clone();
-                                                let ctx = unit.ctx;
-                                                let spawner_for_return = Arc::clone(&spawner);
-                                                let inner_fut = async move {
-                                                    let mut guard = StreamPullGuard::new(
-                                                        weak_for_fut.clone(),
-                                                        stream_id,
-                                                        Arc::clone(&entry),
-                                                    );
-                                                    let item = std::future::poll_fn(|cx| {
-                                                        Pin::new(stream.as_mut())
-                                                            .poll_next(cx, &ctx)
-                                                    })
-                                                    .await;
-                                                    match item {
-                                                        Ok(Some(out)) => {
-                                                            let job_res = convert_job_output(
-                                                                &weak_for_fut,
-                                                                out,
-                                                                0,
-                                                            );
-                                                            if matches!(job_res, JobResult::Err(_))
-                                                            {
-                                                                drop(stream);
-                                                            } else {
-                                                                guard.finish_keep(
-                                                                    OpenedStream::Async {
-                                                                        spawner: spawner_for_return,
-                                                                        stream,
-                                                                    },
+                                            let upgraded = weak_clone.upgrade();
+                                            match upgraded {
+                                                Some(h) => {
+                                                    h.active_async.fetch_add(1, Ordering::AcqRel);
+                                                    let weak_for_fut = weak_clone.clone();
+                                                    let ctx = unit.ctx;
+                                                    let spawner_for_return = Arc::clone(&spawner);
+                                                    let inner_fut = async move {
+                                                        let mut guard = StreamPullGuard::new(
+                                                            weak_for_fut.clone(),
+                                                            stream_id,
+                                                            Arc::clone(&entry),
+                                                        );
+                                                        let item = std::future::poll_fn(|cx| {
+                                                            Pin::new(stream.as_mut())
+                                                                .poll_next(cx, &ctx)
+                                                        })
+                                                        .await;
+                                                        match item {
+                                                            Ok(Some(out)) => {
+                                                                let job_res = convert_job_output(
+                                                                    &weak_for_fut,
+                                                                    out,
+                                                                    0,
                                                                 );
-                                                            }
-                                                            job_res
-                                                        }
-                                                        Ok(None) => {
-                                                            drop(stream);
-                                                            JobResult::StreamEof
-                                                        }
-                                                        Err(err) => {
-                                                            drop(stream);
-                                                            match ctx.check() {
-                                                                Err(reason) => {
-                                                                    JobResult::Cancelled(reason)
+                                                                if matches!(
+                                                                    job_res,
+                                                                    JobResult::Err(_)
+                                                                ) {
+                                                                    drop(stream);
+                                                                } else {
+                                                                    guard.finish_keep(
+                                                                        OpenedStream::Async {
+                                                                            spawner:
+                                                                                spawner_for_return,
+                                                                            stream,
+                                                                        },
+                                                                    );
                                                                 }
-                                                                Ok(()) => JobResult::Err(err),
+                                                                job_res
+                                                            }
+                                                            Ok(None) => {
+                                                                drop(stream);
+                                                                JobResult::StreamEof
+                                                            }
+                                                            Err(err) => {
+                                                                drop(stream);
+                                                                match ctx.check() {
+                                                                    Err(reason) => {
+                                                                        JobResult::Cancelled(reason)
+                                                                    }
+                                                                    Ok(()) => JobResult::Err(err),
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                };
-                                                let wrapped = CatchUnwindFuture::new(
-                                                    Box::pin(inner_fut),
-                                                    weak_clone.clone(),
-                                                    ticket,
-                                                    wants_inline,
-                                                    #[cfg(test)]
-                                                    trace,
-                                                );
-                                                let _ = take_panic_location();
-                                                if let Err(panic_payload) =
-                                                    catch_unwind(AssertUnwindSafe(move || {
-                                                        spawner.spawn(Box::pin(wrapped));
-                                                    }))
-                                                {
-                                                    let _ = caught_panic(
-                                                        &weak_clone,
-                                                        panic_payload,
-                                                        |msg| {
-                                                            format!(
-                                                                "async spawner panicked: {}",
-                                                                msg
-                                                            )
-                                                        },
+                                                    };
+                                                    let wrapped = CatchUnwindFuture::new(
+                                                        Box::pin(inner_fut),
+                                                        weak_clone.clone(),
+                                                        ticket,
+                                                        wants_inline,
+                                                        #[cfg(test)]
+                                                        trace,
                                                     );
+                                                    let _ = take_panic_location();
+                                                    if let Err(panic_payload) =
+                                                        catch_unwind(AssertUnwindSafe(move || {
+                                                            spawner.spawn(Box::pin(wrapped));
+                                                        }))
+                                                    {
+                                                        let _ = caught_panic(
+                                                            &weak_clone,
+                                                            panic_payload,
+                                                            |msg| {
+                                                                format!(
+                                                                    "async spawner panicked: {}",
+                                                                    msg
+                                                                )
+                                                            },
+                                                        );
+                                                    }
                                                 }
-                                            } else {
-                                                *lock_recover(&entry.active_cancel) = None;
-                                                entry.closed.store(true, Ordering::Release);
-                                                entry.in_flight.store(false, Ordering::Release);
-                                                drop(stream);
+                                                None => {
+                                                    *lock_recover(&entry.active_cancel) = None;
+                                                    entry.closed.store(true, Ordering::Release);
+                                                    entry.in_flight.store(false, Ordering::Release);
+                                                    drop(stream);
+                                                }
                                             }
                                         }
                                     }
@@ -959,7 +1004,7 @@ impl Handle {
             workers.push(join_handle);
         }
 
-        Ok(starting)
+        Ok(())
     }
 
     /// Verifies worker health and respawns replacement workers if any died (I5).
@@ -1002,9 +1047,7 @@ impl Handle {
         // picked up by the next submit.
         self.exited.fetch_sub(done.len(), Ordering::AcqRel);
         for h in done {
-            if let Err(payload) = h.join() {
-                drop_panic_payload(payload);
-            }
+            join_ignoring_panic(h);
         }
 
         // `exited` still counts workers whose `ExitMark` ran but whose thread
@@ -1017,13 +1060,22 @@ impl Handle {
         let dying = self.exited.load(Ordering::Acquire).min(workers.len());
         let running = workers.len() - dying;
         let mut starting = Vec::new();
-        if running < self.pool_size {
+        let spawn_err = if running < self.pool_size {
             let needed = self.pool_size - running;
-            starting = self.spawn_workers_locked(&mut workers, needed)?;
-        }
+            self.spawn_workers_locked(&mut workers, needed, &mut starting)
+                .err()
+        } else {
+            None
+        };
         // Not across the wait: close takes this lock outside its join budget.
+        // Always await startup reports for any already-spawned workers even if a
+        // later spawn failed, so unverified or failed-sigaltstack threads are
+        // never left in `workers`.
         drop(workers);
-        self.await_ready(starting)?;
+        let ready_err = self.await_ready(starting).err();
+        if let Some(err) = spawn_err.or(ready_err) {
+            return Err(err);
+        }
         #[cfg(test)]
         super::tests::injected_delay(&super::tests::DELAY_BEFORE_CLEAR);
         // Whole again only if no exit is left to reap; otherwise it stays

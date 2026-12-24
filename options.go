@@ -25,6 +25,8 @@ type handleConfig struct {
 	// crosses the pipe. Unexported: it exists for tests and A/B benchmarks.
 	pipeOnly          bool
 	defaultOpcode     uint32
+	allowedOpcodes    []uint32
+	allowedOpcodesSet bool
 	bufferBudget      int64
 	maxUncollected    int
 	maxUncollectedSet bool
@@ -121,6 +123,25 @@ func WithBufferBudget(bytes int64) Option {
 func WithOpcode(opcode uint32) Option {
 	return func(c *handleConfig) {
 		c.defaultOpcode = opcode
+	}
+}
+
+// WithAllowedOpcodes restricts the opcodes this handle will accept from
+// [ContextWithOpcode] or [OpcodeContextKey] (R9).
+//
+// When set, every submission whose context carries an opcode outside this
+// allowlist is rejected with an error matching [ErrOpcodeNotAllowed] before
+// acquiring a pool permit or crossing FFI. Calling Open with an empty allowlist
+// or with a default opcode (from [WithOpcode], or 0 by default) that is not in
+// the allowlist fails with an error matching [ErrBadArg].
+//
+// Handles opened without WithAllowedOpcodes preserve unrestricted
+// ContextWithOpcode dispatch.
+func WithAllowedOpcodes(opcodes ...uint32) Option {
+	cp := append([]uint32(nil), opcodes...)
+	return func(c *handleConfig) {
+		c.allowedOpcodesSet = true
+		c.allowedOpcodes = cp
 	}
 }
 
