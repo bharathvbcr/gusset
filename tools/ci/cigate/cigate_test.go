@@ -540,6 +540,46 @@ func TestCountersCollectPassedNames(t *testing.T) {
 	}
 }
 
+// Under MIRIFLAGS=-Zmiri-many-seeds=..., parallel Miri interpreter processes
+// share stdout and interleave libtest's separate writes ("test result: ", "ok",
+// and ". N passed; 0 failed; ... filtered out") across lines or onto the same
+// line. countCargoPassed must count every passing seed without counting
+// zero-passed or FAILED summaries.
+func TestCountCargoPassedHandlesInterleavedMiriManySeeds(t *testing.T) {
+	interleaved := strings.Join([]string{
+		"test result: oktest result: ",
+		"okoktest pool::ring::tests::waiter_is_taken_exactly_once ... . 4 passed; 0 failed; 0 ignored; 0 measured; 102 filtered out. 4 passed; 0 failed; 0 ignored; 0 measured; 102 filtered out; finished in 12.29s; finished in 12.28s",
+		"test result: ",
+		"ok",
+		". 4 passed; 0 failed; 0 ignored; 0 measured; 102 filtered out; finished in 12.47s",
+		"test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 102 filtered out; finished in 12.55s",
+	}, "\n") + "\n"
+	got, err := countCargoPassed(strings.NewReader(interleaved))
+	if err != nil {
+		t.Fatalf("countCargoPassed error: %v", err)
+	}
+	if got.count != 16 {
+		t.Errorf("interleaved 4-seed count = %d, want 16", got.count)
+	}
+
+	// Zero-passed interleaved summaries must still yield 0.
+	zeroInterleaved := "test result: ok\n. 0 passed; 0 failed; 0 ignored; 0 measured; 106 filtered out; finished in 0.01s\n"
+	gotZero, err := countCargoPassed(strings.NewReader(zeroInterleaved))
+	if err != nil || gotZero.count != 0 {
+		t.Errorf("zero-passed interleaved = %+v, %v; want count 0", gotZero, err)
+	}
+
+	// FAILED summaries (even with 0 failed or non-zero failed) must not be counted.
+	failed := strings.Join([]string{
+		"test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s",
+		"test result: FAILED. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s",
+	}, "\n") + "\n"
+	gotFailed, err := countCargoPassed(strings.NewReader(failed))
+	if err != nil || gotFailed.count != 0 {
+		t.Errorf("FAILED summaries = %+v, %v; want count 0", gotFailed, err)
+	}
+}
+
 // A scanner that stops on a read error has not seen the rest of the output:
 // a pass line after the unreadable one must not be counted as a full run
 // (each counter returns the error, and the runners then fail closed).

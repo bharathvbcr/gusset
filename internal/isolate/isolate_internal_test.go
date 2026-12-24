@@ -647,6 +647,54 @@ func TestParity_TraceCrossesTheBoundary(t *testing.T) {
 	})
 }
 
+func TestParity_OpcodeContext(t *testing.T) {
+	type namedOp uint16
+	forEachMode(t, func(t *testing.T, c Caller) {
+		// Opcode 0 reaches the diagnostic engine and echoes payload [0, 42].
+		for _, ctx := range []context.Context{
+			gusset.ContextWithOpcode(bg(t), 0),
+			context.WithValue(bg(t), gusset.OpcodeContextKey, int(0)),
+			context.WithValue(bg(t), gusset.OpcodeContextKey, namedOp(0)),
+		} {
+			out, err := c.Call(ctx, []byte{0, 42})
+			if err != nil || !bytes.Equal(out, []byte{0, 42}) {
+				t.Fatalf("opcode 0 Call = %v, %v; want [0 42], nil", out, err)
+			}
+		}
+
+		// Any integer kind in [0, math.MaxUint32] — including named types and
+		// ContextWithOpcode — dispatches to Rust. No engine is registered for
+		// opcode 7, so Rust refuses it naming opcode 7.
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+		}{
+			{"ContextWithOpcode", gusset.ContextWithOpcode(bg(t), 7)},
+			{"int", context.WithValue(bg(t), gusset.OpcodeContextKey, int(7))},
+			{"uint8", context.WithValue(bg(t), gusset.OpcodeContextKey, uint8(7))},
+			{"uint16", context.WithValue(bg(t), gusset.OpcodeContextKey, uint16(7))},
+			{"uint32", context.WithValue(bg(t), gusset.OpcodeContextKey, uint32(7))},
+			{"uint64", context.WithValue(bg(t), gusset.OpcodeContextKey, uint64(7))},
+			{"named", context.WithValue(bg(t), gusset.OpcodeContextKey, namedOp(7))},
+		} {
+			_, err := c.Call(tc.ctx, []byte{0})
+			if err == nil || !strings.Contains(err.Error(), "opcode 7") {
+				t.Fatalf("%s: expected dispatch to opcode 7, got %v", tc.name, err)
+			}
+		}
+
+		// Negative, overflowing (> math.MaxUint32), and non-integer values must
+		// be refused before dispatch rather than truncating to opcode 0.
+		for _, v := range []any{int(-1), int8(-1), uint64(1 << 32), uint64(1 << 40), "7", 7.0} {
+			ctx := context.WithValue(bg(t), gusset.OpcodeContextKey, v)
+			_, err := c.Call(ctx, []byte{0})
+			if err == nil || strings.Contains(err.Error(), "opcode 7") {
+				t.Fatalf("%T(%v) must be refused before dispatch, got %v", v, v, err)
+			}
+		}
+	})
+}
+
 func TestParity_CloseReleasesAndRefuses(t *testing.T) {
 	forEachMode(t, func(t *testing.T, c Caller) {
 		ticket, err := c.Submit(bg(t), []byte{5, 100}) // cooperative, 1 s
