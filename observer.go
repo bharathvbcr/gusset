@@ -84,11 +84,8 @@ func (s *handleState) emitSubmitError(semWait time.Duration, err error) {
 	if s.observer == nil {
 		return
 	}
-	if semWait < 0 {
-		semWait = 0
-	}
 	s.observer(CallEvent{
-		SemWait:  semWait,
+		SemWait:  max(semWait, 0),
 		Err:      err,
 		ErrClass: classifyCallError(err),
 	})
@@ -110,21 +107,11 @@ func (s *handleState) emitCallEvent(ticket uint64, timing callTiming, err error)
 			roundTrip = now.Sub(timing.submittedAt)
 		}
 	}
-	if roundTrip < 0 {
-		roundTrip = 0
-	}
-	if collectWait < 0 {
-		collectWait = 0
-	}
-	semWait := timing.semWait
-	if semWait < 0 {
-		semWait = 0
-	}
 	s.observer(CallEvent{
 		Ticket:      ticket,
-		SemWait:     semWait,
-		RoundTrip:   roundTrip,
-		CollectWait: collectWait,
+		SemWait:     max(timing.semWait, 0),
+		RoundTrip:   max(roundTrip, 0),
+		CollectWait: max(collectWait, 0),
 		Err:         err,
 		ErrClass:    classifyCallError(err),
 	})
