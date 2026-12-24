@@ -104,11 +104,11 @@ func run() error {
 	}
 
 	var wg sync.WaitGroup
-	for g := 0; g < goroutines; g++ {
+	for range goroutines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				n := int64(i % 50)
 				if i%panicEvery == 0 {
 					n = -1
@@ -136,7 +136,7 @@ func run() error {
 	// Gusset's own panic firewall, firing while both engines are unwinding on
 	// other threads: each handle panics once (mode 1), reports ErrPanic with the
 	// payload Gusset's hook captured, and is poisoned afterwards (R10).
-	for p := 0; p < gussetPans; p++ {
+	for range gussetPans {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

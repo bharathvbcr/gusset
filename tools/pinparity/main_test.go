@@ -234,3 +234,50 @@ func TestGussetParity_DetectsLagOverflow(t *testing.T) {
 		t.Fatalf("expected lag overflow error, got: %s", probs)
 	}
 }
+
+func TestGussetParity_ReusableWorkflowDatedNightlyInput(t *testing.T) {
+	reusable := "name: Miri\non:\n  workflow_call:\n    inputs:\n      rust_nightly:\n        required: true\n        type: string\njobs:\n  miri:\n    env:\n      RUST_NIGHTLY: ${{ inputs.rust_nightly }}\n    steps:\n      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f\n        with:\n          toolchain: ${{ env.RUST_NIGHTLY }}\n"
+
+	t.Run("valid caller passes dated nightly", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/miri-reusable.yml"] = reusable
+		files[".github/workflows/caller.yml"] = "jobs:\n  miri:\n    uses: ./.github/workflows/miri-reusable.yml\n    with:\n      rust_nightly: nightly-2026-12-18\n"
+		if probs := problemsFor(t, files); probs != "" {
+			t.Fatalf("expected no problems, got:\n%s", probs)
+		}
+	})
+
+	t.Run("caller passes floating nightly", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/miri-reusable.yml"] = reusable
+		files[".github/workflows/caller.yml"] = "jobs:\n  miri:\n    uses: ./.github/workflows/miri-reusable.yml\n    with:\n      rust_nightly: nightly\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, `passes rust_nightly="nightly"`) {
+			t.Fatalf("expected floating caller input failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("caller omits rust_nightly input", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/miri-reusable.yml"] = reusable
+		files[".github/workflows/caller.yml"] = "jobs:\n  miri:\n    uses: ./.github/workflows/miri-reusable.yml\n    with:\n      timeout_minutes: 30\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, `passes rust_nightly=""`) {
+			t.Fatalf("expected missing caller input failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("no caller calls reusable workflow", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/miri-reusable.yml"] = reusable
+		if probs := problemsFor(t, files); !strings.Contains(probs, "no workflow calls ./.github/workflows/miri-reusable.yml") {
+			t.Fatalf("expected missing caller failure, got:\n%s", probs)
+		}
+	})
+
+	t.Run("non-reusable workflow uses inputs.rust_nightly", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/bad.yml"] = "on: push\njobs:\n  miri:\n    env:\n      RUST_NIGHTLY: ${{ inputs.rust_nightly }}\n    steps:\n      - with:\n          toolchain: ${{ env.RUST_NIGHTLY }}\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "workflow has no workflow_call trigger") {
+			t.Fatalf("expected non-reusable trigger failure, got:\n%s", probs)
+		}
+	})
+}

@@ -1,10 +1,10 @@
-use super::{make_pipe, read_ticket, Must, REGISTRY_TEST_LOCK};
+use super::{Must, REGISTRY_TEST_LOCK, make_pipe, read_ticket};
 use crate::header::CallHeader;
 use crate::pool::{
-    clear_engine_handlers, has_engine_handler, lock_recover, register_engine, Handle, JobResult,
+    Handle, JobResult, clear_engine_handlers, has_engine_handler, lock_recover, register_engine,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 /// Opcode 0 never reaches the registry. Registering it must fail, and the
@@ -44,6 +44,7 @@ fn register_engine_rejects_opcode_zero() {
         "the refused opcode-0 handler ran"
     );
     handle.close().must("close");
+    // SAFETY: `r` is the read end of the pipe owned by this test.
     unsafe {
         libc::close(r);
     }
@@ -79,6 +80,7 @@ fn register_engine_does_not_overwrite_an_opcode() {
         other => panic!("unexpected result: {other:?}"),
     }
     handle.close().must("close");
+    // SAFETY: `r` is the read end of the pipe owned by this test.
     unsafe {
         libc::close(r);
     }
@@ -165,6 +167,7 @@ fn a_panic_poisons_one_handle_and_leaves_the_global_engine() {
 
     poisoned.close().must("close poisoned");
     live.close().must("close live");
+    // SAFETY: `r1` and `r2` are the pipe read ends owned by this test.
     unsafe {
         libc::close(r1);
         libc::close(r2);
@@ -231,6 +234,7 @@ fn close_returns_while_a_worker_ignores_cancel() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     handle.close().must("second close");
+    // SAFETY: `r` is the read end of the pipe owned by this test.
     unsafe {
         libc::close(r);
     }

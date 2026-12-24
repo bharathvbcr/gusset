@@ -23,7 +23,7 @@ use gusset::ffi::{
 };
 use gusset::header::CallHeader;
 use gusset::pool::TAKE_OWNED_FLAG;
-use gusset::{get_alloc_stats, set_engine_handler, Handle};
+use gusset::{Handle, get_alloc_stats, set_engine_handler};
 use std::ptr;
 
 #[path = "../../../tests/rust/common/mod.rs"]
@@ -40,15 +40,17 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
 
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
-    assert_eq!(
-        unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) },
-        FFI_OK
-    );
+    // SAFETY: `w` is a valid pipe write fd, `&mut handle` is writable, and null
+    // status is permitted.
+    let open_code = unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) };
+    assert_eq!(open_code, FFI_OK);
 
     // Flags 0: no GUSSET_FLAG_INLINE_COMPLETION, so the result waits for take.
     let header = CallHeader::default();
     let input = [0u8; 1];
     let mut ticket = 0u64;
+    // SAFETY: `handle` is live, `&header` and `input` are valid for the call,
+    // `&mut ticket` is writable, and null status is permitted.
     let code = unsafe {
         gusset_submit(
             handle,
@@ -67,6 +69,8 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
     let mut id = 0u64;
     let mut p: *mut u8 = ptr::null_mut();
     let mut len = 0usize;
+    // SAFETY: `handle` is live, out-pointers are valid writable stack slots, and
+    // null status is permitted.
     let code = unsafe { gusset_take(handle, ticket, &mut id, &mut p, &mut len, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
     assert_eq!(len, RESULT_LEN);
@@ -77,10 +81,10 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
         0,
         "a small result is copied into a registry buffer and returned unflagged"
     );
-    assert_eq!(
-        unsafe { std::slice::from_raw_parts(p, len) },
-        [7u8; RESULT_LEN]
-    );
+    // SAFETY: `gusset_take` returned `FFI_OK` with non-null `p` pointing to `len`
+    // initialized bytes in the registry buffer, which stays live until `gusset_buf_free`.
+    let taken = unsafe { std::slice::from_raw_parts(p, len) };
+    assert_eq!(taken, [7u8; RESULT_LEN]);
 
     let held = get_alloc_stats();
     assert_eq!(
@@ -94,6 +98,8 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
         "the registry holds that buffer until it is freed"
     );
 
+    // SAFETY: `handle` is live and `id & !TAKE_OWNED_FLAG` is the registered buffer
+    // id returned by `gusset_take`, freed once here.
     let code = unsafe { gusset_buf_free(handle, id & !TAKE_OWNED_FLAG, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
     assert_eq!(
@@ -102,8 +108,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
         "gusset_buf_free(id & ~FLAG) releases the unflagged result buffer"
     );
 
-    assert_eq!(
-        unsafe { gusset_handle_close(handle, ptr::null_mut()) },
-        FFI_OK
-    );
+    // SAFETY: `handle` was opened by `gusset_handle_open` and is closed once here.
+    let close_code = unsafe { gusset_handle_close(handle, ptr::null_mut()) };
+    assert_eq!(close_code, FFI_OK);
 }

@@ -20,17 +20,17 @@ pub mod sys;
 mod worker;
 
 pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
-pub use diagnostic::{diagnostic_dispatch, DIAG_MODE_ALLOCATED};
+pub use diagnostic::{DIAG_MODE_ALLOCATED, diagnostic_dispatch};
 pub use engine::{
-    clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    set_engine_handler, EngineFn,
+    EngineFn, clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
+    set_engine_handler,
 };
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
 
 use crate::continuation::ContinuationStore;
-use crate::ffi::guard::install_panic_hook;
-use crate::header::{CallHeader, CancelReason, JobContext, GUSSET_FLAGS_KNOWN};
+use crate::ffi::guard::{drop_panic_payload, install_panic_hook};
+use crate::header::{CallHeader, CancelReason, GUSSET_FLAGS_KNOWN, JobContext};
 use buffers::BufferSlot;
 use completion::size_completion_pipe;
 use lifecycle::LIVE_HANDLES;
@@ -209,6 +209,14 @@ pub enum JobResult {
 /// "could not lock" the same as "done".
 fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Joins a thread, disposing of any panic payload without letting its
+/// destructor unwind.
+pub(super) fn join_ignoring_panic(handle: thread::JoinHandle<()>) {
+    if let Err(payload) = handle.join() {
+        drop_panic_payload(payload);
+    }
 }
 
 /// Represents an active Gusset runtime handle (I4).

@@ -6,6 +6,7 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -599,16 +600,12 @@ func checkFuncBody(
 
 	copyBufs := func(m map[string]bool) map[string]bool {
 		c := make(map[string]bool, len(m))
-		for k, v := range m {
-			c[k] = v
-		}
+		maps.Copy(c, m)
 		return c
 	}
 	copyFreed := func(m map[string]int) map[string]int {
 		c := make(map[string]int, len(m))
-		for k, v := range m {
-			c[k] = v
-		}
+		maps.Copy(c, m)
 		return c
 	}
 
