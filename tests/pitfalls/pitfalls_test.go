@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
 import (
@@ -43,7 +44,7 @@ func TestPitfall_ABILayoutMatch(t *testing.T) {
 	// straight into Go memory. ABI version 1 did not cover it, so a size or
 	// alignment disagreement corrupted the Go heap with nothing to catch it.
 	localSizes, localAligns := ffi.LocalLayout()
-	for i := 0; i < ffi.AbiTypeCount; i++ {
+	for i := range ffi.AbiTypeCount {
 		if localSizes[i] != layout.Sizes[i] || localAligns[i] != layout.Aligns[i] {
 			t.Fatalf("ABI drift for %s: Rust size %d align %d, cgo size %d align %d",
 				ffi.AbiTypeNames[i], layout.Sizes[i], layout.Aligns[i],
@@ -90,7 +91,7 @@ func TestPitfall_EqualWidthFieldSwapKeepsSizeAndBreaksNamedOffsets(t *testing.T)
 	}
 
 	pairs := 0
-	for i := 0; i < len(rustOff); i++ {
+	for i := range len(rustOff) {
 		for j := i + 1; j < len(rustOff); j++ {
 			if rustSz[i] != rustSz[j] || rustOff[i] == rustOff[j] {
 				continue
@@ -135,7 +136,7 @@ func TestPitfall_HandlePoisoning(t *testing.T) {
 	}
 
 	// Any subsequent call must fail immediately with ErrPoisoned
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		_, err = h.Call(ctx, []byte{0, 1, 2})
 		if !errors.Is(err, gusset.ErrPoisoned) {
 			t.Fatalf("call %d: expected ErrPoisoned, got: %v", i, err)
@@ -219,11 +220,11 @@ func TestPitfall_GoroutineMigration(t *testing.T) {
 	ctx := context.Background()
 
 	// Run concurrent goroutines calling the handle repeatedly
-	for g := 0; g < 10; g++ {
+	for g := range 10 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < 20; i++ {
+			for i := range 20 {
 				runtime.Gosched() // encourage goroutine migration
 				payload := []byte{0, byte(id), byte(i)}
 				res, err := h.Call(ctx, payload)
@@ -421,7 +422,7 @@ func TestPitfall_ThreadCapBoundedSoak(t *testing.T) {
 	var wg sync.WaitGroup
 	ctx := context.Background()
 
-	for i := 0; i < callers; i++ {
+	for i := range callers {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
