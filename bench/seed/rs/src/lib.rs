@@ -2,7 +2,7 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn rs_noop(x: u64) -> u64 {
     std::hint::black_box(x).wrapping_add(1)
 }
@@ -19,7 +19,7 @@ pub extern "C" fn rs_noop(x: u64) -> u64 {
 /// else.
 ///
 /// Keep this and mode 11 byte-identical if either changes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn rs_spin(iters: u64) -> u64 {
     let mut acc: u64 = 0;
     for i in 0..iters {
@@ -32,9 +32,9 @@ pub extern "C" fn rs_spin(iters: u64) -> u64 {
 ///
 /// # Safety
 /// `ptr` must be valid for reads and writes of `len` contiguous `u64` values.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_batch(ptr: *mut u64, len: usize) -> u64 {
-    let s = std::slice::from_raw_parts_mut(ptr, len);
+    let s = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
     let mut acc = 0u64;
     for v in s.iter_mut() {
         *v = v.wrapping_mul(*v).wrapping_add(1);
@@ -53,7 +53,7 @@ pub struct FfiStatus {
 ///
 /// # Safety
 /// `out_status` must be a valid, aligned pointer to an `FfiStatus`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::disallowed_methods)]
 pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -> u64 {
     let mut out: u64 = 0;
@@ -68,11 +68,12 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
     })) {
         Ok(v) => {
             out = v;
-            (*out_status).code = 0;
-            (*out_status).error_msg = std::ptr::null_mut();
+            unsafe {
+                (*out_status).code = 0;
+                (*out_status).error_msg = std::ptr::null_mut();
+            }
         }
         Err(err) => {
-            (*out_status).code = -1;
             let msg = if let Some(s) = err.downcast_ref::<&str>() {
                 *s
             } else if let Some(s) = err.downcast_ref::<String>() {
@@ -80,7 +81,11 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
             } else {
                 "Unknown Rust panic"
             };
-            (*out_status).error_msg = CString::new(msg).unwrap().into_raw(); // <- doc's bug
+            let raw = CString::new(msg).unwrap().into_raw(); // <- doc's bug
+            unsafe {
+                (*out_status).code = -1;
+                (*out_status).error_msg = raw;
+            }
         }
     }
     out
@@ -90,9 +95,9 @@ pub unsafe extern "C" fn rs_guarded_doc(mode: i32, out_status: *mut FfiStatus) -
 ///
 /// # Safety
 /// `p` must be null or a pointer previously returned via `CString::into_raw`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_free_string(p: *mut c_char) {
     if !p.is_null() {
-        drop(CString::from_raw(p));
+        drop(unsafe { CString::from_raw(p) });
     }
 }
