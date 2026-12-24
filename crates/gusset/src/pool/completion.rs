@@ -136,7 +136,7 @@ impl Handle {
     }
 
     /// Hands a finished job's outcome to the reader (see [`Handle::complete_tracked`]).
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
         let published = AtomicBool::new(false);
         self.complete_tracked(ticket, result, wants_inline, &published);
