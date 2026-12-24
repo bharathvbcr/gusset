@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/bharathvbcr/gusset"
 )
@@ -64,7 +65,7 @@ const (
 // inProcInlineLimit is the in-process copy limit (R16) enforced by
 // *gusset.Handle. Serve promotes larger []byte inputs into a *gusset.Buffer on
 // the worker side before submitting them to the handle.
-const inProcInlineLimit = 4096
+const inProcInlineLimit = gusset.MaxInlineBytes
 
 // defaultMaxInlineInput is the default maximum []byte request payload accepted
 // over pipes. Callers can configure a different ceiling up to
@@ -245,8 +246,7 @@ func encodeError(err error) *wireError {
 			sentinels = append(sentinels, s.tag)
 		}
 	}
-	var fe *gusset.Error
-	if errors.As(err, &fe) {
+	if fe, ok := errors.AsType[*gusset.Error](err); ok {
 		return &wireError{
 			Code:      fe.Code,
 			Msg:       fe.Msg,
@@ -279,10 +279,8 @@ func (w *wireError) decode() error {
 		if target == nil {
 			return
 		}
-		for _, existing := range matched {
-			if existing == target {
-				return
-			}
+		if slices.Contains(matched, target) {
+			return
 		}
 		matched = append(matched, target)
 	}
@@ -628,8 +626,26 @@ func readFrameLength(r *bufio.Reader, limit int) (hdr [4]byte, length int, err e
 	return hdr, length, err
 }
 
+// readFullStrict reads len(buf) bytes from r and returns any non-EOF error
+// reported by r even when the final Read also filled the last bytes of buf
+// (unlike io.ReadFull, which discards err once n == len(buf)).
+func readFullStrict(r io.Reader, buf []byte) (int, error) {
+	total := 0
+	for total < len(buf) {
+		n, err := r.Read(buf[total:])
+		total += n
+		if err != nil {
+			if err == io.EOF && total == len(buf) {
+				return total, nil
+			}
+			return total, err
+		}
+	}
+	return total, nil
+}
+
 // readExactPayload reads n bytes from r. For payloads up to directAllocLimit
-// (4 MiB), it allocates a single exact-size buffer and calls io.ReadFull.
+// (4 MiB), it allocates a single exact-size buffer and calls readFullStrict.
 // Larger lengths are read in growing chunks starting at 64 KiB so a truncated
 // frame with a huge declared length cannot allocate gigabytes before EOF.
 func readExactPayload(r *bufio.Reader, n int) ([]byte, int, error) {
@@ -638,7 +654,7 @@ func readExactPayload(r *bufio.Reader, n int) ([]byte, int, error) {
 	}
 	if n <= directAllocLimit {
 		buf := make([]byte, n)
-		got, err := io.ReadFull(r, buf)
+		got, err := readFullStrict(r, buf)
 		if err != nil {
 			return buf[:got], got, err
 		}
@@ -650,20 +666,15 @@ func readExactPayload(r *bufio.Reader, n int) ([]byte, int, error) {
 	for rem > 0 {
 		step := cap(buf) - len(buf)
 		if step == 0 {
-			nextCap := cap(buf) * 2
-			if nextCap > n {
-				nextCap = n
-			}
+			nextCap := min(cap(buf)*2, n)
 			grown := make([]byte, len(buf), nextCap)
 			copy(grown, buf)
 			buf = grown
 			step = cap(buf) - len(buf)
 		}
-		if step > rem {
-			step = rem
-		}
+		step = min(step, rem)
 		start := len(buf)
-		got, err := io.ReadFull(r, buf[start:start+step])
+		got, err := readFullStrict(r, buf[start:start+step])
 		buf = buf[:start+got]
 		rem -= got
 		if err != nil {
@@ -695,7 +706,7 @@ func readRequest(r *bufio.Reader, limit int, req *request) error {
 		return err
 	}
 	var opBuf [1]byte
-	if n, rerr := io.ReadFull(r, opBuf[:]); rerr != nil {
+	if n, rerr := readFullStrict(r, opBuf[:]); rerr != nil {
 		return makeFrameError(rerr, hdr[:], opBuf[:n])
 	}
 	switch opBuf[0] {
@@ -704,7 +715,7 @@ func readRequest(r *bufio.Reader, limit int, req *request) error {
 			return fmt.Errorf("isolate: cancel frame length %d, want 9", length)
 		}
 		var idBuf [8]byte
-		if n, rerr := io.ReadFull(r, idBuf[:]); rerr != nil {
+		if n, rerr := readFullStrict(r, idBuf[:]); rerr != nil {
 			return makeFrameError(rerr, hdr[:], opBuf[:], idBuf[:n])
 		}
 		req.Op = opCancel
@@ -716,13 +727,12 @@ func readRequest(r *bufio.Reader, limit int, req *request) error {
 			return fmt.Errorf("isolate: submit frame length %d too short", length)
 		}
 		var fixed [17]byte // flags(1) + id(8) + timeoutNS(8)
-		if n, rerr := io.ReadFull(r, fixed[:]); rerr != nil {
+		if n, rerr := readFullStrict(r, fixed[:]); rerr != nil {
 			return makeFrameError(rerr, hdr[:], opBuf[:], fixed[:n])
 		}
 		flags := fixed[0]
-		req.Op = opSubmit
-		req.ID = binary.BigEndian.Uint64(fixed[1:9])
-		req.TimeoutNS = binary.BigEndian.Uint64(fixed[9:17])
+		id := binary.BigEndian.Uint64(fixed[1:9])
+		timeoutNS := binary.BigEndian.Uint64(fixed[9:17])
 		rem := length - 18
 
 		var optBuf [29]byte // max optional: opcode(4) + trace(24) + traceFlags(1)
@@ -736,33 +746,44 @@ func readRequest(r *bufio.Reader, limit int, req *request) error {
 		if rem < optLen {
 			return fmt.Errorf("isolate: submit frame truncated in optional header (%d < %d)", rem, optLen)
 		}
+		var opcode *uint32
+		var trace *[24]byte
+		var traceFlags uint8
 		if optLen > 0 {
-			if n, rerr := io.ReadFull(r, optBuf[:optLen]); rerr != nil {
+			if n, rerr := readFullStrict(r, optBuf[:optLen]); rerr != nil {
 				return makeFrameError(rerr, hdr[:], opBuf[:], fixed[:], optBuf[:n])
 			}
 			pos := 0
 			if flags&reqFlagOpcode != 0 {
 				op := binary.BigEndian.Uint32(optBuf[pos : pos+4])
-				req.Opcode = &op
+				opcode = &op
 				pos += 4
 			}
 			if flags&reqFlagTrace != 0 {
 				var tr [24]byte
 				copy(tr[:], optBuf[pos:pos+24])
-				req.Trace = &tr
-				req.TraceFlags = optBuf[pos+24]
+				trace = &tr
+				traceFlags = optBuf[pos+24]
 			}
 			rem -= optLen
 		}
+		var in []byte
 		if rem > 0 {
 			payload, _, rerr := readExactPayload(r, rem)
 			if rerr != nil {
 				return makeFrameError(rerr, hdr[:], opBuf[:], fixed[:], optBuf[:optLen], payload)
 			}
-			req.In = payload
+			in = payload
 		} else if flags&reqFlagHasIn != 0 {
-			req.In = []byte{}
+			in = []byte{}
 		}
+		req.Op = opSubmit
+		req.ID = id
+		req.TimeoutNS = timeoutNS
+		req.Opcode = opcode
+		req.Trace = trace
+		req.TraceFlags = traceFlags
+		req.In = in
 		return nil
 
 	default:
@@ -792,7 +813,7 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 		return err
 	}
 	opBuf := scratch[4:5]
-	if n, rerr := io.ReadFull(r, opBuf); rerr != nil {
+	if n, rerr := readFullStrict(r, opBuf); rerr != nil {
 		return makeFrameError(rerr, hdr, opBuf[:n])
 	}
 	switch opBuf[0] {
@@ -801,7 +822,7 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 			return fmt.Errorf("isolate: hello frame length %d, want 9", length)
 		}
 		body := scratch[5:13]
-		if n, rerr := io.ReadFull(r, body); rerr != nil {
+		if n, rerr := readFullStrict(r, body); rerr != nil {
 			return makeFrameError(rerr, hdr, opBuf, body[:n])
 		}
 		resp.Op = opHello
@@ -814,23 +835,26 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 			return fmt.Errorf("isolate: result frame length %d too short", length)
 		}
 		fixed := scratch[5:14] // flags(1) + id(8)
-		if n, rerr := io.ReadFull(r, fixed); rerr != nil {
+		if n, rerr := readFullStrict(r, fixed); rerr != nil {
 			return makeFrameError(rerr, hdr, opBuf, fixed[:n])
 		}
 		flags := fixed[0]
-		resp.ID = binary.BigEndian.Uint64(fixed[1:9])
+		id := binary.BigEndian.Uint64(fixed[1:9])
 		rem := length - 10
 
 		if flags&respFlagHasErr == 0 {
+			var out []byte
 			if rem > 0 {
 				payload, _, rerr := readExactPayload(r, rem)
 				if rerr != nil {
 					return makeFrameError(rerr, hdr, opBuf, fixed, payload)
 				}
-				resp.Out = payload
+				out = payload
 			} else if flags&respFlagHasOut != 0 {
-				resp.Out = []byte{}
+				out = []byte{}
 			}
+			resp.ID = id
+			resp.Out = out
 			return nil
 		}
 
@@ -877,6 +901,7 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 				pos += tagLen
 			}
 		}
+		resp.ID = id
 		resp.Err = &wireError{Code: code, Msg: msg, File: file, Line: line, Kind: kind, Sentinels: sentinels}
 		if pos < len(rest) {
 			resp.Out = append([]byte(nil), rest[pos:]...)
@@ -890,18 +915,22 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 			return fmt.Errorf("isolate: unknown-op response frame length %d too short", length)
 		}
 		body := scratch[5:13]
-		if n, rerr := io.ReadFull(r, body); rerr != nil {
+		if n, rerr := readFullStrict(r, body); rerr != nil {
 			return makeFrameError(rerr, hdr, opBuf, body[:n])
 		}
-		resp.Version = int(binary.BigEndian.Uint32(body[0:4]))
-		resp.PoolSize = int(binary.BigEndian.Uint32(body[4:8]))
+		version := int(binary.BigEndian.Uint32(body[0:4]))
+		poolSize := int(binary.BigEndian.Uint32(body[4:8]))
+		var op string
 		if rem := length - 9; rem > 0 {
 			name, _, rerr := readExactPayload(r, rem)
 			if rerr != nil {
 				return makeFrameError(rerr, hdr, opBuf, body, name)
 			}
-			resp.Op = string(name)
+			op = string(name)
 		}
+		resp.Version = version
+		resp.PoolSize = poolSize
+		resp.Op = op
 		return nil
 
 	default:

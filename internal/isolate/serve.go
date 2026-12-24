@@ -234,8 +234,7 @@ func isWaitDetach(err error) bool {
 	if err == nil {
 		return false
 	}
-	var fe *gusset.Error
-	if errors.As(err, &fe) {
+	if _, ok := errors.AsType[*gusset.Error](err); ok {
 		return false
 	}
 	return errors.Is(err, contextDeadlineExceeded) || errors.Is(err, contextCanceled)
