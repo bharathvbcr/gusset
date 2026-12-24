@@ -1544,6 +1544,45 @@ EOF
 	echo "ok RECORD_ISOLATE_SAMPLES=1 per-cell isolation"
 }
 
+# --- RECORD_ISOLATE_REPS=1 runs COUNT separate -count=1 processes per arm ---
+isolated_reps_case() {
+	new_case isolated fast
+	rec "$D" "RECORD_ISOLATE_REPS=1" -- "$D/out.txt" 5x 3 "ThreadPressure\$"
+	if [ "$REC_RC" != 0 ]; then
+		echo "--- isolated stderr ---" >&2
+		cat "$D/stderr" >&2
+		fail "isolated reps recording exited $REC_RC"
+	fi
+	grep -q "^# gusset-bench-count: 3$" "$D/out.txt" || {
+		cat "$D/out.txt" >&2
+		fail "isolated reps output missing gusset-bench-count: 3"
+	}
+	grep -q "^# gusset-bench-isolated-reps: yes$" "$D/out.txt" || {
+		cat "$D/out.txt" >&2
+		fail "isolated reps output missing gusset-bench-isolated-reps: yes"
+	}
+	rows=$(grep -c '^Benchmark' "$D/out.txt" || true)
+	if [ "$rows" != 3 ]; then
+		cat "$D/out.txt" >&2
+		fail "isolated reps output has $rows Benchmark rows, want 3"
+	fi
+	# Warm-up + 3 isolated repetitions = 4 separate go test invocations.
+	calls=$(wc -l < "$D/order.log" | tr -d ' ')
+	if [ "$calls" != 4 ]; then
+		cat "$D/order.log" >&2
+		fail "isolated reps made $calls go test calls, want 4 (1 warmup + 3 isolated reps)"
+	fi
+	assert_no_lock "$D" "isolated reps"
+
+	# Invalid values and unsupported combinations are refused before taking the lock.
+	rec "$D" "RECORD_ISOLATE_REPS=2" -- "$D/bad.txt" 5x 2 "ThreadPressure\$"
+	[ "$REC_RC" = 2 ] || fail "RECORD_ISOLATE_REPS=2 exited $REC_RC, want 2"
+	rec "$D" "RECORD_ISOLATE_REPS=1" -- "$D/bad.txt" 5x 2 "cargo:gusset/dispatch"
+	[ "$REC_RC" = 2 ] || fail "RECORD_ISOLATE_REPS=1 with cargo arm exited $REC_RC, want 2"
+	assert_no_lock "$D" "isolated reps refusal"
+	echo "ok isolated reps"
+}
+
 # RECORD_TEST_ONLY="count_case order_case" runs just those cases (a case name is
 # the function name; the arguments of a case that takes some are not part of it).
 run_case() {
@@ -1557,6 +1596,7 @@ run_case() {
 }
 
 run_case count_case
+run_case isolated_reps_case
 run_case dup_variant_case
 run_case norows_case
 run_case order_case

@@ -1,0 +1,83 @@
+name: Miri Reusable Check
+
+on:
+  workflow_call:
+    inputs:
+      rust_nightly:
+        description: 'Pinned Rust nightly toolchain (e.g. nightly-2026-12-18)'
+        required: true
+        type: string
+      timeout_minutes:
+        description: 'Job timeout in minutes (bounded by caller)'
+        required: true
+        type: number
+      min_passed:
+        description: 'Minimum number of lib unit tests Miri must execute and pass'
+        required: true
+        type: number
+      seed_range:
+        description: 'Range passed to -Zmiri-many-seeds for pool::ring (e.g. 0..4 or 0..32)'
+        required: true
+        type: string
+
+# Read-only token; this workflow only checks out and runs Miri.
+permissions:
+  contents: read
+
+jobs:
+  miri:
+    name: Miri Undefined Behavior Check
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    env:
+      RUST_NIGHTLY: ${{ inputs.rust_nightly }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: miri
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      # Only --lib is checked: Miri cannot run the FFI exports or the worker threads,
+      # and pretending otherwise is how a green job comes to mean nothing.
+      - name: Confirm the lib actually has tests for Miri to run
+        run: |
+          set -euo pipefail
+          count=$(cargo test --locked -p gusset --lib -- --list 2>/dev/null | grep -c ': test$' || true)
+          echo "lib unit tests: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no lib unit tests; a Miri run over nothing is not a check"
+            exit 1
+          fi
+
+      - name: Run Miri on pure modules
+        env:
+          # Instant::now() is a host clock read, which Miri refuses under isolation.
+          MIRIFLAGS: -Zmiri-disable-isolation
+          MIN_PASSED: ${{ inputs.min_passed }}
+        # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
+        # or the worker threads — so a low or zero count is reachable if the pure
+        # modules ever lose their tests. cigate test-filtered counts the tests
+        # that actually passed and fails below MIN_PASSED, whatever the exit code.
+        run: go run ./tools/ci/cigate test-filtered -min-passed "${MIN_PASSED}" -- cargo miri test -p gusset --lib
+
+      # The ring's reader/publisher handshake is a Dekker pair; one seed can
+      # schedule past a missing fence. park_handshake_never_loses_a_wake failed
+      # on several of 32 seeds with the fence weakened to Acquire, and passed
+      # all 32 on the real code — so the seed sweep is the check, not one run.
+      - name: Miri seed sweep over the ring handshake
+        env:
+          SEED_RANGE: ${{ inputs.seed_range }}
+        run: |
+          set -euo pipefail
+          MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-many-seeds=${SEED_RANGE}" go run ./tools/ci/cigate test-filtered -- cargo miri test -p gusset --lib pool::ring

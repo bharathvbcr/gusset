@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters lint alloc-gate check-specs ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -88,7 +88,10 @@ install: $(INSTALL_BUILD)
 	go build -o $(call shq,$(TARGET_DIR))/gussetvet ./tools/gussetvet || exit 1; \
 	install -d $(call shq,$(DESTDIR)$(LIBDIR)) $(call shq,$(DESTDIR)$(INCLUDEDIR)) \
 		$(call shq,$(DESTDIR)$(BINDIR)) $(call shq,$(DESTDIR)$(PKGCONFIGDIR)) || exit 1; \
-	install -m 644 $(call shq,$(ARCHIVE)) $(call shq,$(DESTDIR)$(LIBDIR))/libgusset.a || exit 1; \
+	stage_dir=$$(mktemp -d) || exit 1; \
+	trap 'rm -rf "$$stage_dir"' EXIT; \
+	go run ./tools/gussetseal -stage -o "$$stage_dir/libgusset.a" $(call shq,$(ARCHIVE)) >/dev/null || exit 1; \
+	install -m 644 "$$stage_dir/libgusset.a" $(call shq,$(DESTDIR)$(LIBDIR))/libgusset.a || exit 1; \
 	install -m 644 internal/ffi/gusset.h $(call shq,$(DESTDIR)$(INCLUDEDIR))/gusset.h || exit 1; \
 	install -m 755 $(call shq,$(TARGET_DIR))/gussetvet $(call shq,$(DESTDIR)$(BINDIR))/gussetvet || exit 1; \
 	go run ./tools/ci/cigate install-pc \
@@ -147,13 +150,15 @@ acceptance:
 # (-race, -tags, ...) still applies. Pass extra linker flags through the
 # recipe, not GOFLAGS, if this link needs them.
 UNIFFI_UMBRELLA := examples/uniffi_bindgen_go/rust/target/debug/libgusset.a
+UNIFFI_STAGED_DIR := examples/uniffi_bindgen_go/rust/target/gusset
+UNIFFI_STAGED := $(UNIFFI_STAGED_DIR)/libgusset.a
 
 test-uniffi-link:
 	cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
 	go run ./tools/gussetvet -tags gusset_uniffi_engine examples/uniffi_bindgen_go
-	umbrella_sha=$$( { sha256sum $(UNIFFI_UMBRELLA) 2>/dev/null || shasum -a 256 $(UNIFFI_UMBRELLA); } | cut -d' ' -f1 ); \
-	test $${#umbrella_sha} -eq 64 || { echo "cannot hash $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
-	CGO_LDFLAGS="-L$(CURDIR)/examples/uniffi_bindgen_go/rust/target/debug" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
+	umbrella_sha=$$(go run ./tools/gussetseal -stage -o $(UNIFFI_STAGED) $(UNIFFI_UMBRELLA)); \
+	test $${#umbrella_sha} -eq 64 || { echo "cannot stage $(UNIFFI_UMBRELLA); run: cargo build --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target" >&2; exit 1; }; \
+	CGO_LDFLAGS="-L$(CURDIR)/$(UNIFFI_STAGED_DIR)" go test -count=1 -tags gusset_uniffi_engine -ldflags "-X github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go.umbrellaSHA256=$$umbrella_sha" -v ./examples/uniffi_bindgen_go/...
 
 # -count=10: benchstat refuses to quote a confidence interval below 6 samples, and
 # the committed data used to have 5 — so every README figure was a point estimate
@@ -164,6 +169,11 @@ BENCH_COUNT ?= 10
 # repetitions is four concurrency levels up to 2048 callers rather than a 1s
 # time budget — but never below 6, for the reason above.
 SCALING_COUNT ?= 6
+
+# Isolated single-count processes per transport for BenchmarkThreadPressure.
+# Never below 6 so benchstat and benchplot can compute 95% confidence intervals
+# without thread-count inheritance across repetitions.
+PRESSURE_COUNT ?= 6
 
 # Every recording goes through bench/record.sh. It holds a lock so a second run
 # refuses instead of interleaving, checks that no other Go benchmark is running,
@@ -220,20 +230,21 @@ bench-crossover: linked-target-dir
 	bench/record.sh bench/results/crossover/transport-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
 		'CrossoverSerial/^RawCgo$$' 'CrossoverSerial/^Gusset$$' \
 		'CrossoverParallel/^RawCgo$$' 'CrossoverParallel/^RawCgoBounded$$' 'CrossoverParallel/^Gusset$$'
-	@# One transport per file, and count=1.
+	@# One transport per file, and one isolated -count=1 process per repetition.
 	@#
 	@# This measures threads, not time, and Go never destroys an M — so every
 	@# thread a run creates is still there for the next one. Both transports in
 	@# one file would make the Gusset figure inherit the ~200 threads blocking
-	@# cgo just created, and count>1 would make every repetition after the first
-	@# read a delta of zero against threads its own predecessor made. Either way
-	@# the measurement reports that nothing happened. Isolation is the
-	@# measurement.
-	bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x 1 \
+	@# cgo just created, and -count>1 in a single process would make every
+	@# repetition after the first read a delta of zero against threads its own
+	@# predecessor made. RECORD_ISOLATE_REPS=1 spawns PRESSURE_COUNT separate
+	@# single-count processes per transport and assembles them into one certified
+	@# recording with repeat-run spread.
+	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-rawcgo-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/^RawCgo$$'
-	bench/record.sh bench/results/crossover/threads-rawcgobounded-$(CROSS_SUFFIX) 5x 1 \
+	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-rawcgobounded-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/^RawCgoBounded$$'
-	bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x 1 \
+	RECORD_ISOLATE_REPS=1 bench/record.sh bench/results/crossover/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/^Gusset$$'
 
 # The concurrency sweep the thread-cost chart is drawn from.
@@ -281,6 +292,19 @@ bench-cancel: linked-target-dir
 	bench/record.sh bench/results/crossover/cancel-$(CROSS_SUFFIX) 3x $(SCALING_COUNT) \
 		'CancelUnderLoad/^RawCgoBounded$$' \
 		'CancelUnderLoad/^Gusset$$'
+
+# Raw blocking cgo, native Gusset, and pure-Go Wasm (wazero) on byte-identical
+# rs_spin work. Lives in its own module (bench/wasm/go.mod) so wazero never
+# enters the main module's build graph, and writes into bench/results/wasm/ so
+# tools/benchdoc still sees a single top-level results file in bench/results/.
+bench-wasm: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	rustup target add wasm32-unknown-unknown
+	cargo build --locked --release --target wasm32-unknown-unknown --manifest-path bench/wasm/rs/Cargo.toml
+	go generate ./internal/ffi
+	RECORD_DIR=bench/wasm RECORD_PKG=. bench/record.sh bench/results/wasm/spin-$(CROSS_SUFFIX) 1s $(BENCH_COUNT) \
+		WasmSpin/RawCgo WasmSpin/Gusset WasmSpin/Wazero
 
 # The in-process dispatch comparison, crates/gusset/benches/dispatch.rs: the
 # diagnostic engine against registered engines, opcode 0 and nonzero. A cargo

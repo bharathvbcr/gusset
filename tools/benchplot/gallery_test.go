@@ -5,6 +5,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
 )
 
 func fmtCount(v float64) string {
@@ -67,5 +69,67 @@ func TestNiceStep(t *testing.T) {
 		if got := niceStep(tc.in); got != tc.want {
 			t.Errorf("niceStep(%v) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestPressureSamplesAggregatesAcrossCalibratedNames(t *testing.T) {
+	m := map[string][]benchfile.Sample{
+		"BenchmarkThreadPressure/10000000it-7105us/RawCgo/conc512": {{"peakThreads": 120}, {"peakThreads": 122}},
+		"BenchmarkThreadPressure/10000000it-7112us/RawCgo/conc512": {{"peakThreads": 124}, {"peakThreads": 126}},
+		"BenchmarkThreadPressure/10000000it-7098us/RawCgo/conc512": {{"peakThreads": 128}, {"peakThreads": 130}},
+	}
+	got := pressureSamples(m, "RawCgo")
+	if len(got) != 6 {
+		t.Fatalf("pressureSamples returned %d samples, want 6", len(got))
+	}
+	s := summarize(got, "peakThreads")
+	if !s.hasCI() || s.median != 125 {
+		t.Fatalf("summarize = %+v, want median 125 with finite CI", s)
+	}
+}
+
+func TestPressureChartLabelsMultiRunAndSingleRun(t *testing.T) {
+	makeSamples := func(transport string, vals ...float64) map[string][]benchfile.Sample {
+		m := map[string][]benchfile.Sample{}
+		for i, v := range vals {
+			name := "BenchmarkThreadPressure/10000000it-" + string(rune('7')) + "10" + string(rune('0'+i)) + "us/" + transport + "/conc512"
+			m[name] = []benchfile.Sample{{"peakThreads": v}}
+		}
+		return m
+	}
+
+	// Mixed: darwin has 6 isolated reps (95% CI), VM has 1 single-run rep (n=1).
+	svg := pressureChart(
+		makeSamples("RawCgo", 120, 122, 124, 126, 128, 130),
+		nil,
+		makeSamples("Gusset", 20, 20, 20, 20, 20, 20),
+		makeSamples("RawCgo", 41),
+		nil,
+		makeSamples("Gusset", 7),
+		makeSamples("Gusset", 10),
+	)
+	wellFormed(t, svg)
+	for _, want := range []string{"125 ± 4%", "20 ± 0%", "41 (n=1)", "7 (n=1)", "10 (n=1)", "n=1 marks single-run recordings"} {
+		if !strings.Contains(svg, want) {
+			t.Errorf("pressureChart SVG missing %q", want)
+		}
+	}
+
+	// All multi-run (n=6): subtitle reflects multi-run isolated processes with no n=1 caveat.
+	svgMulti := pressureChart(
+		makeSamples("RawCgo", 120, 122, 124, 126, 128, 130),
+		nil,
+		makeSamples("Gusset", 20, 20, 20, 20, 20, 20),
+		makeSamples("RawCgo", 40, 40, 41, 41, 42, 42),
+		nil,
+		makeSamples("Gusset", 7, 7, 7, 7, 7, 7),
+		makeSamples("Gusset", 10, 10, 10, 10, 10, 10),
+	)
+	wellFormed(t, svgMulti)
+	if strings.Contains(svgMulti, "(n=1)") {
+		t.Error("all-multi-run pressureChart SVG unexpectedly contains (n=1)")
+	}
+	if !strings.Contains(svgMulti, "Medians ± 95% CI across isolated processes.") {
+		t.Error("all-multi-run pressureChart SVG missing multi-run subtitle")
 	}
 }
