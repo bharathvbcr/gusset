@@ -110,6 +110,28 @@ jobs:
           go-version: '1.27.5'
           cache: false
 
+      # R2: On Rust 1.102+ nightly, -Zunstable-options -C panic=immediate-abort
+      # sets CARGO_CFG_PANIC to "abort,immediate-abort" and disables unwinding.
+      # When supported by the pinned nightly, assert that gusset refuses it.
+      - name: Refuse panic=immediate-abort on nightly (R2)
+        run: |
+          set -euo pipefail
+          if rustc -Zunstable-options -C panic=immediate-abort --print cfg >/dev/null 2>&1; then
+            if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset 2>err.txt; then
+              echo "::error::panic=immediate-abort succeeded; R2 requires panic = 'unwind'"
+              exit 1
+            fi
+            if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+              echo "::error::panic=immediate-abort failed, but not with the declared R2 error"
+              cat err.txt
+              exit 1
+            fi
+            rm -f err.txt
+            echo "panic=immediate-abort correctly refused with R2 error"
+          else
+            echo "pinned nightly ($(rustc --version)) does not support -C panic=immediate-abort; skipping"
+          fi
+
       # The previous job built with ASan and stopped there, so nothing was ever
       # executed under the sanitizer. A build is not a check.
       #
@@ -124,7 +146,7 @@ jobs:
           set -euo pipefail
           cargo test -p gusset -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
-            --test rust_runtime --test rust_shutdown \
+            --test rust_runtime --test rust_fd_ownership --test rust_shutdown \
             --test ffi_null_status --test engine_error_bounded \
             --test drain_logs_boundaries --test counting_global_buffers
 
@@ -201,9 +223,20 @@ jobs:
           set -euo pipefail
           cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
             --test rust_deadline --test rust_counting_flip \
+            --test rust_c_unwind_boundary \
             --test engine_registry_recovery --test boundary_props \
             --test log_ring_props --test log_ring_contention \
-            --test take_ownership
+            --test take_ownership --test panic_hook_hardening
+
+      - name: Run the opt-in tracing suite under ASan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset --features tracing --target x86_64-unknown-linux-gnu \
+            --test rust_tracing
 
       # These two compare /proc/self/{fd,task} with a baseline and hold under
       # ASan. resource_hygiene is not here: it counts glibc malloc arenas and
@@ -281,7 +314,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p gusset -Zbuild-std \
             --target ${{ matrix.target }} \
-            --test rust_runtime --test rust_shutdown \
+            --test rust_runtime --test rust_fd_ownership --test rust_shutdown \
             --test ffi_null_status --test engine_error_bounded \
             --test drain_logs_boundaries --test counting_global_buffers \
             --test rust_allocator_api --test rust_allocator_counting \
@@ -291,7 +324,17 @@ jobs:
             --test log_ring_props --test log_ring_contention \
             --test take_ownership --test hygiene_baseline \
             --test handle_fd_reuse --test rust_status_overwrite \
-            --test rust_worker_containment
+            --test rust_worker_containment \
+            --test rust_c_unwind_boundary --test panic_hook_hardening
+
+      - name: Run the opt-in tracing suite under TSan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gusset -Zbuild-std --features tracing \
+            --target ${{ matrix.target }} --test rust_tracing
 
   # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
   # value is duration: the use-after-free and double-Wait park it found
