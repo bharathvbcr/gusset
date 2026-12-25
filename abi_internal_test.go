@@ -187,7 +187,16 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 
 	t.Run("negative descriptor", func(t *testing.T) {
 		_, err := ffi.HandleOpen(1, -1)
-		wantBadArg(t, "HandleOpen(1, -1)", err, "non-negative")
+		wantBadArg(t, "HandleOpen(1, -1)", err, "exceeds INT32_MAX")
+	})
+
+	// wake_handle is pointer-wide. Cutting it to 32 bits would turn this value
+	// into wfd, a valid pipe, and the open would succeed on the wrong handle.
+	t.Run("wake handle over INT32_MAX", func(t *testing.T) {
+		for _, wide := range []int{math.MaxInt32 + 1, 1<<32 | wfd} {
+			_, err := ffi.HandleOpen(1, wide)
+			wantBadArg(t, fmt.Sprintf("HandleOpen(1, %#x)", wide), err, "exceeds INT32_MAX")
+		}
 	})
 
 	t.Run("non-FIFO descriptor", func(t *testing.T) {
@@ -209,7 +218,7 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	h, _, _ := rawRingHandle(t)
 
 	t.Run("unknown flag bits", func(t *testing.T) {
-		for _, bit := range []uint32{2, 7, 16, 31} {
+		for _, bit := range []uint32{4, 5, 7, 16, 31} {
 			header := ffi.CallHeader{Flags: ffi.FlagDiagnosticEngine | (1 << bit)}
 			_, err := ffi.Submit(h, header, []byte{0}, 0)
 			wantBadArg(t, fmt.Sprintf("Submit with unknown flag bit %d", bit), err, "unknown CallHeader flag")
