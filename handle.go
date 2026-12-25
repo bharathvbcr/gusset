@@ -262,7 +262,7 @@ func Open(opts ...Option) (*Handle, error) {
 		}
 	}
 
-	callFlags := cfg.callFlags | ffi.FlagInlineCompletion | ffi.FlagInlineError
+	callFlags := cfg.callFlags | ffi.FlagInlineCompletion | ffi.FlagInlineError | ffi.FlagTakeCopyOut
 	if cfg.observer != nil {
 		callFlags |= ffi.FlagTelemetry
 	}

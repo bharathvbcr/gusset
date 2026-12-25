@@ -98,7 +98,7 @@ fn an_os_enotconn_on_the_completion_write_poisons_and_logs() {
     // A ticket no other test in this binary issues, to find its log line.
     let ticket = 0x0E07_C0DE_u64;
     let _drain = lock_recover(&crate::ffi::LOG_RING_DRAIN_LOCK);
-    handle.complete(ticket, JobResult::Ok(Vec::new()), false);
+    handle.complete(ticket, JobResult::Ok(Vec::new()), false, false);
 
     assert!(
         handle.is_poisoned(),
@@ -192,8 +192,10 @@ fn completion_pipe_sizing_falls_back_to_tickets_then_refuses() {
     assert!(size_completion_pipe(4, true, limit(4 * 8 - 1)).is_err());
     // Cannot grow: records only while pool_size of them fit in 16 KiB.
     let any = |_: usize| Ok(());
-    assert_eq!(size_completion_pipe(256, false, any), Ok(true));
-    assert_eq!(size_completion_pipe(257, false, any), Ok(false));
+    let max_in_16k = (16 * 1024) / INLINE_RECORD_MAX;
+    assert_eq!(max_in_16k, 170);
+    assert_eq!(size_completion_pipe(max_in_16k, false, any), Ok(true));
+    assert_eq!(size_completion_pipe(max_in_16k + 1, false, any), Ok(false));
 }
 
 /// With the pipe sized for tickets only, a caller that asks for inline

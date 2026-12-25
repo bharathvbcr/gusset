@@ -66,8 +66,8 @@ fn submit_rejects_unknown_header_flags() {
         Err(e) => panic!("open failed: {}", e),
     };
 
-    // Bits outside GUSSET_FLAGS_KNOWN (4..=7 and 16..=31) must be refused.
-    for bit in [4u32, 7, 16, 31] {
+    // Bits outside GUSSET_FLAGS_KNOWN (4, 6, 7 and 16..=31) must be refused.
+    for bit in [4u32, 6, 7, 16, 31] {
         let header = CallHeader {
             flags: 1 << bit,
             ..Default::default()

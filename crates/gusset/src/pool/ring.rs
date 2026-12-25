@@ -325,7 +325,7 @@ mod layout_asserts {
     const_assert_eq!(RING_SLOT_OFF_WORKER_ID, 24);
     const_assert_eq!(RING_SLOT_OFF_OUTCOME_FLAGS, 28);
     const_assert_eq!(RING_SLOT_OFF_RECORD, 32);
-    const_assert_eq!(RING_SLOT_OFF_RECORD + RING_RECORD_MAX, 96);
+    const_assert_eq!(RING_SLOT_OFF_RECORD + RING_RECORD_MAX, RING_SLOT_BYTES);
 
     assert_eq_size!(RingShared, [u8; 256]);
     const_assert_eq!(std::mem::align_of::<RingShared>(), 64);
