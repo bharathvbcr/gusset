@@ -65,8 +65,10 @@ const workerPoolEnv = "GUSSET_ISOLATE_WORKER_POOL"
 // as Rust's abort() raises it. No diagnostic mode reaches either, and none
 // may: the fuzz targets drive every mode.
 const (
-	faultKill  = 0xFE
-	faultAbort = 0xFD
+	faultKill      = 0xFE
+	faultAbort     = 0xFD
+	faultAllocHold = 0xFC
+	faultAllocFree = 0xFB
 )
 
 // modeEnv picks a misbehaving worker for the robustness tests; empty is the
@@ -182,7 +184,7 @@ func workerMain() int {
 		fmt.Fprintln(os.Stderr, "worker open:", err)
 		return 1
 	}
-	serveErr := Serve(os.Stdin, out, faulty{h}, pool)
+	serveErr := Serve(os.Stdin, out, &faulty{Handle: h}, pool)
 	closeErr := h.Close()
 	if err := errors.Join(serveErr, closeErr); err != nil {
 		fmt.Fprintln(os.Stderr, "worker:", err)
@@ -347,10 +349,15 @@ func execProtocolChild() int {
 }
 
 // faulty kills its own process on a fault byte and passes everything else to
-// the handle.
-type faulty struct{ *gusset.Handle }
+// the handle. It also supports faultAllocHold / faultAllocFree so memory
+// accounting tests can hold real Rust Buffer allocations inside the worker.
+type faulty struct {
+	*gusset.Handle
+	mu   sync.Mutex
+	held []*gusset.Buffer
+}
 
-func (f faulty) Submit(ctx context.Context, in any) (uint64, error) {
+func (f *faulty) Submit(ctx context.Context, in any) (uint64, error) {
 	if os.Getenv(modeEnv) == "stray" {
 		fmt.Fprint(os.Stdout, "INFO engine ready\n")
 	}
@@ -378,6 +385,27 @@ func (f faulty) Submit(ctx context.Context, in any) (uint64, error) {
 		case faultAbort:
 			_ = syscall.Kill(os.Getpid(), syscall.SIGABRT)
 			select {}
+		case faultAllocHold:
+			if len(b) >= 5 {
+				n := int(binary.LittleEndian.Uint32(b[1:5]))
+				buf, err := f.Handle.NewBuffer(n)
+				if err != nil {
+					return 0, err
+				}
+				f.mu.Lock()
+				f.held = append(f.held, buf)
+				f.mu.Unlock()
+				return f.Handle.Submit(ctx, []byte{0})
+			}
+		case faultAllocFree:
+			f.mu.Lock()
+			held := f.held
+			f.held = nil
+			f.mu.Unlock()
+			for _, buf := range held {
+				_ = buf.Free()
+			}
+			return f.Handle.Submit(ctx, []byte{0})
 		}
 	}
 	return f.Handle.Submit(ctx, in)
@@ -631,8 +659,12 @@ func TestParity_DiscardSpendsTheTicket(t *testing.T) {
 
 func TestParity_InputLimitAndTypes(t *testing.T) {
 	forEachMode(t, func(t *testing.T, c Caller) {
-		if _, err := c.Submit(bg(t), make([]byte, maxInlineInput+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
-			t.Fatalf("Submit with %d bytes = %v; want ErrInputTooLarge", maxInlineInput+1, err)
+		limit := inProcInlineLimit
+		if _, isProc := c.(*Proc); isProc {
+			limit = defaultMaxInlineInput
+		}
+		if _, err := c.Submit(bg(t), make([]byte, limit+1)); !errors.Is(err, gusset.ErrInputTooLarge) {
+			t.Fatalf("Submit with %d bytes = %v; want ErrInputTooLarge", limit+1, err)
 		}
 		if _, err := c.Submit(bg(t), "text"); err == nil {
 			t.Fatal("Submit of a string succeeded")
@@ -954,22 +986,6 @@ func TestWriteFrame_EnforcesLimitThroughBoundedWriter(t *testing.T) {
 	if overBuf.Len() != 0 {
 		t.Fatalf("writeFrame wrote %d bytes on negative limit; want 0", overBuf.Len())
 	}
-
-	// boundedFrameWriter itself refuses chunked writes past limit without growing buf.
-	bw := boundedFrameWriter{limit: 8}
-	if n, err := bw.Write([]byte("1234")); err != nil || n != 4 {
-		t.Fatalf("first chunk = %d, %v; want 4, nil", n, err)
-	}
-	if n, err := bw.Write([]byte("56789")); err == nil || !strings.Contains(err.Error(), "exceeds") || n != 0 {
-		t.Fatalf("oversize chunk = %d, %v; want 0, limit error", n, err)
-	}
-	if bw.buf.Len() != 4 {
-		t.Fatalf("boundedFrameWriter buffered %d bytes after refusal; want 4", bw.buf.Len())
-	}
-	// Exact limit plus a single trailing '\n' is accepted (for json.Encoder.Encode).
-	if n, err := bw.Write([]byte("5678\n")); err != nil || n != 5 {
-		t.Fatalf("exact+newline chunk = %d, %v; want 5, nil", n, err)
-	}
 }
 
 // finalChunkErrReader returns the final bytes of data alongside a non-nil error.
@@ -994,7 +1010,12 @@ func (r *finalChunkErrReader) Read(p []byte) (int, error) {
 
 func TestReadFrame_PropagatesFinalChunkReadError(t *testing.T) {
 	var raw bytes.Buffer
-	wantReq := request{Op: opSubmit, ID: 42, In: []byte("payload")}
+	// Binary v2 frames are compact enough that a short payload fits inside
+	// bufio.NewReaderSize(..., 16)'s buffer, where bufio holds the error until
+	// the next Read. A 32-byte payload leaves >=16 bytes on the final chunk
+	// read so bufio bypasses its buffer and returns both the trailing bytes
+	// and boom immediately.
+	wantReq := request{Op: opSubmit, ID: 42, In: bytes.Repeat([]byte("p"), 32)}
 	if err := writeFrame(&raw, &wantReq, maxRequestFrame); err != nil {
 		t.Fatal(err)
 	}
@@ -1271,7 +1292,7 @@ func TestClose_BoundedWhileAWriterIsBlockedOnAFullStdin(t *testing.T) {
 	p := startWorkerMode(t, "deaf") // never reads stdin
 	writer := make(chan error, 1)
 	go func() {
-		in := make([]byte, maxInlineInput)
+		in := make([]byte, inProcInlineLimit)
 		for id := uint64(1); ; id++ {
 			if err := p.send(context.Background(), &request{Op: opSubmit, ID: id, In: in}); err != nil {
 				writer <- err
@@ -1314,7 +1335,7 @@ func blockOnFullStdin(t *testing.T, p *Proc) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		in := make([]byte, maxInlineInput)
+		in := make([]byte, inProcInlineLimit)
 		for id := uint64(1); ; id++ {
 			if err := p.send(context.Background(), &request{Op: opSubmit, ID: id, In: in}); err != nil {
 				return
@@ -1417,18 +1438,19 @@ func TestProc_WaitReturnsWhileSendBlocked(t *testing.T) {
 // pipe stays full and writeMu stays free: nothing is left blocked in send.
 func fillStdin(t *testing.T, p *Proc) {
 	t.Helper()
+	stdin := p.transport.(*pipeTransport).stdin
 	buf := bytes.Repeat([]byte{'x'}, 256<<10)
-	if err := p.stdin.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+	if err := stdin.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	filled := false
 	for range 8 {
-		if _, err := p.stdin.Write(buf); err != nil {
+		if _, err := stdin.Write(buf); err != nil {
 			filled = true
 			break
 		}
 	}
-	if err := p.stdin.SetWriteDeadline(time.Time{}); err != nil {
+	if err := stdin.SetWriteDeadline(time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if !filled {
@@ -1756,9 +1778,10 @@ func TestProc_CancelSendDoesNotPinTheWriteLock(t *testing.T) {
 	poisoned := p.poisoned
 	p.mu.Unlock()
 	if !poisoned {
+		writeMu := p.transport.(*pipeTransport).writeMu
 		select {
-		case p.writeMu <- struct{}{}:
-			<-p.writeMu
+		case writeMu <- struct{}{}:
+			<-writeMu
 		default:
 			t.Fatalf("Submit = %v; writeMu still held and the Proc is not poisoned", subErr)
 		}
@@ -1960,7 +1983,7 @@ func TestRead_PastDeadlineWithNothingConsumedStillProbes(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &Proc{
-		rd:         pr,
+		transport:  newPipeTransport(nil, pr, bufio.NewReader(pr), nil, nil),
 		sem:        make(chan struct{}, 1),
 		tickets:    make(map[uint64]*ticketState, 1),
 		readerDone: make(chan struct{}),
@@ -1970,7 +1993,7 @@ func TestRead_PastDeadlineWithNothingConsumedStillProbes(t *testing.T) {
 	waiter := make(chan result, 1)
 	p.tickets[7] = &ticketState{waiter: waiter}
 	p.sem <- struct{}{}
-	go p.read(bufio.NewReader(pr))
+	go p.read()
 
 	select {
 	case <-p.readerDone:
@@ -2152,7 +2175,7 @@ func TestDrain_SteadyFramesAfterTheWorkerExitsAreAllDelivered(t *testing.T) {
 	})
 	p := &Proc{
 		cmd:        cmd,
-		rd:         pr,
+		transport:  newPipeTransport(nil, pr, bufio.NewReader(pr), nil, nil),
 		sem:        make(chan struct{}, len(payloads)),
 		tickets:    make(map[uint64]*ticketState, len(payloads)),
 		readerDone: make(chan struct{}),
@@ -2166,7 +2189,7 @@ func TestDrain_SteadyFramesAfterTheWorkerExitsAreAllDelivered(t *testing.T) {
 		p.sem <- struct{}{}
 	}
 	go p.waitProc()
-	go p.read(bufio.NewReader(pr))
+	go p.read()
 	select {
 	case <-p.procExited:
 	case <-time.After(3 * time.Second):
@@ -2272,7 +2295,7 @@ func readQueuedFrames(t *testing.T, pr *os.File, br *bufio.Reader, payloads [][]
 func readQueuedFramesTimed(t *testing.T, pr *os.File, br *bufio.Reader, payloads [][]byte) ([]result, time.Time, error) {
 	t.Helper()
 	p := &Proc{
-		rd:         pr,
+		transport:  newPipeTransport(nil, pr, br, nil, nil),
 		sem:        make(chan struct{}, len(payloads)),
 		tickets:    make(map[uint64]*ticketState, len(payloads)),
 		readerDone: make(chan struct{}),
@@ -2286,7 +2309,7 @@ func readQueuedFramesTimed(t *testing.T, pr *os.File, br *bufio.Reader, payloads
 		p.tickets[uint64(i+1)] = &ticketState{waiter: ch}
 		p.sem <- struct{}{}
 	}
-	go p.read(br)
+	go p.read()
 
 	select {
 	case <-p.readerDone:
@@ -2397,8 +2420,8 @@ func TestRead_OverLimitLengthDoesNotDeliverFollowingFrame(t *testing.T) {
 	}
 }
 
-// A complete frame of invalid JSON latches the reader dead. The valid frame
-// behind it is not a resync point.
+// A complete frame of invalid wire data latches the reader dead. The valid
+// frame behind it is not a resync point.
 func TestRead_InvalidJSONLatchesDeadBeforeTheNextFrame(t *testing.T) {
 	payload := []byte{0x5A}
 	bad := []byte("[]")
@@ -2412,12 +2435,13 @@ func TestRead_InvalidJSONLatchesDeadBeforeTheNextFrame(t *testing.T) {
 	}
 	pr, br := queueRawPastDeadline(t, raw.Bytes(), 0)
 	got, dead := readQueuedFrames(t, pr, br, [][]byte{payload})
-	assertFollowingFrameRefused(t, payload, dead, got[0], "json")
+	assertFollowingFrameRefused(t, payload, dead, got[0], "unknown response frame op")
 }
 
-// `{}` is a valid response (id 0, empty out). It must be delivered, including
-// when the whole frame is already buffered, not dropped as a short prefix.
-// The second frame distinguishes "dropped the prefix" from "parsed it".
+// An empty response (id 0, empty out) is a valid binary frame. It must be
+// delivered, including when the whole frame is already buffered, not dropped
+// as a short prefix. The second frame distinguishes "dropped the prefix" from
+// "parsed it".
 func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 	second := []byte{0x7E}
 	var raw bytes.Buffer
@@ -2425,8 +2449,8 @@ func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := 4 + int(binary.BigEndian.Uint32(raw.Bytes()[:4]))
-	if string(raw.Bytes()[4:first]) != "{}" {
-		t.Fatalf("empty response frame is %q", raw.Bytes()[4:first])
+	if first != 4+10 {
+		t.Fatalf("empty response frame length is %d, want 14", first)
 	}
 	if err := writeFrame(&raw, &response{ID: 1, Out: second}, maxResponseFrame); err != nil {
 		t.Fatal(err)
@@ -2446,7 +2470,7 @@ func TestRead_EmptyObjectIsDeliveredNotDropped(t *testing.T) {
 	}
 }
 
-// A declared length of zero is not a JSON value and not a dropped prefix.
+// A declared length of zero is invalid and not a dropped prefix.
 // The reader latches that error and does not deliver the frame behind it.
 func TestRead_ZeroLengthBodyIsFatal(t *testing.T) {
 	payload := []byte{0x7E}
@@ -2458,7 +2482,7 @@ func TestRead_ZeroLengthBodyIsFatal(t *testing.T) {
 	}
 	pr, br := queueRawPastDeadline(t, raw.Bytes(), 0)
 	got, dead := readQueuedFrames(t, pr, br, [][]byte{payload})
-	assertFollowingFrameRefused(t, payload, dead, got[0], "unexpected end of JSON")
+	assertFollowingFrameRefused(t, payload, dead, got[0], "empty frame")
 }
 
 // queueRawPastDeadline writes raw, optionally leaving the first prefix bytes
@@ -2508,7 +2532,7 @@ func queueRawPastDeadline(t *testing.T, raw []byte, prefix int) (*os.File, *bufi
 func readQueuedIDs(t *testing.T, pr *os.File, br *bufio.Reader, ids []uint64) ([]result, error) {
 	t.Helper()
 	p := &Proc{
-		rd:         pr,
+		transport:  newPipeTransport(nil, pr, br, nil, nil),
 		sem:        make(chan struct{}, len(ids)),
 		tickets:    make(map[uint64]*ticketState, len(ids)),
 		readerDone: make(chan struct{}),
@@ -2522,7 +2546,7 @@ func readQueuedIDs(t *testing.T, pr *os.File, br *bufio.Reader, ids []uint64) ([
 		p.tickets[id] = &ticketState{waiter: ch}
 		p.sem <- struct{}{}
 	}
-	go p.read(br)
+	go p.read()
 
 	select {
 	case <-p.readerDone:

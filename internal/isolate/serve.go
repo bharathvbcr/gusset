@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -30,6 +32,22 @@ type Caller interface {
 	Close() error
 }
 
+// bufferAllocator and bufferWaiter are optional interfaces implemented by
+// *gusset.Handle (and wrappers embedding it). Serve uses them to promote
+// []byte inputs larger than inProcInlineLimit (4096 B) into Rust-owned Buffers
+// and to stream large results out of Rust Buffers without an extra Go copy.
+type bufferAllocator interface {
+	NewBuffer(n int) (*gusset.Buffer, error)
+}
+
+type bufferWaiter interface {
+	WaitBuffer(ctx context.Context, ticket uint64) (*gusset.Buffer, error)
+}
+
+type ticketCanceller interface {
+	Cancel(ticket uint64) error
+}
+
 var (
 	_ Caller = (*gusset.Handle)(nil)
 	_ Caller = (*Proc)(nil)
@@ -42,6 +60,11 @@ var (
 // and answering everything still in flight, or on the first malformed frame.
 // The caller still owns h and closes it.
 //
+// When Start passed dedicated control pipes (EnvControlInFD / EnvControlOutFD),
+// Serve automatically runs a side-channel control loop that answers supervisor
+// heartbeat pings with current gusset.Stats() and stuck-cancel telemetry so
+// large data writes never starve liveness checks.
+//
 // poolSize must be h's pool size: the host bounds its in-flight submissions
 // by it, so the worker's own semaphore never queues (R11).
 func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
@@ -52,31 +75,96 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 	send := func(resp *response) error {
 		wmu.Lock()
 		defer wmu.Unlock()
-		return writeFrame(w, resp, maxResponseFrame)
+		return writeResponse(w, resp, maxResponseFrame)
 	}
 	if err := send(&response{Op: opHello, Version: protocolVersion, PoolSize: poolSize}); err != nil {
 		return err
 	}
 
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	defer serveCancel()
+
 	var (
-		mu      sync.Mutex
-		cancels = make(map[uint64]context.CancelFunc)
-		wg      sync.WaitGroup
-		sendErr error
+		mu          sync.Mutex
+		cancels     = make(map[uint64]context.CancelFunc)
+		cancelledAt = make(map[uint64]time.Time)
+		wg          sync.WaitGroup
+		sendErr     error
 	)
+
+	// Start the dedicated control-pipe loop when Start provided one.
+	var ctrlDone chan struct{}
+	var closeCtrl func()
+	if ctrlIn, ctrlOut, ok, cerr := ControlPipes(); cerr == nil && ok {
+		ctrlDone = make(chan struct{})
+		var ctrlOnce sync.Once
+		closeCtrl = func() {
+			ctrlOnce.Do(func() {
+				_ = ctrlIn.Close()
+				_ = ctrlOut.Close()
+			})
+		}
+		go func() {
+			defer close(ctrlDone)
+			defer closeCtrl()
+			cbr := bufio.NewReader(ctrlIn)
+			for {
+				ping, perr := readControlPing(cbr)
+				if perr != nil {
+					return
+				}
+				var oldestNS uint64
+				now := time.Now()
+				mu.Lock()
+				for _, ts := range cancelledAt {
+					if d := now.Sub(ts); d > 0 && uint64(d.Nanoseconds()) > oldestNS {
+						oldestNS = uint64(d.Nanoseconds())
+					}
+				}
+				mu.Unlock()
+				st := gusset.Stats()
+				pong := ctrlPong{
+					Seq:                ping.Seq,
+					LiveBytes:          st.LiveBytes,
+					PeakBytes:          st.PeakBytes,
+					AllocCount:         st.AllocCount,
+					DeviceLiveBytes:    st.DeviceLiveBytes,
+					UnifiedDeviceBytes: st.UnifiedDeviceBytes,
+					OldestCancelledNS:  oldestNS,
+				}
+				if werr := writeControlPong(ctrlOut, pong); werr != nil {
+					return
+				}
+			}
+		}()
+	}
+
 	stop := func() {
+		if closeCtrl != nil {
+			closeCtrl()
+		}
+		serveCancel()
 		mu.Lock()
 		for _, cancel := range cancels {
 			cancel()
 		}
 		mu.Unlock()
 		wg.Wait()
+		if ctrlDone != nil {
+			<-ctrlDone
+		}
 	}
 
+	maxInput := maxInlineInput
+	if v := os.Getenv(envMaxInputBytes); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= gusset.MaxBufferBytes {
+			maxInput = n
+		}
+	}
 	br := bufio.NewReader(r)
 	for {
 		var req request
-		if err := readFrame(br, maxRequestFrame, &req); err != nil {
+		if err := readRequest(br, maxRequestFrame, &req); err != nil {
 			stop()
 			if errors.Is(err, io.EOF) {
 				return sendErr
@@ -89,9 +177,9 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 				stop()
 				return errors.New("isolate: submit id 0 is invalid")
 			}
-			if len(req.In) > maxInlineInput {
+			if len(req.In) > maxInput {
 				stop()
-				return fmt.Errorf("isolate: inline input of %d bytes exceeds the %d-byte limit", len(req.In), maxInlineInput)
+				return fmt.Errorf("isolate: inline input of %d bytes exceeds the %d-byte limit", len(req.In), maxInput)
 			}
 			mu.Lock()
 			if _, dup := cancels[req.ID]; dup {
@@ -107,13 +195,26 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 			ctx, cancel := requestContext(req)
 			cancels[req.ID] = cancel
 			mu.Unlock()
+			id := req.ID
+			in := req.In
 			wg.Go(func() {
-				out, err := run(ctx, h, req.In)
-				mu.Lock()
-				delete(cancels, req.ID)
-				mu.Unlock()
-				cancel()
-				if err := send(&response{ID: req.ID, Out: out, Err: encodeError(err)}); err != nil {
+				onCancel := func() {
+					mu.Lock()
+					if _, active := cancels[id]; active {
+						if _, already := cancelledAt[id]; !already {
+							cancelledAt[id] = time.Now()
+						}
+					}
+					mu.Unlock()
+				}
+				err := runAndSend(serveCtx, ctx, h, id, in, send, onCancel, func() {
+					mu.Lock()
+					delete(cancels, id)
+					delete(cancelledAt, id)
+					mu.Unlock()
+					cancel()
+				})
+				if err != nil {
 					mu.Lock()
 					sendErr = errors.Join(sendErr, err)
 					mu.Unlock()
@@ -123,6 +224,9 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 			mu.Lock()
 			if cancel, ok := cancels[req.ID]; ok {
 				cancel()
+				if _, already := cancelledAt[req.ID]; !already {
+					cancelledAt[req.ID] = time.Now()
+				}
 			}
 			mu.Unlock()
 		default:
@@ -132,14 +236,68 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 	}
 }
 
-// run is Call through Submit and Wait, so a cancel frame reaches a job that is
-// already running: Wait with a cancelled context cancels it in Rust.
-func run(ctx context.Context, h Caller, in []byte) ([]byte, error) {
-	ticket, err := h.Submit(ctx, in)
-	if err != nil {
-		return nil, err
+// runAndSend runs one job through Submit and Wait (or WaitBuffer when h
+// supports it, avoiding an extra Go heap copy on the worker side), promotes
+// inputs larger than inProcInlineLimit into a *gusset.Buffer when h supports
+// NewBuffer, runs cleanup once the job completes, and sends the response frame.
+//
+// When h implements ticketCanceller (like *gusset.Handle), runAndSend waits
+// with serveCtx and propagates per-request cancellation via Cancel(ticket).
+// That keeps cancelledAt live for exactly as long as the Rust worker thread is
+// still occupied: a slow job that finishes promptly clears cancelledAt, while
+// a wedged engine thread keeps aging until the supervisor retires the worker,
+// and serveCancel still unblocks shutdown immediately.
+func runAndSend(serveCtx, ctx context.Context, h Caller, id uint64, in []byte, send func(*response) error, onCancel func(), cleanup func()) error {
+	var submitArg any = in
+	if len(in) > inProcInlineLimit {
+		if ba, ok := h.(bufferAllocator); ok {
+			buf, err := ba.NewBuffer(len(in))
+			if err != nil {
+				cleanup()
+				return send(&response{ID: id, Err: encodeError(err)})
+			}
+			defer func() { _ = buf.Free() }()
+			if werr := buf.Write(func(dst []byte) error {
+				copy(dst, in)
+				return nil
+			}); werr != nil {
+				cleanup()
+				return send(&response{ID: id, Err: encodeError(werr)})
+			}
+			submitArg = buf
+		}
 	}
-	return h.Wait(ctx, ticket)
+	ticket, err := h.Submit(ctx, submitArg)
+	if err != nil {
+		cleanup()
+		return send(&response{ID: id, Err: encodeError(err)})
+	}
+	waitCtx := ctx
+	if tc, ok := h.(ticketCanceller); ok {
+		waitCtx = serveCtx
+		stopAfter := context.AfterFunc(ctx, func() {
+			onCancel()
+			_ = tc.Cancel(ticket)
+		})
+		defer stopAfter()
+	}
+	if bw, ok := h.(bufferWaiter); ok {
+		outBuf, werr := bw.WaitBuffer(waitCtx, ticket)
+		cleanup()
+		if werr != nil {
+			return send(&response{ID: id, Err: encodeError(werr)})
+		}
+		if outBuf != nil {
+			defer func() { _ = outBuf.Free() }()
+			return outBuf.Read(func(out []byte) error {
+				return send(&response{ID: id, Out: out})
+			})
+		}
+		return send(&response{ID: id})
+	}
+	out, werr := h.Wait(waitCtx, ticket)
+	cleanup()
+	return send(&response{ID: id, Out: out, Err: encodeError(werr)})
 }
 
 // wireTrace is a TraceFlagsCarrier rebuilt from a request's trace fields.
