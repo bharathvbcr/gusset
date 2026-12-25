@@ -1,9 +1,12 @@
 //! Worker threads: running a unit behind its firewall, and respawning (I2, I4, I5).
 
 use super::buffers::materialize_result;
+use super::completion::InlineWants;
 use super::engine::default_dispatch;
+use super::ring::SlotTelemetry;
 use super::{
-    Handle, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic, lock_recover, sys,
+    Handle, JobError, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic,
+    lock_recover, sys,
 };
 use crate::ffi::guard::{extract_panic_payload, take_panic_location};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -42,14 +45,31 @@ fn encode_hex<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M] {
     out
 }
 
-/// Runs one dequeued work unit to a result: early cancellation, the engine call
-/// behind its panic firewall, and the refusal of aliased output buffers.
+/// Runs one dequeued work unit to a result and, for a caller that asked,
+/// records how long it queued and ran.
 ///
 /// The worker calls this under a second `catch_unwind`, so the unit — and the
 /// input payload it owns — is consumed and dropped in here, inside that firewall.
-fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
+/// `telemetry` is filled before that drop, so a fault in it loses no timing;
+/// without it the end-of-execution clock is not read.
+fn execute_unit(
+    weak: &Weak<Handle>,
+    mut unit: WorkUnit,
+    telemetry: Option<&mut SlotTelemetry>,
+) -> JobResult {
     unit.ctx.mark_dequeued();
+    let result = run_unit(weak, &unit);
+    if let Some(t) = telemetry {
+        let nanos = |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        t.exec_ns = unit.ctx.dequeued_at().map_or(0, |at| nanos(at.elapsed()));
+        t.queue_delay_ns = unit.ctx.queue_delay().map_or(0, nanos);
+    }
+    result
+}
 
+/// The unit's outcome: early cancellation, the engine call behind its panic
+/// firewall, and the refusal of aliased output buffers.
+fn run_unit(weak: &Weak<Handle>, unit: &WorkUnit) -> JobResult {
     // Check cancellation before starting
     if let Err(reason) = unit.ctx.check() {
         return JobResult::Cancelled(reason);
@@ -99,7 +119,7 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
         // 1, so a zero here is an engine returning a default rather than a buffer
         // it allocated.
         Ok(Ok(JobOutput::Buffer(buf_id))) if buf_id == 0 || buf_id == unit.input_buffer_id => {
-            JobResult::Err(format!(
+            JobResult::Err(JobError::from(format!(
                 "engine returned buffer id {} as its output: {}; \
                  allocate a new buffer for the result",
                 buf_id,
@@ -108,21 +128,21 @@ fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
                 } else {
                     "that is the input buffer, which the caller still owns"
                 }
-            ))
+            )))
         }
         Ok(Ok(JobOutput::Allocated(out))) => match weak.upgrade() {
             Some(h) => h.adopt_output(out),
-            None => JobResult::Err("handle is closed".to_string()),
+            None => JobResult::Err(JobError::from("handle is closed")),
         },
         Ok(Ok(JobOutput::Buffer(buf_id))) => match weak.upgrade() {
             Some(h) => {
                 let live: &Handle = &h;
                 match live.claim_output(buf_id) {
                     Ok(()) => JobResult::Buffer(buf_id),
-                    Err(e) => JobResult::Err(e),
+                    Err(e) => JobResult::Err(JobError::from(e)),
                 }
             }
-            None => JobResult::Err("handle is closed".to_string()),
+            None => JobResult::Err(JobError::from("handle is closed")),
         },
         // An engine that stops because `ctx.check()` failed reports it in its
         // own words ("deadline exceeded"), and Go classifies a cancel only by the
@@ -185,7 +205,8 @@ fn deliver(
     weak: &Weak<Handle>,
     ticket: u64,
     result: JobResult,
-    wants_inline: bool,
+    wants: InlineWants,
+    telemetry: Option<SlotTelemetry>,
     published: &AtomicBool,
     #[cfg(test)] trace: [u8; 16],
 ) {
@@ -216,7 +237,7 @@ fn deliver(
         if trace == super::tests::COMPLETE_PANIC_TRACE {
             panic!("injected complete panic (test)");
         }
-        h.complete_tracked(ticket, result, wants_inline, published)
+        h.complete_tracked(ticket, result, wants, telemetry, published)
     })) {
         let panic_res = caught_panic(weak, payload, |msg| {
             format!("worker fault publishing completion: {}", msg)
@@ -230,7 +251,7 @@ fn deliver(
         }
         if !published.load(Ordering::Acquire) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                h.complete_tracked(ticket, panic_res, false, published)
+                h.complete_tracked(ticket, panic_res, InlineWants::NONE, telemetry, published)
             }));
         }
     }
@@ -460,9 +481,17 @@ impl Handle {
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
                         #[cfg(test)]
                         let trace = unit.ctx.header().trace_id;
-                        let wants_inline = unit.ctx.header().flags
-                            & crate::header::GUSSET_FLAG_INLINE_COMPLETION
-                            != 0;
+                        let flags = unit.ctx.header().flags;
+                        let wants = InlineWants::from_flags(flags);
+                        // Present on every path that completes this ticket, a
+                        // fault included (see `Handle::complete_tracked`).
+                        let mut telemetry = (flags & crate::header::GUSSET_FLAG_TELEMETRY != 0)
+                            .then_some(SlotTelemetry {
+                                queue_delay_ns: 0,
+                                exec_ns: 0,
+                                worker_id: worker_id as u32,
+                                outcome_flags: 0,
+                            });
 
                         // The engine call has its own firewall inside execute_unit;
                         // this one covers everything around it, including dropping
@@ -475,7 +504,7 @@ impl Handle {
                         // duplicate the ticket), so that ticket may stay
                         // uncompleted until Close or its deadline.
                         let result = match catch_unwind(AssertUnwindSafe(|| {
-                            execute_unit(&weak_clone, unit)
+                            execute_unit(&weak_clone, unit, telemetry.as_mut())
                         })) {
                             Ok(r) => r,
                             Err(payload) => caught_panic(&weak_clone, payload, |msg| {
@@ -496,7 +525,8 @@ impl Handle {
                                 &weak_clone,
                                 ticket,
                                 result,
-                                wants_inline,
+                                wants,
+                                telemetry,
                                 &published,
                                 #[cfg(test)]
                                 trace,
@@ -517,7 +547,13 @@ impl Handle {
                             if let Some(h) = upgraded {
                                 if !published.load(Ordering::Acquire) {
                                     let _ = catch_unwind(AssertUnwindSafe(|| {
-                                        h.complete_tracked(ticket, panic_res, false, &published)
+                                        h.complete_tracked(
+                                            ticket,
+                                            panic_res,
+                                            InlineWants::NONE,
+                                            telemetry,
+                                            &published,
+                                        )
                                     }));
                                 }
                                 // `deliver` may not have reached its own removal.

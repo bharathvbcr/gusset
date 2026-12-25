@@ -15,7 +15,10 @@ use guard::{
     guarded_new_err, install_panic_hook, take_panic_location,
 };
 use static_assertions::{assert_eq_align, assert_eq_size};
-use status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
+use status::{
+    FFI_BAD_ARG, FFI_ERR, FFI_KIND_CANCELED, FFI_KIND_DEADLINE_EXCEEDED, FFI_KIND_ENGINE,
+    FFI_KIND_SHUTDOWN, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus,
+};
 use std::mem::{align_of, size_of};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -45,10 +48,12 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// Version 3 added `FfiStatus.kind` and `FfiStatus.domain_code` (in padding, so
+/// the struct is still 48 bytes), grew `AllocStats` from 24 to 40 bytes, widened
+/// `gusset_handle_open`'s descriptor to `uintptr_t` and moved a ring slot's
+/// record from byte 8 to byte 32. A Go binary built against version 2 refuses
+/// to start against this library rather than misreading any of them.
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -447,9 +452,14 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 
 /// 4. Opens a new handle with a worker pool (I4).
 ///
-/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, a negative
-/// `pipe_write_fd` and a descriptor that is not the write end of an open pipe
-/// (`DECISIONS.md` 2026-10-24). A refusal leaves the descriptor untouched.
+/// `wake_handle` is the write end of the completion pipe, as a file descriptor.
+/// It is pointer-wide so a platform whose handles are not `int`s can use the
+/// same signature.
+///
+/// Returns `FFI_BAD_ARG` for a pool size over `MAX_POOL_SIZE`, a `wake_handle`
+/// over `INT32_MAX` (which every negative descriptor becomes) and a descriptor
+/// that is not the write end of an open pipe (`DECISIONS.md` 2026-10-24). A
+/// refusal leaves the descriptor untouched.
 ///
 /// # Safety
 ///
@@ -457,7 +467,7 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gusset_handle_open(
     pool_size: u32,
-    pipe_write_fd: i32,
+    wake_handle: libc::uintptr_t,
     out_handle: *mut *mut Handle,
     status: *mut FfiStatus,
 ) -> i32 {
@@ -470,6 +480,12 @@ pub unsafe extern "C" fn gusset_handle_open(
     // `out_handle` was checked non-null and is valid for writing a `*mut Handle`.
     let res = unsafe {
         ffi_guard_code(status, || {
+            let pipe_write_fd = i32::try_from(wake_handle).map_err(|_| FfiError {
+                code: FFI_BAD_ARG,
+                ..FfiError::from(format!(
+                    "wake_handle {wake_handle:#x} is not a file descriptor: it exceeds INT32_MAX"
+                ))
+            })?;
             let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
             let raw = Arc::into_raw(handle) as *mut Handle;
             ptr::write(out_handle, raw);
@@ -667,26 +683,41 @@ pub unsafe extern "C" fn gusset_take(
                 }
                 // No location: an engine error has none the runtime knows, and
                 // this export's own line is not where it came from.
-                JobResult::Err(msg) => Err(FfiError::from(msg)),
+                JobResult::Err(err) => Err(FfiError::from(err)),
                 JobResult::Panic { msg, file, line } => Err(FfiError {
                     code: FFI_PANIC,
+                    kind: FFI_KIND_ENGINE,
+                    domain_code: 0,
                     msg: format!("PANIC: {}", msg),
                     file,
                     line,
                 }),
                 // A cancel flag set by gusset_shutdown reads as Explicit to the
-                // engine. Reported that way, Go mapped it to context.Canceled
-                // although the caller's context was live; "Shutdown" lets it
-                // surface as ErrShutdown instead.
-                JobResult::Cancelled(reason) => Err(FfiError::from(
-                    if reason == crate::header::CancelReason::Explicit
+                // engine. Reported with FFI_KIND_SHUTDOWN (and "cancelled: Shutdown")
+                // so Go surfaces ErrShutdown without parsing msg.
+                JobResult::Cancelled(reason) => {
+                    let (kind, msg) = if reason == crate::header::CancelReason::Explicit
                         && crate::pool::is_shutting_down()
                     {
-                        "cancelled: Shutdown".to_string()
+                        (FFI_KIND_SHUTDOWN, "cancelled: Shutdown".to_string())
                     } else {
-                        String::from(reason)
-                    },
-                )),
+                        let kind = match reason {
+                            crate::header::CancelReason::Explicit => FFI_KIND_CANCELED,
+                            crate::header::CancelReason::DeadlineExceeded => {
+                                FFI_KIND_DEADLINE_EXCEEDED
+                            }
+                        };
+                        (kind, String::from(reason))
+                    };
+                    Err(FfiError {
+                        code: FFI_ERR,
+                        kind,
+                        domain_code: 0,
+                        msg,
+                        file: None,
+                        line: 0,
+                    })
+                }
             }
         })
     };
@@ -1579,7 +1610,7 @@ mod argument_refusal_tests {
         let mut handle: *mut Handle = ptr::null_mut();
         let mut st = FfiStatus::ok();
         // SAFETY: `handle` and `st` are valid locals.
-        let rc = unsafe { gusset_handle_open(pool_size, fd, &mut handle, &mut st) };
+        let rc = unsafe { gusset_handle_open(pool_size, fd as usize, &mut handle, &mut st) };
         let code = st.code;
         let msg = take_msg(&mut st);
         if rc == FFI_OK {
@@ -1627,7 +1658,7 @@ mod argument_refusal_tests {
             "pool size u32::MAX",
             "exceeds maximum",
         );
-        assert_bad_arg(open_with(1, -1), "negative fd", "non-negative");
+        assert_bad_arg(open_with(1, -1), "negative fd", "exceeds INT32_MAX");
 
         // Open, writable, and not a FIFO.
         // SAFETY: a NUL-terminated path; the descriptor is closed below.
@@ -1893,5 +1924,245 @@ mod lifecycle_panic_tests {
             take_panic_location().is_none(),
             "secondary panic in gusset_shutdown must not leave a stale panic location"
         );
+    }
+}
+
+/// Miri-runnable tests over C ABI exports that do not require an OS pipe:
+/// `gusset_abi_layout`, `gusset_alloc_stats`, and null/bad-argument guard paths
+/// for handle-bound and utility exports.
+#[cfg(test)]
+mod miri_export_guard_tests {
+    use super::*;
+
+    fn assert_bad_arg_status(rc: i32, st: &mut FfiStatus, what: &str) {
+        assert_eq!(rc, FFI_BAD_ARG, "{what}: expected FFI_BAD_ARG");
+        assert_eq!(
+            st.code, FFI_BAD_ARG,
+            "{what}: status code must be FFI_BAD_ARG"
+        );
+        assert!(
+            !st.msg.is_null() && st.msg_len > 0,
+            "{what}: status must carry a diagnostic message"
+        );
+        // SAFETY: the export initialized `st`.
+        unsafe { gusset_status_free(st) };
+        assert!(st.msg.is_null() && st.msg_len == 0);
+    }
+
+    #[test]
+    fn gusset_abi_layout_writes_expected_layout_and_ignores_null() {
+        // SAFETY: null out pointer is a documented no-op.
+        unsafe { gusset_abi_layout(ptr::null_mut()) };
+
+        let mut out = AbiLayout {
+            version: 0,
+            sizes: [0; ABI_TYPE_COUNT],
+            aligns: [0; ABI_TYPE_COUNT],
+        };
+        // SAFETY: `out` is valid writable memory for `AbiLayout`.
+        unsafe { gusset_abi_layout(&mut out) };
+
+        assert_eq!(out.version, GUSSET_ABI_VERSION);
+        assert_eq!(
+            out.sizes,
+            [
+                size_of::<CallHeader>() as u32,
+                size_of::<FfiStatus>() as u32,
+                size_of::<AbiLayout>() as u32,
+                size_of::<AllocStats>() as u32,
+            ]
+        );
+        assert_eq!(
+            out.aligns,
+            [
+                align_of::<CallHeader>() as u32,
+                align_of::<FfiStatus>() as u32,
+                align_of::<AbiLayout>() as u32,
+                align_of::<AllocStats>() as u32,
+            ]
+        );
+    }
+
+    #[test]
+    fn gusset_alloc_stats_writes_stats_and_ignores_null() {
+        // SAFETY: null out pointer is a documented no-op.
+        unsafe { gusset_alloc_stats(ptr::null_mut()) };
+
+        let mut before = AllocStats::default();
+        // SAFETY: `before` is valid writable memory for `AllocStats`.
+        unsafe { gusset_alloc_stats(&mut before) };
+
+        alloc::count_buffer_alloc(512);
+        let mut after_alloc = AllocStats::default();
+        // SAFETY: `after_alloc` is valid writable memory for `AllocStats`.
+        unsafe { gusset_alloc_stats(&mut after_alloc) };
+        alloc::count_buffer_dealloc(512);
+
+        assert!(
+            after_alloc.peak_bytes >= before.peak_bytes,
+            "peak_bytes must be monotonic"
+        );
+        assert!(
+            after_alloc.alloc_count > before.alloc_count,
+            "alloc_count must advance on buffer alloc"
+        );
+    }
+
+    #[test]
+    fn null_and_bad_arg_guards_for_exports_without_pipes() {
+        let header = CallHeader::default();
+        let mut ticket = 0u64;
+        let mut buf_id = 0u64;
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len = 0usize;
+        let mut ring: *const Ring = ptr::null();
+        let mut shared: *const u8 = ptr::null();
+        let mut slots: *const u8 = ptr::null();
+        let mut capacity = 0u64;
+        let mut st = FfiStatus::ok();
+
+        // gusset_handle_close
+        // SAFETY: testing documented null-pointer guards with valid local out/status pointers.
+        unsafe {
+            let rc = gusset_handle_close(ptr::null_mut(), &mut st);
+            assert_bad_arg_status(rc, &mut st, "handle_close(null)");
+            assert_eq!(
+                gusset_handle_close(ptr::null_mut(), ptr::null_mut()),
+                FFI_BAD_ARG
+            );
+        }
+
+        // gusset_submit (null handle, null header, null out_ticket, null status)
+        // SAFETY: null handle short-circuits before dereferencing other pointers.
+        unsafe {
+            let rc = gusset_submit(
+                ptr::null_mut(),
+                &header,
+                ptr::null(),
+                0,
+                0,
+                &mut ticket,
+                &mut st,
+            );
+            assert_bad_arg_status(rc, &mut st, "submit(null handle)");
+            let rc = gusset_submit(
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                &mut ticket,
+                &mut st,
+            );
+            assert_bad_arg_status(rc, &mut st, "submit(null header)");
+            let rc = gusset_submit(
+                ptr::null_mut(),
+                &header,
+                ptr::null(),
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(rc, FFI_BAD_ARG);
+        }
+
+        // gusset_take (null handle and null out pointers)
+        // SAFETY: null handle short-circuits before dereferencing other pointers.
+        unsafe {
+            let rc = gusset_take(
+                ptr::null_mut(),
+                1,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            );
+            assert_bad_arg_status(rc, &mut st, "take(null handle)");
+            let rc = gusset_take(
+                ptr::null_mut(),
+                1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(rc, FFI_BAD_ARG);
+        }
+
+        // gusset_cancel & gusset_cancel_all
+        // SAFETY: testing null handle guards.
+        unsafe {
+            let rc = gusset_cancel(ptr::null_mut(), 1, &mut st);
+            assert_bad_arg_status(rc, &mut st, "cancel(null handle)");
+            assert_eq!(
+                gusset_cancel(ptr::null_mut(), 1, ptr::null_mut()),
+                FFI_BAD_ARG
+            );
+
+            let rc = gusset_cancel_all(ptr::null_mut(), &mut st);
+            assert_bad_arg_status(rc, &mut st, "cancel_all(null handle)");
+            assert_eq!(
+                gusset_cancel_all(ptr::null_mut(), ptr::null_mut()),
+                FFI_BAD_ARG
+            );
+        }
+
+        // gusset_handle_ring & gusset_ring_release
+        // SAFETY: testing null handle and null ring guards.
+        unsafe {
+            let rc = gusset_handle_ring(
+                ptr::null_mut(),
+                &mut ring,
+                &mut shared,
+                &mut slots,
+                &mut capacity,
+                &mut st,
+            );
+            assert_bad_arg_status(rc, &mut st, "handle_ring(null handle)");
+            let rc = gusset_handle_ring(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(rc, FFI_BAD_ARG);
+            gusset_ring_release(ptr::null());
+        }
+
+        // gusset_buf_alloc & gusset_buf_free
+        // SAFETY: testing null handle guards.
+        unsafe {
+            let rc = gusset_buf_alloc(ptr::null_mut(), 64, &mut buf_id, &mut out_ptr, &mut st);
+            assert_bad_arg_status(rc, &mut st, "buf_alloc(null handle)");
+            let rc = gusset_buf_alloc(
+                ptr::null_mut(),
+                64,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(rc, FFI_BAD_ARG);
+
+            let rc = gusset_buf_free(ptr::null_mut(), 1, &mut st);
+            assert_bad_arg_status(rc, &mut st, "buf_free(null handle)");
+            assert_eq!(
+                gusset_buf_free(ptr::null_mut(), 1, ptr::null_mut()),
+                FFI_BAD_ARG
+            );
+        }
+
+        // gusset_status_free & gusset_drain_logs null guards
+        // SAFETY: testing documented null/zero guards.
+        unsafe {
+            gusset_status_free(ptr::null_mut());
+            let mut written = 99usize;
+            gusset_drain_logs(ptr::null_mut(), 0, &mut written);
+            assert_eq!(written, 0);
+            let mut buf = [0u8; 8];
+            gusset_drain_logs(buf.as_mut_ptr(), buf.len(), ptr::null_mut());
+        }
     }
 }

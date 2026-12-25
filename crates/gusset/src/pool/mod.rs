@@ -15,15 +15,17 @@ mod engine;
 mod lifecycle;
 pub mod queue;
 pub mod ring;
-mod sync;
+pub(crate) mod sync;
 pub mod sys;
 mod worker;
 
-pub use completion::{INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX};
-pub use diagnostic::{DIAG_MODE_ALLOCATED, diagnostic_dispatch};
+pub use completion::{
+    INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, RING_RECORD_MAX,
+};
+pub use diagnostic::{DIAG_MODE_ALLOCATED, DIAG_MODE_TYPED_ERROR, diagnostic_dispatch};
 pub use engine::{
     EngineFn, clear_engine_handlers, default_dispatch, has_engine_handler, register_engine,
-    set_engine_handler,
+    register_typed_engine, set_engine_handler, set_typed_engine_handler,
 };
 pub use lifecycle::{begin_shutdown, is_shutting_down, rearm, shutdown, total_in_flight};
 pub use worker::WORKER_STACK_SIZE;
@@ -54,8 +56,10 @@ use sys::RawBuffer;
 pub(crate) enum PoolError {
     /// A caller-supplied argument was refused: `FFI_BAD_ARG`.
     BadArg(String),
-    /// Anything else, including a state refusal (poisoned, closed, shutting
-    /// down) and an unknown buffer id: `FFI_ERR`.
+    /// The runtime is shutting down: `FFI_ERR` with `FFI_KIND_SHUTDOWN`.
+    ShuttingDown(String),
+    /// Anything else, including a state refusal (poisoned, closed) and an
+    /// unknown buffer id: `FFI_ERR` with `FFI_KIND_ENGINE`.
     Failed(String),
 }
 
@@ -69,7 +73,7 @@ impl PoolError {
     /// The message alone, which is all the `String`-returning forms report.
     fn into_message(self) -> String {
         match self {
-            Self::BadArg(msg) | Self::Failed(msg) => msg,
+            Self::BadArg(msg) | Self::ShuttingDown(msg) | Self::Failed(msg) => msg,
         }
     }
 }
@@ -177,6 +181,72 @@ impl From<u64> for JobOutput {
     }
 }
 
+/// Domain error returned by an engine handler.
+///
+/// Carries a caller-defined `domain_code` (`u32`, `0` for untyped `String`
+/// errors) and a UTF-8 `message`. Both reach the caller in `FfiStatus`, whose
+/// code is `FFI_ERR` whatever the `domain_code`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobError {
+    /// Caller-defined domain error code (`0` for untyped errors).
+    pub domain_code: u32,
+    /// UTF-8 error message (may be empty for code-only errors).
+    pub message: String,
+}
+
+impl JobError {
+    /// Constructs a `JobError` with a domain code and message.
+    pub fn new(domain_code: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain_code,
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a code-only `JobError` with an empty message.
+    pub fn code(domain_code: u32) -> Self {
+        Self {
+            domain_code,
+            message: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "domain error {}", self.domain_code)
+        } else if self.domain_code == 0 {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "[{}] {}", self.domain_code, self.message)
+        }
+    }
+}
+
+impl std::error::Error for JobError {}
+
+impl From<String> for JobError {
+    fn from(message: String) -> Self {
+        Self {
+            domain_code: 0,
+            message,
+        }
+    }
+}
+
+impl From<&str> for JobError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
+
+impl From<CancelReason> for JobError {
+    fn from(reason: CancelReason) -> Self {
+        Self::from(String::from(reason))
+    }
+}
+
 /// Result of job execution.
 #[derive(Debug)]
 pub enum JobResult {
@@ -185,7 +255,7 @@ pub enum JobResult {
     /// Succeeded with a Rust-owned buffer id (zero-copy egress, R16).
     Buffer(u64),
     /// Returned error.
-    Err(String),
+    Err(JobError),
     /// Panic caught by firewall with source location.
     Panic {
         /// Panic message string.
@@ -296,15 +366,20 @@ pub const MAX_BUFFER_BYTES: usize = sys::MAX_BUFFER_BYTES;
 /// a full pipe under the documented bounded-concurrency contract (I4, R11).
 pub const MAX_POOL_SIZE: usize = 1024;
 
-/// Tickets and buffer ids occupy the low 63 bits and start at 1.
+/// Tickets and buffer ids occupy the low 62 bits and start at 1. Bit 63 marks an
+/// inline result or an owned buffer; bit 62 of a record's ticket word is reserved
+/// for an inline error.
 ///
-/// Zero means "no buffer" on the submit header. A counter that wraps, or that
+/// Zero means "no buffer" on the submit header. Both bit 63
+/// (`TAKE_OWNED_FLAG` / `INLINE_RECORD_FLAG`) and bit 62 (an inline error)
+/// are reserved as wire flags, so ids stay strictly below `1 << 62` (~146,000
+/// years at a million submissions a second). A counter that wraps, or that
 /// advances while refusing, later reissues an id that is still live.
-const ID_CEILING: u64 = TAKE_OWNED_FLAG;
+const ID_CEILING: u64 = 1 << 62;
 
 /// Set on `gusset_take`'s buffer id when that id is the result's own buffer,
 /// which the caller frees once consumed (`GUSSET_TAKE_OWNED_FLAG`). Every id is
-/// below `ID_CEILING`, which is this bit, so the flag never collides.
+/// below `ID_CEILING`, so the flag never collides.
 pub const TAKE_OWNED_FLAG: u64 = 1 << 63;
 
 /// Ticket counter shared by every handle in the process.
@@ -314,8 +389,8 @@ pub const TAKE_OWNED_FLAG: u64 = 1 << 63;
 /// B with a ticket from handle A found B's own ticket of that number: B's
 /// result went to A's caller with a nil error, and B's real waiter then got
 /// `ErrUnknownTicket`. Unique tickets make a foreign ticket unknown everywhere
-/// but its own handle, which is what `ErrUnknownTicket` promises. 2^63 tickets
-/// is ~292,000 years at a million submissions a second.
+/// but its own handle, which is what `ErrUnknownTicket` promises. 2^62 tickets
+/// is ~146,000 years at a million submissions a second.
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 /// Buffer-id counter shared by every handle in the process.
@@ -535,7 +610,9 @@ impl Handle {
             return Err("handle is closed".to_string().into());
         }
         if is_shutting_down() {
-            return Err("gusset runtime is shutting down".to_string().into());
+            return Err(PoolError::ShuttingDown(
+                "gusset runtime is shutting down".to_string(),
+            ));
         }
 
         // Reject unknown flag bits instead of ignoring them, so a caller built
@@ -611,7 +688,9 @@ impl Handle {
             // this lock after `cancel_all` ran, must refuse here instead of
             // inserting a flag and enqueueing work after a clean drain.
             if is_shutting_down() {
-                return Err("gusset runtime is shutting down".to_string().into());
+                return Err(PoolError::ShuttingDown(
+                    "gusset runtime is shutting down".to_string(),
+                ));
             }
             flags.insert(ticket, Arc::clone(&cancel_flag));
         }

@@ -75,7 +75,10 @@ pub mod pool;
     any(target_os = "linux", target_os = "macos"),
     any(panic = "unwind", kani)
 ))]
-pub use alloc::{ALLOCATOR_API, AllocStats, BUFFER_ALIGN, BufferAlloc, Counting, get_alloc_stats};
+pub use alloc::{
+    ALLOCATOR_API, AllocStats, BUFFER_ALIGN, BufferAlloc, Counting, ExternalMemoryStats,
+    get_alloc_stats, host_live_bytes, set_external_memory_hook,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use continuation::{
     Continuation, ContinuationStore, TurnOutput, component_opcode, dispatch_framed,
@@ -90,7 +93,10 @@ pub use ffi::guard::{guard_ffi_init, guard_ffi_void};
     any(target_os = "linux", target_os = "macos"),
     any(panic = "unwind", kani)
 ))]
-pub use ffi::status::{FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus};
+pub use ffi::status::{
+    FFI_BAD_ARG, FFI_ERR, FFI_KIND_CANCELED, FFI_KIND_DEADLINE_EXCEEDED, FFI_KIND_ENGINE,
+    FFI_KIND_SHUTDOWN, FFI_KIND_SHUTDOWN_INCOMPLETE, FFI_OK, FFI_PANIC, FFI_POISONED, FfiStatus,
+};
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(panic = "unwind", kani)
@@ -105,4 +111,7 @@ pub use header::{CallHeader, CancelReason, JobContext};
     any(target_os = "linux", target_os = "macos"),
     any(panic = "unwind", kani)
 ))]
-pub use pool::{Handle, JobOutput, clear_engine_handlers, register_engine, set_engine_handler};
+pub use pool::{
+    Handle, JobError, JobOutput, clear_engine_handlers, register_engine, register_typed_engine,
+    set_engine_handler, set_typed_engine_handler,
+};
