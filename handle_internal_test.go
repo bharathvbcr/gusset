@@ -69,16 +69,16 @@ func TestTicketReaderParsesMixedRecordsAcrossShortReads(t *testing.T) {
 		}(stream)
 		tr := newTicketReader(r)
 		for i, wt := range wants {
-			ticket, data, inline, cancelTag, err := tr.next()
+			rec, err := tr.next()
 			if err != nil {
 				t.Fatalf("chunk %d record %d: %v", chunk, i, err)
 			}
-			if ticket != wt.ticket || inline != wt.inline || cancelTag != 0 || !bytes.Equal(data, wt.data) {
-				t.Fatalf("chunk %d record %d: got (%d, %q, %v, %#x), want (%d, %q, %v, 0)",
-					chunk, i, ticket, data, inline, cancelTag, wt.ticket, wt.data, wt.inline)
+			if rec.Ticket != wt.ticket || rec.Inline != wt.inline || rec.CancelTag != 0 || !bytes.Equal(rec.Data, wt.data) {
+				t.Fatalf("chunk %d record %d: got (%+v), want (%d, %q, %v)",
+					chunk, i, rec, wt.ticket, wt.data, wt.inline)
 			}
 		}
-		if _, _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatalf("chunk %d: expected EOF after the last record", chunk)
 		}
 		_ = r.Close()
@@ -99,7 +99,7 @@ func TestTicketReaderRejectsOversizedInlineLength(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = w.Close()
-	if _, _, _, _, err := newTicketReader(r).next(); err == nil {
+	if _, err := newTicketReader(r).next(); err == nil {
 		t.Fatal("oversized inline length was accepted")
 	}
 }
@@ -1049,7 +1049,7 @@ func TestDeliverAbandonedSkipsInlineCopyAndReleasesPermit(t *testing.T) {
 	s.mu.Lock()
 	s.semTickets[1001] = struct{}{}
 	s.mu.Unlock()
-	s.deliver(1001, callResult{data: buf}, 0, true)
+	s.deliver(1001, callResult{data: buf}, 0, slotTelemetry{}, true)
 	buf[0] = 'X'
 	got, err := h.Wait(context.Background(), 1001)
 	if err != nil || string(got) != "hello" {
@@ -1067,7 +1067,7 @@ func TestDeliverAbandonedSkipsInlineCopyAndReleasesPermit(t *testing.T) {
 		s.semTickets[1002] = struct{}{}
 		s.abandoned[1002] = struct{}{}
 		s.mu.Unlock()
-		s.deliver(1002, callResult{data: payload}, 0, true)
+		s.deliver(1002, callResult{data: payload}, 0, slotTelemetry{}, true)
 	})
 	if allocs != 0 {
 		t.Fatalf("abandoned inline deliver allocated %.2f allocs/op, want 0", allocs)
@@ -1138,7 +1138,7 @@ func TestWaitInternalFastPathSkipsCancelWhenResultReady(t *testing.T) {
 				_, inAbandoned := s.abandoned[ticket]
 				s.mu.Unlock()
 				if inPending || inAbandoned {
-					s.deliver(ticket, callResult{data: []byte("ok")}, 0, false)
+					s.deliver(ticket, callResult{data: []byte("ok")}, 0, slotTelemetry{}, false)
 					return
 				}
 				runtime.Gosched()

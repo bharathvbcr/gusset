@@ -50,32 +50,32 @@ func bareTicket(w uint64) []byte {
 // is stripped.)
 func TestTicketReaderRejectsImpossibleZeroTicket(t *testing.T) {
 	t.Run("pipe bare record", func(t *testing.T) {
-		if _, _, _, _, err := pipeReaderWith(t, bareTicket(0)).next(); err == nil {
+		if _, err := pipeReaderWith(t, bareTicket(0)).next(); err == nil {
 			t.Fatal("bare ticket 0 was accepted without a ring")
 		}
 	})
 	t.Run("pipe inline record", func(t *testing.T) {
-		if _, _, _, _, err := pipeReaderWith(t, inlineRecord(0, []byte("x"))).next(); err == nil {
+		if _, err := pipeReaderWith(t, inlineRecord(0, []byte("x"))).next(); err == nil {
 			t.Fatal("inline ticket 0 was accepted on the pipe")
 		}
 	})
 	t.Run("ring pipe inline record", func(t *testing.T) {
 		tr, _ := ringReaderWith(t, inlineRecord(0, []byte("x")), 0, 0)
 		tr.tokensOwed = 1
-		if _, _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatal("inline ticket 0 was accepted on the ring reader's overflow pipe")
 		}
 	})
 	t.Run("ring slot bare", func(t *testing.T) {
 		tr, slots := ringReaderWith(t, nil, 0, 0)
 		slots[0] = 1
-		if _, _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatal("ring slot with ticket 0 was accepted")
 		}
 	})
 	t.Run("ring slot inline", func(t *testing.T) {
 		tr, _ := ringReaderWith(t, nil, ffi.InlineRecordFlag, 0)
-		if _, _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatal("inline ring slot with ticket 0 was accepted")
 		}
 	})
@@ -84,17 +84,17 @@ func TestTicketReaderRejectsImpossibleZeroTicket(t *testing.T) {
 // A real inline record and a real bare ticket still pass.
 func TestTicketReaderAcceptsNonzeroTickets(t *testing.T) {
 	tr := pipeReaderWith(t, append(inlineRecord(7, []byte("ok")), bareTicket(9)...))
-	tk, data, inline, cancelTag, err := tr.next()
-	if err != nil || tk != 7 || !inline || cancelTag != 0 || string(data) != "ok" {
-		t.Fatalf("inline: got (%d, %q, %v, %#x, %v)", tk, data, inline, cancelTag, err)
+	rec, err := tr.next()
+	if err != nil || rec.Ticket != 7 || !rec.Inline || rec.CancelTag != 0 || string(rec.Data) != "ok" {
+		t.Fatalf("inline: got (%+v, %v)", rec, err)
 	}
-	if tk, _, inline, cancelTag, err = tr.next(); err != nil || tk != 9 || inline || cancelTag != 0 {
-		t.Fatalf("bare: got (%d, %v, %#x, %v)", tk, inline, cancelTag, err)
+	if rec, err = tr.next(); err != nil || rec.Ticket != 9 || rec.Inline || rec.CancelTag != 0 {
+		t.Fatalf("bare: got (%+v, %v)", rec, err)
 	}
 
 	rtr, _ := ringReaderWith(t, nil, 5|ffi.InlineRecordFlag, 2)
-	if tk, _, inline, cancelTag, err = rtr.next(); err != nil || tk != 5 || !inline || cancelTag != 0 {
-		t.Fatalf("ring slot: got (%d, %v, %#x, %v)", tk, inline, cancelTag, err)
+	if rec, err = rtr.next(); err != nil || rec.Ticket != 5 || !rec.Inline || rec.CancelTag != 0 {
+		t.Fatalf("ring slot: got (%+v, %v)", rec, err)
 	}
 }
 
@@ -104,9 +104,9 @@ func TestRingReaderConsumesZeroWakeToken(t *testing.T) {
 	stream := append(bareTicket(0), inlineRecord(4, []byte("y"))...)
 	tr, _ := ringReaderWith(t, stream, 0, 0)
 	tr.tokensOwed = 1
-	tk, data, inline, cancelTag, err := tr.next()
-	if err != nil || tk != 4 || !inline || cancelTag != 0 || string(data) != "y" {
-		t.Fatalf("got (%d, %q, %v, %#x, %v), want (4, \"y\", true, 0, nil)", tk, data, inline, cancelTag, err)
+	rec, err := tr.next()
+	if err != nil || rec.Ticket != 4 || !rec.Inline || rec.CancelTag != 0 || string(rec.Data) != "y" {
+		t.Fatalf("got (%+v, %v), want ticket=4 data=\"y\" inline=true cancelTag=0", rec, err)
 	}
 	if tr.tokensOwed != 0 {
 		t.Fatalf("tokensOwed = %d, want the token paid off", tr.tokensOwed)
@@ -137,44 +137,44 @@ func TestTicketReaderDecodesInlineCancelTags(t *testing.T) {
 		stream = append(stream, inlineCancelRecord(15, ffi.InlineCancelShutdown)...)
 
 		tr := pipeReaderWith(t, stream)
-		tk, data, inline, tag, err := tr.next()
-		if err != nil || tk != 11 || !inline || data != nil || tag != ffi.InlineCancelExplicit {
-			t.Fatalf("rec 0: got (%d, %q, %v, %#x, %v)", tk, data, inline, tag, err)
+		rec, err := tr.next()
+		if err != nil || rec.Ticket != 11 || !rec.Inline || rec.Data != nil || rec.CancelTag != ffi.InlineCancelExplicit {
+			t.Fatalf("rec 0: got (%+v, %v)", rec, err)
 		}
-		tk, data, inline, tag, err = tr.next()
-		if err != nil || tk != 12 || !inline || string(data) != "ok" || tag != 0 {
-			t.Fatalf("rec 1: got (%d, %q, %v, %#x, %v)", tk, data, inline, tag, err)
+		rec, err = tr.next()
+		if err != nil || rec.Ticket != 12 || !rec.Inline || string(rec.Data) != "ok" || rec.CancelTag != 0 {
+			t.Fatalf("rec 1: got (%+v, %v)", rec, err)
 		}
-		tk, data, inline, tag, err = tr.next()
-		if err != nil || tk != 13 || !inline || data != nil || tag != ffi.InlineCancelDeadline {
-			t.Fatalf("rec 2: got (%d, %q, %v, %#x, %v)", tk, data, inline, tag, err)
+		rec, err = tr.next()
+		if err != nil || rec.Ticket != 13 || !rec.Inline || rec.Data != nil || rec.CancelTag != ffi.InlineCancelDeadline {
+			t.Fatalf("rec 2: got (%+v, %v)", rec, err)
 		}
-		tk, data, inline, tag, err = tr.next()
-		if err != nil || tk != 14 || inline || data != nil || tag != 0 {
-			t.Fatalf("rec 3: got (%d, %q, %v, %#x, %v)", tk, data, inline, tag, err)
+		rec, err = tr.next()
+		if err != nil || rec.Ticket != 14 || rec.Inline || rec.Data != nil || rec.CancelTag != 0 {
+			t.Fatalf("rec 3: got (%+v, %v)", rec, err)
 		}
-		tk, data, inline, tag, err = tr.next()
-		if err != nil || tk != 15 || !inline || data != nil || tag != ffi.InlineCancelShutdown {
-			t.Fatalf("rec 4: got (%d, %q, %v, %#x, %v)", tk, data, inline, tag, err)
+		rec, err = tr.next()
+		if err != nil || rec.Ticket != 15 || !rec.Inline || rec.Data != nil || rec.CancelTag != ffi.InlineCancelShutdown {
+			t.Fatalf("rec 4: got (%+v, %v)", rec, err)
 		}
 	})
 
 	for _, tc := range tags {
 		t.Run("ring slot "+tc.name, func(t *testing.T) {
 			tr, _ := ringReaderWith(t, nil, 42|ffi.InlineRecordFlag, tc.tag)
-			tk, data, inline, tag, err := tr.next()
-			if err != nil || tk != 42 || !inline || data != nil || tag != tc.tag {
-				t.Fatalf("got (%d, %q, %v, %#x, %v), want (42, nil, true, %#x, nil)", tk, data, inline, tag, err, tc.tag)
+			rec, err := tr.next()
+			if err != nil || rec.Ticket != 42 || !rec.Inline || rec.Data != nil || rec.CancelTag != tc.tag {
+				t.Fatalf("got (%+v, %v), want ticket=42 inline=true data=nil cancelTag=%#x", rec, err, tc.tag)
 			}
 		})
 		t.Run("pipe zero ticket "+tc.name, func(t *testing.T) {
-			if _, _, _, _, err := pipeReaderWith(t, inlineCancelRecord(0, tc.tag)).next(); err == nil {
+			if _, err := pipeReaderWith(t, inlineCancelRecord(0, tc.tag)).next(); err == nil {
 				t.Fatalf("pipe accepted cancel tag %#x with ticket 0", tc.tag)
 			}
 		})
 		t.Run("ring zero ticket "+tc.name, func(t *testing.T) {
 			tr, _ := ringReaderWith(t, nil, ffi.InlineRecordFlag, tc.tag)
-			if _, _, _, _, err := tr.next(); err == nil {
+			if _, err := tr.next(); err == nil {
 				t.Fatalf("ring accepted cancel tag %#x with ticket 0", tc.tag)
 			}
 		})
@@ -182,11 +182,11 @@ func TestTicketReaderDecodesInlineCancelTags(t *testing.T) {
 
 	// Any other word 1 above InlineResultMax must still be rejected as corrupt.
 	for _, bad := range []uint64{uint64(ffi.InlineResultMax) + 1, 1 << 63, (1 << 63) | 4, ^uint64(0)} {
-		if _, _, _, _, err := pipeReaderWith(t, inlineCancelRecord(9, bad)).next(); err == nil {
+		if _, err := pipeReaderWith(t, inlineCancelRecord(9, bad)).next(); err == nil {
 			t.Fatalf("pipe accepted unknown word1 %#x", bad)
 		}
 		tr, _ := ringReaderWith(t, nil, 9|ffi.InlineRecordFlag, bad)
-		if _, _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatalf("ring accepted unknown word1 %#x", bad)
 		}
 	}

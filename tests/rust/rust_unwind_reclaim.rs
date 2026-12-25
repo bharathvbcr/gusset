@@ -80,7 +80,7 @@ fn open_handle() -> (*mut Handle, i32) {
     let mut handle: *mut Handle = ptr::null_mut();
     // SAFETY: `w` is a valid pipe write fd, `&mut handle` is writable, and null
     // status is permitted.
-    let code = unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) };
+    let code = unsafe { gusset_handle_open(1, w as usize, &mut handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK, "gusset_handle_open");
     assert!(!handle.is_null());
     (handle, r)

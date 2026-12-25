@@ -49,6 +49,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkGussetWaitBufferResultSize",
 	"bench:BenchmarkStats",
 	"bench:BenchmarkArea1",
+	"bench:BenchmarkArea1_ErrorPath",
 	"bench:BenchmarkSumSquares",
 	".:BenchmarkCallNoopBare",
 	".:BenchmarkCallNoopTraced",

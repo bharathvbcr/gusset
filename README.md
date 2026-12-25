@@ -153,7 +153,7 @@ sequenceDiagram
         Note over Pool: Runs under catch_unwind (I2) with explicit 8 MiB stack (I5)
         Pool->>Pool: ctx.check() (timeout & cancel flag)
         Pool->>Pool: Execute registered engine
-        Pool->>Ring: Publish completion record (inline when the success is ≤ 48 bytes)
+        Pool->>Ring: Publish completion record (inline when the success or error message is ≤ 48 bytes)
         opt Reader has parked
             Pool->>Pipe: Write one wake token (8 zero bytes)
         end
@@ -167,9 +167,9 @@ sequenceDiagram
         Reader->>Handle: Dispatch completion to ticket channel
     end
 
-    alt Small inline success
+    alt Small inline success or engine error
         Note over Handle: Bytes already in the record, so no gusset_take
-    else Larger result, error, or panic
+    else Larger result or error, cancellation, or panic
         Handle->>CGO: gusset_take(handle, ticket, &out, &len)
         Note over CGO: Result moved out exactly once
         CGO-->>Handle: Return result bytes
@@ -295,7 +295,7 @@ Gusset exports strictly 17 C ABI functions from `libgusset.a` (enforced by `test
 - `gusset_abi_fields(offsets, sizes, cap)`: Named-field offsets and sizes of all `#[repr(C)]` types.
 - `gusset_init()`: Global runtime initialization and panic hook installation.
 - `gusset_shutdown(drain_ms)`: Graceful shutdown and worker drain.
-- `gusset_handle_open(pool_size, pipe_write_fd, out_handle, status)`: Opens bounded worker pool.
+- `gusset_handle_open(pool_size, wake_handle, out_handle, status)`: Opens bounded worker pool.
 - `gusset_handle_close(handle, status)`: Closes handle, cancels tasks, and closes write fd.
 - `gusset_handle_ring(handle, out_ring, out_shared, out_slots, out_capacity, status)`: Attaches the completion ring. Optional for a C host; `Open` calls it. The ring outlives `gusset_handle_close`.
 - `gusset_ring_release(ring)`: Drops the reader's reference to that ring.
@@ -324,7 +324,7 @@ Gusset exports strictly 17 C ABI functions from `libgusset.a` (enforced by `test
 - `gusset.Threads() int64`
 - `gusset.DrainLogs(buf []byte) int`
 
-Options (not entry points): `WithPoolSize`, `WithDiagnosticEngine`, `WithOpcode` (or `ContextWithOpcode` per call; any integer kind is accepted), and `WithBufferBudget`, which caps live `NewBuffer` bytes per handle (a negative budget is refused by `Open`; 0 means unlimited) so a missing `Free` becomes `ErrBufferBudget` instead of an OOM the Go GC cannot see coming. Errors to match with `errors.Is`: `ErrClosed` (any call after `Close`, and a waiter whose ticket `Close` or the completion reader ended; the texts "gusset: handle is closed" and "gusset: handle closed" are unchanged), `ErrPanic`, `ErrPoisoned`, `ErrUnknownTicket`, `ErrTicketBusy`, `ErrBufferBudget`, `ErrShutdown` (work cancelled by or refused after `Shutdown`, distinct from `context.Canceled`) and `ErrShutdownIncomplete` (drain budget expired).
+Options (not entry points): `WithPoolSize`, `WithDiagnosticEngine`, `WithOpcode` (or `ContextWithOpcode` per call; any integer kind is accepted), and `WithBufferBudget`, which caps live `NewBuffer` bytes per handle (a negative budget is refused by `Open`; 0 means unlimited) so a missing `Free` becomes `ErrBufferBudget` instead of an OOM the Go GC cannot see coming. `WithCallObserver` hands a callback one `CallStats` per completed call: time queued and time running in Rust, time waiting to be admitted, the outcome and the handle's gauges. Errors to match with `errors.Is`: `ErrClosed` (any call after `Close`, and a waiter whose ticket `Close` or the completion reader ended; the texts "gusset: handle is closed" and "gusset: handle closed" are unchanged), `ErrPanic`, `ErrPoisoned`, `ErrUnknownTicket`, `ErrTicketBusy`, `ErrBufferBudget`, `ErrShutdown` (work cancelled by or refused after `Shutdown`, distinct from `context.Canceled`) and `ErrShutdownIncomplete` (drain budget expired).
 
 A context deadline bounds **the caller**, not the work. `Call` and `Wait` return
 `ctx.Err()` when the context expires, whatever the engine is doing; the pool
@@ -333,12 +333,12 @@ work never exceeds the pool size. Cancellation itself is cooperative — an engi
 that never calls `JobContext::check` keeps running until it is done, and the only
 thing that changes is that nobody is blocked on it.
 
-### 4 Boundary `#[repr(C)]` Types (ABI Version 2)
+### 4 Boundary `#[repr(C)]` Types (ABI Version 3)
 At startup, `gusset_abi_layout` exports the memory layout of the four types in the ABI manifest (`CallHeader`, `FfiStatus`, `AbiLayout`, `AllocStats`). Go's `init()` checks them against both compiled-in constants and cgo's compiled struct layouts. `gusset_abi_fields` exports the offset and size of every named field of those structs; Go checks that against cgo `unsafe.Offsetof` and `unsafe.Sizeof`. Size and alignment stay the same when two equal-width fields trade places, so the field table is the check that catches it. The table is its own export: `AbiLayout` stays 36 bytes, which is what an ABI version 2 caller allocates.
 - `CallHeader` (40 bytes, align 8): Relative `timeout_ns` (uint64), OpenTelemetry `trace_id` (16 bytes), `span_id` (8 bytes), `flags` (uint32), `reserved` (uint32).
-- `FfiStatus` (48 bytes, align 8): Status code (i32), message pointer (`*mut u8`) and length (`usize`), file pointer (`*const u8`) and length (`usize`), line (u32).
-- `AbiLayout` (36 bytes, align 4): ABI version (`2`), array of 4 sizes (`[u32; 4]`), array of 4 alignments (`[u32; 4]`).
-- `AllocStats` (24 bytes, align 8): Non-allocating allocator accounting with `live_bytes` (u64), `peak_bytes` (u64), and `alloc_count` (u64).
+- `FfiStatus` (48 bytes, align 8): Status code (i32), runtime error kind (u32), message pointer (`*mut u8`) and length (`usize`), file pointer (`*const u8`) and length (`usize`), line (u32), engine error code (u32).
+- `AbiLayout` (36 bytes, align 4): ABI version (`3`), array of 4 sizes (`[u32; 4]`), array of 4 alignments (`[u32; 4]`).
+- `AllocStats` (40 bytes, align 8): Non-allocating allocator accounting with `live_bytes`, `peak_bytes` and `alloc_count`, plus what engines report about device memory in `device_live_bytes` and `unified_device_bytes` (all u64).
 
 ---
 

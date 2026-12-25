@@ -49,17 +49,19 @@ import (
 
 // fuzzRecord is one completion as the reader should report it.
 type fuzzRecord struct {
-	ticket    uint64
-	data      []byte
-	inline    bool
-	cancelTag uint64
+	ticket     uint64
+	data       []byte
+	domainCode uint32
+	cancelTag  uint64
+	inline     bool
+	isErr      bool
 }
 
 func (r fuzzRecord) String() string {
 	if r.cancelTag != 0 {
 		return fmt.Sprintf("{t=%#x inline=%v cancelTag=%#x}", r.ticket, r.inline, r.cancelTag)
 	}
-	return fmt.Sprintf("{t=%#x inline=%v data=%x}", r.ticket, r.inline, r.data)
+	return fmt.Sprintf("{t=%#x inline=%v err=%v domain=%d data=%x}", r.ticket, r.inline, r.isErr, r.domainCode, r.data)
 }
 
 type oracleEnd int
@@ -81,7 +83,7 @@ func oracleParse(b []byte) ([]fuzzRecord, oracleEnd) {
 		// Ticket 0 is not a completion without a ring (tickets start at 1); the
 		// reader refuses it once the whole record is buffered.
 		if w&ffi.InlineRecordFlag == 0 {
-			if w == 0 {
+			if w == 0 || w&ffi.InlineErrorFlag != 0 {
 				return out, endCorrupt
 			}
 			out = append(out, fuzzRecord{ticket: w})
@@ -91,18 +93,27 @@ func oracleParse(b []byte) ([]fuzzRecord, oracleEnd) {
 		if len(b) < 16 {
 			return out, endEOF
 		}
-		n := binary.NativeEndian.Uint64(b[8:])
-		if isInlineCancelTag(n) {
-			if w&^ffi.InlineRecordFlag == 0 {
+		isErr := w&ffi.InlineErrorFlag != 0
+		word1 := binary.NativeEndian.Uint64(b[8:])
+		var n uint64
+		var domainCode uint32
+		if isErr {
+			domainCode = uint32(word1 >> 32)
+			n = word1 & 0xFFFFFFFF
+		} else if isInlineCancelTag(word1) {
+			ticket := w &^ ffi.InlineRecordFlag
+			if ticket == 0 {
 				return out, endCorrupt
 			}
 			out = append(out, fuzzRecord{
-				ticket:    w &^ ffi.InlineRecordFlag,
+				ticket:    ticket,
 				inline:    true,
-				cancelTag: n,
+				cancelTag: word1,
 			})
 			b = b[16:]
 			continue
+		} else {
+			n = word1
 		}
 		if n > uint64(ffi.InlineResultMax) {
 			return out, endCorrupt
@@ -111,29 +122,39 @@ func oracleParse(b []byte) ([]fuzzRecord, oracleEnd) {
 		if len(b) < size {
 			return out, endEOF
 		}
-		if w&^ffi.InlineRecordFlag == 0 {
+		ticket := w &^ (ffi.InlineRecordFlag | ffi.InlineErrorFlag)
+		if ticket == 0 {
 			return out, endCorrupt
 		}
 		out = append(out, fuzzRecord{
-			ticket: w &^ ffi.InlineRecordFlag,
-			data:   append([]byte{}, b[16:16+n]...),
-			inline: true,
+			ticket:     ticket,
+			data:       append([]byte{}, b[16:16+n]...),
+			domainCode: domainCode,
+			inline:     true,
+			isErr:      isErr,
 		})
 		b = b[size:]
 	}
 }
 
-// encodeRecord writes one record exactly as pool::inline_record (or a bare
-// ticket) lays it out.
+// encodeRecord writes one record exactly as pool::inline_record /
+// pool::inline_error_record (or a bare ticket) lays it out.
 func encodeRecord(r fuzzRecord) []byte {
 	if !r.inline {
 		return binary.NativeEndian.AppendUint64(nil, r.ticket)
 	}
-	out := binary.NativeEndian.AppendUint64(nil, r.ticket|ffi.InlineRecordFlag)
+	word0 := r.ticket | ffi.InlineRecordFlag
 	if r.cancelTag != 0 {
+		out := binary.NativeEndian.AppendUint64(nil, word0)
 		return binary.NativeEndian.AppendUint64(out, r.cancelTag)
 	}
-	out = binary.NativeEndian.AppendUint64(out, uint64(len(r.data)))
+	word1 := uint64(len(r.data))
+	if r.isErr {
+		word0 |= ffi.InlineErrorFlag
+		word1 = (uint64(r.domainCode) << 32) | uint64(len(r.data))
+	}
+	out := binary.NativeEndian.AppendUint64(nil, word0)
+	out = binary.NativeEndian.AppendUint64(out, word1)
 	out = append(out, r.data...)
 	for len(out)%8 != 0 {
 		out = append(out, 0)
@@ -268,30 +289,36 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 	defer close(stop)
 	go func() {
 		for i := 0; ; i++ {
-			tk, d, in, tag, err := tr.next()
+			crec, err := tr.next()
 			if err != nil {
 				steps <- step{err: err}
 				return
 			}
-			if len(d) > ffi.InlineResultMax {
-				steps <- step{err: fmt.Errorf("record of %d bytes > InlineResultMax", len(d))}
+			if len(crec.Data) > ffi.InlineResultMax {
+				steps <- step{err: fmt.Errorf("record of %d bytes > InlineResultMax", len(crec.Data))}
 				return
 			}
-			if !in && d != nil {
-				steps <- step{err: fmt.Errorf("bare ticket %#x carried %d bytes", tk, len(d))}
+			if !crec.Inline && crec.Data != nil {
+				steps <- step{err: fmt.Errorf("bare ticket %#x carried %d bytes", crec.Ticket, len(crec.Data))}
 				return
 			}
-			if tag != 0 && (!in || len(d) != 0 || !isInlineCancelTag(tag)) {
-				steps <- step{err: fmt.Errorf("ticket %#x invalid cancelTag %#x (inline=%v len=%d)", tk, tag, in, len(d))}
+			if crec.CancelTag != 0 && (!crec.Inline || crec.IsErr || len(crec.Data) != 0 || !isInlineCancelTag(crec.CancelTag)) {
+				steps <- step{err: fmt.Errorf("ticket %#x invalid cancelTag %#x (inline=%v isErr=%v len=%d)", crec.Ticket, crec.CancelTag, crec.Inline, crec.IsErr, len(crec.Data))}
 				return
 			}
 			if tr.start < 0 || tr.start > tr.end || tr.end > len(tr.buf) {
 				steps <- step{err: fmt.Errorf("reader cursor out of range: start %d end %d", tr.start, tr.end)}
 				return
 			}
-			rec := fuzzRecord{ticket: tk, inline: in, cancelTag: tag}
-			if in && tag == 0 {
-				rec.data = append([]byte{}, d...)
+			rec := fuzzRecord{
+				ticket:     crec.Ticket,
+				domainCode: crec.DomainCode,
+				cancelTag:  crec.CancelTag,
+				inline:     crec.Inline,
+				isErr:      crec.IsErr,
+			}
+			if crec.Inline && crec.CancelTag == 0 {
+				rec.data = append([]byte{}, crec.Data...)
 			}
 			select {
 			case steps <- step{rec: rec}:
@@ -324,7 +351,7 @@ func sameRecords(a, b []fuzzRecord) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].ticket != b[i].ticket || a[i].inline != b[i].inline || a[i].cancelTag != b[i].cancelTag || !bytes.Equal(a[i].data, b[i].data) {
+		if a[i].ticket != b[i].ticket || a[i].inline != b[i].inline || a[i].isErr != b[i].isErr || a[i].domainCode != b[i].domainCode || a[i].cancelTag != b[i].cancelTag || !bytes.Equal(a[i].data, b[i].data) {
 			return false
 		}
 	}
@@ -403,7 +430,7 @@ func recordsFromFuzz(b []byte) []fuzzRecord {
 		copy(tb[:7], b[1:8])
 		b = b[8:]
 		// A ticket is never 0: tickets start at 1 and the reader refuses 0.
-		rec := fuzzRecord{ticket: max(1, binary.LittleEndian.Uint64(tb[:])&^ffi.InlineRecordFlag)}
+		rec := fuzzRecord{ticket: max(1, binary.LittleEndian.Uint64(tb[:])&^(ffi.InlineRecordFlag|ffi.InlineErrorFlag))}
 		switch kind & 3 {
 		case 1:
 			rec.inline = true
@@ -496,8 +523,9 @@ func (fr *fzFakeRing) tryPublish(record []byte) bool {
 		switch d := int64(seq - pos); {
 		case d == 0:
 			if atomic.CompareAndSwapUint64(tail, pos, pos+1) {
+				rec := base + uint64(ffi.RingSlotOffRecord)/8
 				for i := 0; i < len(record)/8; i++ {
-					atomic.StoreUint64(&fr.slots[base+1+uint64(i)], binary.NativeEndian.Uint64(record[i*8:]))
+					atomic.StoreUint64(&fr.slots[rec+uint64(i)], binary.NativeEndian.Uint64(record[i*8:]))
 				}
 				atomic.StoreUint64(&fr.slots[base], pos+1)
 				return true
@@ -694,8 +722,8 @@ func FuzzTicketReaderRustRing(f *testing.F) {
 			}
 			ch := make(chan res, 1)
 			go func() {
-				tk, d, in, _, err := tr.next()
-				ch <- res{tk: tk, d: append([]byte{}, d...), in: in, err: err}
+				crec, err := tr.next()
+				ch <- res{tk: crec.Ticket, d: append([]byte{}, crec.Data...), in: crec.Inline, err: err}
 			}()
 			var got res
 			select {
@@ -798,7 +826,7 @@ func FuzzTicketReaderPipeBytes(f *testing.F) {
 		_ = r.SetReadDeadline(time.Now().Add(10 * time.Second))
 		records := 0
 		for {
-			_, data, inline, _, err := tr.next()
+			crec, err := tr.next()
 			if err != nil {
 				break
 			}
@@ -806,11 +834,11 @@ func FuzzTicketReaderPipeBytes(f *testing.F) {
 			if records > len(stream)/8 {
 				t.Fatalf("%d records from %d bytes: a record is at least 8", records, len(stream))
 			}
-			if !inline && data != nil {
+			if !crec.Inline && crec.Data != nil {
 				t.Fatal("a bare ticket carried data")
 			}
-			if len(data) > ffi.InlineResultMax {
-				t.Fatalf("inline data of %d bytes passed the parser", len(data))
+			if len(crec.Data) > ffi.InlineResultMax {
+				t.Fatalf("inline data of %d bytes passed the parser", len(crec.Data))
 			}
 		}
 	})
@@ -853,16 +881,28 @@ func FuzzRingSlotDecode(f *testing.F) {
 		if err := tr.attachRing(ring); err != nil {
 			t.Fatal(err)
 		}
-		ticket, got, inline, cancelTag, err := tr.next()
+		crec, err := tr.next()
 		isInline := w0&ffi.InlineRecordFlag != 0
-		isCancel := isInline && isInlineCancelTag(n)
-		if isInline && !isCancel && n > uint64(ffi.InlineResultMax) {
+		isErr := isInline && w0&ffi.InlineErrorFlag != 0
+		isCancel := isInline && !isErr && isInlineCancelTag(n)
+		if !isInline && w0&ffi.InlineErrorFlag != 0 {
 			if err == nil {
-				t.Fatalf("length %d accepted", n)
+				t.Fatalf("bare ticket with error flag accepted from word %#x", w0)
 			}
 			return
 		}
-		if w0&^ffi.InlineRecordFlag == 0 {
+		wantLen := n
+		if isErr {
+			wantLen = n & 0xFFFFFFFF
+		}
+		if isInline && !isCancel && wantLen > uint64(ffi.InlineResultMax) {
+			if err == nil {
+				t.Fatalf("length %d accepted", wantLen)
+			}
+			return
+		}
+		wantTicket := w0 &^ (ffi.InlineRecordFlag | ffi.InlineErrorFlag)
+		if wantTicket == 0 {
 			// Tickets start at 1 and a ring slot never carries a wake token.
 			if err == nil {
 				t.Fatalf("ticket 0 accepted from word %#x", w0)
@@ -872,19 +912,22 @@ func FuzzRingSlotDecode(f *testing.F) {
 		if err != nil {
 			t.Fatalf("valid slot refused: %v", err)
 		}
-		if inline != isInline || ticket != w0&^ffi.InlineRecordFlag {
-			t.Fatalf("got ticket %d inline %v from word %#x", ticket, inline, w0)
+		if crec.Inline != isInline || crec.IsErr != isErr || crec.Ticket != wantTicket {
+			t.Fatalf("got %+v from word %#x", crec, w0)
 		}
 		if isCancel {
-			if cancelTag != n || len(got) != 0 {
-				t.Fatalf("cancel tag got (%#x, len %d), want (%#x, 0)", cancelTag, len(got), n)
+			if crec.CancelTag != n || len(crec.Data) != 0 {
+				t.Fatalf("cancel tag got (%#x, len %d), want (%#x, 0)", crec.CancelTag, len(crec.Data), n)
 			}
 		} else {
-			if cancelTag != 0 {
-				t.Fatalf("unexpected cancelTag %#x for non-cancel slot", cancelTag)
+			if crec.CancelTag != 0 {
+				t.Fatalf("unexpected cancelTag %#x for non-cancel slot", crec.CancelTag)
 			}
-			if inline && string(got) != string(payload[:n]) {
-				t.Fatalf("data %q, want %q", got, payload[:n])
+			if isErr && crec.DomainCode != uint32(n>>32) {
+				t.Fatalf("domainCode %d, want %d", crec.DomainCode, uint32(n>>32))
+			}
+			if crec.Inline && string(crec.Data) != string(payload[:wantLen]) {
+				t.Fatalf("data %q, want %q", crec.Data, payload[:wantLen])
 			}
 		}
 		if slots[0] != 2 || tr.head != 1 {

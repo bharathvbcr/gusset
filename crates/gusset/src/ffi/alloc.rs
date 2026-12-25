@@ -1,8 +1,9 @@
 //! Allocator accounting wrapper and stats export (R4).
 #![allow(unsafe_code)]
 
+use static_assertions::{assert_eq_align, assert_eq_size, const_assert_eq};
 use std::alloc::{GlobalAlloc, Layout};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use std::alloc::{AllocError, Allocator, Global, System};
 use std::ptr::NonNull;
@@ -22,6 +23,18 @@ pub const ALLOCATOR_API: bool = true;
 /// caller may rely on 64-byte alignment whichever path produced the buffer.
 pub const BUFFER_ALIGN: usize = 64;
 
+/// What an engine's memory hook reports: memory no Rust allocator sees, such as
+/// a Metal heap or Vulkan allocations (see [`set_external_memory_hook`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalMemoryStats {
+    /// Bytes live in device memory, unified memory included.
+    pub device_live_bytes: usize,
+    /// The part of `device_live_bytes` that shares physical RAM with the host.
+    /// Leave out anything a Rust allocator already counts, such as a staging
+    /// buffer: `AdviseMemoryLimit` subtracts this and the host bytes both.
+    pub unified_device_bytes: usize,
+}
+
 /// Global allocator statistics for cross-language memory management.
 ///
 /// Each field saturates: once it reaches `i64::MAX` (`usize::MAX / 2`) it reads
@@ -30,13 +43,41 @@ pub const BUFFER_ALIGN: usize = 64;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AllocStats {
-    /// Currently allocated bytes across the Rust runtime.
+    /// Currently allocated bytes across the Rust runtime (host heap + Gusset buffers).
     pub live_bytes: usize,
-    /// Peak allocated bytes since process start.
+    /// Peak allocated bytes since process start (host heap + Gusset buffers).
     pub peak_bytes: usize,
     /// Total number of allocations made.
     pub alloc_count: usize,
+    /// Bytes engines report as live in device memory, which no allocator sees
+    /// (see [`set_external_memory_hook`]). Includes `unified_device_bytes`.
+    pub device_live_bytes: usize,
+    /// The part of `device_live_bytes` that shares physical RAM with the host
+    /// (Apple Silicon, integrated GPUs).
+    pub unified_device_bytes: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+assert_eq_size!(AllocStats, [u8; 40]);
+assert_eq_size!(AllocStats, [usize; 5]);
+assert_eq_align!(AllocStats, usize);
+const_assert_eq!(std::mem::offset_of!(AllocStats, live_bytes), 0);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, peak_bytes),
+    std::mem::size_of::<usize>()
+);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, alloc_count),
+    2 * std::mem::size_of::<usize>()
+);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, device_live_bytes),
+    3 * std::mem::size_of::<usize>()
+);
+const_assert_eq!(
+    std::mem::offset_of!(AllocStats, unified_device_bytes),
+    4 * std::mem::size_of::<usize>()
+);
 
 /// A value that owns its cache lines, so nothing else shares one with it.
 ///
@@ -237,13 +278,16 @@ impl Counters {
     }
 
     /// Three independent loads (see the type's docs on what that does and does
-    /// not promise), each reported as [`reported`] does.
+    /// not promise), each reported as [`reported`] does. External device fields
+    /// are populated by [`get_alloc_stats`].
     #[inline]
     fn snapshot(&self) -> AllocStats {
         AllocStats {
             live_bytes: reported(self.hot.live.load(Ordering::Relaxed)),
             peak_bytes: reported(self.peak.load(Ordering::Relaxed)),
             alloc_count: reported(self.hot.count.load(Ordering::Relaxed)),
+            device_live_bytes: 0,
+            unified_device_bytes: 0,
         }
     }
 }
@@ -633,15 +677,83 @@ impl BufferAlloc {
     }
 }
 
-/// Returns current allocator statistics without performing any allocations.
+/// The registered hook, a `fn() -> ExternalMemoryStats`, or null for none. An
+/// `AtomicPtr` so that installing and reading it neither lock nor allocate.
+static EXTERNAL_MEMORY_HOOK: Padded<AtomicPtr<()>> =
+    Padded::new(AtomicPtr::new(std::ptr::null_mut()));
+
+/// Installs the process-wide hook that reports device memory, or removes it with
+/// `None`, and returns the hook that was there.
 ///
-/// The three fields are read one after another, not as one atomic snapshot, so
+/// There is one hook for the process, so an engine that finds another installed
+/// should call it and add its figures. It runs inside every [`get_alloc_stats`],
+/// on the calling thread: return a counter the engine already keeps rather than
+/// asking the driver. A hook that panics is reported in the log and counts as
+/// zero device bytes for that read.
+///
+/// A `GlobalAlloc` wrapper that checks a ceiling must use [`host_live_bytes`],
+/// which never calls the hook.
+pub fn set_external_memory_hook(
+    hook: Option<fn() -> ExternalMemoryStats>,
+) -> Option<fn() -> ExternalMemoryStats> {
+    let new = hook.map_or(std::ptr::null_mut(), |f| f as *mut ());
+    let prev = EXTERNAL_MEMORY_HOOK.swap(new, Ordering::AcqRel);
+    if prev.is_null() {
+        return None;
+    }
+    // SAFETY: only this function writes the static, and it stores null or a
+    // valid `fn() -> ExternalMemoryStats`.
+    Some(unsafe { std::mem::transmute::<*mut (), fn() -> ExternalMemoryStats>(prev) })
+}
+
+/// Runs the hook behind a firewall of its own, so its panic neither crosses the
+/// C boundary nor costs the caller the host counters.
+#[cold]
+#[inline(never)]
+fn call_external_memory_hook(ptr: *mut ()) -> ExternalMemoryStats {
+    // SAFETY: `ptr` is non-null and came from `EXTERNAL_MEMORY_HOOK`, which
+    // holds only what `set_external_memory_hook` stored.
+    let hook = unsafe { std::mem::transmute::<*mut (), fn() -> ExternalMemoryStats>(ptr) };
+    match std::panic::catch_unwind(hook) {
+        Ok(ext) => ExternalMemoryStats {
+            device_live_bytes: reported(ext.device_live_bytes),
+            unified_device_bytes: reported(ext.unified_device_bytes.min(ext.device_live_bytes)),
+        },
+        Err(payload) => {
+            crate::ffi::guard::drop_panic_payload(payload);
+            crate::ffi::log_event(
+                "gusset: the external memory hook panicked; this read reports zero device bytes",
+            );
+            ExternalMemoryStats::default()
+        }
+    }
+}
+
+/// Live bytes on the Rust host heap: one atomic load, no hook and no
+/// allocation, so a `GlobalAlloc` wrapper may call it.
+#[inline]
+pub fn host_live_bytes() -> usize {
+    reported(COUNTERS.hot.live.load(Ordering::Relaxed))
+}
+
+/// Returns current allocator statistics. Gusset itself allocates nothing here,
+/// but an external memory hook, if one is installed, runs.
+///
+/// The host fields are read one after another, not as one atomic snapshot, so
 /// under concurrent allocation they can describe slightly different moments (and
 /// `peak_bytes` can briefly trail `live_bytes`). Each field is exact until it
-/// saturates and then reads `usize::MAX`.
+/// saturates and then reads `usize::MAX`. The device fields are what the hook
+/// set by [`set_external_memory_hook`] returned, or zero without one.
 #[inline]
 pub fn get_alloc_stats() -> AllocStats {
-    COUNTERS.snapshot()
+    let mut stats = COUNTERS.snapshot();
+    let hook = EXTERNAL_MEMORY_HOOK.load(Ordering::Acquire);
+    if !hook.is_null() {
+        let ext = call_external_memory_hook(hook);
+        stats.device_live_bytes = ext.device_live_bytes;
+        stats.unified_device_bytes = ext.unified_device_bytes;
+    }
+    stats
 }
 
 /// Counts `size` bytes of Gusset buffer memory. Always counted here.
@@ -672,11 +784,28 @@ pub fn count_buffer_dealloc(size: usize) {
 mod tests {
     use super::*;
 
+    /// Serializes tests that assert deltas on the process-wide `COUNTERS` or
+    /// flip `COUNTING_ACTIVE`.
+    static GLOBAL_ALLOC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Restores `COUNTING_ACTIVE` on drop so a direct `GlobalAlloc` test on
+    /// `Counting::new(System)` does not leave the flag flipped for sibling tests.
+    struct RestoreCountingActive(bool);
+
+    impl Drop for RestoreCountingActive {
+        fn drop(&mut self) {
+            COUNTING_ACTIVE.store(self.0, Ordering::Relaxed);
+        }
+    }
+
     /// One test, not four: the counters are process globals, so parallel tests in
     /// this binary would read each other's deltas. Everything here is expressed as a
     /// delta for the same reason.
     #[test]
     fn accounting_is_balanced_saturating_and_peak_monotonic() {
+        let _guard = GLOBAL_ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Gusset installs no global allocator (DECISIONS 2026-09-20); the
         // adopter does. A library that installed one would count every heap
         // allocation in this binary under the deltas below.
@@ -804,7 +933,81 @@ mod tests {
              live total and the count are written on"
         );
         // The C ABI struct is untouched by any of this.
-        assert_eq!(size_of::<AllocStats>(), 3 * size_of::<usize>());
+        assert_eq!(size_of::<AllocStats>(), 5 * size_of::<usize>());
+    }
+
+    /// The hook is process-wide, so the tests that install one take turns.
+    static HOOK_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `get_alloc_stats` with `hook` installed, and the hook before it restored.
+    fn stats_with(hook: fn() -> ExternalMemoryStats) -> AllocStats {
+        let prev = set_external_memory_hook(Some(hook));
+        let st = get_alloc_stats();
+        assert_eq!(
+            set_external_memory_hook(prev).map(|f| f as usize),
+            Some(hook as usize),
+            "replacing a hook must return it"
+        );
+        st
+    }
+
+    #[test]
+    fn external_memory_hook_reports_clamps_and_saturates() {
+        let _turn = HOOK_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let device = |st: AllocStats| (st.device_live_bytes, st.unified_device_bytes);
+
+        assert_eq!(
+            device(get_alloc_stats()),
+            (0, 0),
+            "no hook, no device bytes"
+        );
+        let st = stats_with(|| ExternalMemoryStats {
+            device_live_bytes: 64 << 20,
+            unified_device_bytes: 48 << 20,
+        });
+        assert_eq!(device(st), (64 << 20, 48 << 20));
+        // Unified memory is part of the device total, so it cannot exceed it.
+        let st = stats_with(|| ExternalMemoryStats {
+            device_live_bytes: 16 << 20,
+            unified_device_bytes: 32 << 20,
+        });
+        assert_eq!(device(st), (16 << 20, 16 << 20));
+        let st = stats_with(|| ExternalMemoryStats {
+            device_live_bytes: usize::MAX,
+            unified_device_bytes: usize::MAX,
+        });
+        assert_eq!(device(st), (usize::MAX, usize::MAX));
+        assert_eq!(device(get_alloc_stats()), (0, 0), "clearing the hook");
+    }
+
+    #[test]
+    fn external_memory_hook_panic_is_contained_and_keeps_the_host_counters() {
+        let _turn = HOOK_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // Peak never falls, so a nonzero one here must survive the panic. A
+        // guard around the whole read would return zeroed stats instead.
+        count_buffer_alloc(1);
+        count_buffer_dealloc(1);
+        let st = stats_with(|| panic!("injected external memory hook failure (test)"));
+        assert_ne!(st.peak_bytes, 0, "the host counters were lost");
+        assert_eq!((st.device_live_bytes, st.unified_device_bytes), (0, 0));
+    }
+
+    #[test]
+    fn host_live_bytes_never_calls_the_hook() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let _turn = HOOK_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = set_external_memory_hook(Some(|| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            ExternalMemoryStats::default()
+        }));
+        let _ = host_live_bytes();
+        let after_host = CALLS.load(Ordering::Relaxed);
+        let _ = get_alloc_stats();
+        let after_stats = CALLS.load(Ordering::Relaxed);
+        set_external_memory_hook(prev);
+        assert_eq!(after_host, 0, "an allocator may call host_live_bytes");
+        assert_ne!(after_stats, 0, "the hook was never installed");
     }
 
     #[test]
@@ -995,5 +1198,206 @@ mod tests {
             "stored {stored}: must stop within the adds already in flight of the bound"
         );
         assert_eq!(c.snapshot().alloc_count, usize::MAX);
+    }
+
+    #[test]
+    fn counting_global_alloc_methods_and_realloc() {
+        let _guard = GLOBAL_ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _restore = RestoreCountingActive(COUNTING_ACTIVE.load(Ordering::Relaxed));
+
+        let alloc = Counting::new(System);
+        let layout_a = match Layout::from_size_align(64, 16) {
+            Ok(l) => l,
+            Err(e) => panic!("invalid layout: {e}"),
+        };
+
+        let before = get_alloc_stats();
+
+        // GlobalAlloc::alloc + write + GlobalAlloc::realloc (grow, equal, shrink) + dealloc
+        // SAFETY: layout_a is non-zero; every pointer returned is checked non-null
+        // and deallocated with its matching layout.
+        unsafe {
+            let p = GlobalAlloc::alloc(&alloc, layout_a);
+            assert!(!p.is_null(), "GlobalAlloc::alloc returned null");
+            assert!(
+                counting_is_active(),
+                "GlobalAlloc::alloc must mark counting active"
+            );
+            std::ptr::write_bytes(p, 0xAB, 64);
+
+            let after_alloc = get_alloc_stats();
+            assert_eq!(after_alloc.live_bytes, before.live_bytes + 64);
+            assert_eq!(after_alloc.alloc_count, before.alloc_count + 1);
+
+            // Grow: 64 -> 192
+            let p_grown = GlobalAlloc::realloc(&alloc, p, layout_a, 192);
+            assert!(
+                !p_grown.is_null(),
+                "GlobalAlloc::realloc (grow) returned null"
+            );
+            let grown_prefix = std::slice::from_raw_parts(p_grown, 64);
+            assert!(
+                grown_prefix.iter().all(|&b| b == 0xAB),
+                "realloc grow must preserve existing bytes"
+            );
+            std::ptr::write_bytes(p_grown.add(64), 0xCD, 128);
+            let after_grow = get_alloc_stats();
+            assert_eq!(after_grow.live_bytes, before.live_bytes + 192);
+            assert_eq!(after_grow.alloc_count, before.alloc_count + 2);
+
+            let layout_grown = match Layout::from_size_align(192, 16) {
+                Ok(l) => l,
+                Err(e) => panic!("invalid layout: {e}"),
+            };
+
+            // Equal size: 192 -> 192
+            let p_eq = GlobalAlloc::realloc(&alloc, p_grown, layout_grown, 192);
+            assert!(
+                !p_eq.is_null(),
+                "GlobalAlloc::realloc (equal) returned null"
+            );
+            assert!(
+                std::slice::from_raw_parts(p_eq, 64)
+                    .iter()
+                    .all(|&b| b == 0xAB)
+            );
+            assert!(
+                std::slice::from_raw_parts(p_eq.add(64), 128)
+                    .iter()
+                    .all(|&b| b == 0xCD)
+            );
+            let after_eq = get_alloc_stats();
+            assert_eq!(after_eq.live_bytes, before.live_bytes + 192);
+            assert_eq!(after_eq.alloc_count, before.alloc_count + 3);
+
+            // Shrink: 192 -> 32
+            let p_shrunk = GlobalAlloc::realloc(&alloc, p_eq, layout_grown, 32);
+            assert!(
+                !p_shrunk.is_null(),
+                "GlobalAlloc::realloc (shrink) returned null"
+            );
+            assert!(
+                std::slice::from_raw_parts(p_shrunk, 32)
+                    .iter()
+                    .all(|&b| b == 0xAB)
+            );
+            let after_shrink = get_alloc_stats();
+            assert_eq!(after_shrink.live_bytes, before.live_bytes + 32);
+            assert_eq!(after_shrink.alloc_count, before.alloc_count + 4);
+
+            let layout_shrunk = match Layout::from_size_align(32, 16) {
+                Ok(l) => l,
+                Err(e) => panic!("invalid layout: {e}"),
+            };
+            GlobalAlloc::dealloc(&alloc, p_shrunk, layout_shrunk);
+            assert_eq!(get_alloc_stats().live_bytes, before.live_bytes);
+
+            // GlobalAlloc::alloc_zeroed + dealloc
+            let layout_z = match Layout::from_size_align(128, 32) {
+                Ok(l) => l,
+                Err(e) => panic!("invalid layout: {e}"),
+            };
+            let pz = GlobalAlloc::alloc_zeroed(&alloc, layout_z);
+            assert!(!pz.is_null(), "GlobalAlloc::alloc_zeroed returned null");
+            assert!(
+                std::slice::from_raw_parts(pz, 128).iter().all(|&b| b == 0),
+                "alloc_zeroed must return zero-initialized memory"
+            );
+            let after_z = get_alloc_stats();
+            assert_eq!(after_z.live_bytes, before.live_bytes + 128);
+            assert_eq!(after_z.alloc_count, before.alloc_count + 5);
+
+            GlobalAlloc::dealloc(&alloc, pz, layout_z);
+            assert_eq!(get_alloc_stats().live_bytes, before.live_bytes);
+        }
+    }
+
+    #[test]
+    fn allocator_api_allocate_zeroed_and_grow_zeroed() {
+        let _guard = GLOBAL_ALLOC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let old_layout = match Layout::from_size_align(48, 8) {
+            Ok(l) => l,
+            Err(e) => panic!("invalid layout: {e}"),
+        };
+        let new_layout = match Layout::from_size_align(160, 8) {
+            Ok(l) => l,
+            Err(e) => panic!("invalid layout: {e}"),
+        };
+
+        // 1. BufferAlloc: allocate_zeroed + grow_zeroed + deallocate
+        let before_buf = get_alloc_stats();
+        let buf_block = match BufferAlloc.allocate_zeroed(old_layout) {
+            Ok(b) => b,
+            Err(e) => panic!("BufferAlloc::allocate_zeroed failed: {e:?}"),
+        };
+        assert_eq!(
+            (buf_block.as_ptr() as *const u8 as usize) % BUFFER_ALIGN,
+            0,
+            "BufferAlloc must return 64-byte aligned blocks"
+        );
+        // SAFETY: buf_block was just allocated with at least 48 zeroed bytes.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(buf_block.as_ptr() as *mut u8, 48);
+            assert!(slice.iter().all(|&b| b == 0));
+            slice.fill(0x5A);
+        }
+        assert_eq!(get_alloc_stats().live_bytes, before_buf.live_bytes + 48);
+
+        // SAFETY: buf_block came from BufferAlloc with old_layout.
+        let buf_grown = unsafe {
+            match BufferAlloc.grow_zeroed(buf_block.cast(), old_layout, new_layout) {
+                Ok(b) => b,
+                Err(e) => panic!("BufferAlloc::grow_zeroed failed: {e:?}"),
+            }
+        };
+        assert_eq!(
+            (buf_grown.as_ptr() as *const u8 as usize) % BUFFER_ALIGN,
+            0,
+            "BufferAlloc::grow_zeroed must preserve 64-byte alignment"
+        );
+        // SAFETY: buf_grown is at least 160 bytes; first 48 preserved, rest zeroed.
+        unsafe {
+            let slice = std::slice::from_raw_parts(buf_grown.as_ptr() as *const u8, 160);
+            assert!(slice[..48].iter().all(|&b| b == 0x5A));
+            assert!(slice[48..].iter().all(|&b| b == 0));
+            BufferAlloc.deallocate(buf_grown.cast(), new_layout);
+        }
+        assert_eq!(get_alloc_stats().live_bytes, before_buf.live_bytes);
+
+        // 2. Counting<System>: allocate_zeroed + grow_zeroed + deallocate
+        let counting = Counting::new(System);
+        let before_cnt = get_alloc_stats();
+        let cnt_block = match counting.allocate_zeroed(old_layout) {
+            Ok(b) => b,
+            Err(e) => panic!("Counting<System>::allocate_zeroed failed: {e:?}"),
+        };
+        // SAFETY: cnt_block was just allocated with at least 48 zeroed bytes.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(cnt_block.as_ptr() as *mut u8, 48);
+            assert!(slice.iter().all(|&b| b == 0));
+            slice.fill(0x3C);
+        }
+        assert_eq!(get_alloc_stats().live_bytes, before_cnt.live_bytes + 48);
+
+        // SAFETY: cnt_block came from counting with old_layout.
+        let cnt_grown = unsafe {
+            match counting.grow_zeroed(cnt_block.cast(), old_layout, new_layout) {
+                Ok(b) => b,
+                Err(e) => panic!("Counting<System>::grow_zeroed failed: {e:?}"),
+            }
+        };
+        // SAFETY: cnt_grown is at least 160 bytes; first 48 preserved, rest zeroed.
+        unsafe {
+            let slice = std::slice::from_raw_parts(cnt_grown.as_ptr() as *const u8, 160);
+            assert!(slice[..48].iter().all(|&b| b == 0x3C));
+            assert!(slice[48..].iter().all(|&b| b == 0));
+            counting.deallocate(cnt_grown.cast(), new_layout);
+        }
+        assert_eq!(get_alloc_stats().live_bytes, before_cnt.live_bytes);
     }
 }

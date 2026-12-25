@@ -14,9 +14,9 @@ import (
 // Display and gusset_take shutdown classification so ffi.Error.Is matches
 // context.Canceled, context.DeadlineExceeded, and ErrShutdown.
 var (
-	errCancelledExplicit = &ffi.Error{Code: ffi.FFI_ERR, Msg: "cancelled: Explicit"}
-	errCancelledDeadline = &ffi.Error{Code: ffi.FFI_ERR, Msg: "cancelled: DeadlineExceeded"}
-	errCancelledShutdown = &ffi.Error{Code: ffi.FFI_ERR, Msg: "cancelled: Shutdown"}
+	errCancelledExplicit = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_CANCELED, "cancelled: Explicit", "", 0)
+	errCancelledDeadline = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_DEADLINE_EXCEEDED, "cancelled: DeadlineExceeded", "", 0)
+	errCancelledShutdown = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_SHUTDOWN, "cancelled: Shutdown", "", 0)
 )
 
 func inlineCancelError(tag uint64) error {
@@ -39,6 +39,7 @@ func drainPipe(s *handleState) {
 		close(s.drainDone)
 	}()
 	tr := newTicketReader(s.pipe)
+	tr.readTelemetry = s.observer != nil
 	if s.ring.Attached() {
 		// Runs before drainDone closes: close waits on drainDone, so by the
 		// time it returns nothing reads the ring any more.
@@ -60,14 +61,18 @@ func drainPipe(s *handleState) {
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
 	handOff := func(ticket uint64, res callResult, takeID uint64, copyData bool) {
-		if s.deliver(ticket, res, takeID, copyData) && !tr.yieldsEachPoll() {
+		var tel slotTelemetry
+		if s.observer != nil {
+			tel = tr.lastTelemetry
+		}
+		if s.deliver(ticket, res, takeID, tel, copyData) && !tr.yieldsEachPoll() {
 			runtime.Gosched()
 		}
 	}
 	var procsAt time.Time
 
 	for {
-		ticket, inlineData, inline, cancelTag, err := tr.next()
+		rec, err := tr.next()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
 			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
@@ -77,20 +82,25 @@ func drainPipe(s *handleState) {
 			return
 		}
 
-		// An inline completion (small success or cancel tag) arrived whole in its
-		// record: no gusset_take, no registry buffer, no gusset_buf_free, and no
-		// cgoMu. For inline data, deliver copies out of the reader's buffer only
-		// when the ticket is not abandoned.
-		if inline {
-			if s.closed.Load() {
+		ticket := rec.Ticket
+
+		// An inline completion (small success, small engine error, or cancel
+		// tag) arrived whole in its record: no gusset_take, no registry buffer
+		// or status to free, and no cgoMu. For inline data, deliver copies out
+		// of the reader's buffer only when the ticket is not abandoned.
+		if rec.Inline {
+			switch {
+			case s.closed.Load():
 				handOff(ticket, callResult{err: errDrainClosed}, 0, false)
-				continue
+			case rec.CancelTag != 0:
+				handOff(ticket, callResult{err: inlineCancelError(rec.CancelTag)}, 0, false)
+			case rec.IsErr:
+				// What gusset_take reports for a JobError. The kind stays zero,
+				// FFI_KIND_ENGINE, so it can match no runtime sentinel.
+				handOff(ticket, callResult{err: &ffi.Error{Code: ffi.FFI_ERR, DomainCode: rec.DomainCode, Msg: string(rec.Data)}}, 0, false)
+			default:
+				handOff(ticket, callResult{data: rec.Data}, 0, true)
 			}
-			if cancelTag != 0 {
-				handOff(ticket, callResult{err: inlineCancelError(cancelTag)}, 0, false)
-				continue
-			}
-			handOff(ticket, callResult{data: inlineData}, 0, true)
 			continue
 		}
 
@@ -170,6 +180,8 @@ func (s *handleState) exitDrain(err error) {
 	// a late completion from being treated as abandoned after the drain
 	// reader has already given up on the pipe.
 	s.abandoned = make(map[uint64]struct{})
+	clear(s.callTimings)
+	clear(s.pendingObserve)
 	s.mu.Unlock()
 
 	if exit != nil {
@@ -223,7 +235,7 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // readied reports that the delivery may have made a goroutine runnable: a
 // waiter parked on its channel while at most one call was in flight (see
 // waitInternal), or a submitter parked on the permit returned here.
-func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, copyData bool) (readied bool) {
+func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel slotTelemetry, copyData bool) (readied bool) {
 	s.mu.Lock()
 	if len(s.inFlightIDs) > 0 {
 		if id, ok := s.inFlightIDs[ticket]; ok {
@@ -245,6 +257,11 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, copy
 			delete(s.semTickets, ticket)
 			heldPermit = true
 		}
+		var stats CallStats
+		var shouldObserve bool
+		if s.observer != nil {
+			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
+		}
 		s.mu.Unlock()
 
 		// Poison is not latched here. drainPipe latches it off the take error
@@ -256,6 +273,9 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, copy
 		if heldPermit {
 			// Never blocks: the permit for this ticket is held by definition.
 			<-s.sem
+		}
+		if shouldObserve {
+			s.invokeObserver(stats)
 		}
 		return heldPermit
 	}
@@ -280,7 +300,15 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, copy
 		// and parked on a completion that had already been handed out.
 		s.pending[ticket] = nil
 		ch <- res
+		var stats CallStats
+		var shouldObserve bool
+		if s.observer != nil {
+			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
+		}
 		s.mu.Unlock()
+		if shouldObserve {
+			s.invokeObserver(stats)
+		}
 		// Read after the send: a waiter that registers as parked later finds
 		// the result already buffered and never parks (waitInternal).
 		return s.parkedWaiters.Load() > 0
@@ -298,9 +326,73 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, copy
 		delete(s.semTickets, ticket)
 		heldPermit = true
 	}
+	var stats CallStats
+	var shouldObserve bool
+	if s.observer != nil {
+		stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
+	}
 	s.mu.Unlock()
 	if heldPermit {
 		<-s.sem
 	}
+	if shouldObserve {
+		s.invokeObserver(stats)
+	}
 	return heldPermit
+}
+
+// prepareObservationLocked builds CallStats with live handle gauges while mu
+// is held. If submitInput has not yet registered this ticket in callTimings,
+// it stashes the observation in pendingObserve for submitInput to invoke.
+func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel slotTelemetry, releasingPermit bool) (CallStats, bool) {
+	now := time.Now()
+	inFlight := len(s.sem)
+	if releasingPermit && inFlight > 0 {
+		inFlight--
+	}
+	stats := CallStats{
+		Ticket:             ticket,
+		Err:                callErr,
+		TelemetryAvailable: tel.available,
+		InFlight:           inFlight,
+		Uncollected:        len(s.completed),
+		Abandoned:          len(s.abandoned),
+		BufBytes:           s.bufBytes.Load(),
+		Poisoned:           s.poisoned.Load(),
+	}
+	if tel.available {
+		stats.QueueDelay = nsToDuration(tel.QueueDelayNS)
+		stats.ExecDuration = nsToDuration(tel.ExecNS)
+		stats.WorkerID = tel.WorkerID
+		stats.OutcomeFlags = tel.OutcomeFlags
+	}
+	if timing, ok := s.callTimings[ticket]; ok {
+		delete(s.callTimings, ticket)
+		stats.SemWait = timing.semWait
+		if d := now.Sub(timing.start); d > 0 {
+			stats.TotalDuration = d
+		}
+		return stats, true
+	}
+	// Fast-worker race: worker completed before submitInput acquired mu.
+	s.pendingObserve[ticket] = pendingObservation{
+		stats:       stats,
+		completedAt: now,
+	}
+	return CallStats{}, false
+}
+
+// invokeObserver calls the configured WithCallObserver callback with internal
+// locks released, recovering any panic so an observer bug cannot kill drainPipe.
+func (s *handleState) invokeObserver(stats CallStats) {
+	fn := s.observer
+	if fn == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Warn("gusset: call observer panicked", "ticket", stats.Ticket, "panic", r)
+		}
+	}()
+	fn(stats)
 }

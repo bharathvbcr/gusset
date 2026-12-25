@@ -90,12 +90,12 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, tk := range want {
-		got, data, inline, cancelTag, err := tr.next()
+		rec, err := tr.next()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got != tk || !inline || cancelTag != 0 || !bytes.Equal(data, []byte{0, byte(i)}) {
-			t.Fatalf("completion %d: got (%d, %v, %v, %#x), want (%d, [0 %d], true, 0)", i, got, data, inline, cancelTag, tk, i)
+		if rec.Ticket != tk || !rec.Inline || rec.CancelTag != 0 || !bytes.Equal(rec.Data, []byte{0, byte(i)}) {
+			t.Fatalf("completion %d: got (%+v), want (%d, [0 %d], true)", i, rec, tk, i)
 		}
 	}
 	if tr.overflowPending() {
@@ -120,8 +120,8 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 		done := make(chan res, 1)
 		tr.lastTicket = time.Time{} // idle: no spin, park at once
 		go func() {
-			tk, _, _, _, err := tr.next()
-			done <- res{tk, err}
+			rec, err := tr.next()
+			done <- res{rec.Ticket, err}
 		}()
 		eventually(t, "reader to announce it is parking", func() bool { return ring.Waiting() == 1 })
 		time.Sleep(time.Millisecond) // let it reach the netpoller
@@ -143,8 +143,8 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _, _, err := tr.next(); err != nil || got != tk {
-		t.Fatalf("got (%d, %v), want %d", got, err, tk)
+	if rec, err := tr.next(); err != nil || rec.Ticket != tk {
+		t.Fatalf("got (%+v, %v), want %d", rec, err, tk)
 	}
 	eventually(t, "tokens to be paid off", func() bool {
 		if tr.tokensOwed == 0 && tr.end == tr.start {
@@ -152,13 +152,13 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 		}
 		_ = tr.fillMode(readNow)
 		for {
-			tk, _, in, _, size, err := tr.parseBuffered()
+			rec, size, err := tr.parseBuffered()
 			if err != nil || size == 0 {
 				break
 			}
 			tr.start += size
-			if tk != 0 || in {
-				t.Fatalf("unexpected completion %d", tk)
+			if rec.Ticket != 0 || rec.Inline {
+				t.Fatalf("unexpected completion %d", rec.Ticket)
 			}
 			tr.tokensOwed--
 		}
