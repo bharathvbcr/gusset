@@ -33,7 +33,7 @@ Two small packages and a hand-maintained C header verified by type-level CI diff
 flowchart TD
     GoApp["Go Application Code"] --> GoPkg["Go Package (gusset)\nBounded handles, semaphore queue, netpoller wait"]
     GoPkg --> CGO["cgo Bindings (internal/ffi)\n#cgo noescape & #cgo nocallback"]
-    CGO --> Header["C Header (gusset.h)\nABI v2: 4 #[repr(C)] struct layouts in the manifest, verified"]
+    CGO --> Header["C Header (gusset.h)\nABI v3: 4 #[repr(C)] struct layouts in the manifest, verified"]
     Header --> RustCrate["Rust Crate (crates/gusset)\nffi_guard, panic hook, 8 MiB workers, Counting allocator"]
     RustCrate --> RustEngine["Rust Engine\nadopter handler / dc-glob / tessl / sparsl"]
     RustCrate -. "completion ring; pipe is the doorbell" .-> GoPkg

@@ -431,9 +431,11 @@ func (p *Proc) controlLoop() {
 		pong, err := p.transport.Ping(pctx, seq)
 		if err == nil {
 			p.setLastStats(gusset.AllocStats{
-				LiveBytes:  pong.LiveBytes,
-				PeakBytes:  pong.PeakBytes,
-				AllocCount: pong.AllocCount,
+				LiveBytes:          pong.LiveBytes,
+				PeakBytes:          pong.PeakBytes,
+				AllocCount:         pong.AllocCount,
+				DeviceLiveBytes:    pong.DeviceLiveBytes,
+				UnifiedDeviceBytes: pong.UnifiedDeviceBytes,
 			})
 		}
 		return pong, err

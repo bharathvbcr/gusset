@@ -44,6 +44,10 @@ type bufferWaiter interface {
 	WaitBuffer(ctx context.Context, ticket uint64) (*gusset.Buffer, error)
 }
 
+type ticketCanceller interface {
+	Cancel(ticket uint64) error
+}
+
 var (
 	_ Caller = (*gusset.Handle)(nil)
 	_ Caller = (*Proc)(nil)
@@ -77,11 +81,13 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 		return err
 	}
 
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	defer serveCancel()
+
 	var (
 		mu          sync.Mutex
 		cancels     = make(map[uint64]context.CancelFunc)
 		cancelledAt = make(map[uint64]time.Time)
-		detachedAt  = make(map[uint64]time.Time)
 		wg          sync.WaitGroup
 		sendErr     error
 	)
@@ -115,19 +121,16 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 						oldestNS = uint64(d.Nanoseconds())
 					}
 				}
-				for _, ts := range detachedAt {
-					if d := now.Sub(ts); d > 0 && uint64(d.Nanoseconds()) > oldestNS {
-						oldestNS = uint64(d.Nanoseconds())
-					}
-				}
 				mu.Unlock()
 				st := gusset.Stats()
 				pong := ctrlPong{
-					Seq:               ping.Seq,
-					LiveBytes:         st.LiveBytes,
-					PeakBytes:         st.PeakBytes,
-					AllocCount:        st.AllocCount,
-					OldestCancelledNS: oldestNS,
+					Seq:                ping.Seq,
+					LiveBytes:          st.LiveBytes,
+					PeakBytes:          st.PeakBytes,
+					AllocCount:         st.AllocCount,
+					DeviceLiveBytes:    st.DeviceLiveBytes,
+					UnifiedDeviceBytes: st.UnifiedDeviceBytes,
+					OldestCancelledNS:  oldestNS,
 				}
 				if werr := writeControlPong(ctrlOut, pong); werr != nil {
 					return
@@ -140,6 +143,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 		if closeCtrl != nil {
 			closeCtrl()
 		}
+		serveCancel()
 		mu.Lock()
 		for _, cancel := range cancels {
 			cancel()
@@ -194,13 +198,19 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 			id := req.ID
 			in := req.In
 			wg.Go(func() {
-				err := runAndSend(ctx, h, id, in, send, func(detached bool) {
+				onCancel := func() {
+					mu.Lock()
+					if _, active := cancels[id]; active {
+						if _, already := cancelledAt[id]; !already {
+							cancelledAt[id] = time.Now()
+						}
+					}
+					mu.Unlock()
+				}
+				err := runAndSend(serveCtx, ctx, h, id, in, send, onCancel, func() {
 					mu.Lock()
 					delete(cancels, id)
 					delete(cancelledAt, id)
-					if detached {
-						detachedAt[id] = time.Now()
-					}
 					mu.Unlock()
 					cancel()
 				})
@@ -230,23 +240,20 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 // supports it, avoiding an extra Go heap copy on the worker side), promotes
 // inputs larger than inProcInlineLimit into a *gusset.Buffer when h supports
 // NewBuffer, runs cleanup once the job completes, and sends the response frame.
-func isWaitDetach(err error) bool {
-	if err == nil {
-		return false
-	}
-	if _, ok := errors.AsType[*gusset.Error](err); ok {
-		return false
-	}
-	return errors.Is(err, contextDeadlineExceeded) || errors.Is(err, contextCanceled)
-}
-
-func runAndSend(ctx context.Context, h Caller, id uint64, in []byte, send func(*response) error, cleanup func(detached bool)) error {
+//
+// When h implements ticketCanceller (like *gusset.Handle), runAndSend waits
+// with serveCtx and propagates per-request cancellation via Cancel(ticket).
+// That keeps cancelledAt live for exactly as long as the Rust worker thread is
+// still occupied: a slow job that finishes promptly clears cancelledAt, while
+// a wedged engine thread keeps aging until the supervisor retires the worker,
+// and serveCancel still unblocks shutdown immediately.
+func runAndSend(serveCtx, ctx context.Context, h Caller, id uint64, in []byte, send func(*response) error, onCancel func(), cleanup func()) error {
 	var submitArg any = in
 	if len(in) > inProcInlineLimit {
 		if ba, ok := h.(bufferAllocator); ok {
 			buf, err := ba.NewBuffer(len(in))
 			if err != nil {
-				cleanup(false)
+				cleanup()
 				return send(&response{ID: id, Err: encodeError(err)})
 			}
 			defer func() { _ = buf.Free() }()
@@ -254,7 +261,7 @@ func runAndSend(ctx context.Context, h Caller, id uint64, in []byte, send func(*
 				copy(dst, in)
 				return nil
 			}); werr != nil {
-				cleanup(false)
+				cleanup()
 				return send(&response{ID: id, Err: encodeError(werr)})
 			}
 			submitArg = buf
@@ -262,12 +269,21 @@ func runAndSend(ctx context.Context, h Caller, id uint64, in []byte, send func(*
 	}
 	ticket, err := h.Submit(ctx, submitArg)
 	if err != nil {
-		cleanup(false)
+		cleanup()
 		return send(&response{ID: id, Err: encodeError(err)})
 	}
+	waitCtx := ctx
+	if tc, ok := h.(ticketCanceller); ok {
+		waitCtx = serveCtx
+		stopAfter := context.AfterFunc(ctx, func() {
+			onCancel()
+			_ = tc.Cancel(ticket)
+		})
+		defer stopAfter()
+	}
 	if bw, ok := h.(bufferWaiter); ok {
-		outBuf, werr := bw.WaitBuffer(ctx, ticket)
-		cleanup(isWaitDetach(werr))
+		outBuf, werr := bw.WaitBuffer(waitCtx, ticket)
+		cleanup()
 		if werr != nil {
 			return send(&response{ID: id, Err: encodeError(werr)})
 		}
@@ -279,8 +295,8 @@ func runAndSend(ctx context.Context, h Caller, id uint64, in []byte, send func(*
 		}
 		return send(&response{ID: id})
 	}
-	out, werr := h.Wait(ctx, ticket)
-	cleanup(isWaitDetach(werr))
+	out, werr := h.Wait(waitCtx, ticket)
+	cleanup()
 	return send(&response{ID: id, Out: out, Err: encodeError(werr)})
 }
 

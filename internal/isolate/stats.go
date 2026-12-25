@@ -1,34 +1,18 @@
 package isolate
 
-import (
-	"math"
-
-	"github.com/bharathvbcr/gusset"
-)
+import "github.com/bharathvbcr/gusset"
 
 // AdviseMemoryLimit adjusts Go's runtime memory limit for the host process,
 // incorporating both local in-process Rust allocations (via gusset.Stats) and
-// remote worker Rust LiveBytes from workers.
+// remote worker Rust LiveBytes and UnifiedDeviceBytes from workers.
 //
-// If total < 0, it queries the current limit non-destructively via
-// gusset.AdviseMemoryLimit(total). Otherwise it subtracts the combined remote
-// LiveBytes (clamped at 0 so the 16 MiB floor inside gusset.AdviseMemoryLimit
-// still applies) and delegates to gusset.AdviseMemoryLimit.
+// If total < 0, it queries the current limit non-destructively. Otherwise it
+// delegates to gusset.AdviseMemoryLimitWithExtra, which saturates the sum and
+// enforces the 16 MiB floor.
 func AdviseMemoryLimit(total int64, workers ...gusset.AllocStats) int64 {
-	if total < 0 {
-		return gusset.AdviseMemoryLimit(total)
-	}
-	var remoteLive uint64
+	extra := make([]uint64, 0, len(workers)*2)
 	for _, w := range workers {
-		if math.MaxUint64-remoteLive < w.LiveBytes {
-			remoteLive = math.MaxUint64
-			break
-		}
-		remoteLive += w.LiveBytes
+		extra = append(extra, w.LiveBytes, w.UnifiedDeviceBytes)
 	}
-	var adjusted int64
-	if remoteLive < uint64(total) {
-		adjusted = total - int64(remoteLive)
-	}
-	return gusset.AdviseMemoryLimit(adjusted)
+	return gusset.AdviseMemoryLimitWithExtra(total, extra...)
 }

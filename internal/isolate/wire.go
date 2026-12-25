@@ -24,6 +24,7 @@ import (
 	"slices"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 // protocolVersion is checked in the worker's hello frame. A host and worker
@@ -125,44 +126,50 @@ type ctrlPing struct {
 }
 
 type ctrlPong struct {
-	Seq               uint64
-	LiveBytes         uint64
-	PeakBytes         uint64
-	AllocCount        uint64
-	OldestCancelledNS uint64
+	Seq                uint64
+	LiveBytes          uint64
+	PeakBytes          uint64
+	AllocCount         uint64
+	DeviceLiveBytes    uint64
+	UnifiedDeviceBytes uint64
+	OldestCancelledNS  uint64
 }
 
 // wireError carries a worker-side error. A *gusset.Error crosses as its
-// fields, so errors.Is by code, and the cancel-message matches
-// (context.DeadlineExceeded, ErrShutdown), work on the host unchanged.
+// fields plus the runtime kind Rust stamped on it (FFIKind), so errors.Is by
+// code and by runtime sentinel work on the host without reading Msg.
 // Sentinels carries stable tags for every exported gusset and context sentinel
 // matched on the worker, so outer wrappers (such as ErrShutdown on a
 // *gusset.Error) and non-FFI sentinels survive the binary v2 hop losslessly.
 type wireError struct {
-	Code      int      `json:"code,omitempty"`
-	Msg       string   `json:"msg"`
-	File      string   `json:"file,omitempty"`
-	Line      int      `json:"line,omitempty"`
-	Kind      string   `json:"kind,omitempty"`
-	Sentinels []string `json:"sentinels,omitempty"`
+	Code       int
+	FFIKind    uint32
+	DomainCode uint32
+	Msg        string
+	File       string
+	Line       int
+	Kind       string
+	Sentinels  []string
 }
 
 const (
-	kindFFI      = ""
-	kindClosed   = "closed"
-	kindShutdown = "shutdown"
-	kindDeadline = "deadline"
-	kindCanceled = "canceled"
-	kindOther    = "other"
+	kindFFI                = ""
+	kindClosed             = "closed"
+	kindShutdown           = "shutdown"
+	kindShutdownIncomplete = "shutdown_incomplete"
+	kindDeadline           = "deadline"
+	kindCanceled           = "canceled"
+	kindOther              = "other"
 )
 
 const (
-	wireKindFFI      uint8 = 0
-	wireKindClosed   uint8 = 1
-	wireKindShutdown uint8 = 2
-	wireKindDeadline uint8 = 3
-	wireKindCanceled uint8 = 4
-	wireKindOther    uint8 = 5
+	wireKindFFI                uint8 = 0
+	wireKindClosed             uint8 = 1
+	wireKindShutdown           uint8 = 2
+	wireKindDeadline           uint8 = 3
+	wireKindCanceled           uint8 = 4
+	wireKindOther              uint8 = 5
+	wireKindShutdownIncomplete uint8 = 6
 )
 
 func kindToWire(kind string) uint8 {
@@ -173,6 +180,8 @@ func kindToWire(kind string) uint8 {
 		return wireKindClosed
 	case kindShutdown:
 		return wireKindShutdown
+	case kindShutdownIncomplete:
+		return wireKindShutdownIncomplete
 	case kindDeadline:
 		return wireKindDeadline
 	case kindCanceled:
@@ -190,6 +199,8 @@ func wireToKind(b uint8) string {
 		return kindClosed
 	case wireKindShutdown:
 		return kindShutdown
+	case wireKindShutdownIncomplete:
+		return kindShutdownIncomplete
 	case wireKindDeadline:
 		return kindDeadline
 	case wireKindCanceled:
@@ -248,18 +259,22 @@ func encodeError(err error) *wireError {
 	}
 	if fe, ok := errors.AsType[*gusset.Error](err); ok {
 		return &wireError{
-			Code:      fe.Code,
-			Msg:       fe.Msg,
-			File:      fe.File,
-			Line:      fe.Line,
-			Kind:      kindFFI,
-			Sentinels: sentinels,
+			Code:       fe.Code,
+			FFIKind:    ffi.ErrorKind(fe),
+			DomainCode: fe.DomainCode,
+			Msg:        fe.Msg,
+			File:       fe.File,
+			Line:       fe.Line,
+			Kind:       kindFFI,
+			Sentinels:  sentinels,
 		}
 	}
 	kind := kindOther
 	switch {
 	case errors.Is(err, gusset.ErrClosed):
 		kind = kindClosed
+	case errors.Is(err, gusset.ErrShutdownIncomplete):
+		kind = kindShutdownIncomplete
 	case errors.Is(err, gusset.ErrShutdown):
 		kind = kindShutdown
 	case errors.Is(err, contextDeadlineExceeded):
@@ -289,7 +304,8 @@ func (w *wireError) decode() error {
 	}
 
 	if w.Kind == kindFFI {
-		fe := &gusset.Error{Code: w.Code, Msg: w.Msg, File: w.File, Line: w.Line}
+		fe := ffi.NewError(w.Code, w.FFIKind, w.Msg, w.File, w.Line)
+		fe.DomainCode = w.DomainCode
 		if len(matched) == 0 {
 			return fe
 		}
@@ -305,6 +321,8 @@ func (w *wireError) decode() error {
 		kindBase = gusset.ErrClosed
 	case kindShutdown:
 		kindBase = gusset.ErrShutdown
+	case kindShutdownIncomplete:
+		kindBase = gusset.ErrShutdownIncomplete
 	case kindDeadline:
 		kindBase = contextDeadlineExceeded
 	case kindCanceled:
@@ -526,7 +544,7 @@ func writeResponse(w io.Writer, resp *response, limit int) error {
 	errLen := 0
 	if resp.Err != nil {
 		flags |= respFlagHasErr
-		errLen = 1 + 4 + 4 + 4 + len(resp.Err.Msg) + 4 + len(resp.Err.File) + 2
+		errLen = 1 + 4 + 4 + 4 + 4 + 4 + len(resp.Err.Msg) + 4 + len(resp.Err.File) + 2
 		for _, tag := range resp.Err.Sentinels {
 			errLen += 2 + len(tag)
 		}
@@ -577,6 +595,10 @@ func writeResponse(w io.Writer, resp *response, limit int) error {
 	meta[pos] = kindToWire(resp.Err.Kind)
 	pos++
 	binary.BigEndian.PutUint32(meta[pos:pos+4], uint32(int32(resp.Err.Code)))
+	pos += 4
+	binary.BigEndian.PutUint32(meta[pos:pos+4], resp.Err.FFIKind)
+	pos += 4
+	binary.BigEndian.PutUint32(meta[pos:pos+4], resp.Err.DomainCode)
 	pos += 4
 	binary.BigEndian.PutUint32(meta[pos:pos+4], uint32(int32(resp.Err.Line)))
 	pos += 4
@@ -863,14 +885,16 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 		if rerr != nil {
 			return makeFrameError(rerr, hdr, opBuf, fixed, rest)
 		}
-		if len(rest) < 19 {
+		if len(rest) < 27 {
 			return fmt.Errorf("isolate: error response truncated (%d bytes)", len(rest))
 		}
 		kind := wireToKind(rest[0])
 		code := int(int32(binary.BigEndian.Uint32(rest[1:5])))
-		line := int(int32(binary.BigEndian.Uint32(rest[5:9])))
-		msgLen := int(binary.BigEndian.Uint32(rest[9:13]))
-		pos := 13
+		ffiKind := binary.BigEndian.Uint32(rest[5:9])
+		domainCode := binary.BigEndian.Uint32(rest[9:13])
+		line := int(int32(binary.BigEndian.Uint32(rest[13:17])))
+		msgLen := int(binary.BigEndian.Uint32(rest[17:21]))
+		pos := 21
 		if len(rest)-pos < msgLen+4 {
 			return fmt.Errorf("isolate: error message truncated")
 		}
@@ -902,7 +926,16 @@ func readResponseBuf(r *bufio.Reader, limit int, resp *response, scratch *[14]by
 			}
 		}
 		resp.ID = id
-		resp.Err = &wireError{Code: code, Msg: msg, File: file, Line: line, Kind: kind, Sentinels: sentinels}
+		resp.Err = &wireError{
+			Code:       code,
+			FFIKind:    ffiKind,
+			DomainCode: domainCode,
+			Msg:        msg,
+			File:       file,
+			Line:       line,
+			Kind:       kind,
+			Sentinels:  sentinels,
+		}
 		if pos < len(rest) {
 			resp.Out = append([]byte(nil), rest[pos:]...)
 		} else if flags&respFlagHasOut != 0 {
@@ -976,7 +1009,7 @@ func readControlPing(r *bufio.Reader) (ctrlPing, error) {
 }
 
 func writeControlPong(w io.Writer, pong ctrlPong) error {
-	const bodyLen = 1 + 8 + 8 + 8 + 8 + 8
+	const bodyLen = 1 + 8*7
 	var buf [4 + bodyLen]byte
 	binary.BigEndian.PutUint32(buf[0:4], bodyLen)
 	buf[4] = wireCtrlPong
@@ -984,7 +1017,9 @@ func writeControlPong(w io.Writer, pong ctrlPong) error {
 	binary.BigEndian.PutUint64(buf[13:21], pong.LiveBytes)
 	binary.BigEndian.PutUint64(buf[21:29], pong.PeakBytes)
 	binary.BigEndian.PutUint64(buf[29:37], pong.AllocCount)
-	binary.BigEndian.PutUint64(buf[37:45], pong.OldestCancelledNS)
+	binary.BigEndian.PutUint64(buf[37:45], pong.DeviceLiveBytes)
+	binary.BigEndian.PutUint64(buf[45:53], pong.UnifiedDeviceBytes)
+	binary.BigEndian.PutUint64(buf[53:61], pong.OldestCancelledNS)
 	_, err := w.Write(buf[:])
 	return err
 }
@@ -994,10 +1029,10 @@ func readControlPong(r *bufio.Reader) (ctrlPong, error) {
 	if err != nil {
 		return ctrlPong{}, err
 	}
-	if length != 41 {
-		return ctrlPong{}, fmt.Errorf("isolate: control pong length %d, want 41", length)
+	if length != 57 {
+		return ctrlPong{}, fmt.Errorf("isolate: control pong length %d, want 57", length)
 	}
-	var body [41]byte
+	var body [57]byte
 	if _, err := io.ReadFull(r, body[:]); err != nil {
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
@@ -1008,10 +1043,12 @@ func readControlPong(r *bufio.Reader) (ctrlPong, error) {
 		return ctrlPong{}, fmt.Errorf("isolate: unexpected control response op %d", body[0])
 	}
 	return ctrlPong{
-		Seq:               binary.BigEndian.Uint64(body[1:9]),
-		LiveBytes:         binary.BigEndian.Uint64(body[9:17]),
-		PeakBytes:         binary.BigEndian.Uint64(body[17:25]),
-		AllocCount:        binary.BigEndian.Uint64(body[25:33]),
-		OldestCancelledNS: binary.BigEndian.Uint64(body[33:41]),
+		Seq:                binary.BigEndian.Uint64(body[1:9]),
+		LiveBytes:          binary.BigEndian.Uint64(body[9:17]),
+		PeakBytes:          binary.BigEndian.Uint64(body[17:25]),
+		AllocCount:         binary.BigEndian.Uint64(body[25:33]),
+		DeviceLiveBytes:    binary.BigEndian.Uint64(body[33:41]),
+		UnifiedDeviceBytes: binary.BigEndian.Uint64(body[41:49]),
+		OldestCancelledNS:  binary.BigEndian.Uint64(body[49:57]),
 	}, nil
 }

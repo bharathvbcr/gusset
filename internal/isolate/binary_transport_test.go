@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
 // TestLargeByteSliceInputsSucceed verifies that 64 KiB, 256 KiB, and 1 MiB
@@ -381,12 +382,8 @@ func TestTransportSeam_ProcWorksOverMockTransport(t *testing.T) {
 }
 
 func TestBinaryWire_PreservesErrorSentinels(t *testing.T) {
-	ffiErr := &gusset.Error{
-		Code: gusset.ErrGeneric.Code,
-		Msg:  "engine failed during drain",
-		File: "engine.rs",
-		Line: 42,
-	}
+	ffiErr := ffi.NewError(gusset.ErrGeneric.Code, ffi.FFI_KIND_SHUTDOWN_INCOMPLETE, "engine failed during drain", "engine.rs", 42)
+	ffiErr.DomainCode = 0xdeadbeef
 	wrapped := errors.Join(gusset.ErrShutdown, gusset.ErrInputTooLarge, ffiErr)
 	var buf bytes.Buffer
 	if err := writeResponse(&buf, &response{ID: 7, Err: encodeError(wrapped)}, maxResponseFrame); err != nil {
@@ -397,11 +394,33 @@ func TestBinaryWire_PreservesErrorSentinels(t *testing.T) {
 		t.Fatalf("readResponse: %v", err)
 	}
 	decoded := got.Err.decode()
-	var gotFE *gusset.Error
-	if !errors.As(decoded, &gotFE) || gotFE.Code != ffiErr.Code || gotFE.Msg != ffiErr.Msg || gotFE.File != ffiErr.File || gotFE.Line != ffiErr.Line {
-		t.Fatalf("decoded *gusset.Error = %+v; want %+v", gotFE, ffiErr)
+	gotFE, ok := errors.AsType[*gusset.Error](decoded)
+	if !ok || gotFE.Code != ffiErr.Code || gotFE.DomainCode != ffiErr.DomainCode || ffi.ErrorKind(gotFE) != ffi.FFI_KIND_SHUTDOWN_INCOMPLETE || gotFE.Msg != ffiErr.Msg || gotFE.File != ffiErr.File || gotFE.Line != ffiErr.Line {
+		t.Fatalf("decoded *gusset.Error = %+v (kind=%d); want %+v (kind=%d)", gotFE, ffi.ErrorKind(gotFE), ffiErr, ffi.FFI_KIND_SHUTDOWN_INCOMPLETE)
 	}
-	if !errors.Is(decoded, gusset.ErrShutdown) || !errors.Is(decoded, gusset.ErrInputTooLarge) {
+	if !errors.Is(decoded, gusset.ErrShutdown) || !errors.Is(decoded, gusset.ErrShutdownIncomplete) || !errors.Is(decoded, gusset.ErrInputTooLarge) {
 		t.Fatalf("decoded error %v lost sentinels across binary wire", decoded)
+	}
+
+	// Verify ctrlPong preserves ABI v3 device memory fields.
+	buf.Reset()
+	wantPong := ctrlPong{
+		Seq:                9,
+		LiveBytes:          1024,
+		PeakBytes:          2048,
+		AllocCount:         3,
+		DeviceLiveBytes:    4096,
+		UnifiedDeviceBytes: 2048,
+		OldestCancelledNS:  500,
+	}
+	if err := writeControlPong(&buf, wantPong); err != nil {
+		t.Fatalf("writeControlPong: %v", err)
+	}
+	gotPong, err := readControlPong(bufio.NewReader(&buf))
+	if err != nil {
+		t.Fatalf("readControlPong: %v", err)
+	}
+	if gotPong != wantPong {
+		t.Fatalf("readControlPong = %+v; want %+v", gotPong, wantPong)
 	}
 }
