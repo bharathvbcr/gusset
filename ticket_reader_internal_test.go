@@ -85,15 +85,15 @@ func TestTicketReaderRejectsImpossibleZeroTicket(t *testing.T) {
 func TestTicketReaderAcceptsNonzeroTickets(t *testing.T) {
 	tr := pipeReaderWith(t, append(inlineRecord(7, []byte("ok")), bareTicket(9)...))
 	rec, err := tr.next()
-	if err != nil || rec.ticket != 7 || !rec.inline || string(rec.data) != "ok" {
+	if err != nil || rec.Ticket != 7 || !rec.Inline || string(rec.Data) != "ok" {
 		t.Fatalf("inline: got (%+v, %v)", rec, err)
 	}
-	if rec, err = tr.next(); err != nil || rec.ticket != 9 || rec.inline {
+	if rec, err = tr.next(); err != nil || rec.Ticket != 9 || rec.Inline {
 		t.Fatalf("bare: got (%+v, %v)", rec, err)
 	}
 
 	rtr, _ := ringReaderWith(t, nil, 5|ffi.InlineRecordFlag, 2)
-	if rec, err = rtr.next(); err != nil || rec.ticket != 5 || !rec.inline {
+	if rec, err = rtr.next(); err != nil || rec.Ticket != 5 || !rec.Inline {
 		t.Fatalf("ring slot: got (%+v, %v)", rec, err)
 	}
 }
@@ -105,7 +105,7 @@ func TestRingReaderConsumesZeroWakeToken(t *testing.T) {
 	tr, _ := ringReaderWith(t, stream, 0, 0)
 	tr.tokensOwed = 1
 	rec, err := tr.next()
-	if err != nil || rec.ticket != 4 || !rec.inline || string(rec.data) != "y" {
+	if err != nil || rec.Ticket != 4 || !rec.Inline || string(rec.Data) != "y" {
 		t.Fatalf("got (%+v, %v), want ticket=4 data=\"y\" inline=true", rec, err)
 	}
 	if tr.tokensOwed != 0 {

@@ -1,7 +1,9 @@
 //! Worker threads: running a unit behind its firewall, and respawning (I2, I4, I5).
 
 use super::buffers::materialize_result;
+use super::completion::InlineWants;
 use super::engine::default_dispatch;
+use super::ring::SlotTelemetry;
 use super::{
     Handle, JobError, JobOutput, JobResult, TaskPayload, WorkUnit, join_ignoring_panic,
     lock_recover, sys,
@@ -43,14 +45,31 @@ fn encode_hex<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M] {
     out
 }
 
-/// Runs one dequeued work unit to a result: early cancellation, the engine call
-/// behind its panic firewall, and the refusal of aliased output buffers.
+/// Runs one dequeued work unit to a result and, for a caller that asked,
+/// records how long it queued and ran.
 ///
 /// The worker calls this under a second `catch_unwind`, so the unit — and the
 /// input payload it owns — is consumed and dropped in here, inside that firewall.
-fn execute_unit(weak: &Weak<Handle>, mut unit: WorkUnit) -> JobResult {
+/// `telemetry` is filled before that drop, so a fault in it loses no timing;
+/// without it the end-of-execution clock is not read.
+fn execute_unit(
+    weak: &Weak<Handle>,
+    mut unit: WorkUnit,
+    telemetry: Option<&mut SlotTelemetry>,
+) -> JobResult {
     unit.ctx.mark_dequeued();
+    let result = run_unit(weak, &unit);
+    if let Some(t) = telemetry {
+        let nanos = |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        t.exec_ns = unit.ctx.dequeued_at().map_or(0, |at| nanos(at.elapsed()));
+        t.queue_delay_ns = unit.ctx.queue_delay().map_or(0, nanos);
+    }
+    result
+}
 
+/// The unit's outcome: early cancellation, the engine call behind its panic
+/// firewall, and the refusal of aliased output buffers.
+fn run_unit(weak: &Weak<Handle>, unit: &WorkUnit) -> JobResult {
     // Check cancellation before starting
     if let Err(reason) = unit.ctx.check() {
         return JobResult::Cancelled(reason);
@@ -186,8 +205,8 @@ fn deliver(
     weak: &Weak<Handle>,
     ticket: u64,
     result: JobResult,
-    wants_inline: bool,
-    wants_inline_err: bool,
+    wants: InlineWants,
+    telemetry: Option<SlotTelemetry>,
     published: &AtomicBool,
     #[cfg(test)] trace: [u8; 16],
 ) {
@@ -218,7 +237,7 @@ fn deliver(
         if trace == super::tests::COMPLETE_PANIC_TRACE {
             panic!("injected complete panic (test)");
         }
-        h.complete_tracked(ticket, result, wants_inline, wants_inline_err, published)
+        h.complete_tracked(ticket, result, wants, telemetry, published)
     })) {
         let panic_res = caught_panic(weak, payload, |msg| {
             format!("worker fault publishing completion: {}", msg)
@@ -232,7 +251,7 @@ fn deliver(
         }
         if !published.load(Ordering::Acquire) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                h.complete_tracked(ticket, panic_res, false, false, published)
+                h.complete_tracked(ticket, panic_res, InlineWants::NONE, telemetry, published)
             }));
         }
     }
@@ -462,11 +481,17 @@ impl Handle {
                         let kill_me = unit.ctx.header().trace_id == super::tests::KILL_TRACE;
                         #[cfg(test)]
                         let trace = unit.ctx.header().trace_id;
-                        let wants_inline = unit.ctx.header().flags
-                            & crate::header::GUSSET_FLAG_INLINE_COMPLETION
-                            != 0;
-                        let wants_inline_err =
-                            unit.ctx.header().flags & crate::header::GUSSET_FLAG_INLINE_ERROR != 0;
+                        let flags = unit.ctx.header().flags;
+                        let wants = InlineWants::from_flags(flags);
+                        // Present on every path that completes this ticket, a
+                        // fault included (see `Handle::complete_tracked`).
+                        let mut telemetry = (flags & crate::header::GUSSET_FLAG_TELEMETRY != 0)
+                            .then_some(SlotTelemetry {
+                                queue_delay_ns: 0,
+                                exec_ns: 0,
+                                worker_id: worker_id as u32,
+                                outcome_flags: 0,
+                            });
 
                         // The engine call has its own firewall inside execute_unit;
                         // this one covers everything around it, including dropping
@@ -479,7 +504,7 @@ impl Handle {
                         // duplicate the ticket), so that ticket may stay
                         // uncompleted until Close or its deadline.
                         let result = match catch_unwind(AssertUnwindSafe(|| {
-                            execute_unit(&weak_clone, unit)
+                            execute_unit(&weak_clone, unit, telemetry.as_mut())
                         })) {
                             Ok(r) => r,
                             Err(payload) => caught_panic(&weak_clone, payload, |msg| {
@@ -500,8 +525,8 @@ impl Handle {
                                 &weak_clone,
                                 ticket,
                                 result,
-                                wants_inline,
-                                wants_inline_err,
+                                wants,
+                                telemetry,
                                 &published,
                                 #[cfg(test)]
                                 trace,
@@ -523,7 +548,11 @@ impl Handle {
                                 if !published.load(Ordering::Acquire) {
                                     let _ = catch_unwind(AssertUnwindSafe(|| {
                                         h.complete_tracked(
-                                            ticket, panic_res, false, false, &published,
+                                            ticket,
+                                            panic_res,
+                                            InlineWants::NONE,
+                                            telemetry,
+                                            &published,
                                         )
                                     }));
                                 }

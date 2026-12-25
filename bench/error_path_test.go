@@ -4,83 +4,92 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/gusset"
 )
 
-func diagTypedErrPayload(domainCode uint32, msg string) []byte {
-	buf := make([]byte, 5+len(msg))
-	buf[0] = 19 // DIAG_MODE_TYPED_ERROR
-	binary.LittleEndian.PutUint32(buf[1:5], domainCode)
-	copy(buf[5:], msg)
-	return buf
-}
-
-// BenchmarkArea1_ErrorPath compares Gusset's error delivery paths:
-//   - FfiErrString: >48-byte error falling back to bare ticket + gusset_take + gusset_status_free
-//   - InlineOkEnvelope32B: 32-byte Ok payload delivered inline (baseline for happy-path framing)
-//   - InlineTypedError32B: typed JobError with 32-byte message delivered inline
-//   - InlineTypedErrorCodeOnly: typed JobError with 0-byte message delivered inline (no msg alloc)
+// BenchmarkArea1_ErrorPath compares the three ways an engine can return a
+// 32-byte error across the FFI boundary:
+//   - FfiErrString: diagnostic mode 20 with domain_code=0 (baseline FFI_ERR).
+//   - FfiTypedErrStatus: diagnostic mode 20 with domain_code=42 (typed FFI_ERR
+//     carrying domain_code in FfiStatus's former 4-byte tail padding).
+//   - InlineOkEnvelope32B: diagnostic mode 0 echoing a 32-byte payload (the
+//     status-byte + payload framing pattern that typed FfiStatus replaces).
 func BenchmarkArea1_ErrorPath(b *testing.B) {
-	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
-	if err != nil {
-		b.Fatalf("Open failed: %v", err)
-	}
-	defer h.Close()
+	const errMsg32 = "domain error: invalid input code" // 32 bytes
 
-	ctx := context.Background()
+	makeTypedErrPayload := func(domainCode uint32) []byte {
+		buf := make([]byte, 5+len(errMsg32))
+		buf[0] = 20 // DIAG_MODE_TYPED_ERROR
+		binary.LittleEndian.PutUint32(buf[1:5], domainCode)
+		copy(buf[5:], errMsg32)
+		return buf
+	}
 
 	b.Run("FfiErrString", func(b *testing.B) {
-		// 64-byte message exceeds INLINE_RESULT_MAX (48B), exercising bare-ticket gusset_take.
-		payload := diagTypedErrPayload(0, strings.Repeat("e", 64))
+		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+		if err != nil {
+			b.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+
+		ctx := context.Background()
+		payload := makeTypedErrPayload(0)
+
 		b.ReportAllocs()
 		b.ResetTimer()
+
 		for i := 0; i < b.N; i++ {
 			_, err := h.Call(ctx, payload)
-			if err == nil {
-				b.Fatal("expected error")
+			var ge *gusset.Error
+			if !errors.As(err, &ge) || ge.DomainCode != 0 {
+				b.Fatalf("unexpected error: %v", err)
+			}
+		}
+	})
+
+	b.Run("FfiTypedErrStatus", func(b *testing.B) {
+		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+		if err != nil {
+			b.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+
+		ctx := context.Background()
+		payload := makeTypedErrPayload(42)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+
+		for i := 0; i < b.N; i++ {
+			_, err := h.Call(ctx, payload)
+			var ge *gusset.Error
+			if !errors.As(err, &ge) || ge.DomainCode != 42 {
+				b.Fatalf("unexpected error: %v", err)
 			}
 		}
 	})
 
 	b.Run("InlineOkEnvelope32B", func(b *testing.B) {
-		// Mode 0 echoes its input (32 bytes total), delivered inline.
+		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+		if err != nil {
+			b.Fatalf("Open failed: %v", err)
+		}
+		defer h.Close()
+
+		ctx := context.Background()
 		payload := make([]byte, 32)
-		payload[0] = 0
+		payload[0] = 0 // DIAG_MODE_ECHO
+		copy(payload[1:], errMsg32[:31])
+
 		b.ReportAllocs()
 		b.ResetTimer()
+
 		for i := 0; i < b.N; i++ {
 			res, err := h.Call(ctx, payload)
 			if err != nil || len(res) != 32 {
-				b.Fatalf("unexpected result: len=%d err=%v", len(res), err)
-			}
-		}
-	})
-
-	b.Run("InlineTypedError32B", func(b *testing.B) {
-		payload := diagTypedErrPayload(7, strings.Repeat("m", 32))
-		var ge *gusset.Error
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			_, err := h.Call(ctx, payload)
-			if !errors.As(err, &ge) || ge.DomainCode != 7 {
-				b.Fatalf("unexpected err: %v", err)
-			}
-		}
-	})
-
-	b.Run("InlineTypedErrorCodeOnly", func(b *testing.B) {
-		payload := diagTypedErrPayload(7, "")
-		var ge *gusset.Error
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			_, err := h.Call(ctx, payload)
-			if !errors.As(err, &ge) || ge.DomainCode != 7 || ge.Msg != "" {
-				b.Fatalf("unexpected err: %v", err)
+				b.Fatalf("unexpected result len=%d err=%v", len(res), err)
 			}
 		}
 	})

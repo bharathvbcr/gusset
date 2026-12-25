@@ -66,8 +66,8 @@ fn submit_rejects_unknown_header_flags() {
         Err(e) => panic!("open failed: {}", e),
     };
 
-    // Bits outside GUSSET_FLAGS_KNOWN (3..=7 and 16..=31) must be refused.
-    for bit in [3u32, 7, 16, 31] {
+    // Bits outside GUSSET_FLAGS_KNOWN (4..=7 and 16..=31) must be refused.
+    for bit in [4u32, 7, 16, 31] {
         let header = CallHeader {
             flags: 1 << bit,
             ..Default::default()
@@ -82,11 +82,9 @@ fn submit_rejects_unknown_header_flags() {
         }
     }
 
-    // Known bits (including inline error and all 8 W3C trace-flags bits 8..=15) are accepted.
+    // Known bits (including all 8 W3C trace-flags bits 8..=15) are accepted.
     let known = CallHeader {
-        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE
-            | gusset::header::GUSSET_FLAG_INLINE_ERROR
-            | gusset::header::GUSSET_FLAG_TRACE_FLAGS_MASK,
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | gusset::header::GUSSET_FLAG_TRACE_FLAGS_MASK,
         ..Default::default()
     };
     match handle.submit(known, &[0u8], 0) {

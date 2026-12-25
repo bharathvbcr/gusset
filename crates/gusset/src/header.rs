@@ -51,18 +51,23 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
-/// The caller reads inline error completion records from the pipe/ring.
+/// Header flag: the caller reads inline error records.
 ///
-/// With this bit set, a returned [`JobError`](crate::pool::JobError) whose
-/// message is at most [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX)
-/// bytes (48 bytes) is written inline in the completion record with both
-/// `INLINE_RECORD_FLAG` and `INLINE_ERROR_FLAG` set, carrying `domain_code`
-/// and message length in word 1 and the UTF-8 message bytes zero-padded to 8
-/// bytes. The caller skips `gusset_take`, `gusset_status_free`, and the
-/// results-map insert and remove. Larger errors (> 48 bytes), panics, and
-/// cancellations remain bare tickets. A host that leaves this bit clear
-/// receives bare tickets for every error.
-pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 2;
+/// An engine error whose message is at most
+/// [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX) bytes then travels in
+/// the completion record, marked with
+/// [`INLINE_ERROR_FLAG`](crate::pool::INLINE_ERROR_FLAG), and is never stored
+/// for `gusset_take`. Longer errors, panics and cancellations stay bare
+/// tickets, as does every error when this bit is clear.
+pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 3;
+
+/// Header flag: the caller wants per-call worker timings written into the
+/// completion ring slot (bytes 8..32: `queue_delay_ns`, `exec_ns`,
+/// `worker_id`, `outcome_flags`).
+///
+/// When this bit is clear, workers skip the end-of-execution `Instant::now()`
+/// read and store nothing in the slot's telemetry fields.
+pub const GUSSET_FLAG_TELEMETRY: u32 = 1 << 2;
 
 /// Bit offset of the 8-bit W3C Trace Context `trace-flags` field in
 /// `CallHeader::flags` (bits 8 through 15).
@@ -78,6 +83,7 @@ pub const GUSSET_FLAG_TRACE_FLAGS_MASK: u32 = 255 << GUSSET_FLAG_TRACE_FLAGS_SHI
 /// so a newer caller cannot believe a flag took effect against an older library.
 pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE
     | GUSSET_FLAG_INLINE_COMPLETION
+    | GUSSET_FLAG_TELEMETRY
     | GUSSET_FLAG_INLINE_ERROR
     | GUSSET_FLAG_TRACE_FLAGS_MASK;
 
@@ -189,6 +195,11 @@ impl JobContext {
     /// Marks the instant when this job was dequeued by a worker thread.
     pub fn mark_dequeued(&mut self) {
         self.dequeued_at = Some(Instant::now());
+    }
+
+    /// Returns the instant when this job was dequeued by a worker thread, if recorded.
+    pub fn dequeued_at(&self) -> Option<Instant> {
+        self.dequeued_at
     }
 
     /// Time spent waiting in the worker queue before execution began.
@@ -333,19 +344,21 @@ mod tests {
     fn known_flags_are_exactly_the_documented_bits() {
         assert_eq!(GUSSET_FLAG_DIAGNOSTIC_ENGINE, 1);
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
-        assert_eq!(GUSSET_FLAG_INLINE_ERROR, 4);
+        assert_eq!(GUSSET_FLAG_TELEMETRY, 4);
+        assert_eq!(GUSSET_FLAG_INLINE_ERROR, 8);
         assert_eq!(GUSSET_FLAG_TRACE_FLAGS_SHIFT, 8);
         assert_eq!(GUSSET_FLAG_TRACE_FLAGS_MASK, 255 << 8);
         assert_eq!(
             GUSSET_FLAGS_KNOWN,
             GUSSET_FLAG_DIAGNOSTIC_ENGINE
                 | GUSSET_FLAG_INLINE_COMPLETION
+                | GUSSET_FLAG_TELEMETRY
                 | GUSSET_FLAG_INLINE_ERROR
                 | GUSSET_FLAG_TRACE_FLAGS_MASK
         );
         // Anything outside the known mask must be detectable as unknown:
-        // bits 3..=7 and bits 16..=31.
-        for bit in (3..=7).chain(16..=31) {
+        // bits 4..=7 and bits 16..=31.
+        for bit in (4..=7).chain(16..=31) {
             assert_ne!(
                 (1u32 << bit) & !GUSSET_FLAGS_KNOWN,
                 0,

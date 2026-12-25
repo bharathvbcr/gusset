@@ -42,7 +42,7 @@ fn an_unflagged_small_result_holds_one_buffer_until_gusset_buf_free() {
     let mut handle: *mut Handle = ptr::null_mut();
     // SAFETY: `w` is a valid pipe write fd, `&mut handle` is writable, and null
     // status is permitted.
-    let open_code = unsafe { gusset_handle_open(1, w, &mut handle, ptr::null_mut()) };
+    let open_code = unsafe { gusset_handle_open(1, w as usize, &mut handle, ptr::null_mut()) };
     assert_eq!(open_code, FFI_OK);
 
     // Flags 0: no GUSSET_FLAG_INLINE_COMPLETION, so the result waits for take.

@@ -34,7 +34,7 @@ use gusset::ffi::guard::extract_panic_payload;
 use gusset::ffi::{gusset_drain_logs, log_event};
 use gusset::header::{CallHeader, JobContext};
 use gusset::pool::ring::{RING_SLOT_BYTES, RING_SLOT_OFF_RECORD, Ring};
-use gusset::pool::{Handle, INLINE_RECORD_FLAG, INLINE_RESULT_MAX, JobResult};
+use gusset::pool::{Handle, INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RESULT_MAX, JobResult};
 
 /// Small deterministic PRNG (xorshift64*) for the seeded loops.
 pub struct Rng(pub u64);
@@ -364,7 +364,7 @@ pub fn check_ring(min_slots: u8, ops: &[u8]) {
                 encode_record(next_ticket, Some(&data))
             };
             next_ticket += 1;
-            let ok = ring.try_publish(&rec);
+            let ok = ring.try_publish(&rec, None);
             assert_eq!(
                 ok,
                 model.len() < cap,
@@ -478,10 +478,28 @@ fn read_exact(fd: i32, n: usize) -> Vec<u8> {
     out
 }
 
-/// The next completion as `(ticket, inline data)`, from the ring when one is
+/// What a completion record carried inline.
+#[derive(Debug)]
+enum Inline {
+    Result(Vec<u8>),
+    Error(u32, Vec<u8>),
+}
+
+/// A record's word 1 as `(domain_code, length)`; the code is 0 for a result.
+fn record_meta(w0: u64, w1: u64) -> (u32, usize) {
+    let (code, n) = if w0 & INLINE_ERROR_FLAG == 0 {
+        (0, w1)
+    } else {
+        ((w1 >> 32) as u32, w1 & 0xFFFF_FFFF)
+    };
+    assert!(n <= INLINE_RESULT_MAX as u64, "inline length {n} > max");
+    (code, n as usize)
+}
+
+/// The next completion as `(ticket, inline outcome)`, from the ring when one is
 /// attached (Go never announces a park here, so no wake tokens), else from
 /// the pipe.
-fn next_completion(rig: &mut Rig) -> (u64, Option<Vec<u8>>) {
+fn next_completion(rig: &mut Rig) -> (u64, Option<Inline>) {
     let words: Vec<u64> = if let Some(ring) = rig.ring.clone() {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -496,10 +514,10 @@ fn next_completion(rig: &mut Rig) -> (u64, Option<Vec<u8>>) {
         if w0 & INLINE_RECORD_FLAG == 0 {
             vec![w0]
         } else {
-            let n = word(&read_exact(rig.read_fd, 8));
-            assert!(n as usize <= INLINE_RESULT_MAX, "inline length {n} > max");
-            let body = read_exact(rig.read_fd, (n as usize).div_ceil(8) * 8);
-            let mut w = vec![w0, n];
+            let w1 = word(&read_exact(rig.read_fd, 8));
+            let (_, n) = record_meta(w0, w1);
+            let body = read_exact(rig.read_fd, n.div_ceil(8) * 8);
+            let mut w = vec![w0, w1];
             w.extend(words_of(&body));
             w
         }
@@ -508,15 +526,20 @@ fn next_completion(rig: &mut Rig) -> (u64, Option<Vec<u8>>) {
     if w0 & INLINE_RECORD_FLAG == 0 {
         return (w0, None);
     }
-    let n = words[1] as usize;
-    assert!(n <= INLINE_RESULT_MAX, "inline length {n} > max");
+    let (code, n) = record_meta(w0, words[1]);
     let bytes: Vec<u8> = words[2..].iter().flat_map(|w| w.to_ne_bytes()).collect();
     let padded = n.div_ceil(8) * 8;
     assert!(
         bytes[n..padded].iter().all(|&b| b == 0),
         "inline record padding is not zero"
     );
-    (w0 & !INLINE_RECORD_FLAG, Some(bytes[..n].to_vec()))
+    let data = bytes[..n].to_vec();
+    let inline = if w0 & INLINE_ERROR_FLAG == 0 {
+        Inline::Result(data)
+    } else {
+        Inline::Error(code, data)
+    };
+    (w0 & !(INLINE_RECORD_FLAG | INLINE_ERROR_FLAG), Some(inline))
 }
 
 /// Any header bytes, submitted on a real handle with an echo payload: unknown
@@ -564,17 +587,31 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
         }
     };
     assert!(
-        ticket != 0 && ticket & INLINE_RECORD_FLAG == 0,
+        ticket != 0 && ticket & (INLINE_RECORD_FLAG | INLINE_ERROR_FLAG) == 0,
         "bad ticket {ticket:#x}"
     );
     // The diagnostic engine is the opcode-0 fallback only (default_dispatch).
     let diag = h.flags & 1 != 0 && h.reserved == 0;
     let wants_inline = h.flags & 2 != 0;
+    let wants_inline_err = h.flags & gusset::header::GUSSET_FLAG_INLINE_ERROR != 0;
+    let check_no_engine = |message: &str| {
+        assert!(!diag, "diagnostic echo failed: {message}");
+        assert!(
+            message.contains("no engine handler registered"),
+            "{message}"
+        );
+        if h.reserved != 0 {
+            assert!(
+                message.contains(&format!("opcode {}", h.reserved)),
+                "{message}"
+            );
+        }
+    };
     let (got, inline) = next_completion(&mut rig);
     assert_eq!(got, ticket, "completion for another ticket");
     let expect_inline = diag && wants_inline && input.len() <= INLINE_RESULT_MAX;
     match inline {
-        Some(data) => {
+        Some(Inline::Result(data)) => {
             assert!(
                 expect_inline,
                 "unexpected inline record ({} bytes)",
@@ -586,6 +623,15 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
                 "inline result also stored for take"
             );
         }
+        Some(Inline::Error(code, data)) => {
+            assert!(wants_inline_err, "an inline error nobody asked for");
+            assert_eq!(code, 0, "the runtime's own error carries a domain code");
+            check_no_engine(std::str::from_utf8(&data).unwrap_or_else(|e| panic!("{e}")));
+            assert!(
+                rig.handle.take(ticket).is_err(),
+                "inline error also stored for take"
+            );
+        }
         None => {
             assert!(!expect_inline, "a {}-byte echo came back bare", input.len());
             match rig.handle.take(ticket) {
@@ -594,11 +640,12 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
                     assert_eq!(out, input, "stored echo differs");
                 }
                 Ok(JobResult::Err(e)) => {
-                    assert!(!diag, "diagnostic echo failed: {e}");
-                    assert!(e.message.contains("no engine handler registered"), "{e}");
-                    if h.reserved != 0 {
-                        assert!(e.message.contains(&format!("opcode {}", h.reserved)), "{e}");
-                    }
+                    check_no_engine(&e.message);
+                    assert!(
+                        !wants_inline_err || e.message.len() > INLINE_RESULT_MAX,
+                        "a {}-byte error came back bare",
+                        e.message.len()
+                    );
                 }
                 Ok(_) => panic!("unexpected result kind for a small echo"),
                 Err(e) => panic!("take: {e}"),

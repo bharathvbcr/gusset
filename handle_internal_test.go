@@ -73,9 +73,9 @@ func TestTicketReaderParsesMixedRecordsAcrossShortReads(t *testing.T) {
 			if err != nil {
 				t.Fatalf("chunk %d record %d: %v", chunk, i, err)
 			}
-			if rec.ticket != wt.ticket || rec.inline != wt.inline || !bytes.Equal(rec.data, wt.data) {
+			if rec.Ticket != wt.ticket || rec.Inline != wt.inline || !bytes.Equal(rec.Data, wt.data) {
 				t.Fatalf("chunk %d record %d: got (%d, %q, %v), want (%d, %q, %v)",
-					chunk, i, rec.ticket, rec.data, rec.inline, wt.ticket, wt.data, wt.inline)
+					chunk, i, rec.Ticket, rec.Data, rec.Inline, wt.ticket, wt.data, wt.inline)
 			}
 		}
 		if _, err := tr.next(); err == nil {

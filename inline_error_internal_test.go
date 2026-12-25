@@ -16,15 +16,14 @@ import (
 
 func diagTypedErrorPayload(domainCode uint32, msg string) []byte {
 	buf := make([]byte, 5+len(msg))
-	buf[0] = 19 // DIAG_MODE_TYPED_ERROR
+	buf[0] = 20 // DIAG_MODE_TYPED_ERROR
 	binary.LittleEndian.PutUint32(buf[1:5], domainCode)
 	copy(buf[5:], msg)
 	return buf
 }
 
-// Unit test covering JobError with domain_code != 0 and message lengths 0, 32,
-// 48 (max inline), and 49 (boundary crossing from inline to gusset_take) on
-// both the ring path and the pipe fallback path.
+// A typed error reads the same in Go whether its message fits the record (0,
+// 32 and 48 bytes) or goes through gusset_take (49), by ring and by pipe.
 func TestInlineError_RingAndPipePaths(t *testing.T) {
 	paths := []struct {
 		name string
@@ -61,6 +60,10 @@ func TestInlineError_RingAndPipePaths(t *testing.T) {
 				}
 				if ge.DomainCode != code {
 					t.Fatalf("len=%d: DomainCode = %d, want %d", n, ge.DomainCode, code)
+				}
+				// The length must not show: 49 bytes come through gusset_take.
+				if got := ffi.ErrorKind(ge); got != ffi.FFI_KIND_ENGINE {
+					t.Fatalf("len=%d: kind = %d, want %d", n, got, ffi.FFI_KIND_ENGINE)
 				}
 				if ge.Msg != msg {
 					t.Fatalf("len=%d: Msg = %q (len %d), want %q (len %d)", n, ge.Msg, len(ge.Msg), msg, len(msg))

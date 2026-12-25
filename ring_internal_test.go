@@ -94,7 +94,7 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rec.ticket != tk || !rec.inline || !bytes.Equal(rec.data, []byte{0, byte(i)}) {
+		if rec.Ticket != tk || !rec.Inline || !bytes.Equal(rec.Data, []byte{0, byte(i)}) {
 			t.Fatalf("completion %d: got (%+v), want (%d, [0 %d], true)", i, rec, tk, i)
 		}
 	}
@@ -121,7 +121,7 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 		tr.lastTicket = time.Time{} // idle: no spin, park at once
 		go func() {
 			rec, err := tr.next()
-			done <- res{rec.ticket, err}
+			done <- res{rec.Ticket, err}
 		}()
 		eventually(t, "reader to announce it is parking", func() bool { return ring.Waiting() == 1 })
 		time.Sleep(time.Millisecond) // let it reach the netpoller
@@ -143,7 +143,7 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec, err := tr.next(); err != nil || rec.ticket != tk {
+	if rec, err := tr.next(); err != nil || rec.Ticket != tk {
 		t.Fatalf("got (%+v, %v), want %d", rec, err, tk)
 	}
 	eventually(t, "tokens to be paid off", func() bool {
@@ -157,8 +157,8 @@ func TestRingReaderParksAndIsWokenByAToken(t *testing.T) {
 				break
 			}
 			tr.start += size
-			if rec.ticket != 0 || rec.inline {
-				t.Fatalf("unexpected completion %d", rec.ticket)
+			if rec.Ticket != 0 || rec.Inline {
+				t.Fatalf("unexpected completion %d", rec.Ticket)
 			}
 			tr.tokensOwed--
 		}

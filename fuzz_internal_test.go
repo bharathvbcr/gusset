@@ -274,12 +274,12 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 				steps <- step{err: err}
 				return
 			}
-			if len(crec.data) > ffi.InlineResultMax {
-				steps <- step{err: fmt.Errorf("record of %d bytes > InlineResultMax", len(crec.data))}
+			if len(crec.Data) > ffi.InlineResultMax {
+				steps <- step{err: fmt.Errorf("record of %d bytes > InlineResultMax", len(crec.Data))}
 				return
 			}
-			if !crec.inline && crec.data != nil {
-				steps <- step{err: fmt.Errorf("bare ticket %#x carried %d bytes", crec.ticket, len(crec.data))}
+			if !crec.Inline && crec.Data != nil {
+				steps <- step{err: fmt.Errorf("bare ticket %#x carried %d bytes", crec.Ticket, len(crec.Data))}
 				return
 			}
 			if tr.start < 0 || tr.start > tr.end || tr.end > len(tr.buf) {
@@ -287,13 +287,13 @@ func drainReader(t *testing.T, tr *ticketReader, r *os.File, between func(int)) 
 				return
 			}
 			rec := fuzzRecord{
-				ticket:     crec.ticket,
-				domainCode: crec.domainCode,
-				inline:     crec.inline,
-				isErr:      crec.isErr,
+				ticket:     crec.Ticket,
+				domainCode: crec.DomainCode,
+				inline:     crec.Inline,
+				isErr:      crec.IsErr,
 			}
-			if crec.inline {
-				rec.data = append([]byte{}, crec.data...)
+			if crec.Inline {
+				rec.data = append([]byte{}, crec.Data...)
 			}
 			select {
 			case steps <- step{rec: rec}:
@@ -488,8 +488,9 @@ func (fr *fzFakeRing) tryPublish(record []byte) bool {
 		switch d := int64(seq - pos); {
 		case d == 0:
 			if atomic.CompareAndSwapUint64(tail, pos, pos+1) {
+				rec := base + uint64(ffi.RingSlotOffRecord)/8
 				for i := 0; i < len(record)/8; i++ {
-					atomic.StoreUint64(&fr.slots[base+1+uint64(i)], binary.NativeEndian.Uint64(record[i*8:]))
+					atomic.StoreUint64(&fr.slots[rec+uint64(i)], binary.NativeEndian.Uint64(record[i*8:]))
 				}
 				atomic.StoreUint64(&fr.slots[base], pos+1)
 				return true
@@ -687,7 +688,7 @@ func FuzzTicketReaderRustRing(f *testing.F) {
 			ch := make(chan res, 1)
 			go func() {
 				crec, err := tr.next()
-				ch <- res{tk: crec.ticket, d: append([]byte{}, crec.data...), in: crec.inline, err: err}
+				ch <- res{tk: crec.Ticket, d: append([]byte{}, crec.Data...), in: crec.Inline, err: err}
 			}()
 			var got res
 			select {
@@ -798,11 +799,11 @@ func FuzzTicketReaderPipeBytes(f *testing.F) {
 			if records > len(stream)/8 {
 				t.Fatalf("%d records from %d bytes: a record is at least 8", records, len(stream))
 			}
-			if !crec.inline && crec.data != nil {
+			if !crec.Inline && crec.Data != nil {
 				t.Fatal("a bare ticket carried data")
 			}
-			if len(crec.data) > ffi.InlineResultMax {
-				t.Fatalf("inline data of %d bytes passed the parser", len(crec.data))
+			if len(crec.Data) > ffi.InlineResultMax {
+				t.Fatalf("inline data of %d bytes passed the parser", len(crec.Data))
 			}
 		}
 	})
@@ -875,14 +876,14 @@ func FuzzRingSlotDecode(f *testing.F) {
 		if err != nil {
 			t.Fatalf("valid slot refused: %v", err)
 		}
-		if crec.inline != isInline || crec.isErr != isErr || crec.ticket != wantTicket {
+		if crec.Inline != isInline || crec.IsErr != isErr || crec.Ticket != wantTicket {
 			t.Fatalf("got %+v from word %#x", crec, w0)
 		}
-		if isErr && crec.domainCode != uint32(n>>32) {
-			t.Fatalf("domainCode %d, want %d", crec.domainCode, uint32(n>>32))
+		if isErr && crec.DomainCode != uint32(n>>32) {
+			t.Fatalf("domainCode %d, want %d", crec.DomainCode, uint32(n>>32))
 		}
-		if crec.inline && string(crec.data) != string(payload[:wantLen]) {
-			t.Fatalf("data %q, want %q", crec.data, payload[:wantLen])
+		if crec.Inline && string(crec.Data) != string(payload[:wantLen]) {
+			t.Fatalf("data %q, want %q", crec.Data, payload[:wantLen])
 		}
 		if slots[0] != 2 || tr.head != 1 {
 			t.Fatalf("slot not handed back: seq %d head %d", slots[0], tr.head)
