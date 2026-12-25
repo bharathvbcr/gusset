@@ -1,6 +1,6 @@
 //! The built-in diagnostic engine behind the panic zoo and pitfall suite.
 
-use super::{JobOutput, MAX_BUFFER_BYTES, sys};
+use super::{JobError, JobOutput, MAX_BUFFER_BYTES, sys};
 use crate::header::JobContext;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -46,6 +46,26 @@ pub(super) fn diagnostic_allocated(ctx: &JobContext, input: &[u8]) -> Result<Job
         i += n;
     }
     Ok(out.into())
+}
+
+/// Diagnostic mode 20: returns a structured [`JobError`].
+///
+/// `input[1..5]` is `domain_code` (`u32` LE), and `input[5..]` is the UTF-8
+/// error message (empty for a code-only error). Used by tests and benchmarks
+/// to exercise `JobError` and `FfiStatus.domain_code`.
+pub const DIAG_MODE_TYPED_ERROR: u8 = 20;
+
+pub(super) fn diagnostic_typed_error(
+    _ctx: &JobContext,
+    input: &[u8],
+) -> Result<JobOutput, JobError> {
+    let domain_code = match input.get(1..5) {
+        Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        None => return Err(JobError::from("mode 20 needs a u32 LE domain_code")),
+    };
+    let msg_bytes = input.get(5..).unwrap_or(&[]);
+    let msg = String::from_utf8_lossy(msg_bytes).into_owned();
+    Err(JobError::new(domain_code, msg))
 }
 
 /// Built-in diagnostic engine driving the panic zoo and the pitfall suite.
@@ -299,6 +319,11 @@ pub fn diagnostic_dispatch(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, St
             let peak = IN_ENGINE_PEAK.swap(current, Ordering::AcqRel);
             Ok((peak as u64).to_le_bytes().to_vec())
         }
+        // Mode 19: return an engine error whose message is the remaining input
+        // bytes (UTF-8 lossy). Used by anti-spoofing tests to prove an untrusted
+        // engine returning sentinel text crosses with FFI_KIND_ENGINE and never
+        // matches Go's runtime sentinels.
+        19 => Err(String::from_utf8_lossy(&input[1..]).into_owned()),
         // Default: echo
         _ => Ok(input.to_vec()),
     }

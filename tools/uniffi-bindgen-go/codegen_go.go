@@ -787,22 +787,28 @@ func genGoClient(meta *ComponentMetadata, pkgName string) string {
 	fmt.Fprintf(&b, "package %s\n\n", pkgName)
 
 	needsTime := false
+	needsTypedErr := false
 	for _, fn := range meta.Functions {
 		if fn.DurationMillis {
 			needsTime = true
-			break
+		}
+		if fn.Mode == "direct" && findError(meta, fn.ErrorType) != nil {
+			needsTypedErr = true
 		}
 	}
 
 	b.WriteString("import (\n")
 	b.WriteString("\t\"context\"\n")
-	if needsTime {
+	if needsTime || needsTypedErr {
 		b.WriteString("\t\"errors\"\n")
 	}
 	b.WriteString("\t\"fmt\"\n")
 	if needsTime {
 		b.WriteString("\t\"math\"\n")
 		b.WriteString("\t\"time\"\n")
+	}
+	if needsTypedErr {
+		b.WriteString("\n\t\"github.com/bharathvbcr/gusset\"\n")
 	}
 	b.WriteString(")\n\n")
 
@@ -955,32 +961,22 @@ func writeGoDirectMethod(b *bytes.Buffer, meta *ComponentMetadata, fn FunctionDe
 	}
 
 	b.WriteString("\tout, err := c.transport.Call(ctx, w.Bytes())\n")
-	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn %serr\n\t}\n", zeroRet)
-	b.WriteString("\tr := NewReader(out)\n")
-	b.WriteString("\tstatus, err := r.ReadUint8()\n")
-	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn %serr\n\t}\n", zeroRet)
-
-	b.WriteString("\tif status == StatusError {\n")
 	if errDef := findError(meta, fn.ErrorType); errDef != nil {
 		errStruct := strings.TrimSuffix(errDef.Name, "Code")
 		codeType := errDef.Name
 		if !strings.HasSuffix(codeType, "Code") {
 			codeType = errDef.Name + "Code"
 		}
-		b.WriteString("\t\tcode, err := r.ReadInt32()\n")
-		fmt.Fprintf(b, "\t\tif err != nil {\n\t\t\treturn %serr\n\t\t}\n", zeroRet)
-		b.WriteString("\t\tmsg, err := r.ReadString()\n")
-		fmt.Fprintf(b, "\t\tif err != nil {\n\t\t\treturn %serr\n\t\t}\n", zeroRet)
-		fmt.Fprintf(b, "\t\treturn %s&%s{Code: %s(code), Message: msg}\n", zeroRet, errStruct, codeType)
+		b.WriteString("\tif err != nil {\n")
+		b.WriteString("\t\tvar ge *gusset.Error\n")
+		b.WriteString("\t\tif errors.As(err, &ge) && ge.DomainCode != 0 {\n")
+		fmt.Fprintf(b, "\t\t\treturn %s&%s{Code: %s(ge.DomainCode), Message: ge.Msg}\n", zeroRet, errStruct, codeType)
+		b.WriteString("\t\t}\n")
+		fmt.Fprintf(b, "\t\treturn %serr\n\t}\n", zeroRet)
 	} else {
-		b.WriteString("\t\tmsg, err := r.ReadString()\n")
-		fmt.Fprintf(b, "\t\tif err != nil {\n\t\t\treturn %serr\n\t\t}\n", zeroRet)
-		fmt.Fprintf(b, "\t\treturn %sfmt.Errorf(\"uniffi %s error: %%s\", msg)\n", zeroRet, fn.Name)
+		fmt.Fprintf(b, "\tif err != nil {\n\t\treturn %serr\n\t}\n", zeroRet)
 	}
-	b.WriteString("\t}\n")
-	b.WriteString("\tif status != StatusSuccess {\n")
-	fmt.Fprintf(b, "\t\treturn %sfmt.Errorf(\"uniffi %s: unknown status %%d\", status)\n", zeroRet, fn.Name)
-	b.WriteString("\t}\n")
+	b.WriteString("\tr := NewReader(out)\n")
 
 	if rec := findRecord(meta, fn.ReturnType); rec != nil {
 		for _, f := range rec.Fields {

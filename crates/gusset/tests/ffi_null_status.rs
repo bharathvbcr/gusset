@@ -47,7 +47,7 @@ fn open(pool: u32) -> Open {
     let mut st = FfiStatus::ok();
     // SAFETY: `w` is a valid pipe write fd, and `&mut handle` and `&mut st` are
     // valid writable stack pointers.
-    let code = unsafe { gusset_handle_open(pool, w, &mut handle, &mut st) };
+    let code = unsafe { gusset_handle_open(pool, w as usize, &mut handle, &mut st) };
     if code != FFI_OK {
         panic!("open failed with {code}");
     }
@@ -95,7 +95,7 @@ fn handle_open_failure_reports_the_same_code_without_a_status() {
         // A negative fd is refused by Handle::open, after the null checks.
         // SAFETY: `&mut h` is a valid writable pointer and `st` is either a valid
         // `FfiStatus` pointer or null as supplied by `both`.
-        unsafe { gusset_handle_open(1, -1, &mut h, st) }
+        unsafe { gusset_handle_open(1, usize::MAX, &mut h, st) }
     });
     // FFI_BAD_ARG since DECISIONS.md 2026-10-24 (owner decision 2026-10-13): a
     // refused argument was FFI_ERR. The property under test is unchanged, that
