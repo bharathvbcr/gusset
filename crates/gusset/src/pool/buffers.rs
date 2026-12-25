@@ -8,9 +8,9 @@ use super::{
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Registry entry for one Rust-owned buffer.
-pub(super) struct BufferSlot {
-    pub(super) buf: Arc<RawBuffer>,
+/// Ownership flags for a [`BufferSlot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BufferOwnership {
     /// Set once the buffer has become a job's output.
     ///
     /// Go frees an output buffer when its waiter is done with it. Two results
@@ -26,12 +26,51 @@ pub(super) struct BufferSlot {
     caller_held: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimError {
+    AlreadyOutput,
+    CallerHeld,
+    InFlightInput,
+}
+
+impl BufferOwnership {
+    pub(super) const fn new(output_claimed: bool, caller_held: bool) -> Self {
+        Self {
+            output_claimed,
+            caller_held,
+        }
+    }
+
+    /// Attempts to transition this buffer to an output buffer.
+    ///
+    /// Succeeds only when the buffer is neither already an output, nor held by
+    /// the Go caller, nor referenced by another in-flight work unit (`strong_count > 1`).
+    pub(super) fn try_claim_output(&mut self, strong_count: usize) -> Result<(), ClaimError> {
+        if self.output_claimed {
+            return Err(ClaimError::AlreadyOutput);
+        }
+        if self.caller_held {
+            return Err(ClaimError::CallerHeld);
+        }
+        if strong_count > 1 {
+            return Err(ClaimError::InFlightInput);
+        }
+        self.output_claimed = true;
+        Ok(())
+    }
+}
+
+/// Registry entry for one Rust-owned buffer.
+pub(super) struct BufferSlot {
+    pub(super) buf: Arc<RawBuffer>,
+    ownership: BufferOwnership,
+}
+
 impl BufferSlot {
     fn new(buf: RawBuffer, output_claimed: bool, caller_held: bool) -> Self {
         Self {
             buf: Arc::new(buf),
-            output_claimed,
-            caller_held,
+            ownership: BufferOwnership::new(output_claimed, caller_held),
         }
     }
 
@@ -159,35 +198,33 @@ impl Handle {
                 id
             )
         })?;
-        if slot.output_claimed {
-            return Err(format!(
+        match slot
+            .ownership
+            .try_claim_output(Arc::strong_count(&slot.buf))
+        {
+            Ok(()) => Ok(()),
+            Err(ClaimError::AlreadyOutput) => Err(format!(
                 "engine returned buffer id {} as its output: it is already another call's \
                  output; allocate a new buffer for each result",
                 id
-            ));
-        }
-        // A published buffer still has a Go view. Moving it to a result would
-        // let the waiter free it under that view — the same use-after-free as
-        // returning the input, for every buffer `NewBuffer` handed out rather
-        // than only the one this unit was given. Vale refuses the move while
-        // another owner is live; this is that check, stored at alloc time
-        // because Rust cannot see the Go pointer.
-        if slot.caller_held {
-            return Err(format!(
+            )),
+            // A published buffer still has a Go view. Moving it to a result would
+            // let the waiter free it under that view — the same use-after-free as
+            // returning the input, for every buffer `NewBuffer` handed out rather
+            // than only the one this unit was given. Vale refuses the move while
+            // another owner is live; this is that check, stored at alloc time
+            // because Rust cannot see the Go pointer.
+            Err(ClaimError::CallerHeld) => Err(format!(
                 "engine returned buffer id {} as its output: the caller still holds it; \
                  allocate a new buffer for the result",
                 id
-            ));
-        }
-        if Arc::strong_count(&slot.buf) > 1 {
-            return Err(format!(
+            )),
+            Err(ClaimError::InFlightInput) => Err(format!(
                 "engine returned buffer id {} as its output: another work unit is still \
                  reading it as its input",
                 id
-            ));
+            )),
         }
-        slot.output_claimed = true;
-        Ok(())
     }
 
     /// Looks up a live buffer by id, returning its mutable pointer and byte length.
@@ -233,5 +270,64 @@ pub(super) fn materialize_result(handle: &Handle, result: JobResult) -> JobResul
             }
         }
         other => other,
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn verify_buffer_slot_ownership_transitions() {
+        let init_claimed: bool = kani::any();
+        let init_caller_held: bool = kani::any();
+        let strong_count: usize = kani::any();
+
+        let mut own = BufferOwnership::new(init_claimed, init_caller_held);
+        let res = own.try_claim_output(strong_count);
+
+        if init_claimed {
+            assert_eq!(res, Err(ClaimError::AlreadyOutput));
+            assert!(own.output_claimed);
+        } else if init_caller_held {
+            assert_eq!(res, Err(ClaimError::CallerHeld));
+            assert!(!own.output_claimed);
+        } else if strong_count > 1 {
+            assert_eq!(res, Err(ClaimError::InFlightInput));
+            assert!(!own.output_claimed);
+        } else {
+            assert_eq!(res, Ok(()));
+            assert!(own.output_claimed);
+            // A second claim must always be refused regardless of strong_count.
+            let next_count: usize = kani::any();
+            assert_eq!(
+                own.try_claim_output(next_count),
+                Err(ClaimError::AlreadyOutput)
+            );
+        }
+        // caller_held is immutable across output claims.
+        assert_eq!(own.caller_held, init_caller_held);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_buffer_slot_multi_step_claims_at_most_once() {
+        let caller_held: bool = kani::any();
+        let born_output: bool = kani::any();
+        let mut own = BufferOwnership::new(born_output, caller_held);
+
+        let mut successes: u8 = 0;
+        for _ in 0..3 {
+            let strong_count: usize = kani::any();
+            if own.try_claim_output(strong_count).is_ok() {
+                successes += 1;
+            }
+        }
+        if born_output || caller_held {
+            assert_eq!(successes, 0);
+        } else {
+            assert!(successes <= 1);
+        }
     }
 }

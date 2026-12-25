@@ -145,11 +145,14 @@ impl Ring {
         let slots: Box<[Slot]> = (0..capacity)
             .map(|i| Slot {
                 seq: AtomicU64::new(i as u64),
-                words: std::array::from_fn(|_| AtomicU64::new(0)),
                 queue_delay_ns: AtomicU64::new(0),
                 exec_ns: AtomicU64::new(0),
                 worker_id: AtomicU32::new(0),
                 outcome_flags: AtomicU32::new(0),
+                #[cfg(loom)]
+                words: std::array::from_fn(|_| AtomicU64::new(0)),
+                #[cfg(not(loom))]
+                words: [const { AtomicU64::new(0) }; RECORD_WORDS],
             })
             .collect();
         Ring {
@@ -521,6 +524,98 @@ mod tests {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_ring_try_publish_sequence_arithmetic() {
+        let r = Ring::new(2);
+        let base: u64 = kani::any();
+        // Initialize ring at an arbitrary starting sequence (including near u64::MAX
+        // wrap-around) to verify wrapping sequence arithmetic across boundaries.
+        r.shared.tail.store(base, Ordering::Relaxed);
+        r.slots[(base & r.mask) as usize]
+            .seq
+            .store(base, Ordering::Relaxed);
+        r.slots[(base.wrapping_add(1) & r.mask) as usize]
+            .seq
+            .store(base.wrapping_add(1), Ordering::Relaxed);
+
+        let rec1: [u8; 8] = kani::any();
+        let rec2: [u8; 8] = kani::any();
+        let rec3: [u8; 8] = kani::any();
+
+        // First two publishes fill capacity 2 and advance seq to pos + 1.
+        assert!(r.try_publish(&rec1, None));
+        assert_eq!(
+            r.slots[(base & r.mask) as usize]
+                .seq
+                .load(Ordering::Acquire),
+            base.wrapping_add(1)
+        );
+        assert_eq!(
+            r.slots[(base & r.mask) as usize].words[0].load(Ordering::Relaxed),
+            u64::from_ne_bytes(rec1)
+        );
+
+        assert!(r.try_publish(&rec2, None));
+        assert_eq!(
+            r.slots[(base.wrapping_add(1) & r.mask) as usize]
+                .seq
+                .load(Ordering::Acquire),
+            base.wrapping_add(2)
+        );
+        assert_eq!(r.shared.tail.load(Ordering::Relaxed), base.wrapping_add(2));
+
+        // Third publish sees a full ring and must refuse without mutating tail or slot 0.
+        assert!(!r.try_publish(&rec3, None));
+        assert_eq!(r.shared.tail.load(Ordering::Relaxed), base.wrapping_add(2));
+        assert_eq!(
+            r.slots[(base & r.mask) as usize].words[0].load(Ordering::Relaxed),
+            u64::from_ne_bytes(rec1)
+        );
+
+        // Consumer frees slot at `base` by storing `base + capacity`.
+        r.slots[(base & r.mask) as usize]
+            .seq
+            .store(base.wrapping_add(2), Ordering::Release);
+
+        // Now the third publish succeeds and writes into the freed slot.
+        assert!(r.try_publish(&rec3, None));
+        assert_eq!(
+            r.slots[(base & r.mask) as usize]
+                .seq
+                .load(Ordering::Acquire),
+            base.wrapping_add(3)
+        );
+        assert_eq!(
+            r.slots[(base & r.mask) as usize].words[0].load(Ordering::Relaxed),
+            u64::from_ne_bytes(rec3)
+        );
+        assert_eq!(r.shared.tail.load(Ordering::Relaxed), base.wrapping_add(3));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_ring_try_publish_full_slot_refusal() {
+        let r = Ring::new(2);
+        let pos: u64 = kani::any();
+        let neg_delta: i64 = kani::any();
+        kani::assume(neg_delta < 0);
+
+        r.shared.tail.store(pos, Ordering::Relaxed);
+        let idx = (pos & r.mask) as usize;
+        let slot_seq = pos.wrapping_add(neg_delta as u64);
+        r.slots[idx].seq.store(slot_seq, Ordering::Relaxed);
+
+        let rec: [u8; 8] = kani::any();
+        assert!(!r.try_publish(&rec, None));
+        assert_eq!(r.shared.tail.load(Ordering::Relaxed), pos);
+        assert_eq!(r.slots[idx].seq.load(Ordering::Relaxed), slot_seq);
+    }
+}
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::super::sync::{Arc, AtomicBool, AtomicUsize, Ordering, fence};
