@@ -96,7 +96,6 @@ func TestHandleRing_RejectsBadSlotBytesMismatchedAndNonPowerOfTwoCapacity(t *tes
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			hdr := makeFakeRingHeader(tc.headerCap, tc.slotBytes)
 			ownerPtr := unsafe.Pointer(&sentinelOwner)

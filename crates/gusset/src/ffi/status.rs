@@ -14,6 +14,17 @@ pub const FFI_POISONED: i32 = 3;
 /// Invalid argument passed across boundary (e.g. invalid UTF-8, null pointer).
 pub const FFI_BAD_ARG: i32 = 4;
 
+/// Error originated from an untrusted engine or general failure (default).
+pub const FFI_KIND_ENGINE: u32 = 0;
+/// Runtime-originated explicit cancellation (`CancelReason::Explicit`).
+pub const FFI_KIND_CANCELED: u32 = 1;
+/// Runtime-originated deadline expiration (`CancelReason::DeadlineExceeded`).
+pub const FFI_KIND_DEADLINE_EXCEEDED: u32 = 2;
+/// Runtime-originated shutdown cancellation or refusal.
+pub const FFI_KIND_SHUTDOWN: u32 = 3;
+/// Runtime-originated shutdown drain budget expiration.
+pub const FFI_KIND_SHUTDOWN_INCOMPLETE: u32 = 4;
+
 /// ABI status struct returned across FFI (R3).
 ///
 /// Strings and buffers cross as `(ptr, len)`. No CString and no NUL termination.
@@ -21,6 +32,8 @@ pub const FFI_BAD_ARG: i32 = 4;
 pub struct FfiStatus {
     /// Return code: FFI_OK, FFI_ERR, FFI_PANIC, FFI_POISONED, or FFI_BAD_ARG.
     pub code: i32,
+    /// Runtime error kind discriminator (FFI_KIND_*), occupying the 4-byte padding after `code`.
+    pub kind: u32,
     /// Pointer to UTF-8 error or panic message allocated by Rust.
     pub msg: *mut u8,
     /// Byte length of message.
@@ -31,6 +44,9 @@ pub struct FfiStatus {
     pub file_len: usize,
     /// Source line number where error or panic occurred.
     pub line: u32,
+    /// Engine-defined error code, or 0 when the engine set none. It takes the
+    /// 4 bytes of tail padding after `line`.
+    pub domain_code: u32,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -40,37 +56,59 @@ assert_eq_align!(FfiStatus, usize);
 impl FfiStatus {
     /// Constructs an empty OK status.
     pub fn ok() -> Self {
-        Self::null_msg(FFI_OK, ptr::null(), 0, 0)
+        Self::null_msg(FFI_OK, FFI_KIND_ENGINE, ptr::null(), 0, 0)
     }
 
-    /// Constructs a status with a null message pointer, preserving `code` and
-    /// source location without allocating on the heap.
-    pub(crate) fn null_msg(code: i32, file: *const u8, file_len: usize, line: u32) -> Self {
+    /// Constructs a status with a null message pointer, preserving `code`, `kind`
+    /// and source location without allocating on the heap.
+    pub(crate) fn null_msg(
+        code: i32,
+        kind: u32,
+        file: *const u8,
+        file_len: usize,
+        line: u32,
+    ) -> Self {
         Self {
             code,
+            kind,
             msg: ptr::null_mut(),
             msg_len: 0,
             file,
             file_len,
             line,
+            domain_code: 0,
         }
     }
 
-    /// Constructs an error status with an allocated message buffer.
+    /// Constructs an error status with an allocated message buffer and `FFI_KIND_ENGINE`.
     pub fn new_err(code: i32, msg: &[u8], file: *const u8, file_len: usize, line: u32) -> Self {
+        Self::new_err_with_kind(code, FFI_KIND_ENGINE, msg, file, file_len, line)
+    }
+
+    /// Constructs an error status with an explicit runtime kind and allocated message buffer.
+    pub fn new_err_with_kind(
+        code: i32,
+        kind: u32,
+        msg: &[u8],
+        file: *const u8,
+        file_len: usize,
+        line: u32,
+    ) -> Self {
         if msg.is_empty() {
-            Self::null_msg(code, file, file_len, line)
+            Self::null_msg(code, kind, file, file_len, line)
         } else {
             let boxed = msg.to_vec().into_boxed_slice();
             let msg_len = boxed.len();
             let msg = Box::into_raw(boxed) as *mut u8;
             Self {
                 code,
+                kind,
                 msg,
                 msg_len,
                 file,
                 file_len,
                 line,
+                domain_code: 0,
             }
         }
     }

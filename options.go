@@ -31,6 +31,7 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	observer          func(CallStats)
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.
@@ -155,5 +156,23 @@ func WithMaxUncollected(n int) Option {
 		c.maxUncollectedErr = nil
 		c.maxUncollected = n
 		c.maxUncollectedSet = true
+	}
+}
+
+// WithCallObserver registers a callback that receives one [CallStats] for each
+// completion the handle reads: how long the job queued and ran in Rust, how
+// long the caller waited to be admitted, and the handle's gauges at that
+// moment. A nil fn removes an observer set earlier. A handle without an
+// observer asks its workers for no timings.
+//
+// fn usually runs on the goroutine that reads every completion of the handle,
+// and sometimes on the one that submitted the job, so it can run concurrently
+// with itself. Keep it short: until it returns no other completion is
+// delivered. It must not call back into the handle, because a call that waits
+// for a completion from there never returns. A panic in fn is recovered and
+// logged. Calls still running when the handle closes may not be reported.
+func WithCallObserver(fn func(CallStats)) Option {
+	return func(c *handleConfig) {
+		c.observer = fn
 	}
 }

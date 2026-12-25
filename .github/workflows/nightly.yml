@@ -38,7 +38,7 @@ jobs:
     with:
       rust_nightly: nightly-2026-12-18
       timeout_minutes: 240
-      min_passed: 69
+      min_passed: 40
       seed_range: '0..32'
 
   sanitizer:

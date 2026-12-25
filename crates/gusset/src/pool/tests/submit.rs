@@ -309,10 +309,10 @@ fn gusset_buf_alloc_marks_the_buffer_caller_held() {
     assert_eq!(read_ticket(r), ticket);
 
     match handle.take(ticket) {
-        Ok(JobResult::Err(msg)) => assert!(
-            msg.contains("caller still holds"),
+        Ok(JobResult::Err(err)) => assert!(
+            err.message.contains("caller still holds"),
             "refusal must name the caller's view, got: {}",
-            msg
+            err
         ),
         Ok(JobResult::Buffer(got)) => {
             panic!("gusset_buf_alloc buffer {} was accepted as an output", got)
@@ -394,9 +394,9 @@ fn a_foreign_handles_buffer_id_is_refused_as_an_output() {
         Err(e) => panic!("buffer {id} is gone: {e}"),
     };
     match b.take(ticket) {
-        Ok(JobResult::Err(msg)) => assert!(
-            msg.contains("no such live buffer"),
-            "refusal must say the id is not this handle's, got: {msg}"
+        Ok(JobResult::Err(err)) => assert!(
+            err.message.contains("no such live buffer"),
+            "refusal must say the id is not this handle's, got: {err}"
         ),
         Ok(JobResult::Buffer(got)) => panic!(
             "handle B accepted handle A's buffer id {a_id} as its output: B's caller \
