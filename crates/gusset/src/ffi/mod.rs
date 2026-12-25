@@ -148,7 +148,7 @@ pub fn log_event(line: &str) {
     append_line(buf, line);
 }
 
-/// Severity level for structured JSONL log records emitted into [`LOG_BUFFER`].
+/// Severity level for structured JSONL log records emitted into `LOG_BUFFER`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
     /// Verbose diagnostic information.
@@ -283,7 +283,7 @@ fn format_structured_log(ts_ns: u64, level: LogLevel, msg: &str, ctx: &LogContex
 }
 
 /// Formats a structured JSONL log record and appends it to the bounded
-/// [`LOG_BUFFER`] ring.
+/// `LOG_BUFFER` ring.
 ///
 /// Formatting runs before acquiring `LOG_BUFFER` so lock holds stay bounded
 /// with no allocation or blocking surprises (R7).
