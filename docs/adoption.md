@@ -542,9 +542,9 @@ after every `cargo build`.
 
 #### Preventing Go–Rust commit skew in CI (and local sibling checkouts)
 
-Gusset's startup ABI check (I6, ABI v2) verifies struct layouts, sizes,
+Gusset's startup ABI check (I6, ABI v3) verifies struct layouts, sizes,
 alignments, and field offsets, not behavioral or semantic changes between two
-commits that share ABI v2. If your repository tracks Gusset in both `go.mod`
+commits that share ABI v3. If your repository tracks Gusset in both `go.mod`
 and a Rust checkout (for example a `third_party/gusset` submodule or sibling
 checkout), add a CI check that compares the 12-character commit prefix in
 `go.mod` against `git rev-parse HEAD` of the Rust checkout:
@@ -602,8 +602,9 @@ Things worth knowing before you hit them:
   `gusset_handle_ring`. Workers publish each record into a 128-byte slot and
   the reader polls it with atomic loads. The pipe wakes a reader that has
   parked (one 8-byte token of zeros) and carries a record only when the ring
-  is full. A success of at most 48 bytes is inside that record, so a small
-  `Call` does not call `gusset_take`. A C host that never attaches the ring
+  is full. A success of at most 48 bytes, or an engine error whose message
+  is that short, is inside that record, so a small `Call` does not call
+  `gusset_take`. A C host that never attaches the ring
   keeps the pipe protocol. The ring stays valid until `gusset_ring_release`,
   which the Go reader calls after `Close`.
 - **Pool size is bounded** at `gusset.MaxPoolSize` (1024). Each worker is an OS
@@ -743,25 +744,35 @@ Things worth knowing before you hit them:
 
 ### Production integration recipes
 
-#### Structured error prefixes over `Result<R, String>`
+#### Typed engine errors
 
-`gusset_core::set_engine_handler` and `gusset_core::register_engine` return
-`Result<R, String>`, so engine errors cross the C ABI as `*gusset.Error` with
-`Code == gusset.ErrGeneric.Code` and the string in `Msg`. To recover typed
-domain errors in Go without changing the C ABI, prefix every domain error in
-Rust with a stable `CODE: ` tag and split it back out in Go:
+Give each domain error a nonzero `u32` code and return it as a `JobError`. Use
+`register_typed_engine` for an opcode, or `set_typed_engine_handler` for the
+global engine. Any error type that converts into `JobError` works:
 
 ```rust
-fn run_domain(input: &[u8]) -> Result<Vec<u8>, String> {
+use gusset_core::{JobContext, JobError, register_typed_engine};
+
+const INVALID_INPUT: u32 = 1;
+const PAYLOAD_TOO_LARGE: u32 = 2;
+
+fn run_domain(_ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, JobError> {
     if input.is_empty() {
-        return Err("INVALID_INPUT: payload must not be empty".to_string());
+        return Err(JobError::new(INVALID_INPUT, "payload must not be empty"));
     }
     if input.len() > 64 * 1024 {
-        return Err("PAYLOAD_TOO_LARGE: exceeds 64 KiB domain cap".to_string());
+        return Err(JobError::new(PAYLOAD_TOO_LARGE, "exceeds 64 KiB domain cap"));
     }
     Ok(input.to_vec())
 }
+
+fn install() -> Result<(), String> {
+    register_typed_engine(7, run_domain)
+}
 ```
+
+In Go the error is still a `*gusset.Error` with `Code == gusset.ErrGeneric.Code`,
+and `DomainCode` holds the engine's code:
 
 ```go
 var (
@@ -771,23 +782,51 @@ var (
 
 func classifyEngineError(err error) error {
 	var ge *gusset.Error
-	if !errors.As(err, &ge) || ge.Code != gusset.ErrGeneric.Code {
+	if !errors.As(err, &ge) {
 		return err
 	}
-	code, detail, ok := strings.Cut(ge.Msg, ": ")
-	if !ok {
-		return err
-	}
-	switch code {
-	case "INVALID_INPUT":
-		return fmt.Errorf("%w: %s", ErrInvalidInput, detail)
-	case "PAYLOAD_TOO_LARGE":
-		return fmt.Errorf("%w: %s", ErrPayloadTooLarge, detail)
+	switch ge.DomainCode {
+	case 1:
+		return fmt.Errorf("%w: %s", ErrInvalidInput, ge.Msg)
+	case 2:
+		return fmt.Errorf("%w: %s", ErrPayloadTooLarge, ge.Msg)
 	default:
 		return err
 	}
 }
 ```
+
+`DomainCode` is 0 for a plain `String` error, a panic, a refusal and a
+cancellation, so do not use 0 for a domain error of your own.
+
+#### Device memory
+
+No Rust allocator sees a Metal heap or a Vulkan allocation, so an engine that
+holds device memory reports it through one process-wide hook:
+
+```rust
+use gusset_core::{ExternalMemoryStats, set_external_memory_hook};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static DEVICE_BYTES: AtomicUsize = AtomicUsize::new(0); // kept by the engine
+
+fn install() {
+    set_external_memory_hook(Some(|| {
+        let bytes = DEVICE_BYTES.load(Ordering::Relaxed);
+        ExternalMemoryStats {
+            device_live_bytes: bytes,
+            unified_device_bytes: bytes, // 0 on a card with its own memory
+        }
+    }));
+}
+```
+
+Go reads the figures as `Stats().DeviceLiveBytes` and `UnifiedDeviceBytes`, and
+`AdviseMemoryLimit` takes the unified part off Go's limit, because it is the
+same RAM. Leave staging buffers a Rust allocator already counts out of the
+unified figure, or they are taken off twice. The hook runs on every `Stats` call,
+so return a counter rather than querying the driver. A `GlobalAlloc` wrapper that
+enforces a ceiling must read `host_live_bytes()`, which never runs the hook.
 
 #### `!cgo` wire-parity fallbacks
 

@@ -16,6 +16,13 @@ const MaxPoolSize
 const SpinBalanced SpinPolicy
 const SpinLowCPU
 const SpinLowLatency
+const TelemetryOutcomeBuffer uint32
+const TelemetryOutcomeCancelled uint32
+const TelemetryOutcomeDeadline uint32
+const TelemetryOutcomeErr uint32
+const TelemetryOutcomeInline uint32
+const TelemetryOutcomeOK uint32
+const TelemetryOutcomePanic uint32
 func (b *Buffer) Bytes() []byte
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
@@ -41,18 +48,37 @@ func Stats() AllocStats
 func Threads() int64
 func WithAllowedOpcodes(opcodes ...uint32) Option
 func WithBufferBudget(bytes int64) Option
+func WithCallObserver(fn func(CallStats)) Option
 func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
 func WithSpinPolicy(p SpinPolicy) Option
 type AllocStats struct {
-	LiveBytes  uint64
-	PeakBytes  uint64
+	LiveBytes uint64
+	PeakBytes uint64
 	AllocCount uint64
+	DeviceLiveBytes uint64
+	UnifiedDeviceBytes uint64
 }
 type Buffer struct {
 	// contains filtered or unexported fields
+}
+type CallStats struct {
+	Ticket uint64
+	Err error
+	TelemetryAvailable bool
+	QueueDelay time.Duration
+	ExecDuration time.Duration
+	WorkerID uint32
+	OutcomeFlags uint32
+	SemWait time.Duration
+	TotalDuration time.Duration
+	InFlight    int
+	Uncollected int
+	Abandoned   int
+	BufBytes int64
+	Poisoned bool
 }
 type Error = ffi.Error
 type Handle struct {

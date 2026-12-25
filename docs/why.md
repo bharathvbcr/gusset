@@ -189,7 +189,7 @@ sequenceDiagram
 | **Memory Accounting** | Go blind to Rust heap | Go blind to Rust heap | Pre-computed buffers | **Integrated**: `Counting<A>` + `AdviseMemoryLimit` |
 | **GC Pointer Safety** | Easy to violate R6 | Manages copies | Forces `GODEBUG=cgocheck=0` | **Strict**: Dual-path buffer model (R6 & R16 verified) |
 | **State Corruption** | Cascades or deadlocks | Unhandled | Unhandled | **Bulkhead**: Atomic handle poisoning (`ErrPoisoned`) |
-| **ABI Drift Detection** | Undetected heap corruption | Checked via hash | Unchecked | **ABI v2 + Fields**: Verifies layout, sizes, alignments & named field offsets at `init()` |
+| **ABI Drift Detection** | Undetected heap corruption | Checked via hash | Unchecked | **ABI v3 + Fields**: Verifies layout, sizes, alignments & named field offsets at `init()` |
 | **Multi-Engine Staticlibs** | Duplicate std symbols or silent std sharing | Unhandled | Unhandled | **R14 Sealed**: `gussetseal` isolates secondary archives; one Gusset runtime |
 
 ---
@@ -231,7 +231,7 @@ Handle and communication, at the language level:
 
 1. **Go `Handle`** is a GC object with an explicit `Close`, a bounded semaphore, and a dispatch goroutine parked on the netpoller. `AddCleanup` is a leak backstop, not the contract.
 2. **Rust `Handle`** is an `Arc` over a fixed worker pool, a results map, a buffer map, the completion ring, and a non-blocking pipe write fd. `Drop` joins workers; Go `HandleClose` is what actually drops it. The ring stays alive until the reader calls `gusset_ring_release`.
-3. **The shared addresses** are Rust-owned: `Buffer`s, the completion ring, cancel `AtomicBool`s, and status strings. Header fields are copied. A success of at most 48 bytes comes back inside the completion record; anything else comes back through `gusset_take`.
+3. **The shared addresses** are Rust-owned: `Buffer`s, the completion ring, cancel `AtomicBool`s, and status strings. Header fields are copied. A success of at most 48 bytes, or an engine error with a message that short, comes back inside the completion record; anything else comes back through `gusset_take`.
 4. **Clocks do not cross.** Go computes relative `timeout_ns`; Rust builds its own `Instant`. Overflow of that add is expiry, not infinity.
 5. **Upcoming runtimes** (Go tip weekly, Rust nightly monthly) are gates, never shipped code. A boundary-behaviour change is a version-gated path plus a test, not a raised floor.
 

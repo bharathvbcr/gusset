@@ -13,7 +13,7 @@ func generateRustScaffolding(meta *ComponentMetadata) ([]byte, error) {
 	b.WriteString("use gusset_core::continuation::{\n")
 	b.WriteString("    component_opcode, dispatch_framed, FRAME_REQ_CALL, FRAME_REQ_CANCEL, FRAME_REQ_RESUME,\n")
 	b.WriteString("};\n")
-	b.WriteString("use gusset_core::{register_engine, JobContext, JobOutput, TurnOutput};\n\n")
+	b.WriteString("use gusset_core::{register_typed_engine, JobContext, JobError, JobOutput, TurnOutput};\n\n")
 
 	b.WriteString("/// C-ABI compatible RustBuffer layout matching UniFFI specifications.\n")
 	b.WriteString("#[repr(C)]\n#[derive(Debug)]\npub struct RustBuffer {\n")
@@ -63,7 +63,7 @@ func generateRustScaffolding(meta *ComponentMetadata) ([]byte, error) {
 	// Umbrella registration macro (Requirement 2)
 	b.WriteString(`/// Generates the single C umbrella registration shim for this UniFFI component.
 ///
-/// Registers the generated dispatch handler via ` + "`gusset_core::register_engine`" + `
+/// Registers the generated dispatch handler via ` + "`gusset_core::register_typed_engine`" + `
 /// under a nonzero opcode (defaulting to ` + "`COMPONENT_OPCODE`" + ` when called from
 /// Go's ` + "`RegisterDefaultEngine`" + `). Refuses opcode 0 and duplicate opcodes.
 #[macro_export]
@@ -83,17 +83,17 @@ macro_rules! register_uniffi_gusset_engine {
 
 /// Registers this component's generated UniFFI dispatch handler under opcode.
 pub fn register_component_engine(opcode: u32) -> Result<(), String> {
-    register_engine(opcode, uniffi_dispatch_handler)
+    register_typed_engine(opcode, uniffi_dispatch_handler)
 }
 
 /// Top-level Gusset dispatch handler for direct and framed yield-resume calls.
-pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
+pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, JobError> {
     if input.is_empty() {
-        return Err("uniffi: empty payload".to_string());
+        return Err(JobError::from("uniffi: empty payload"));
     }
     match input[0] {
         FRAME_REQ_CALL | FRAME_REQ_RESUME | FRAME_REQ_CANCEL => {
-            dispatch_framed(ctx, input, dispatch_framed_start)
+            dispatch_framed(ctx, input, dispatch_framed_start).map_err(JobError::from)
         }
         _ => dispatch_direct(ctx, input),
     }
@@ -102,9 +102,9 @@ pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutp
 `)
 
 	// Direct dispatch function
-	b.WriteString("pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {\n")
+	b.WriteString("pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, JobError> {\n")
 	b.WriteString("    if input.is_empty() {\n")
-	b.WriteString("        return Err(\"uniffi: empty payload\".to_string());\n")
+	b.WriteString("        return Err(JobError::from(\"uniffi: empty payload\"));\n")
 	b.WriteString("    }\n")
 	b.WriteString("    let fn_id = input[0];\n")
 	b.WriteString("    let mut payload = &input[1..];\n")
@@ -117,7 +117,7 @@ pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutp
 		writeRustDirectArm(&b, meta, fn)
 		b.WriteString("        }\n")
 	}
-	b.WriteString("        unknown => Err(format!(\"uniffi: unknown function opcode {}\", unknown)),\n")
+	b.WriteString("        unknown => Err(JobError::from(format!(\n            \"uniffi: unknown function opcode {}\",\n            unknown\n        ))),\n")
 	b.WriteString("    }\n")
 	b.WriteString("}\n\n")
 
@@ -277,7 +277,6 @@ func writeRustDirectArm(b *bytes.Buffer, meta *ComponentMetadata, fn FunctionDef
 	if fn.ErrorType == "" {
 		fmt.Fprintf(b, "            let res = crate::%s(%s);\n", fn.Name, strings.Join(callArgs, ", "))
 		b.WriteString("            let mut out = Vec::with_capacity(32);\n")
-		b.WriteString("            write_u8(&mut out, STATUS_SUCCESS);\n")
 		writeRustWriteReturn(b, "            ", "res", fn.ReturnType, meta)
 		b.WriteString("            Ok(out.into())\n")
 		return
@@ -286,26 +285,21 @@ func writeRustDirectArm(b *bytes.Buffer, meta *ComponentMetadata, fn FunctionDef
 	if fn.ErrorType == "String" {
 		fmt.Fprintf(b, "            let res = crate::%s(%s)?;\n", fn.Name, strings.Join(callArgs, ", "))
 		b.WriteString("            let mut out = Vec::with_capacity(32);\n")
-		b.WriteString("            write_u8(&mut out, STATUS_SUCCESS);\n")
 		writeRustWriteReturn(b, "            ", "res", fn.ReturnType, meta)
 		b.WriteString("            Ok(out.into())\n")
 		return
 	}
 
-	// Typed domain error enum/struct
-	fmt.Fprintf(b, "            let mut out = Vec::with_capacity(32);\n")
+	// Typed domain error enum/struct: return Err(JobError) directly instead of
+	// wrapping inside an Ok payload with STATUS_SUCCESS/STATUS_ERROR framing.
 	fmt.Fprintf(b, "            match crate::%s(%s) {\n", fn.Name, strings.Join(callArgs, ", "))
 	b.WriteString("                Ok(res) => {\n")
-	b.WriteString("                    write_u8(&mut out, STATUS_SUCCESS);\n")
+	b.WriteString("                    let mut out = Vec::with_capacity(32);\n")
 	writeRustWriteReturn(b, "                    ", "res", fn.ReturnType, meta)
+	b.WriteString("                    Ok(out.into())\n")
 	b.WriteString("                }\n")
-	b.WriteString("                Err(err) => {\n")
-	b.WriteString("                    write_u8(&mut out, STATUS_ERROR);\n")
-	b.WriteString("                    write_i32(&mut out, err.code as i32);\n")
-	b.WriteString("                    write_string(&mut out, &err.message);\n")
-	b.WriteString("                }\n")
+	b.WriteString("                Err(err) => Err(JobError::new(err.code as u32, err.message)),\n")
 	b.WriteString("            }\n")
-	b.WriteString("            Ok(out.into())\n")
 }
 
 func writeRustFramedArm(b *bytes.Buffer, meta *ComponentMetadata, fn FunctionDef) {

@@ -1,9 +1,9 @@
 use super::scaffolding_gen::{
     COMPONENT_OPCODE, FN_CALCULATE, FN_EXECUTE_SLOW_JOB, FN_TRANSFORM_TEXT, FN_TRIGGER_PANIC,
-    STATUS_SUCCESS, dispatch_direct,
+    dispatch_direct,
 };
 use super::{OPERATIONS_COUNTER, init_uniffi_engine};
-use gusset_core::{CallHeader, JobContext, JobOutput, clear_engine_handlers};
+use gusset_core::{CallHeader, JobContext, JobError, JobOutput, clear_engine_handlers};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -45,6 +45,29 @@ fn golden_vectors_match_engine_bytes() {
         if cols[2] == "-" {
             continue;
         }
+        if let Some(rest) = cols[2].strip_prefix("err:") {
+            let mut parts = rest.splitn(2, ':');
+            let code_str = parts
+                .next()
+                .unwrap_or_else(|| panic!("missing err code in {line:?}"));
+            let msg_hex = parts
+                .next()
+                .unwrap_or_else(|| panic!("missing err msg hex in {line:?}"));
+            let want_code: u32 = code_str
+                .parse()
+                .unwrap_or_else(|e| panic!("bad err code {code_str:?}: {e}"));
+            let want_msg = String::from_utf8(unhex(msg_hex))
+                .unwrap_or_else(|e| panic!("bad utf8 in {msg_hex:?}: {e}"));
+            match dispatch_direct(&ctx(), &unhex(cols[1])) {
+                Err(got) => {
+                    assert_eq!(got.domain_code, want_code, "vector {} code", cols[0]);
+                    assert_eq!(got.message, want_msg, "vector {} msg", cols[0]);
+                }
+                Ok(out) => panic!("vector {}: expected Err, got Ok({out:?})", cols[0]),
+            }
+            compared += 1;
+            continue;
+        }
         let got = run(&unhex(cols[1]));
         assert_eq!(got, unhex(cols[2]), "vector {}", cols[0]);
         compared += 1;
@@ -56,11 +79,11 @@ fn golden_vectors_match_engine_bytes() {
 fn empty_payload_and_unknown_opcode_are_errors() {
     assert_eq!(
         dispatch_direct(&ctx(), &[]).unwrap_err(),
-        "uniffi: empty payload"
+        JobError::from("uniffi: empty payload")
     );
     assert_eq!(
         dispatch_direct(&ctx(), &[99]).unwrap_err(),
-        "uniffi: unknown function opcode 99"
+        JobError::from("uniffi: unknown function opcode 99")
     );
 }
 
@@ -68,7 +91,8 @@ fn empty_payload_and_unknown_opcode_are_errors() {
 fn invalid_utf8_string_is_rejected() {
     let req = [FN_TRANSFORM_TEXT, 0, 0, 0, 2, 0xff, 0xfe, 0, 0];
     let err = dispatch_direct(&ctx(), &req).unwrap_err();
-    assert!(err.starts_with("invalid UTF-8 in string"), "{err}");
+    assert_eq!(err.domain_code, 0);
+    assert!(err.message.starts_with("invalid UTF-8 in string"), "{err}");
 }
 
 #[test]
@@ -80,7 +104,8 @@ fn truncated_payloads_underflow() {
         vec![FN_EXECUTE_SLOW_JOB, 0, 0],
     ] {
         let err = dispatch_direct(&ctx(), &req).unwrap_err();
-        assert!(err.starts_with("underflow"), "{req:?}: {err}");
+        assert_eq!(err.domain_code, 0);
+        assert!(err.message.starts_with("underflow"), "{req:?}: {err}");
     }
 }
 
@@ -88,13 +113,14 @@ fn truncated_payloads_underflow() {
 fn negative_string_length_is_underflow_not_a_huge_read() {
     let req = [FN_TRANSFORM_TEXT, 0xff, 0xff, 0xff, 0xff, 0, 0];
     let err = dispatch_direct(&ctx(), &req).unwrap_err();
-    assert!(err.starts_with("underflow"), "{err}");
+    assert_eq!(err.domain_code, 0);
+    assert!(err.message.starts_with("underflow"), "{err}");
 }
 
 #[test]
 fn slow_job_completes_and_honours_cancel() {
     let out = run(&[FN_EXECUTE_SLOW_JOB, 0, 0, 0, 0]);
-    assert_eq!(out[0], STATUS_SUCCESS);
+    assert_eq!(out.len(), 8 + 4 + 9);
     assert!(out.ends_with(&[
         0, 0, 0, 9, b'c', b'o', b'm', b'p', b'l', b'e', b't', b'e', b'd'
     ]));
@@ -102,7 +128,7 @@ fn slow_job_completes_and_honours_cancel() {
     let flag = Arc::new(AtomicBool::new(true));
     let cancelled = JobContext::new(CallHeader::default(), flag);
     let err = dispatch_direct(&cancelled, &[FN_EXECUTE_SLOW_JOB, 0, 0, 0x27, 0x10]).unwrap_err();
-    assert_eq!(err, "cancelled: Explicit");
+    assert_eq!(err, JobError::from("cancelled: Explicit"));
 }
 
 #[test]

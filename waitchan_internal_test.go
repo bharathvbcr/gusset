@@ -549,7 +549,7 @@ func TestWaiterHandoff_SecondWaitDuringCollectionIsRefusedNotParked(t *testing.T
 	ticket := fakeTicket(t, s)
 
 	ch := registerWaiter(t, s, ticket) // the first waiter
-	s.deliver(ticket, callResult{data: []byte("done")}, 0)
+	s.deliver(ticket, callResult{data: []byte("done")}, 0, slotTelemetry{})
 	if got := <-ch; string(got.data) != "done" {
 		t.Fatalf("first waiter received %q", got.data)
 	}
