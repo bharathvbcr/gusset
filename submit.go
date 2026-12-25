@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
@@ -306,6 +307,11 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	// If its context then ends before it is admitted, it passes the signal on:
 	// the slot is still free, and no later claim may come to wake the next one.
 	woken := false
+	var submitStart time.Time
+	var semWait time.Duration
+	if s.observer != nil {
+		submitStart = time.Now()
+	}
 	for {
 		select {
 		case s.sem <- struct{}{}:
@@ -393,6 +399,10 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 		}
 	}
 
+	if s.observer != nil {
+		semWait = time.Since(submitStart)
+	}
+
 	stampTimeout(ctx, &header)
 	if !s.enterCgo() {
 		<-s.sem
@@ -445,10 +455,28 @@ func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, buffe
 	if buf != nil && bufferID != 0 {
 		buf.inFlight.Add(-1)
 	}
+	var hasDeferredObs bool
+	var deferredObs pendingObservation
+	if s.observer != nil {
+		if obs, ok := s.pendingObserve[ticket]; ok {
+			delete(s.pendingObserve, ticket)
+			deferredObs = obs
+			hasDeferredObs = true
+		} else {
+			s.callTimings[ticket] = callTiming{start: submitStart, semWait: semWait}
+		}
+	}
 	s.mu.Unlock()
 	s.cgoMu.RUnlock()
 	if releaseNow {
 		<-s.sem
+	}
+	if hasDeferredObs {
+		deferredObs.stats.SemWait = semWait
+		if d := deferredObs.completedAt.Sub(submitStart); d > 0 {
+			deferredObs.stats.TotalDuration = d
+		}
+		s.invokeObserver(deferredObs.stats)
 	}
 
 	return ticket, nil

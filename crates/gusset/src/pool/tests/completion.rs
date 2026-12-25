@@ -732,3 +732,356 @@ fn overflow_counts_only_spills_that_reached_the_pipe() {
         libc::close(r);
     }
 }
+
+/// With GUSSET_FLAG_TELEMETRY clear, a real worker completing through the ring
+/// must not write the slot's telemetry.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn worker_with_telemetry_flag_clear_leaves_slot_telemetry_untouched() {
+    use crate::header::GUSSET_FLAG_INLINE_COMPLETION;
+    use crate::pool::ring::SlotTelemetry;
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let ring = handle.attach_ring().must("attach_ring");
+
+    let sentinel = SlotTelemetry {
+        queue_delay_ns: 0xDEAD_BEEF_CAFE_BABE,
+        exec_ns: 0x1122_3344_5566_7788,
+        worker_id: 0xABCD_1234,
+        outcome_flags: 0x5678_EF01,
+    };
+    ring.set_slot_telemetry_sentinel_for_test(0, sentinel);
+
+    let header = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
+        ..Default::default()
+    };
+    let ticket = handle.submit(header, &[0, 42], 0).must("submit");
+
+    let mut head = 0u64;
+    let start = std::time::Instant::now();
+    let (words, got) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "timed out waiting for ring completion"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(words[0] & !INLINE_RECORD_FLAG, ticket);
+    assert_eq!(
+        got, sentinel,
+        "worker must not write slot telemetry when GUSSET_FLAG_TELEMETRY is clear"
+    );
+
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test; close() took the write end.
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// With GUSSET_FLAG_TELEMETRY set, a real worker writes queue_delay_ns,
+/// exec_ns, worker_id, and outcome_flags into the slot.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn worker_with_telemetry_flag_set_populates_slot_telemetry() {
+    use crate::header::{GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TELEMETRY};
+    use crate::pool::ring::{
+        SlotTelemetry, TELEMETRY_OUTCOME_ERR, TELEMETRY_OUTCOME_INLINE, TELEMETRY_OUTCOME_OK,
+        TELEMETRY_OUTCOME_PANIC,
+    };
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let ring = handle.attach_ring().must("attach_ring");
+
+    let sentinel = SlotTelemetry {
+        queue_delay_ns: u64::MAX,
+        exec_ns: u64::MAX,
+        worker_id: u32::MAX,
+        outcome_flags: u32::MAX,
+    };
+    ring.set_slot_telemetry_sentinel_for_test(0, sentinel);
+
+    let header = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE
+            | GUSSET_FLAG_INLINE_COMPLETION
+            | GUSSET_FLAG_TELEMETRY,
+        ..Default::default()
+    };
+    // Diagnostic mode 0 = echo (small inline success).
+    let ticket_ok = handle.submit(header, &[0, 7], 0).must("submit ok");
+
+    let mut head = 0u64;
+    let start = std::time::Instant::now();
+    let (words, tel_ok) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::yield_now();
+    };
+    assert_eq!(words[0] & !INLINE_RECORD_FLAG, ticket_ok);
+    assert_ne!(tel_ok.queue_delay_ns, u64::MAX);
+    assert_ne!(tel_ok.exec_ns, u64::MAX);
+    assert_eq!(tel_ok.worker_id, 0);
+    assert_eq!(
+        tel_ok.outcome_flags,
+        TELEMETRY_OUTCOME_OK | TELEMETRY_OUTCOME_INLINE
+    );
+
+    // Unregistered nonzero opcode returns Err (non-inline, stored for take).
+    let err_header = CallHeader {
+        flags: GUSSET_FLAG_TELEMETRY,
+        reserved: 99_999,
+        ..Default::default()
+    };
+    let ticket_err = handle.submit(err_header, &[0], 0).must("submit err");
+    let start = std::time::Instant::now();
+    let (words_err, tel_err) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::yield_now();
+    };
+    assert_eq!(words_err[0], ticket_err);
+    assert_eq!(tel_err.worker_id, 0);
+    assert_eq!(tel_err.outcome_flags, TELEMETRY_OUTCOME_ERR);
+
+    // Diagnostic mode 1 = plain panic (non-inline, poisons handle).
+    let ticket_panic = handle.submit(header, &[1], 0).must("submit panic");
+    let start = std::time::Instant::now();
+    let (words_panic, tel_panic) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::yield_now();
+    };
+    assert_eq!(words_panic[0], ticket_panic);
+    assert_eq!(tel_panic.worker_id, 0);
+    assert_eq!(tel_panic.outcome_flags, TELEMETRY_OUTCOME_PANIC);
+
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test; close() took the write end.
+    unsafe {
+        libc::close(r);
+    }
+}
+
+/// Submits one telemetry-flagged job to a fresh one-worker handle whose slots
+/// hold another job's telemetry, and returns what the reader would then see.
+fn telemetry_of_one_job(trace_id: [u8; 16], input: &[u8]) -> crate::pool::ring::SlotTelemetry {
+    use crate::header::{GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_TELEMETRY};
+    use crate::pool::ring::SlotTelemetry;
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    let ring = handle.attach_ring().must("attach_ring");
+    let stale = SlotTelemetry {
+        queue_delay_ns: u64::MAX,
+        exec_ns: u64::MAX,
+        worker_id: u32::MAX,
+        outcome_flags: u32::MAX,
+    };
+    for slot in 0..ring.shared().capacity as usize {
+        ring.set_slot_telemetry_sentinel_for_test(slot, stale);
+    }
+    let header = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE
+            | GUSSET_FLAG_INLINE_COMPLETION
+            | GUSSET_FLAG_TELEMETRY,
+        trace_id,
+        ..Default::default()
+    };
+    let (id, _) = handle.buf_from_bytes(input).must("buf_from_bytes");
+    let ticket = handle.submit(header, &[], id).must("submit");
+    let mut head = 0u64;
+    let start = std::time::Instant::now();
+    let (words, got) = loop {
+        if let Some(pair) = ring.pop_with_telemetry_for_test(&mut head) {
+            break pair;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "timed out waiting for the completion"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(words[0] & !INLINE_RECORD_FLAG, ticket);
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test; close() took the write end.
+    unsafe {
+        libc::close(r);
+    }
+    got
+}
+
+/// The worker returns bytes, and storing them makes a large result a buffer.
+/// The outcome names what was announced, not what the engine returned.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn telemetry_outcome_names_the_announced_result() {
+    use crate::pool::ring::TELEMETRY_OUTCOME_BUFFER;
+
+    let got = telemetry_of_one_job([0; 16], &vec![0u8; crate::pool::MAX_INLINE_INPUT + 1]);
+    assert_eq!(got.outcome_flags, TELEMETRY_OUTCOME_BUFFER);
+}
+
+/// A fault on the worker's delivery path completes the ticket from a panic
+/// guard. That completion must carry telemetry too: the reader takes whatever
+/// the slot holds, which is otherwise the previous job's.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn telemetry_survives_every_delivery_fault() {
+    use super::{COMPLETE_PANIC_TRACE, DELIVER_PRE_COMPLETE_PANIC_TRACE, POST_ENGINE_PANIC_TRACE};
+    use crate::pool::ring::TELEMETRY_OUTCOME_PANIC;
+
+    for trace in [
+        COMPLETE_PANIC_TRACE,
+        DELIVER_PRE_COMPLETE_PANIC_TRACE,
+        POST_ENGINE_PANIC_TRACE,
+    ] {
+        let got = telemetry_of_one_job(trace, &[0, 7]);
+        let name = String::from_utf8_lossy(&trace);
+        assert_eq!(got.outcome_flags, TELEMETRY_OUTCOME_PANIC, "{name}");
+        assert_eq!(got.worker_id, 0, "{name}");
+        assert_ne!(got.exec_ns, u64::MAX, "{name}: a stale slot was reported");
+        assert_ne!(
+            got.queue_delay_ns,
+            u64::MAX,
+            "{name}: a stale slot was reported"
+        );
+    }
+}
+
+/// GUSSET_FLAG_INLINE_ERROR: typed errors up to INLINE_RESULT_MAX bytes arrive
+/// inline with domain_code in the high 32 bits of word 1 and are never stored;
+/// 49-byte errors, hosts without GUSSET_FLAG_INLINE_ERROR, cancellations, and
+/// panics fall back to bare tickets and `handle.take`.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn inline_error_records_carry_small_typed_errors_and_preserve_large_ones() {
+    use crate::header::{GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR};
+    use crate::pool::{INLINE_ERROR_FLAG, JobError};
+
+    let (r, w) = make_pipe();
+    let handle = Handle::open(1, w).must("open");
+    assert!(
+        handle.inline_ok,
+        "a 1-worker pool always fits inline records"
+    );
+
+    let inline_err_hdr = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE
+            | GUSSET_FLAG_INLINE_COMPLETION
+            | GUSSET_FLAG_INLINE_ERROR,
+        ..Default::default()
+    };
+    let no_inline_err_hdr = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_COMPLETION,
+        ..Default::default()
+    };
+
+    let typed_error = |code: u32, msg: &str| -> Vec<u8> {
+        let mut v = Vec::with_capacity(5 + msg.len());
+        v.push(20); // DIAG_MODE_TYPED_ERROR
+        v.extend_from_slice(&code.to_le_bytes());
+        v.extend_from_slice(msg.as_bytes());
+        v
+    };
+
+    for (idx, len) in [0usize, 1, 7, 8, 9, 32, INLINE_RESULT_MAX]
+        .into_iter()
+        .enumerate()
+    {
+        let code = 100 + idx as u32;
+        let msg = "e".repeat(len);
+        let input = typed_error(code, &msg);
+        let ticket = handle.submit(inline_err_hdr, &input, 0).must("submit");
+        let head = read_exact_fd(r, 16);
+        assert_eq!(
+            word(&head),
+            ticket | INLINE_RECORD_FLAG | INLINE_ERROR_FLAG,
+            "len {len}"
+        );
+        let meta = word(&head[8..]);
+        assert_eq!((meta >> 32) as u32, code, "domain_code len {len}");
+        assert_eq!((meta & 0xFFFF_FFFF) as usize, len, "msg len {len}");
+        let padded = len.div_ceil(8) * 8;
+        if padded > 0 {
+            let body = read_exact_fd(r, padded);
+            assert_eq!(&body[..len], msg.as_bytes(), "body len {len}");
+            assert!(body[len..].iter().all(|&b| b == 0), "padding is zeroed");
+        }
+        assert!(
+            handle.take(ticket).is_err(),
+            "inline error must not be stored"
+        );
+    }
+
+    // 49 bytes (one byte over INLINE_RESULT_MAX): bare ticket + take preserves domain_code.
+    let big_msg = "x".repeat(INLINE_RESULT_MAX + 1);
+    let big_input = typed_error(4242, &big_msg);
+    let t_big = handle
+        .submit(inline_err_hdr, &big_input, 0)
+        .must("submit big");
+    assert_eq!(word(&read_exact_fd(r, 8)), t_big, "49B error must be bare");
+    match handle.take(t_big).must("take big") {
+        JobResult::Err(err) => assert_eq!(err, JobError::new(4242, big_msg)),
+        other => panic!("expected JobResult::Err, got {other:?}"),
+    }
+
+    // Host without GUSSET_FLAG_INLINE_ERROR gets a bare ticket even for a 16B error.
+    let small_input = typed_error(77, "legacy host err!");
+    let t_legacy = handle
+        .submit(no_inline_err_hdr, &small_input, 0)
+        .must("submit legacy");
+    assert_eq!(
+        word(&read_exact_fd(r, 8)),
+        t_legacy,
+        "host without GUSSET_FLAG_INLINE_ERROR must receive bare ticket"
+    );
+    match handle.take(t_legacy).must("take legacy") {
+        JobResult::Err(err) => assert_eq!(err, JobError::new(77, "legacy host err!")),
+        other => panic!("expected JobResult::Err, got {other:?}"),
+    }
+
+    // Cooperative cancellation stays a bare ticket even with GUSSET_FLAG_INLINE_ERROR.
+    let t_cancel = handle
+        .submit(inline_err_hdr, &[5, 50], 0)
+        .must("submit cancel");
+    handle.cancel(t_cancel);
+    assert_eq!(
+        word(&read_exact_fd(r, 8)),
+        t_cancel,
+        "cancellation must be a bare ticket"
+    );
+    assert!(matches!(
+        handle.take(t_cancel).must("take cancel"),
+        JobResult::Cancelled(_)
+    ));
+
+    // Panic stays a bare ticket even with GUSSET_FLAG_INLINE_ERROR (last: poisons handle).
+    let t_panic = handle.submit(inline_err_hdr, &[1], 0).must("submit panic");
+    assert_eq!(
+        word(&read_exact_fd(r, 8)),
+        t_panic,
+        "panic must be a bare ticket"
+    );
+    assert!(matches!(
+        handle.take(t_panic).must("take panic"),
+        JobResult::Panic { .. }
+    ));
+
+    handle.close().must("close");
+    // SAFETY: the read end is still owned by this test.
+    unsafe {
+        libc::close(r);
+    }
+}

@@ -3,7 +3,7 @@
 use gusset_core::continuation::{
     FRAME_REQ_CALL, FRAME_REQ_CANCEL, FRAME_REQ_RESUME, component_opcode, dispatch_framed,
 };
-use gusset_core::{JobContext, JobOutput, TurnOutput, register_engine};
+use gusset_core::{JobContext, JobError, JobOutput, TurnOutput, register_typed_engine};
 
 /// C-ABI compatible RustBuffer layout matching UniFFI specifications.
 #[repr(C)]
@@ -49,7 +49,7 @@ impl crate::MathOperation {
 
 /// Generates the single C umbrella registration shim for this UniFFI component.
 ///
-/// Registers the generated dispatch handler via `gusset_core::register_engine`
+/// Registers the generated dispatch handler via `gusset_core::register_typed_engine`
 /// under a nonzero opcode (defaulting to `COMPONENT_OPCODE` when called from
 /// Go's `RegisterDefaultEngine`). Refuses opcode 0 and duplicate opcodes.
 #[macro_export]
@@ -69,25 +69,25 @@ macro_rules! register_uniffi_gusset_engine {
 
 /// Registers this component's generated UniFFI dispatch handler under opcode.
 pub fn register_component_engine(opcode: u32) -> Result<(), String> {
-    register_engine(opcode, uniffi_dispatch_handler)
+    register_typed_engine(opcode, uniffi_dispatch_handler)
 }
 
 /// Top-level Gusset dispatch handler for direct and framed yield-resume calls.
-pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
+pub fn uniffi_dispatch_handler(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, JobError> {
     if input.is_empty() {
-        return Err("uniffi: empty payload".to_string());
+        return Err(JobError::from("uniffi: empty payload"));
     }
     match input[0] {
         FRAME_REQ_CALL | FRAME_REQ_RESUME | FRAME_REQ_CANCEL => {
-            dispatch_framed(ctx, input, dispatch_framed_start)
+            dispatch_framed(ctx, input, dispatch_framed_start).map_err(JobError::from)
         }
         _ => dispatch_direct(ctx, input),
     }
 }
 
-pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, String> {
+pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, JobError> {
     if input.is_empty() {
-        return Err("uniffi: empty payload".to_string());
+        return Err(JobError::from("uniffi: empty payload"));
     }
     let fn_id = input[0];
     let mut payload = &input[1..];
@@ -101,20 +101,15 @@ pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Stri
                 a: f_a,
                 b: f_b,
             };
-            let mut out = Vec::with_capacity(32);
             match crate::calculate(req) {
                 Ok(res) => {
-                    write_u8(&mut out, STATUS_SUCCESS);
+                    let mut out = Vec::with_capacity(32);
                     write_f64(&mut out, res.result);
                     write_i64(&mut out, res.operations_total);
+                    Ok(out.into())
                 }
-                Err(err) => {
-                    write_u8(&mut out, STATUS_ERROR);
-                    write_i32(&mut out, err.code as i32);
-                    write_string(&mut out, &err.message);
-                }
+                Err(err) => Err(JobError::new(err.code as u32, err.message)),
             }
-            Ok(out.into())
         }
         FN_TRANSFORM_TEXT => {
             let f_text = read_string(&mut payload)?;
@@ -127,7 +122,6 @@ pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Stri
             };
             let res = crate::transform_text(req);
             let mut out = Vec::with_capacity(32);
-            write_u8(&mut out, STATUS_SUCCESS);
             write_string(&mut out, &res.transformed);
             write_i32(&mut out, res.length);
             Ok(out.into())
@@ -136,7 +130,6 @@ pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Stri
             let duration_millis = read_i32(&mut payload)?;
             let res = crate::execute_slow_job(ctx, duration_millis)?;
             let mut out = Vec::with_capacity(32);
-            write_u8(&mut out, STATUS_SUCCESS);
             write_i64(&mut out, res.elapsed_millis);
             write_string(&mut out, &res.status);
             Ok(out.into())
@@ -145,7 +138,10 @@ pub fn dispatch_direct(ctx: &JobContext, input: &[u8]) -> Result<JobOutput, Stri
             crate::trigger_panic();
             Ok(Vec::new().into())
         }
-        unknown => Err(format!("uniffi: unknown function opcode {}", unknown)),
+        unknown => Err(JobError::from(format!(
+            "uniffi: unknown function opcode {}",
+            unknown
+        ))),
     }
 }
 
