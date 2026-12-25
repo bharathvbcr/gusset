@@ -1,6 +1,8 @@
 //lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package e2e_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
+
 import (
 	"context"
 	"encoding/binary"

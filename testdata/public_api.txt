@@ -24,9 +24,12 @@ func (b *Buffer) Bytes() []byte
 func (b *Buffer) Free() error
 func (b *Buffer) ID() uint64
 func (b *Buffer) Read(fn func([]byte) error) error
+func (b *Buffer) Seal()
+func (b *Buffer) View(fn func([]byte) error) error
 func (b *Buffer) Write(fn func([]byte) error) error
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
+func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) Cancel(ticket uint64) error
 func (h *Handle) Close() error
 func (h *Handle) CloseContext(ctx context.Context) error
@@ -92,6 +95,7 @@ type TraceFlagsCarrier interface {
 var ErrBadArg
 var ErrBufferBudget
 var ErrBufferInFlight
+var ErrBufferSealed
 var ErrClosed
 var ErrGeneric
 var ErrInputTooLarge
