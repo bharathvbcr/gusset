@@ -69,6 +69,20 @@ var datedChannelEnv = map[string]*regexp.Regexp{
 	"RUST_NIGHTLY": regexp.MustCompile(`^nightly-\d{4}-\d{2}-\d{2}$`),
 }
 
+// leadingEdgeWorkflow is the dedicated non-blocking workflow that tests
+// upcoming Go release candidates and floating Rust beta/nightly channels.
+// Scoped allow-list entries below apply only to this file so other workflows
+// cannot accidentally float.
+const leadingEdgeWorkflow = ".github/workflows/leading-edge.yml"
+
+var (
+	reGoReleaseCandidate   = regexp.MustCompile(`^\d+\.\d+\.\d+-rc\.\d+$`)
+	leadingEdgeRustAllowed = map[string]bool{
+		"${{ matrix.channel }}": true,
+		"$RUST_CHANNEL":         true,
+	}
+)
+
 var (
 	reGoDirective        = regexp.MustCompile(`(?m)^go\s+(\S+)\s*$`)
 	reToolchainDirective = regexp.MustCompile(`(?m)^toolchain\s+(\S+)\s*$`)
@@ -496,6 +510,9 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 		if v == expectedRust || v == rustFloorRelease || rustTwoPartAllowed[v] {
 			return true
 		}
+		if rel == leadingEdgeWorkflow && leadingEdgeRustAllowed[v] {
+			return true
+		}
 		if name := envRef(v); name != "" {
 			_, ok := datedChannelEnv[name]
 			_, def := defined[name]
@@ -534,6 +551,9 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 		pins++
 		v := toolchainValue(m[1])
 		if v == expectedGo {
+			continue
+		}
+		if rel == leadingEdgeWorkflow && reGoReleaseCandidate.MatchString(v) {
 			continue
 		}
 		problems = append(problems, fmt.Sprintf("%s: go-version %s, expected %s", rel, v, expectedGo))
