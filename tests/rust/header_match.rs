@@ -61,6 +61,9 @@ fn rust_type_to_c(t: &str) -> String {
         "u64" => "uint64_t",
         "u8" => "uint8_t",
         "usize" => "size_t",
+        // An integer wide enough for a Windows HANDLE, not a length: the same
+        // width as size_t here, but a different C type.
+        "libc::uintptr_t" => "uintptr_t",
         "()" | "" => "void",
         // The handle is opaque across the boundary and is spelled differently on
         // each side; this correspondence is exactly the kind of hand-maintained

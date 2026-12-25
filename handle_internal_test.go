@@ -69,16 +69,16 @@ func TestTicketReaderParsesMixedRecordsAcrossShortReads(t *testing.T) {
 		}(stream)
 		tr := newTicketReader(r)
 		for i, wt := range wants {
-			ticket, data, inline, err := tr.next()
+			rec, err := tr.next()
 			if err != nil {
 				t.Fatalf("chunk %d record %d: %v", chunk, i, err)
 			}
-			if ticket != wt.ticket || inline != wt.inline || !bytes.Equal(data, wt.data) {
+			if rec.Ticket != wt.ticket || rec.Inline != wt.inline || !bytes.Equal(rec.Data, wt.data) {
 				t.Fatalf("chunk %d record %d: got (%d, %q, %v), want (%d, %q, %v)",
-					chunk, i, ticket, data, inline, wt.ticket, wt.data, wt.inline)
+					chunk, i, rec.Ticket, rec.Data, rec.Inline, wt.ticket, wt.data, wt.inline)
 			}
 		}
-		if _, _, _, err := tr.next(); err == nil {
+		if _, err := tr.next(); err == nil {
 			t.Fatalf("chunk %d: expected EOF after the last record", chunk)
 		}
 		_ = r.Close()
@@ -99,7 +99,7 @@ func TestTicketReaderRejectsOversizedInlineLength(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = w.Close()
-	if _, _, _, err := newTicketReader(r).next(); err == nil {
+	if _, err := newTicketReader(r).next(); err == nil {
 		t.Fatal("oversized inline length was accepted")
 	}
 }
