@@ -291,6 +291,7 @@ pub(super) fn join_ignoring_panic(handle: thread::JoinHandle<()>) {
 
 /// Represents an active Gusset runtime handle (I4).
 pub struct Handle {
+    id: u64,
     pool_size: usize,
     /// Completion-pipe write descriptor, or -1 when this handle does not own one.
     ///
@@ -392,6 +393,9 @@ pub const TAKE_OWNED_FLAG: u64 = 1 << 63;
 /// but its own handle, which is what `ErrUnknownTicket` promises. 2^62 tickets
 /// is ~146,000 years at a million submissions a second.
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+
+/// Handle-id counter shared by every handle in the process for structured log attribution.
+static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Buffer-id counter shared by every handle in the process.
 ///
@@ -496,6 +500,7 @@ impl Handle {
         let (sender, receiver) = JobQueue::new(pool_size * 2);
 
         let handle = Arc::new(Self {
+            id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
             pool_size,
             // Not owned yet: published below, only once the pool is fully up.
             pipe_write_fd: AtomicI32::new(-1),
@@ -632,11 +637,12 @@ impl Handle {
         let ticket = reserve_id(&NEXT_TICKET)?;
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        let ctx = JobContext::with_continuations(
+        let mut ctx = JobContext::with_continuations(
             header,
             Arc::clone(&cancel_flag),
             Arc::clone(&self.continuations),
         );
+        ctx.set_ids(self.id, ticket);
         let unit = WorkUnit {
             ticket,
             ctx,

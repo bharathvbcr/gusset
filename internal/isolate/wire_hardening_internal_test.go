@@ -313,7 +313,7 @@ func TestProc_SubmitOpcodeParityWithInProcess(t *testing.T) {
 	// Boundary values 0 and math.MaxUint32 are valid in readContext.
 	for _, op := range []any{int(0), int64(math.MaxUint32), uint64(math.MaxUint32), namedInt64(math.MaxUint32)} {
 		var req request
-		if err := readContext(context.WithValue(ctx, gusset.OpcodeContextKey, op), &req); err != nil {
+		if err := readContext(context.WithValue(ctx, gusset.OpcodeContextKey, op), &req, nil); err != nil {
 			t.Fatalf("readContext(%T(%v)) = %v; want nil", op, op, err)
 		}
 		if req.Opcode == nil {

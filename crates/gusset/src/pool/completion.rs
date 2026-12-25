@@ -1,6 +1,7 @@
 //! Completion records: building, writing and publishing them (I4).
 
 use super::{Handle, JobError, JobResult, lock_recover, ring, sys};
+use crate::ffi::{LogContext, LogLevel, log_structured};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,12 +31,28 @@ pub(super) enum WriteEnd {
 /// The descriptor is read under `lock` on every attempt, and `close` swaps it to
 /// -1 and closes it under the same lock: a write can never land on a number
 /// `close` has already released and the process has reused for another file.
+#[cfg(test)]
 pub(super) fn write_completion(
     lock: &Mutex<()>,
     fd: &AtomicI32,
     closed: &AtomicBool,
     ticket: u64,
     record: &[u8],
+) -> Result<(), WriteEnd> {
+    let ctx = LogContext {
+        ticket: Some(ticket),
+        ..Default::default()
+    };
+    write_completion_with_ctx(lock, fd, closed, ticket, record, &ctx)
+}
+
+fn write_completion_with_ctx(
+    lock: &Mutex<()>,
+    fd: &AtomicI32,
+    closed: &AtomicBool,
+    ticket: u64,
+    record: &[u8],
+    log_ctx: &LogContext,
 ) -> Result<(), WriteEnd> {
     let started = std::time::Instant::now();
     let mut warned = false;
@@ -56,12 +73,16 @@ pub(super) fn write_completion(
                 }
                 if !warned && started.elapsed() >= sys::WRITE_TICKET_TIMEOUT {
                     warned = true;
-                    crate::ffi::log_event(&format!(
-                        "gusset: completion pipe full for {:?}; reader is not draining \
-                         (ticket {} still waiting)",
-                        sys::WRITE_TICKET_TIMEOUT,
-                        ticket
-                    ));
+                    log_structured(
+                        LogLevel::Warn,
+                        &format!(
+                            "gusset: completion pipe full for {:?}; reader is not draining \
+                             (ticket {} still waiting)",
+                            sys::WRITE_TICKET_TIMEOUT,
+                            ticket
+                        ),
+                        log_ctx,
+                    );
                 }
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(sys::WRITE_TICKET_MAX_BACKOFF);
@@ -194,13 +215,19 @@ impl Handle {
 
     /// Hands a finished job's outcome to the reader (see [`Handle::complete_tracked`]).
     #[cfg(test)]
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        log_ctx: &LogContext,
+    ) {
         let published = AtomicBool::new(false);
         let wants = InlineWants {
             result: wants_inline,
             error: false,
         };
-        self.complete_tracked(ticket, result, wants, None, &published);
+        self.complete_tracked(ticket, result, wants, None, log_ctx, &published);
     }
 
     /// Hands a finished job's outcome to the reader: in the ring if one is
@@ -224,6 +251,7 @@ impl Handle {
         result: JobResult,
         wants: InlineWants,
         telemetry: Option<ring::SlotTelemetry>,
+        log_ctx: &LogContext,
         published: &AtomicBool,
     ) {
         let ring = self.ring.get();
@@ -259,7 +287,7 @@ impl Handle {
             (8, None)
         };
         let Some(r) = ring else {
-            if self.publish_completion(ticket, &record[..len]) {
+            if self.publish_completion(ticket, &record[..len], log_ctx) {
                 published.store(true, Ordering::Release);
             }
             return;
@@ -271,7 +299,7 @@ impl Handle {
                 // If the pipe write fails (closed or hard error), record the
                 // failed wake in bits 1..31 of `waiting` so the Go reader does
                 // not leave `tokensOwed` permanently positive.
-                if !self.publish_completion(ticket, &0u64.to_ne_bytes()) {
+                if !self.publish_completion(ticket, &0u64.to_ne_bytes(), log_ctx) {
                     r.note_failed_wake();
                 }
             }
@@ -285,9 +313,9 @@ impl Handle {
             if let Some(res) = stored {
                 lock_recover(&self.results).insert(ticket, res);
             }
-            self.publish_completion(ticket, &ticket.to_ne_bytes())
+            self.publish_completion(ticket, &ticket.to_ne_bytes(), log_ctx)
         } else {
-            self.publish_completion(ticket, &record[..len])
+            self.publish_completion(ticket, &record[..len], log_ctx)
         };
         // Counted only once the record is in the pipe. The reader polls,
         // rather than parks, while the counter is ahead of what it has read,
@@ -302,22 +330,27 @@ impl Handle {
     /// Writes a completion ticket (see [`write_completion`] for the retry rule).
     ///
     /// Returns whether the record reached the pipe.
-    fn publish_completion(&self, ticket: u64, record: &[u8]) -> bool {
-        match write_completion(
+    fn publish_completion(&self, ticket: u64, record: &[u8], log_ctx: &LogContext) -> bool {
+        match write_completion_with_ctx(
             &self.pipe_write_lock,
             &self.pipe_write_fd,
             &self.closed,
             ticket,
             record,
+            log_ctx,
         ) {
             Ok(()) => true,
             // Closing: the waiter is told "closed" by Go.
             Err(WriteEnd::Closed) => false,
             Err(WriteEnd::Failed(e)) => {
-                crate::ffi::log_event(&format!(
-                    "gusset: completion write failed for ticket {}: {}",
-                    ticket, e
-                ));
+                log_structured(
+                    LogLevel::Error,
+                    &format!(
+                        "gusset: completion write failed for ticket {}: {}",
+                        ticket, e
+                    ),
+                    log_ctx,
+                );
                 // EPIPE/EBADF: the reader is gone for good. Refuse new work
                 // instead of accepting jobs whose completions cannot be delivered.
                 self.poisoned.store(true, Ordering::Release);

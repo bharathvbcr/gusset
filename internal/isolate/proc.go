@@ -17,6 +17,7 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 	"github.com/bharathvbcr/gusset/internal/callctx"
+	"github.com/bharathvbcr/gusset/internal/traceextract"
 )
 
 // closeBudget matches the in-process Close join budget (DECISIONS
@@ -179,6 +180,10 @@ type Proc struct {
 	// caller's deadline and the worker's exit are both ready. Nil outside
 	// tests; atomic for the same reason as killGate.
 	sendFailGate atomic.Pointer[func()]
+
+	// traceExtractor is an optional per-Proc trace extraction callback matching
+	// gusset.WithTraceExtractor.
+	traceExtractor traceextract.Extractor
 }
 
 // Start runs cmd as a worker. cmd must run Serve reading its stdin and
@@ -624,7 +629,7 @@ func (p *Proc) submitCounted(ctx context.Context, in []byte) (id uint64, unsent 
 		return 0, true, gusset.ErrInputTooLarge
 	}
 	req := request{Op: opSubmit, In: in}
-	if err := readContext(ctx, &req); err != nil {
+	if err := readContext(ctx, &req, p.traceExtractor); err != nil {
 		return 0, true, err
 	}
 
@@ -1083,12 +1088,12 @@ func (p *Proc) close(budget time.Duration) error {
 	return p.closeErr
 }
 
-func readContext(ctx context.Context, req *request) error {
-	if sc, ok := ctx.Value(gusset.SpanContextKey).(gusset.TraceCarrier); ok && sc != nil {
-		tid, sid, traceFlags, err := callctx.ReadTraceCarrier(sc)
-		if err != nil {
-			return err
-		}
+func readContext(ctx context.Context, req *request, extractor traceextract.Extractor) error {
+	tid, sid, traceFlags, ok, err := traceextract.Extract(ctx, extractor, gusset.SpanContextKey)
+	if err != nil {
+		return err
+	}
+	if ok {
 		var trace [24]byte
 		copy(trace[:16], tid[:])
 		copy(trace[16:], sid[:])

@@ -57,7 +57,7 @@ func TestCallHeaderIDs_AllowlistSmallAndLarge(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// No context opcode keeps defaultOpcode.
-			hdr, err := callHeaderIDs(context.Background(), 0, 0, tc.allowed)
+			hdr, err := callHeaderIDs(context.Background(), 0, 0, tc.allowed, nil)
 			if err != nil {
 				t.Fatalf("no-opcode callHeaderIDs failed: %v", err)
 			}
@@ -67,7 +67,7 @@ func TestCallHeaderIDs_AllowlistSmallAndLarge(t *testing.T) {
 
 			// Allowed context opcode succeeds and sets header.Reserved.
 			ctxHit := ContextWithOpcode(context.Background(), tc.hit)
-			hdr, err = callHeaderIDs(ctxHit, 0, 0, tc.allowed)
+			hdr, err = callHeaderIDs(ctxHit, 0, 0, tc.allowed, nil)
 			if err != nil {
 				t.Fatalf("allowed opcode %d failed: %v", tc.hit, err)
 			}
@@ -77,7 +77,7 @@ func TestCallHeaderIDs_AllowlistSmallAndLarge(t *testing.T) {
 
 			// Disallowed context opcode returns ErrOpcodeNotAllowed and names the opcode.
 			ctxMiss := ContextWithOpcode(context.Background(), tc.miss)
-			_, err = callHeaderIDs(ctxMiss, 0, 0, tc.allowed)
+			_, err = callHeaderIDs(ctxMiss, 0, 0, tc.allowed, nil)
 			if !errors.Is(err, ErrOpcodeNotAllowed) {
 				t.Fatalf("disallowed opcode %d: got %v, want ErrOpcodeNotAllowed", tc.miss, err)
 			}
@@ -92,7 +92,7 @@ func TestCallHeaderIDs_AllowlistCheckIsZeroAlloc(t *testing.T) {
 	allowed := []uint32{0, 2, 7, 42}
 	ctxAllowed := ContextWithOpcode(context.Background(), 2)
 	allocs := testing.AllocsPerRun(1000, func() {
-		hdr, err := callHeaderIDs(ctxAllowed, 0, 0, allowed)
+		hdr, err := callHeaderIDs(ctxAllowed, 0, 0, allowed, nil)
 		if err != nil || hdr.Reserved != 2 {
 			t.Fatalf("unexpected result: hdr=%+v err=%v", hdr, err)
 		}
