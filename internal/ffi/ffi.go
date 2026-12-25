@@ -327,6 +327,10 @@ const FlagInlineError uint32 = C.GUSSET_FLAG_INLINE_ERROR
 // ring slot. See GUSSET_FLAG_TELEMETRY in gusset.h.
 const FlagTelemetry uint32 = C.GUSSET_FLAG_TELEMETRY
 
+// OpenFlagNoSpin is ORed into HandleOpen's poolSize to disable the Rust worker
+// pool's spin-before-park polling loop. See GUSSET_OPEN_FLAG_NO_SPIN in gusset.h.
+const OpenFlagNoSpin uint32 = C.GUSSET_OPEN_FLAG_NO_SPIN
+
 // FlagTraceFlagsShift is the bit offset of the 8-bit W3C trace-flags byte in
 // CallHeader.flags. See GUSSET_FLAG_TRACE_FLAGS_SHIFT in gusset.h.
 const FlagTraceFlagsShift uint32 = C.GUSSET_FLAG_TRACE_FLAGS_SHIFT

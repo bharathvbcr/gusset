@@ -31,7 +31,48 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	spinPolicy        SpinPolicy
+	spinPolicyErr     error
 	observer          func(CallStats)
+}
+
+// SpinPolicy selects how aggressively Gusset's Go handoff and Rust worker pool
+// spin-poll before parking.
+type SpinPolicy uint8
+
+const (
+	// SpinBalanced is the default policy. It polls briefly for serial calls
+	// when CPU headroom is available and parks idle workers and readers.
+	SpinBalanced SpinPolicy = iota
+	// SpinLowCPU disables Go waiter polling, Go completion-reader polling, and
+	// Rust worker spin-before-park so callers and workers park immediately
+	// instead of burning CPU cycles. Recommended under tight container CPU
+	// quotas.
+	SpinLowCPU
+	// SpinLowLatency extends quiet reader polling up to 2 concurrent callers
+	// when GOMAXPROCS >= 4, trading extra CPU cycles for lower wakeup latency
+	// on dedicated cores.
+	SpinLowLatency
+)
+
+// WithSpinPolicy configures the spin-wait policy for both the Go completion
+// handoff and the Rust worker pool on this handle.
+//
+// An unknown SpinPolicy value is refused by Open with an error matching
+// [ErrBadArg]. The default when omitted is [SpinBalanced].
+func WithSpinPolicy(p SpinPolicy) Option {
+	return func(c *handleConfig) {
+		switch p {
+		case SpinBalanced, SpinLowCPU, SpinLowLatency:
+			c.spinPolicyErr = nil
+			c.spinPolicy = p
+		default:
+			c.spinPolicyErr = &Error{
+				Code: ErrBadArg.Code,
+				Msg:  fmt.Sprintf("invalid spin policy %d", p),
+			}
+		}
+	}
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.

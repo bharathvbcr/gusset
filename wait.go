@@ -475,7 +475,7 @@ const waiterSpin = ticketReaderSpin
 // ok is false when the window ran out or ctx ended; the caller then waits
 // as before, and its select sees ctx.
 func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res callResult, ok bool) {
-	if len(s.sem) != 1 || !s.quietProcs.Load() {
+	if s.spinPolicy == SpinLowCPU || len(s.sem) != 1 || !s.quietProcs.Load() {
 		return callResult{}, false
 	}
 	done := ctx.Done()

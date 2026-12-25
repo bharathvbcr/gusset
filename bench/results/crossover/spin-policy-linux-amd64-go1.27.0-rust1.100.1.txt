@@ -1,0 +1,339 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-15T21:12:38Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-commit: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+# gusset-bench-commit-modified: 14
+# gusset-bench-arms: CrossoverSerial/Gusset CrossoverSerial/LowCPU CrossoverConcurrency/Gusset CrossoverConcurrency/LowCPU CoLocatedWakeup/SpinBalanced CoLocatedWakeup/SpinLowCPU
+# gusset-bench-benchtime: 200ms
+# gusset-bench-count: 6
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverSerial/Gusset/noop-4         	   71013	      3296 ns/op	      9474 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   60476	      3543 ns/op	     10124 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   66252	      3370 ns/op	      9714 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   71276	      3817 ns/op	     10674 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   57663	      3502 ns/op	      9956 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/noop-4         	   60142	      4052 ns/op	     11042 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   48199	      5164 ns/op	     14506 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   49654	      4850 ns/op	     13927 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   42986	      4939 ns/op	     13896 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   44080	      6024 ns/op	     15774 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   44770	      5499 ns/op	     15109 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000it-1us-4   	   47415	      5126 ns/op	     14262 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   44247	      5328 ns/op	     15552 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   44577	      5760 ns/op	     16076 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   44690	      5484 ns/op	     15610 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   37604	      6513 ns/op	     17245 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   40258	      5829 ns/op	     16323 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1450it-1us-4   	   42290	      5182 ns/op	     15208 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   14281	     17230 ns/op	     50168 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   10000	     20054 ns/op	     56249 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   14127	     17649 ns/op	     50637 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   12422	     20258 ns/op	     55087 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   10000	     20817 ns/op	     54514 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/10000it-12us-4 	   12783	     17711 ns/op	     50862 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-17us-4 	   10000	     25576 ns/op	     73015 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-17us-4 	   10000	     25264 ns/op	     70583 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-17us-4 	    8535	     24187 ns/op	     69395 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-17us-4 	   10000	     25879 ns/op	     73384 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-17us-4 	    9465	     24012 ns/op	     68462 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/14500it-17us-4 	    9883	     23626 ns/op	     68551 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-124us-4         	    1422	    154686 ns/op	    349908 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-124us-4         	    1551	    153996 ns/op	    351535 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-124us-4         	    1544	    156228 ns/op	    346455 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-124us-4         	    1556	    158547 ns/op	    342801 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-124us-4         	    1519	    166979 ns/op	    356483 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/100000it-124us-4         	    1542	    152888 ns/op	    355452 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1233us-4       	     164	   1449434 ns/op	   1616524 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1233us-4       	     165	   1461551 ns/op	   1601982 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1233us-4       	     165	   1484136 ns/op	   1637661 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1233us-4       	     168	   1471196 ns/op	   1635208 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1233us-4       	     162	   1477256 ns/op	   1626704 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/Gusset/1000000it-1233us-4       	     162	   1483836 ns/op	   1619241 cpu-ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	ffibench	14.055s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverSerial/LowCPU/noop-4         	    2696	     86935 ns/op	    111846 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/noop-4         	    3216	     84700 ns/op	    105465 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/noop-4         	    2506	     91605 ns/op	    110332 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/noop-4         	    2898	     83724 ns/op	    105259 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/noop-4         	    3183	     87111 ns/op	    108594 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/noop-4         	    2672	     76098 ns/op	    101256 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000it-1us-4   	    2773	     86316 ns/op	    108233 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000it-1us-4   	    2757	     84763 ns/op	    106956 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000it-1us-4   	    2782	     86617 ns/op	    110038 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000it-1us-4   	    2540	     87388 ns/op	    110796 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000it-1us-4   	    2548	     88064 ns/op	    109606 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000it-1us-4   	    3024	     88587 ns/op	    110242 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1450it-1us-4   	    2752	     87461 ns/op	    110133 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1450it-1us-4   	    2874	     87424 ns/op	    111978 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1450it-1us-4   	    2917	     91213 ns/op	    115619 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1450it-1us-4   	    2805	     85305 ns/op	    107335 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1450it-1us-4   	    2838	     87440 ns/op	    109686 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1450it-1us-4   	    2732	     94960 ns/op	    118724 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/10000it-12us-4 	    2497	    107134 ns/op	    135950 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/10000it-12us-4 	    2516	     97164 ns/op	    121969 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/10000it-12us-4 	    2533	     98857 ns/op	    124063 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/10000it-12us-4 	    2599	    106237 ns/op	    134226 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/10000it-12us-4 	    2430	    103050 ns/op	    128431 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/10000it-12us-4 	    2284	    103872 ns/op	    129195 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/14500it-17us-4 	    2325	    104701 ns/op	    133625 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/14500it-17us-4 	    2282	    108443 ns/op	    135395 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/14500it-17us-4 	    2036	    103057 ns/op	    130823 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/14500it-17us-4 	    2452	    102729 ns/op	    131427 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/14500it-17us-4 	    2260	    103769 ns/op	    132477 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/14500it-17us-4 	    2394	    104741 ns/op	    133087 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/100000it-123us-4         	     934	    272624 ns/op	    303726 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/100000it-123us-4         	     853	    282974 ns/op	    305633 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/100000it-123us-4         	     972	    284139 ns/op	    309187 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/100000it-123us-4         	     892	    262625 ns/op	    289629 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/100000it-123us-4         	     919	    258739 ns/op	    284399 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/100000it-123us-4         	     907	    265695 ns/op	    289224 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000000it-1265us-4       	     169	   1421269 ns/op	   1454982 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000000it-1265us-4       	     158	   1477887 ns/op	   1470538 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000000it-1265us-4       	     164	   1449037 ns/op	   1468305 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000000it-1265us-4       	     164	   1461511 ns/op	   1482018 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000000it-1265us-4       	     162	   1492812 ns/op	   1496833 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverSerial/LowCPU/1000000it-1265us-4       	     163	   1486211 ns/op	   1477994 cpu-ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	ffibench	12.164s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   75926	      3186 ns/op	      9409 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   63541	      3680 ns/op	     10277 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   65176	      3762 ns/op	     10217 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   69453	      3663 ns/op	     10287 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   62985	      3751 ns/op	     10346 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/noop-4         	   74997	      3581 ns/op	     10024 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/1000it-1us-4   	   52494	      4895 ns/op	     13761 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/1000it-1us-4   	   44814	      6418 ns/op	     16227 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/1000it-1us-4   	   51284	      4687 ns/op	     13531 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/1000it-1us-4   	   51540	      4748 ns/op	     13808 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/1000it-1us-4   	   43868	      5210 ns/op	     14486 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/1000it-1us-4   	   44107	      4583 ns/op	     13433 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   13340	     17646 ns/op	     50509 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   12889	     18420 ns/op	     51858 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   13006	     19454 ns/op	     53435 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   10000	     21100 ns/op	     55532 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   13743	     17485 ns/op	     50133 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/10000it-12us-4 	   12602	     18424 ns/op	     51715 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-123us-4         	    1514	    154945 ns/op	    358975 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-123us-4         	    1515	    159570 ns/op	    349365 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-123us-4         	    1545	    151280 ns/op	    349098 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-123us-4         	    1230	    163196 ns/op	    365810 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-123us-4         	    1512	    154118 ns/op	    352019 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc1/100000it-123us-4         	    1592	    150087 ns/op	    348538 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   82867	      3087 ns/op	      7231 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   94867	      3098 ns/op	      7039 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   85753	      3078 ns/op	      6908 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   94545	      2942 ns/op	      6535 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   67534	      3311 ns/op	      7405 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/noop-4                   	   86402	      3361 ns/op	      7412 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/1000it-1us-4             	   68277	      3391 ns/op	      8902 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/1000it-1us-4             	   64020	      3407 ns/op	      9045 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/1000it-1us-4             	   77601	      3293 ns/op	      8742 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/1000it-1us-4             	   71502	      3379 ns/op	      8898 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/1000it-1us-4             	   67455	      3218 ns/op	      8329 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/1000it-1us-4             	   78009	      3041 ns/op	      8364 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   28377	      9205 ns/op	     26032 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   25714	      9212 ns/op	     25916 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   27522	      9233 ns/op	     26360 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   27898	      9073 ns/op	     25434 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   25502	      9342 ns/op	     25959 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/10000it-12us-4           	   26352	      9137 ns/op	     25962 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-123us-4         	    2168	    109454 ns/op	    274088 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-123us-4         	    2218	    109531 ns/op	    267870 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-123us-4         	    2271	    120338 ns/op	    284287 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-123us-4         	    2227	    105677 ns/op	    263714 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-123us-4         	    2160	    105183 ns/op	    266912 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc2/100000it-123us-4         	    2474	    104686 ns/op	    261071 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   86199	      2784 ns/op	      7250 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   93472	      2690 ns/op	      7033 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   91666	      2823 ns/op	      7445 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   80072	      2811 ns/op	      7176 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   72482	      3073 ns/op	      7737 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/noop-4                   	   87721	      2820 ns/op	      7189 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/1000it-1us-4             	   79040	      2870 ns/op	      8631 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/1000it-1us-4             	   91521	      2830 ns/op	      8263 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/1000it-1us-4             	   87705	      2916 ns/op	      8491 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/1000it-1us-4             	   86358	      2822 ns/op	      8055 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/1000it-1us-4             	   92414	      2586 ns/op	      7642 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/1000it-1us-4             	   76356	      2629 ns/op	      7956 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   43612	      5390 ns/op	     21015 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   44286	      5199 ns/op	     20489 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   47528	      5154 ns/op	     20277 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   43719	      6098 ns/op	     22939 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   43048	      5258 ns/op	     20577 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/10000it-12us-4           	   43014	      5182 ns/op	     20427 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-123us-4         	    4446	     52816 ns/op	    201299 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-123us-4         	    3717	     57698 ns/op	    210191 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-123us-4         	    3990	     57030 ns/op	    216832 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-123us-4         	    4135	     55679 ns/op	    214004 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-123us-4         	    3992	     54963 ns/op	    212390 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc4/100000it-123us-4         	    4257	     56499 ns/op	    215507 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   82519	      2626 ns/op	      7330 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   89478	      2720 ns/op	      7366 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   91975	      2643 ns/op	      7062 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   88410	      2600 ns/op	      7337 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   90222	      2725 ns/op	      7609 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/noop-4                   	   83528	      2662 ns/op	      7252 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/1000it-1us-4             	   82088	      2904 ns/op	      9231 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/1000it-1us-4             	   96110	      2740 ns/op	      8989 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/1000it-1us-4             	   83329	      2592 ns/op	      8522 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/1000it-1us-4             	   81804	      2731 ns/op	      8799 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/1000it-1us-4             	   89445	      2563 ns/op	      8379 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/1000it-1us-4             	   81483	      2589 ns/op	      8494 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   50352	      4845 ns/op	     18952 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   49825	      4847 ns/op	     18895 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   50523	      4744 ns/op	     18771 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   50925	      4882 ns/op	     18939 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   47734	      4829 ns/op	     19017 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/10000it-12us-4           	   50194	      4891 ns/op	     19083 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-123us-4         	    4646	     50850 ns/op	    192866 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-123us-4         	    3235	     65455 ns/op	    244791 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-123us-4         	    3061	     66362 ns/op	    245813 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-123us-4         	    3372	     67206 ns/op	    247984 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-123us-4         	    3460	     67037 ns/op	    249208 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/Gusset/conc8/100000it-123us-4         	    3301	     66889 ns/op	    250722 cpu-ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	ffibench	28.037s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCrossoverConcurrency/LowCPU/conc1/noop-4         	    1641	    146965 ns/op	    196055 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/noop-4         	    3193	     72487 ns/op	     96217 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/noop-4         	    3046	     86423 ns/op	    108497 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/noop-4         	    2169	     97017 ns/op	    122517 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/noop-4         	    2842	     85413 ns/op	    107223 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/noop-4         	    2820	     86014 ns/op	    107854 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/1000it-2us-4   	    2769	     88680 ns/op	    112842 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/1000it-2us-4   	    3054	     85139 ns/op	    108645 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/1000it-2us-4   	    2720	     89760 ns/op	    111110 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/1000it-2us-4   	    2886	     85878 ns/op	    108795 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/1000it-2us-4   	    2646	     86314 ns/op	    108686 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/1000it-2us-4   	    2828	     95555 ns/op	    121144 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/10000it-17us-4 	    2388	    101640 ns/op	    128566 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/10000it-17us-4 	    2073	    101223 ns/op	    127480 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/10000it-17us-4 	    2527	    110833 ns/op	    139072 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/10000it-17us-4 	    2365	     99511 ns/op	    123851 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/10000it-17us-4 	    2499	    101026 ns/op	    124434 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/10000it-17us-4 	    2527	    102936 ns/op	    128514 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/100000it-163us-4         	     896	    270230 ns/op	    294336 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/100000it-163us-4         	     888	    265160 ns/op	    288313 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/100000it-163us-4         	     939	    268074 ns/op	    291964 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/100000it-163us-4         	    1009	    272373 ns/op	    294122 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/100000it-163us-4         	     925	    288967 ns/op	    299910 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc1/100000it-163us-4         	     873	    266816 ns/op	    290212 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/noop-4                   	    7971	     33587 ns/op	     58152 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/noop-4                   	    7231	     31728 ns/op	     55603 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/noop-4                   	    7113	     32624 ns/op	     56987 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/noop-4                   	    7134	     31349 ns/op	     55268 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/noop-4                   	    8194	     33986 ns/op	     59788 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/noop-4                   	    7490	     31077 ns/op	     53577 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/1000it-2us-4             	    6595	     34297 ns/op	     61185 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/1000it-2us-4             	    6781	     33544 ns/op	     60596 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/1000it-2us-4             	    7112	     32345 ns/op	     56812 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/1000it-2us-4             	    6430	     33009 ns/op	     58342 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/1000it-2us-4             	    7764	     33343 ns/op	     59309 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/1000it-2us-4             	    6654	     32312 ns/op	     57172 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/10000it-17us-4           	    4930	     43796 ns/op	     79782 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/10000it-17us-4           	    4694	     43050 ns/op	     79313 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/10000it-17us-4           	    5110	     42496 ns/op	     78428 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/10000it-17us-4           	    5644	     43039 ns/op	     78897 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/10000it-17us-4           	    5292	     46439 ns/op	     83654 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/10000it-17us-4           	    5632	     45591 ns/op	     84298 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/100000it-163us-4         	    2156	    114823 ns/op	    225066 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/100000it-163us-4         	    2036	    112072 ns/op	    222665 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/100000it-163us-4         	    2084	    113644 ns/op	    224070 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/100000it-163us-4         	    2108	    116628 ns/op	    230211 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/100000it-163us-4         	    2019	    113617 ns/op	    223114 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc2/100000it-163us-4         	    2125	    113436 ns/op	    223701 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/noop-4                   	   13444	     16898 ns/op	     30366 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/noop-4                   	   14215	     17180 ns/op	     31718 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/noop-4                   	   13006	     17459 ns/op	     31739 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/noop-4                   	   13126	     17590 ns/op	     30060 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/noop-4                   	   13867	     17987 ns/op	     33359 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/noop-4                   	   14341	     18140 ns/op	     34185 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/1000it-2us-4             	   12406	     17920 ns/op	     32935 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/1000it-2us-4             	   13860	     18131 ns/op	     33020 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/1000it-2us-4             	   13682	     19037 ns/op	     36120 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/1000it-2us-4             	   12390	     17410 ns/op	     32633 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/1000it-2us-4             	   12810	     19301 ns/op	     37007 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/1000it-2us-4             	   13117	     16757 ns/op	     30970 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/10000it-17us-4           	    9334	     23152 ns/op	     56262 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/10000it-17us-4           	    9600	     22559 ns/op	     54903 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/10000it-17us-4           	   10924	     21765 ns/op	     53549 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/10000it-17us-4           	   10000	     21772 ns/op	     53277 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/10000it-17us-4           	    9592	     22443 ns/op	     54152 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/10000it-17us-4           	   10857	     22462 ns/op	     54506 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/100000it-163us-4         	    3410	     60040 ns/op	    194183 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/100000it-163us-4         	    3514	     62209 ns/op	    199694 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/100000it-163us-4         	    3375	     63036 ns/op	    195849 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/100000it-163us-4         	    3754	     60098 ns/op	    191404 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/100000it-163us-4         	    3691	     63397 ns/op	    199449 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc4/100000it-163us-4         	    2930	     83638 ns/op	    262853 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/noop-4                   	   19876	     12782 ns/op	     28847 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/noop-4                   	   19905	     12262 ns/op	     30407 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/noop-4                   	   19554	     11592 ns/op	     29251 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/noop-4                   	   20816	     12131 ns/op	     28582 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/noop-4                   	   22276	     11263 ns/op	     28138 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/noop-4                   	   21730	     11227 ns/op	     29632 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/1000it-2us-4             	   20120	     11263 ns/op	     28838 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/1000it-2us-4             	   21087	     11985 ns/op	     28874 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/1000it-2us-4             	   19675	     11895 ns/op	     30545 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/1000it-2us-4             	   20436	     11840 ns/op	     31775 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/1000it-2us-4             	   19648	     11881 ns/op	     29179 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/1000it-2us-4             	   22448	     12197 ns/op	     29842 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/10000it-17us-4           	   20688	     12701 ns/op	     37900 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/10000it-17us-4           	   17192	     13112 ns/op	     40093 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/10000it-17us-4           	   18037	     13161 ns/op	     40319 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/10000it-17us-4           	   17851	     11981 ns/op	     35820 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/10000it-17us-4           	   17659	     13345 ns/op	     38670 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/10000it-17us-4           	   19198	     13444 ns/op	     38968 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/100000it-163us-4         	    4633	     45939 ns/op	    163804 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/100000it-163us-4         	    5064	     45991 ns/op	    164680 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/100000it-163us-4         	    4885	     46717 ns/op	    164606 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/100000it-163us-4         	    4650	     45867 ns/op	    160650 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/100000it-163us-4         	    5610	     45972 ns/op	    163197 cpu-ns/op	       8 B/op	       1 allocs/op
+BenchmarkCrossoverConcurrency/LowCPU/conc8/100000it-163us-4         	    4717	     45854 ns/op	    163003 cpu-ns/op	       8 B/op	       1 allocs/op
+PASS
+ok  	ffibench	30.219s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/SpinBalanced-4         	     351	    729285 ns/op	   2034467 cpu-ns/op	    529072 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinBalanced-4         	     244	    820169 ns/op	   2307648 cpu-ns/op	    619948 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinBalanced-4         	     310	    728168 ns/op	   2011268 cpu-ns/op	    527961 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinBalanced-4         	     278	    800697 ns/op	   2220903 cpu-ns/op	    600460 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinBalanced-4         	     303	    726391 ns/op	   1933059 cpu-ns/op	    525886 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinBalanced-4         	     523	    806364 ns/op	   2215323 cpu-ns/op	    606165 wakeup-ns/op
+PASS
+ok  	ffibench	2.257s
+goos: linux
+goarch: amd64
+pkg: ffibench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkCoLocatedWakeup/SpinLowCPU-4         	     961	    255374 ns/op	    365940 cpu-ns/op	     55233 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinLowCPU-4         	     969	    251094 ns/op	    370912 cpu-ns/op	     50950 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinLowCPU-4         	     949	    260732 ns/op	    370405 cpu-ns/op	     60545 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinLowCPU-4         	     898	    251969 ns/op	    373071 cpu-ns/op	     51792 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinLowCPU-4         	     903	    253312 ns/op	    365217 cpu-ns/op	     53165 wakeup-ns/op
+BenchmarkCoLocatedWakeup/SpinLowCPU-4         	     956	    255047 ns/op	    366582 cpu-ns/op	     54899 wakeup-ns/op
+PASS
+ok  	ffibench	1.631s

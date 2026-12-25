@@ -872,7 +872,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// measured 33/90/224/368 and a wall-clock ordering that had since reversed.
 	// A reader cannot tell a stale hand-typed number from a fresh one, and
 	// neither could `make docs-check`.
-	stale := writeDocTables(*check, darwin, linux)
+	spinPolicy := mustOne(resultsDir, "spin-policy-*.txt")
+	sm := mustLoad(spinPolicy)
+	stale := writeDocTables(sm, *check, darwin, linux)
 
 	simdBody := renderSIMDBlock(simdMulti, simdNative, simdSSE2)
 	choosingSIMDBody := simdBody + renderSIMDTable(
@@ -1038,7 +1040,7 @@ func resolveOne(dir, glob string) (string, error) {
 
 // writeDocTables regenerates the measured tables in docs/choosing.md, or in
 // -check mode reports whether they are stale. It returns true when stale.
-func writeDocTables(check bool, platforms ...platformData) bool {
+func writeDocTables(sm map[string][]benchfile.Sample, check bool, platforms ...platformData) bool {
 	doc, err := os.ReadFile(docPath)
 	if err != nil {
 		fatal(err)
@@ -1049,6 +1051,9 @@ func writeDocTables(check bool, platforms ...platformData) bool {
 		}
 	}
 	body := renderDocTables(platforms...)
+	if sm != nil {
+		body += renderSpinPolicyTables(sm)
+	}
 	return writeDocBlock(docPath, docBlockName, body, check)
 }
 

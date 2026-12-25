@@ -109,6 +109,11 @@ type handleState struct {
 	// quietProcs caches quietAt(runtime.GOMAXPROCS(0)), whose read takes the
 	// scheduler's global lock. drainPipe refreshes it every gomaxprocsRefresh.
 	quietProcs atomic.Bool
+	// lastProcs caches runtime.GOMAXPROCS(0) alongside quietProcs for
+	// SpinLowLatency's 2-caller threshold (GOMAXPROCS >= 4).
+	lastProcs atomic.Int32
+	// spinPolicy is the handle's configured spin-wait policy (immutable after Open).
+	spinPolicy SpinPolicy
 	// takeIDs holds Rust buffer ids for large take() results until a waiter
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
@@ -194,6 +199,9 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.maxUncollectedErr != nil {
 		return nil, cfg.maxUncollectedErr
 	}
+	if cfg.spinPolicyErr != nil {
+		return nil, cfg.spinPolicyErr
+	}
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}
@@ -242,7 +250,11 @@ func Open(opts ...Option) (*Handle, error) {
 		return nil, fmt.Errorf("gusset: set completion pipe non-blocking: %w", err)
 	}
 
-	hPtr, err := ffi.HandleOpen(cfg.poolSize, writeFD)
+	openPoolSize := cfg.poolSize
+	if cfg.spinPolicy == SpinLowCPU {
+		openPoolSize |= ffi.OpenFlagNoSpin
+	}
+	hPtr, err := ffi.HandleOpen(openPoolSize, writeFD)
 	if err != nil {
 		_ = r.Close()
 		_ = syscall.Close(writeFD)
@@ -272,6 +284,7 @@ func Open(opts ...Option) (*Handle, error) {
 		callFlags:      callFlags,
 		defaultOpcode:  cfg.defaultOpcode,
 		allowedOpcodes: allowedOpcodes,
+		spinPolicy:     cfg.spinPolicy,
 		bufBudget:      cfg.bufferBudget,
 		sem:            make(chan struct{}, cfg.poolSize),
 		ring:           ring,
@@ -300,7 +313,9 @@ func Open(opts ...Option) (*Handle, error) {
 		state.pendingObserve = make(map[uint64]pendingObservation)
 	}
 
-	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+	procs := runtime.GOMAXPROCS(0)
+	state.quietProcs.Store(quietAt(procs))
+	state.lastProcs.Store(int32(procs))
 
 	h := &Handle{state: state}
 
