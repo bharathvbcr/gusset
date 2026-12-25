@@ -100,8 +100,10 @@ type handleState struct {
 	// abandoned holds tickets whose owner was released by its context before
 	// the engine finished. The permit stays in semTickets — the worker is still
 	// busy — and deliver reclaims both the result and the permit when the
-	// completion finally lands.
-	abandoned map[uint64]struct{}
+	// completion finally lands. abandonedCount mirrors len(abandoned) so
+	// drainPipe skips locking mu on the normal path when nothing is abandoned.
+	abandoned      map[uint64]struct{}
+	abandonedCount atomic.Int32
 	// parkedWaiters counts waiters blocked on their result channel. A delivery
 	// to one readies it onto the reader's P, so drainPipe yields after it; with
 	// none parked the reader keeps polling (see ticketReader.pollPause).
@@ -450,7 +452,7 @@ func (s *handleState) finishClose() error {
 	// left with the work, and the work is over now that the pool has joined.
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
-	s.abandoned = make(map[uint64]struct{})
+	s.clearAbandonedLocked()
 	if s.callTimings != nil {
 		clear(s.callTimings)
 	}
@@ -509,6 +511,59 @@ func (s *handleState) enterCgo() bool {
 		return false
 	}
 	return true
+}
+
+func (s *handleState) markAbandonedLocked(ticket uint64) {
+	if _, already := s.abandoned[ticket]; !already {
+		s.abandoned[ticket] = struct{}{}
+		s.abandonedCount.Add(1)
+	}
+}
+
+func (s *handleState) clearAbandonedLocked() {
+	if len(s.abandoned) > 0 {
+		s.abandoned = make(map[uint64]struct{})
+		s.abandonedCount.Store(0)
+	}
+}
+
+func (s *handleState) releaseInFlightIDLocked(ticket uint64) {
+	if len(s.inFlightIDs) == 0 {
+		return
+	}
+	if id, ok := s.inFlightIDs[ticket]; ok {
+		delete(s.inFlightIDs, ticket)
+		if s.inFlightIDCounts[id] <= 1 {
+			delete(s.inFlightIDCounts, id)
+		} else {
+			s.inFlightIDCounts[id]--
+		}
+		if len(s.inFlightIDs) == 0 {
+			s.hasInFlightIDs.Store(false)
+		}
+	}
+}
+
+func (s *handleState) consumeAbandoned(ticket uint64) (abandoned bool, readied bool) {
+	s.mu.Lock()
+	if _, gone := s.abandoned[ticket]; !gone {
+		s.mu.Unlock()
+		return false, false
+	}
+	s.releaseInFlightIDLocked(ticket)
+	delete(s.abandoned, ticket)
+	s.abandonedCount.Add(-1)
+	heldPermit := false
+	if _, held := s.semTickets[ticket]; held {
+		delete(s.semTickets, ticket)
+		heldPermit = true
+	}
+	s.mu.Unlock()
+	if heldPermit {
+		// Never blocks: the permit for this ticket is held by definition.
+		<-s.sem
+	}
+	return true, heldPermit
 }
 
 // signalStop closes stopCh once to wake any submitter parked on s.sem or

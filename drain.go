@@ -66,6 +66,14 @@ func drainPipe(s *handleState) {
 		// bytes alias the reader's buffer, so they are copied out before the
 		// next read.
 		if rec.Inline {
+			if s.observer == nil && s.abandonedCount.Load() > 0 {
+				if abandoned, readied := s.consumeAbandoned(ticket); abandoned {
+					if readied && !tr.yieldsEachPoll() {
+						runtime.Gosched()
+					}
+					continue
+				}
+			}
 			var res callResult
 			switch {
 			case s.closed.Load():
@@ -157,7 +165,7 @@ func (s *handleState) exitDrain(err error) {
 	// drains every entry in semTickets. Clearing the set here only stops
 	// a late completion from being treated as abandoned after the drain
 	// reader has already given up on the pipe.
-	s.abandoned = make(map[uint64]struct{})
+	s.clearAbandonedLocked()
 	clear(s.callTimings)
 	clear(s.pendingObserve)
 	s.mu.Unlock()
@@ -215,21 +223,10 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // waitInternal), or a submitter parked on the permit returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel slotTelemetry) (readied bool) {
 	s.mu.Lock()
-	if len(s.inFlightIDs) > 0 {
-		if id, ok := s.inFlightIDs[ticket]; ok {
-			delete(s.inFlightIDs, ticket)
-			if s.inFlightIDCounts[id] <= 1 {
-				delete(s.inFlightIDCounts, id)
-			} else {
-				s.inFlightIDCounts[id]--
-			}
-			if len(s.inFlightIDs) == 0 {
-				s.hasInFlightIDs.Store(false)
-			}
-		}
-	}
+	s.releaseInFlightIDLocked(ticket)
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
+		s.abandonedCount.Add(-1)
 		heldPermit := false
 		if _, held := s.semTickets[ticket]; held {
 			delete(s.semTickets, ticket)
