@@ -45,7 +45,7 @@ fn a_go_visible_buffer_is_counted_once_under_a_counting_global_allocator() {
     let mut handle: *mut Handle = ptr::null_mut();
     // SAFETY: `fds[1]` is a valid pipe write fd, `&mut handle` is writable, and
     // null status is permitted.
-    let open_code = unsafe { gusset_handle_open(1, fds[1], &mut handle, ptr::null_mut()) };
+    let open_code = unsafe { gusset_handle_open(1, fds[1] as usize, &mut handle, ptr::null_mut()) };
     assert_eq!(open_code, FFI_OK);
 
     let before = live();

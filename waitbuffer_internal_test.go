@@ -928,10 +928,10 @@ func sizeName(n int) string {
 	return "16KiB"
 }
 
-// TestResultSizeBoundaries verifies every egress boundary (48, 49, 104, 105,
+// TestResultSizeBoundaries verifies every egress boundary (48, 49, 80, 81,
 // 4096, and 4097 bytes) across Call, Submit+Wait, and Submit+WaitBuffer:
-//   - 48 B, 49 B, 104 B travel inline in the 128-byte ring slot;
-//   - 105 B, 4096 B copy directly out of gusset_take with zero Rust buffer
+//   - 48 B, 49 B, 80 B travel inline in the 128-byte ring slot;
+//   - 81 B, 4096 B copy directly out of gusset_take with zero Rust buffer
 //     allocations;
 //   - 4097 B is promoted to a Rust-owned Buffer by the worker.
 func TestResultSizeBoundaries(t *testing.T) {
@@ -942,7 +942,7 @@ func TestResultSizeBoundaries(t *testing.T) {
 	defer h.Close()
 
 	ctx := context.Background()
-	boundaries := []int{48, 49, 104, 105, 4096, 4097}
+	boundaries := []int{48, 49, 80, 81, 4096, 4097}
 
 	makePayload := func(n int) []byte {
 		b := make([]byte, n)

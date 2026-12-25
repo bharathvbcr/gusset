@@ -92,17 +92,53 @@ const (
 	FFI_BAD_ARG  = int(C.FFI_BAD_ARG)
 )
 
+const (
+	FFI_KIND_ENGINE              = uint32(C.FFI_KIND_ENGINE)
+	FFI_KIND_CANCELED            = uint32(C.FFI_KIND_CANCELED)
+	FFI_KIND_DEADLINE_EXCEEDED   = uint32(C.FFI_KIND_DEADLINE_EXCEEDED)
+	FFI_KIND_SHUTDOWN            = uint32(C.FFI_KIND_SHUTDOWN)
+	FFI_KIND_SHUTDOWN_INCOMPLETE = uint32(C.FFI_KIND_SHUTDOWN_INCOMPLETE)
+)
+
 // Error represents an error returned across the FFI boundary.
 type Error struct {
 	Code int
-	Msg  string
-	File string
-	Line int
+	// DomainCode is the code the engine put in its JobError, or 0 when it set
+	// none. It never changes Code, so errors.Is(err, ErrGeneric) still matches.
+	DomainCode uint32
+	Msg        string
+	File       string
+	Line       int
+	kind       uint32
+}
+
+// ErrorKind returns the unexported runtime error kind discriminator of e.
+func ErrorKind(e *Error) uint32 {
+	if e == nil {
+		return FFI_KIND_ENGINE
+	}
+	return e.kind
+}
+
+// NewError constructs an Error with an explicit runtime kind discriminator.
+// Used by internal/isolate to reconstruct authenticated runtime errors without
+// consulting Msg.
+func NewError(code int, kind uint32, msg, file string, line int) *Error {
+	return &Error{
+		Code: code,
+		Msg:  msg,
+		File: file,
+		Line: line,
+		kind: kind,
+	}
 }
 
 func (e *Error) Error() string {
 	if e.File != "" && e.Line > 0 {
 		return fmt.Sprintf("gusset error [%d]: %s (at %s:%d)", e.Code, e.Msg, e.File, e.Line)
+	}
+	if e.DomainCode != 0 {
+		return fmt.Sprintf("gusset error [%d] (domain %d): %s", e.Code, e.DomainCode, e.Msg)
 	}
 	return fmt.Sprintf("gusset error [%d]: %s", e.Code, e.Msg)
 }
@@ -114,19 +150,18 @@ func (e *Error) Is(target error) bool {
 	if t, ok := target.(*Error); ok {
 		return e.Code == t.Code
 	}
-	// Rust reports cooperative cancel as FFI_ERR with "cancelled: {reason}".
-	// Callers already use errors.Is(..., context.DeadlineExceeded / Canceled);
-	// matching only *Error by code made a correctly cancelled job look unexpected.
+	if e.Code != FFI_ERR {
+		return false
+	}
 	switch target {
 	case context.DeadlineExceeded:
-		return e.Msg == "cancelled: DeadlineExceeded"
+		return e.kind == FFI_KIND_DEADLINE_EXCEEDED
 	case context.Canceled:
-		return e.Msg == "cancelled: Explicit"
+		return e.kind == FFI_KIND_CANCELED
 	case ErrShutdown:
-		// Work cancelled by, or refused because of, gusset_shutdown.
-		return e.Msg == "cancelled: Shutdown" || e.Msg == "gusset runtime is shutting down"
+		return e.kind == FFI_KIND_SHUTDOWN
 	case ErrShutdownIncomplete:
-		return e.Msg == shutdownIncompleteMsg
+		return e.kind == FFI_KIND_SHUTDOWN_INCOMPLETE
 	}
 	return false
 }
@@ -192,6 +227,7 @@ func statusToError(st *C.FfiStatus) error {
 	}
 
 	code := int(st.code)
+	kind := uint32(st.kind)
 	var msg string
 	if st.msg != nil && st.msg_len > 0 {
 		msgLen := min(st.msg_len, 65536)
@@ -206,14 +242,17 @@ func statusToError(st *C.FfiStatus) error {
 		file = string(b)
 	}
 	line := int(st.line)
+	domainCode := uint32(st.domain_code)
 
 	C.gusset_status_free(st)
 
 	return &Error{
-		Code: code,
-		Msg:  msg,
-		File: file,
-		Line: line,
+		Code:       code,
+		DomainCode: domainCode,
+		Msg:        msg,
+		File:       file,
+		Line:       line,
+		kind:       kind,
 	}
 }
 
@@ -230,10 +269,12 @@ type CallHeader struct {
 // Order: CallHeader, FfiStatus, AbiLayout, AllocStats.
 const AbiTypeCount = 4
 
-// AbiFieldCount is the number of named fields across those structs, in the
-// same struct order and in each struct's declaration order. It has to match
-// the count Rust returns from gusset_abi_fields; a mismatch is a refused start.
-const AbiFieldCount = 17
+// AbiFieldCount is the number of named fields across all repr(C) structs
+// crossing the boundary, in struct order (CallHeader, FfiStatus, AbiLayout,
+// AllocStats, RingShared, Slot) and declaration order within each struct. It
+// has to match the count Rust returns from gusset_abi_fields; a mismatch is a
+// refused start.
+const AbiFieldCount = 31
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -243,17 +284,31 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"CallHeader.flags",
 	"CallHeader.reserved",
 	"FfiStatus.code",
+	"FfiStatus.kind",
 	"FfiStatus.msg",
 	"FfiStatus.msg_len",
 	"FfiStatus.file",
 	"FfiStatus.file_len",
 	"FfiStatus.line",
+	"FfiStatus.domain_code",
 	"AbiLayout.version",
 	"AbiLayout.sizes",
 	"AbiLayout.aligns",
 	"AllocStats.live_bytes",
 	"AllocStats.peak_bytes",
 	"AllocStats.alloc_count",
+	"AllocStats.device_live_bytes",
+	"AllocStats.unified_device_bytes",
+	"RingShared.capacity",
+	"RingShared.slot_bytes",
+	"RingShared.waiting",
+	"RingShared.overflow",
+	"Slot.seq",
+	"Slot.queue_delay_ns",
+	"Slot.exec_ns",
+	"Slot.worker_id",
+	"Slot.outcome_flags",
+	"Slot.words",
 }
 
 // FlagDiagnosticEngine opts a submission into the built-in diagnostic engine.
@@ -263,6 +318,14 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // FlagInlineCompletion asks for small successful results inside the
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
+
+// FlagTelemetry asks workers to write per-call timings into the completion
+// ring slot. See GUSSET_FLAG_TELEMETRY in gusset.h.
+const FlagTelemetry uint32 = C.GUSSET_FLAG_TELEMETRY
+
+// FlagInlineError asks for engine errors with small messages inside the
+// completion record. See GUSSET_FLAG_INLINE_ERROR in gusset.h.
+const FlagInlineError uint32 = C.GUSSET_FLAG_INLINE_ERROR
 
 // FlagTakeCopyOut opts a ticket into direct copy-out during gusset_take when
 // the caller provides a large enough destination buffer.
@@ -280,8 +343,10 @@ const FlagTraceFlagsMask uint32 = C.GUSSET_FLAG_TRACE_FLAGS_MASK
 // Completion record layout (gusset.h).
 const (
 	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
+	InlineErrorFlag  uint64 = C.GUSSET_INLINE_ERROR_FLAG
 	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
 	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
+	RingRecordMax           = int(C.GUSSET_RING_RECORD_MAX)
 )
 
 // TakeOwnedFlag marks a Take buffer id as the result's own buffer, which the
@@ -298,9 +363,11 @@ type AbiLayout struct {
 
 // AllocStats is the Go representation of AllocStats.
 type AllocStats struct {
-	LiveBytes  uint64
-	PeakBytes  uint64
-	AllocCount uint64
+	LiveBytes          uint64
+	PeakBytes          uint64
+	AllocCount         uint64
+	DeviceLiveBytes    uint64
+	UnifiedDeviceBytes uint64
 }
 
 // AbiLayout retrieves the runtime ABI layout from Rust.
@@ -352,17 +419,31 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(header.flags)),
 		uint32(unsafe.Offsetof(header.reserved)),
 		uint32(unsafe.Offsetof(status.code)),
+		uint32(unsafe.Offsetof(status.kind)),
 		uint32(unsafe.Offsetof(status.msg)),
 		uint32(unsafe.Offsetof(status.msg_len)),
 		uint32(unsafe.Offsetof(status.file)),
 		uint32(unsafe.Offsetof(status.file_len)),
 		uint32(unsafe.Offsetof(status.line)),
+		uint32(unsafe.Offsetof(status.domain_code)),
 		uint32(unsafe.Offsetof(layout.version)),
 		uint32(unsafe.Offsetof(layout.sizes)),
 		uint32(unsafe.Offsetof(layout.aligns)),
 		uint32(unsafe.Offsetof(stats.live_bytes)),
 		uint32(unsafe.Offsetof(stats.peak_bytes)),
 		uint32(unsafe.Offsetof(stats.alloc_count)),
+		uint32(unsafe.Offsetof(stats.device_live_bytes)),
+		uint32(unsafe.Offsetof(stats.unified_device_bytes)),
+		uint32(RingOffCapacity),
+		uint32(RingOffSlotBytes),
+		uint32(RingOffWaiting),
+		uint32(RingOffOverflow),
+		0,
+		uint32(RingSlotOffQueueDelayNS),
+		uint32(RingSlotOffExecNS),
+		uint32(RingSlotOffWorkerID),
+		uint32(RingSlotOffOutcomeFlags),
+		uint32(RingSlotOffRecord),
 	}
 	sizes = [AbiFieldCount]uint32{
 		uint32(unsafe.Sizeof(header.trace_id)),
@@ -371,17 +452,31 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(header.flags)),
 		uint32(unsafe.Sizeof(header.reserved)),
 		uint32(unsafe.Sizeof(status.code)),
+		uint32(unsafe.Sizeof(status.kind)),
 		uint32(unsafe.Sizeof(status.msg)),
 		uint32(unsafe.Sizeof(status.msg_len)),
 		uint32(unsafe.Sizeof(status.file)),
 		uint32(unsafe.Sizeof(status.file_len)),
 		uint32(unsafe.Sizeof(status.line)),
+		uint32(unsafe.Sizeof(status.domain_code)),
 		uint32(unsafe.Sizeof(layout.version)),
 		uint32(unsafe.Sizeof(layout.sizes)),
 		uint32(unsafe.Sizeof(layout.aligns)),
 		uint32(unsafe.Sizeof(stats.live_bytes)),
 		uint32(unsafe.Sizeof(stats.peak_bytes)),
 		uint32(unsafe.Sizeof(stats.alloc_count)),
+		uint32(unsafe.Sizeof(stats.device_live_bytes)),
+		uint32(unsafe.Sizeof(stats.unified_device_bytes)),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint32(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint64(0))),
+		uint32(unsafe.Sizeof(uint32(0))),
+		uint32(unsafe.Sizeof(uint32(0))),
+		uint32(RingRecordMax),
 	}
 	return offsets, sizes
 }
@@ -474,7 +569,7 @@ func shutdownError(code int) error {
 	case FFI_OK:
 		return nil
 	case FFI_ERR:
-		return &Error{Code: code, Msg: shutdownIncompleteMsg}
+		return &Error{Code: code, Msg: shutdownIncompleteMsg, kind: FFI_KIND_SHUTDOWN_INCOMPLETE}
 	case FFI_PANIC:
 		return &Error{Code: code, Msg: shutdownPanicMsg}
 	default:
@@ -496,7 +591,7 @@ func (h Handle) Valid() bool {
 func HandleOpen(poolSize uint32, pipeWriteFD int) (Handle, error) {
 	var cHandle *C.GussetHandle
 	var st C.FfiStatus
-	code := C.gusset_handle_open(C.uint32_t(poolSize), C.int32_t(pipeWriteFD), &cHandle, &st)
+	code := C.gusset_handle_open(C.uint32_t(poolSize), C.uintptr_t(pipeWriteFD), &cHandle, &st)
 	if code != C.FFI_OK {
 		return Handle{}, statusToError(&st)
 	}
@@ -520,20 +615,39 @@ type Ring struct {
 
 // Completion ring layout (gusset.h).
 const (
-	RingOffCapacity   = uintptr(C.GUSSET_RING_OFF_CAPACITY)
-	RingOffSlotBytes  = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
-	RingOffWaiting    = uintptr(C.GUSSET_RING_OFF_WAITING)
-	RingOffOverflow   = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
-	RingSlotBytes     = uintptr(C.GUSSET_RING_SLOT_BYTES)
-	RingSlotOffRecord = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+	RingOffCapacity         = uintptr(C.GUSSET_RING_OFF_CAPACITY)
+	RingOffSlotBytes        = uintptr(C.GUSSET_RING_OFF_SLOT_BYTES)
+	RingOffWaiting          = uintptr(C.GUSSET_RING_OFF_WAITING)
+	RingOffOverflow         = uintptr(C.GUSSET_RING_OFF_OVERFLOW)
+	RingSlotBytes           = uintptr(C.GUSSET_RING_SLOT_BYTES)
+	RingSlotOffQueueDelayNS = uintptr(C.GUSSET_RING_SLOT_OFF_QUEUE_DELAY_NS)
+	RingSlotOffExecNS       = uintptr(C.GUSSET_RING_SLOT_OFF_EXEC_NS)
+	RingSlotOffWorkerID     = uintptr(C.GUSSET_RING_SLOT_OFF_WORKER_ID)
+	RingSlotOffOutcomeFlags = uintptr(C.GUSSET_RING_SLOT_OFF_OUTCOME_FLAGS)
+	RingSlotOffRecord       = uintptr(C.GUSSET_RING_SLOT_OFF_RECORD)
+)
+
+// Outcome bits in SlotTelemetry.OutcomeFlags (gusset.h).
+const (
+	TelemetryOutcomeOK        uint32 = C.GUSSET_TELEMETRY_OUTCOME_OK
+	TelemetryOutcomeBuffer    uint32 = C.GUSSET_TELEMETRY_OUTCOME_BUFFER
+	TelemetryOutcomeErr       uint32 = C.GUSSET_TELEMETRY_OUTCOME_ERR
+	TelemetryOutcomePanic     uint32 = C.GUSSET_TELEMETRY_OUTCOME_PANIC
+	TelemetryOutcomeCancelled uint32 = C.GUSSET_TELEMETRY_OUTCOME_CANCELLED
+	TelemetryOutcomeDeadline  uint32 = C.GUSSET_TELEMETRY_OUTCOME_DEADLINE
+	TelemetryOutcomeInline    uint32 = C.GUSSET_TELEMETRY_OUTCOME_INLINE
 )
 
 const inlineHeaderBytes = InlineRecordMax - InlineResultMax
 
 var errCorruptRingZeroTicket = errors.New("gusset: corrupt ring record (ticket 0)")
 
-func corruptRingLengthError(n uint64) error {
-	return fmt.Errorf("gusset: corrupt ring record (length %d)", n)
+// errCorruptBareError refuses InlineErrorFlag without InlineRecordFlag: Rust
+// announces a stored error by its ticket alone.
+var errCorruptBareError = errors.New("gusset: corrupt completion record (error flag on a bare ticket)")
+
+func corruptRecordLengthError(n uint64) error {
+	return fmt.Errorf("gusset: corrupt completion record (length %d)", n)
 }
 
 // NewTestRing builds a Ring backed by Go slices laid out as gusset.h describes.
@@ -562,32 +676,103 @@ func (r *Ring) Ready(head, mask uint64) bool {
 	return atomic.LoadUint64((*uint64)(r.slot(head, mask))) == head+1
 }
 
+// SlotTelemetry is what a worker writes into a ring slot for a job submitted
+// with FlagTelemetry.
+type SlotTelemetry struct {
+	QueueDelayNS uint64
+	ExecNS       uint64
+	WorkerID     uint32
+	OutcomeFlags uint32
+}
+
+// Telemetry reads the telemetry of the published slot at head. Call it between
+// Ready and Pop: Pop hands the slot back, and a worker may then rewrite it. It
+// is meaningful only for a job submitted with FlagTelemetry.
+func (r *Ring) Telemetry(head, mask uint64) SlotTelemetry {
+	slot := r.slot(head, mask)
+	return SlotTelemetry{
+		QueueDelayNS: atomic.LoadUint64((*uint64)(unsafe.Add(slot, RingSlotOffQueueDelayNS))),
+		ExecNS:       atomic.LoadUint64((*uint64)(unsafe.Add(slot, RingSlotOffExecNS))),
+		WorkerID:     atomic.LoadUint32((*uint32)(unsafe.Add(slot, RingSlotOffWorkerID))),
+		OutcomeFlags: atomic.LoadUint32((*uint32)(unsafe.Add(slot, RingSlotOffOutcomeFlags))),
+	}
+}
+
+// SetTelemetryForTest overwrites the telemetry of slot idx, so a test can tell
+// a worker that wrote it from one that did not.
+func (r *Ring) SetTelemetryForTest(idx uint64, t SlotTelemetry) {
+	slot := unsafe.Add(r.slots, uintptr(idx)*RingSlotBytes)
+	atomic.StoreUint64((*uint64)(unsafe.Add(slot, RingSlotOffQueueDelayNS)), t.QueueDelayNS)
+	atomic.StoreUint64((*uint64)(unsafe.Add(slot, RingSlotOffExecNS)), t.ExecNS)
+	atomic.StoreUint32((*uint32)(unsafe.Add(slot, RingSlotOffWorkerID)), t.WorkerID)
+	atomic.StoreUint32((*uint32)(unsafe.Add(slot, RingSlotOffOutcomeFlags)), t.OutcomeFlags)
+}
+
+// Record is one decoded completion record, from a ring slot or the pipe. Data
+// aliases the reader's buffer and holds the result, or the message when IsErr.
+type Record struct {
+	Ticket     uint64
+	Data       []byte
+	DomainCode uint32
+	Inline     bool
+	IsErr      bool
+}
+
+// DecodeRecordHeader reads a record's two header words (word1 is meaningless,
+// and may be 0, for a bare ticket) and returns the record without its data, and
+// the data's length. It refuses a length over InlineResultMax and an error flag
+// on a bare ticket, which Rust never writes. What ticket 0 means is the
+// caller's to say: bare, it is a wake token on the pipe of a ring reader.
+func DecodeRecordHeader(word0, word1 uint64) (Record, int, error) {
+	rec := Record{
+		Ticket: word0 &^ (InlineRecordFlag | InlineErrorFlag),
+		Inline: word0&InlineRecordFlag != 0,
+		IsErr:  word0&InlineErrorFlag != 0,
+	}
+	if !rec.Inline {
+		if rec.IsErr {
+			return Record{}, 0, errCorruptBareError
+		}
+		return rec, 0, nil
+	}
+	n := word1
+	if rec.IsErr {
+		rec.DomainCode = uint32(word1 >> 32)
+		n = word1 & (1<<32 - 1)
+	}
+	if n > uint64(InlineResultMax) {
+		return Record{}, 0, corruptRecordLengthError(n)
+	}
+	return rec, int(n), nil
+}
+
 // Pop takes the published slot at head and hands it back to the producers.
 // For an inline record, the payload is copied into dst and returned as a
-// subslice of dst.
-func (r *Ring) Pop(head, mask uint64, dst []byte) (uint64, []byte, bool, error) {
+// subslice of dst, which must hold InlineResultMax bytes.
+func (r *Ring) Pop(head, mask uint64, dst []byte) (Record, error) {
 	slot := r.slot(head, mask)
-	rec := unsafe.Add(slot, RingSlotOffRecord)
-	w := atomic.LoadUint64((*uint64)(rec))
-	var data []byte
-	inline := w&InlineRecordFlag != 0
-	if inline {
-		n := atomic.LoadUint64((*uint64)(unsafe.Add(rec, 8)))
-		if n > uint64(InlineResultMax) || n > uint64(len(dst)) {
-			return 0, nil, false, corruptRingLengthError(n)
-		}
-		// Ordered after the acquire load of the sequence in Ready.
-		copy(dst[:n], unsafe.Slice((*byte)(unsafe.Add(rec, inlineHeaderBytes)), n))
-		data = dst[:n]
-		w &^= InlineRecordFlag
+	src := unsafe.Add(slot, RingSlotOffRecord)
+	word0 := atomic.LoadUint64((*uint64)(src))
+	var word1 uint64
+	if word0&InlineRecordFlag != 0 {
+		word1 = atomic.LoadUint64((*uint64)(unsafe.Add(src, 8)))
 	}
-	if w == 0 {
+	rec, n, err := DecodeRecordHeader(word0, word1)
+	if err != nil {
+		return Record{}, err
+	}
+	if rec.Ticket == 0 {
 		// Tickets start at 1 and a ring slot never carries a wake token, so a
 		// zero id is a corrupt slot, not a completion.
-		return 0, nil, false, errCorruptRingZeroTicket
+		return Record{}, errCorruptRingZeroTicket
+	}
+	if rec.Inline {
+		// Ordered after the acquire load of the sequence in Ready.
+		copy(dst[:n], unsafe.Slice((*byte)(unsafe.Add(src, inlineHeaderBytes)), n))
+		rec.Data = dst[:n]
 	}
 	atomic.StoreUint64((*uint64)(slot), head+r.Capacity)
-	return w, data, inline, nil
+	return rec, nil
 }
 
 // Overflow returns the ring's overflow counter.
@@ -687,7 +872,39 @@ func HandleRing(h Handle) (Ring, error) {
 		r.Release()
 		return Ring{}, err
 	}
+	if err := validateRingHeader(r); err != nil {
+		r.Release()
+		return Ring{}, err
+	}
 	return r, nil
+}
+
+// validateRingHeader checks the two words Rust wrote at the start of the ring
+// header against what this package was compiled for. It reads ring memory, so
+// it runs only after ValidateRing, and before any slot is read: a stride the
+// two sides disagree on would put every slot after the first in the wrong place.
+func validateRingHeader(r Ring) error {
+	slotBytes := atomic.LoadUint64((*uint64)(unsafe.Add(r.shared, RingOffSlotBytes)))
+	if slotBytes != uint64(RingSlotBytes) {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: slot_bytes is %d, expected %d",
+				slotBytes, RingSlotBytes,
+			),
+		}
+	}
+	sharedCap := atomic.LoadUint64((*uint64)(unsafe.Add(r.shared, RingOffCapacity)))
+	if sharedCap != r.Capacity {
+		return &Error{
+			Code: FFI_ERR,
+			Msg: fmt.Sprintf(
+				"gusset: completion ring ABI mismatch: header capacity %d does not match returned capacity %d",
+				sharedCap, r.Capacity,
+			),
+		}
+	}
+	return nil
 }
 
 // Release drops the reference HandleRing returned. Nothing may read the ring
@@ -867,14 +1084,16 @@ func CancelAll(h Handle) error {
 	return checkStatus(C.gusset_cancel_all((*C.GussetHandle)(h.ptr), &st), &st)
 }
 
-// AllocStats retrieves allocator statistics.
+// GetAllocStats retrieves the allocator and device memory statistics.
 func GetAllocStats() AllocStats {
 	var cStats C.AllocStats
 	C.gusset_alloc_stats(&cStats)
 	return AllocStats{
-		LiveBytes:  uint64(cStats.live_bytes),
-		PeakBytes:  uint64(cStats.peak_bytes),
-		AllocCount: uint64(cStats.alloc_count),
+		LiveBytes:          uint64(cStats.live_bytes),
+		PeakBytes:          uint64(cStats.peak_bytes),
+		AllocCount:         uint64(cStats.alloc_count),
+		DeviceLiveBytes:    uint64(cStats.device_live_bytes),
+		UnifiedDeviceBytes: uint64(cStats.unified_device_bytes),
 	}
 }
 
