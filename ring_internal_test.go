@@ -94,7 +94,7 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rec.Ticket != tk || !rec.Inline || !bytes.Equal(rec.Data, []byte{0, byte(i)}) {
+		if rec.Ticket != tk || !rec.Inline || rec.CancelTag != 0 || !bytes.Equal(rec.Data, []byte{0, byte(i)}) {
 			t.Fatalf("completion %d: got (%+v), want (%d, [0 %d], true)", i, rec, tk, i)
 		}
 	}

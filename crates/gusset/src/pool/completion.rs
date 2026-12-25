@@ -114,6 +114,15 @@ impl InlineWants {
 /// padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
 
+/// Inline length-word sentinel for a job cancelled explicitly (`CancelReason::Explicit`).
+pub const INLINE_CANCEL_EXPLICIT: u64 = (1 << 63) | 1;
+
+/// Inline length-word sentinel for a job cancelled by deadline (`CancelReason::DeadlineExceeded`).
+pub const INLINE_CANCEL_DEADLINE: u64 = (1 << 63) | 2;
+
+/// Inline length-word sentinel for a job cancelled by `gusset_shutdown`.
+pub const INLINE_CANCEL_SHUTDOWN: u64 = (1 << 63) | 3;
+
 /// Largest completion record a ring slot holds. Its own constant, because a slot
 /// can grow without the pipe's atomic write growing with it: a record that spills
 /// from a full ring and exceeds [`INLINE_RECORD_MAX`] is stored for `take`
@@ -121,6 +130,28 @@ pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
 pub const RING_RECORD_MAX: usize = INLINE_RECORD_MAX;
 
 const _: () = assert!(RING_RECORD_MAX >= INLINE_RECORD_MAX);
+
+/// Maps a cancellation reason to its inline length-word sentinel, matching
+/// `gusset_take`'s shutdown classification.
+fn inline_cancel_tag(reason: crate::header::CancelReason) -> u64 {
+    match reason {
+        crate::header::CancelReason::Explicit => {
+            if super::is_shutting_down() {
+                INLINE_CANCEL_SHUTDOWN
+            } else {
+                INLINE_CANCEL_EXPLICIT
+            }
+        }
+        crate::header::CancelReason::DeadlineExceeded => INLINE_CANCEL_DEADLINE,
+    }
+}
+
+/// Builds a 16-byte inline cancel record (ticket word + cancel tag, no payload).
+fn inline_tag_record(buf: &mut [u8; RING_RECORD_MAX], ticket: u64, tag: u64) -> usize {
+    buf[..8].copy_from_slice(&(ticket | INLINE_RECORD_FLAG).to_ne_bytes());
+    buf[8..16].copy_from_slice(&tag.to_ne_bytes());
+    16
+}
 
 /// Builds an inline completion record into `buf`, returning its length.
 ///
@@ -207,7 +238,9 @@ impl Handle {
     /// attached and has room, else through the pipe. A success or an engine
     /// error small enough, for a caller that asked for it inline, travels in
     /// the record and is never stored; anything else is stored for `take` and
-    /// announced by a bare ticket. Panics and cancellations are never inline.
+    /// announced by a bare ticket. Panics are never inline; cancellations
+    /// travel as 16-byte inline tag records when the caller opted into inline
+    /// completions.
     ///
     /// Sets `published` once the completion record has landed in the ring or
     /// pipe so panic guards know whether a fallback panic completion is needed.
@@ -245,6 +278,10 @@ impl Handle {
                 if records && wants.error && err.message.len() <= INLINE_RESULT_MAX =>
             {
                 Some(inline_error_record(&mut record, ticket, err))
+            }
+            JobResult::Cancelled(reason) if records && wants.result => {
+                let tag = inline_cancel_tag(reason);
+                Some(inline_tag_record(&mut record, ticket, tag))
             }
             _ => None,
         };

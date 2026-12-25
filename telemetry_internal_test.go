@@ -202,7 +202,7 @@ func TestTelemetry_ObserverReceivesTimingsOutcomesAndGauges(t *testing.T) {
 	if !st.TelemetryAvailable {
 		t.Fatal("expected TelemetryAvailable=true on deadline completion")
 	}
-	deadlineFlags := TelemetryOutcomeCancelled | TelemetryOutcomeDeadline
+	deadlineFlags := TelemetryOutcomeCancelled | TelemetryOutcomeDeadline | TelemetryOutcomeInline
 	if st.OutcomeFlags != deadlineFlags {
 		t.Fatalf("deadline outcome flags = %#x, want %#x", st.OutcomeFlags, deadlineFlags)
 	}
@@ -223,9 +223,10 @@ func TestTelemetry_ObserverReceivesTimingsOutcomesAndGauges(t *testing.T) {
 	if !st.TelemetryAvailable {
 		t.Fatal("expected TelemetryAvailable=true on cancelled completion")
 	}
-	if st.OutcomeFlags != TelemetryOutcomeCancelled && st.OutcomeFlags != deadlineFlags {
+	cancelledFlags := TelemetryOutcomeCancelled | TelemetryOutcomeInline
+	if st.OutcomeFlags != cancelledFlags && st.OutcomeFlags != deadlineFlags {
 		t.Fatalf("waited deadline outcome flags = %#x, want %#x or %#x",
-			st.OutcomeFlags, TelemetryOutcomeCancelled, deadlineFlags)
+			st.OutcomeFlags, cancelledFlags, deadlineFlags)
 	}
 
 	// 5. Panic call sets OutcomeFlags = TelemetryOutcomePanic and Poisoned = true.

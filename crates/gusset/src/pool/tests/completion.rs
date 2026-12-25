@@ -1052,18 +1052,44 @@ fn inline_error_records_carry_small_typed_errors_and_preserve_large_ones() {
         other => panic!("expected JobResult::Err, got {other:?}"),
     }
 
-    // Cooperative cancellation stays a bare ticket even with GUSSET_FLAG_INLINE_ERROR.
+    // Cooperative cancellation travels as an inline cancel tag (without
+    // INLINE_ERROR_FLAG) when GUSSET_FLAG_INLINE_COMPLETION is set, and stays
+    // a bare ticket when only GUSSET_FLAG_INLINE_ERROR is set.
     let t_cancel = handle
         .submit(inline_err_hdr, &[5, 50], 0)
         .must("submit cancel");
     handle.cancel(t_cancel);
+    let cancel_head = read_exact_fd(r, 16);
+    assert_eq!(
+        word(&cancel_head),
+        t_cancel | INLINE_RECORD_FLAG,
+        "cancellation with GUSSET_FLAG_INLINE_COMPLETION must be an inline cancel record"
+    );
+    assert_eq!(
+        word(&cancel_head[8..]),
+        crate::pool::INLINE_CANCEL_EXPLICIT,
+        "cancellation tag must be INLINE_CANCEL_EXPLICIT"
+    );
+    assert!(
+        handle.take(t_cancel).is_err(),
+        "inline cancellation must not be stored"
+    );
+
+    let only_inline_err_hdr = CallHeader {
+        flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_INLINE_ERROR,
+        ..Default::default()
+    };
+    let t_cancel_bare = handle
+        .submit(only_inline_err_hdr, &[5, 50], 0)
+        .must("submit bare cancel");
+    handle.cancel(t_cancel_bare);
     assert_eq!(
         word(&read_exact_fd(r, 8)),
-        t_cancel,
-        "cancellation must be a bare ticket"
+        t_cancel_bare,
+        "cancellation without GUSSET_FLAG_INLINE_COMPLETION must be a bare ticket"
     );
     assert!(matches!(
-        handle.take(t_cancel).must("take cancel"),
+        handle.take(t_cancel_bare).must("take bare cancel"),
         JobResult::Cancelled(_)
     ));
 

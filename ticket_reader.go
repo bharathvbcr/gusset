@@ -130,10 +130,17 @@ func newTicketReader(f *os.File) *ticketReader {
 	return tr
 }
 
+// isInlineCancelTag reports whether word 1 of an inline record is one of the
+// three cancel-reason sentinels (16-byte record, zero payload bytes).
+func isInlineCancelTag(n uint64) bool {
+	return ffi.IsInlineCancelTag(n)
+}
+
 // next returns the next completion: its ticket and, for an inline record
-// (GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR), the result bytes or
-// error message, which alias the reader's buffers and are valid only until the
-// following call. A bare ticket's outcome is collected with gusset_take.
+// (GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR), the result bytes,
+// error message (which alias the reader's buffers and are valid only until the
+// following call), or a non-zero CancelTag. A bare ticket's outcome is
+// collected with gusset_take.
 func (tr *ticketReader) next() (ffi.Record, error) {
 	if !tr.ring.Attached() {
 		return tr.nextPipe()
@@ -298,7 +305,9 @@ func (tr *ticketReader) parseBuffered() (rec ffi.Record, size int, err error) {
 	if rec.Ticket == 0 {
 		return ffi.Record{}, 0, errors.New("gusset: corrupt completion record (inline ticket 0)")
 	}
-	rec.Data = b[inlineHeaderBytes : inlineHeaderBytes+n]
+	if rec.CancelTag == 0 {
+		rec.Data = b[inlineHeaderBytes : inlineHeaderBytes+n]
+	}
 	return rec, size, nil
 }
 

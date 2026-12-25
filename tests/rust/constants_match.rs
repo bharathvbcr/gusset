@@ -13,14 +13,42 @@
 mod common;
 use common::read_repo_file;
 
+/// Strips one or more pairs of balanced outer parentheses.
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+            return s;
+        };
+        let mut depth = 0usize;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        balanced = false;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if !balanced || depth != 0 {
+            return s;
+        }
+        s = inner;
+    }
+}
+
 /// Evaluates the literal forms used here: `4096u`, `1073741824ull`,
-/// `(1ull << 63)`, `1 << 30`.
+/// `(1ull << 63)`, `((1ull << 63) | 1ull)`, `1 << 30`.
 fn eval(expr: &str) -> u64 {
-    let e = expr
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim();
+    let e = strip_outer_parens(expr);
+    if let Some((l, r)) = e.split_once('|') {
+        return eval(l) | eval(r);
+    }
     if let Some((l, r)) = e.split_once("<<") {
         return eval(l) << eval(r);
     }
@@ -69,8 +97,9 @@ fn constants_agree_across_rust_c_and_go() {
         GUSSET_FLAG_TELEMETRY, GUSSET_FLAG_TRACE_FLAGS_MASK, GUSSET_FLAG_TRACE_FLAGS_SHIFT,
     };
     use gusset::pool::{
-        INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX,
-        MAX_BUFFER_BYTES, MAX_INLINE_INPUT, MAX_POOL_SIZE, RING_RECORD_MAX, TAKE_OWNED_FLAG, ring,
+        INLINE_CANCEL_DEADLINE, INLINE_CANCEL_EXPLICIT, INLINE_CANCEL_SHUTDOWN, INLINE_ERROR_FLAG,
+        INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, MAX_BUFFER_BYTES,
+        MAX_INLINE_INPUT, MAX_POOL_SIZE, RING_RECORD_MAX, TAKE_OWNED_FLAG, ring,
     };
 
     let h = read_repo_file("internal/ffi/gusset.h");
@@ -117,6 +146,9 @@ fn constants_agree_across_rust_c_and_go() {
         ("GUSSET_INLINE_ERROR_FLAG", INLINE_ERROR_FLAG),
         ("GUSSET_INLINE_RESULT_MAX", INLINE_RESULT_MAX as u64),
         ("GUSSET_INLINE_RECORD_MAX", INLINE_RECORD_MAX as u64),
+        ("GUSSET_INLINE_CANCEL_EXPLICIT", INLINE_CANCEL_EXPLICIT),
+        ("GUSSET_INLINE_CANCEL_DEADLINE", INLINE_CANCEL_DEADLINE),
+        ("GUSSET_INLINE_CANCEL_SHUTDOWN", INLINE_CANCEL_SHUTDOWN),
         ("GUSSET_RING_OFF_CAPACITY", ring::RING_OFF_CAPACITY as u64),
         (
             "GUSSET_RING_OFF_SLOT_BYTES",
