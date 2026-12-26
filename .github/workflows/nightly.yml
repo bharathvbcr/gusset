@@ -65,11 +65,15 @@ jobs:
       # R2: On Rust 1.102+ nightly, -Zunstable-options -C panic=immediate-abort
       # sets CARGO_CFG_PANIC to "abort,immediate-abort" and disables unwinding.
       # When supported by the pinned nightly, assert that gusset refuses it.
+      # --target keeps RUSTFLAGS off the build scripts, and -Zbuild-std gives the
+      # target a core with the same panic strategy. Without them rustc rejects the
+      # prebuilt core before crates/gusset/build.rs can report R2.
       - name: Refuse panic=immediate-abort on nightly (R2)
         run: |
           set -euo pipefail
           if rustc -Zunstable-options -C panic=immediate-abort --print cfg >/dev/null 2>&1; then
-            if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset 2>err.txt; then
+            if RUSTFLAGS="-Zunstable-options -C panic=immediate-abort" cargo check --locked -p gusset \
+              -Zbuild-std --target x86_64-unknown-linux-gnu 2>err.txt; then
               echo "::error::panic=immediate-abort succeeded; R2 requires panic = 'unwind'"
               exit 1
             fi
