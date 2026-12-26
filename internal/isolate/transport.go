@@ -34,7 +34,9 @@ type Transport interface {
 	UnblockRecv() error
 
 	// Ping exchanges one control heartbeat frame on the dedicated control
-	// channel, returning the worker's AllocStats and stuck-cancel age.
+	// channel, returning the worker's AllocStats and stuck-cancel age. A ctx
+	// that ends mid-exchange leaves the channel out of step, so it ends the
+	// channel too: give ctx the liveness bound, never a caller's patience.
 	Ping(ctx context.Context, seq uint64) (ctrlPong, error)
 
 	// HasControl reports whether this transport has a dedicated control channel.
@@ -222,11 +224,9 @@ func (t *pipeTransport) Ping(ctx context.Context, seq uint64) (ctrlPong, error) 
 		return ctrlPong{}, err
 	}
 
-	arm := false
 	if d, ok := ctx.Deadline(); ok {
 		_ = t.ctrlWr.SetWriteDeadline(d)
 		_ = t.ctrlRd.SetReadDeadline(d)
-		arm = true
 	}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -250,7 +250,7 @@ func (t *pipeTransport) Ping(ctx context.Context, seq uint64) (ctrlPong, error) 
 	}
 	close(stop)
 	wg.Wait()
-	if arm {
+	if ctx.Done() != nil {
 		_ = t.ctrlWr.SetWriteDeadline(time.Time{})
 		_ = t.ctrlRd.SetReadDeadline(time.Time{})
 	}

@@ -59,7 +59,7 @@ const protocolDrain = 200 * time.Millisecond
 // grandchild still holding the write end.
 const queuedFrameProbe = 50 * time.Millisecond
 
-// cancelSendBudget bounds Wait's best-effort cancel. context.Background has
+// cancelSendBudget bounds one try at sending Wait's cancel. context.Background has
 // no deadline and no Done channel, so a cancel that acquired the write lock
 // on a full stdin pipe would block inside the write until Close and pin the
 // lock for the life of the Proc. One second still lands the frame when the
@@ -67,7 +67,9 @@ const queuedFrameProbe = 50 * time.Millisecond
 // actually hits it poisons the Proc instead of holding the lock.
 const cancelSendBudget = time.Second
 
-// statsQueryTimeout bounds an on-demand AllocStats query over the control pipe.
+// statsQueryTimeout bounds how long AllocStats waits for a fresh figure. It
+// bounds the caller only: the ping it asked for runs on to its own deadline,
+// because cutting an exchange short leaves the control pipe unusable.
 const statsQueryTimeout = 200 * time.Millisecond
 
 // EnvProtocolFD names the environment variable Start sets for the worker: the
@@ -409,10 +411,15 @@ func (p *Proc) getLastStats() gusset.AllocStats {
 	return p.lastStats
 }
 
-// controlLoop owns the host side of the dedicated control channel: it serves
-// on-demand AllocStats queries and, when supervised with a positive
-// StallTimeout, sends periodic heartbeat pings to detect both frozen workers
-// and wedged engine threads even while pool permits remain free.
+// controlLoop owns the host side of the dedicated control channel. It is the
+// only caller of Transport.Ping, so pings never overlap. It serves AllocStats
+// queries and, when supervised with a positive StallTimeout, sends periodic
+// heartbeats that detect frozen workers and wedged engine threads even while
+// pool permits remain free.
+//
+// Every ping on a supervised Proc is a heartbeat, whoever asked for it: it has
+// the whole stall bound to be answered. A bare Proc has no such bound, so its
+// ping waits until the worker answers or its pipe ends, or until Close.
 func (p *Proc) controlLoop() {
 	defer close(p.ctrlDone)
 	if p.transport == nil || !p.transport.HasControl() {
@@ -428,11 +435,16 @@ func (p *Proc) controlLoop() {
 		}
 	}()
 
+	supervised := p.retire != nil && p.stall > 0
 	var seq uint64
-	doPing := func(timeout time.Duration) (ctrlPong, error) {
+	doPing := func() (ctrlPong, error) {
 		seq++
-		pctx, cancel := context.WithTimeout(loopCtx, timeout)
-		defer cancel()
+		pctx := loopCtx
+		if supervised {
+			var cancel context.CancelFunc
+			pctx, cancel = context.WithTimeout(loopCtx, p.stall)
+			defer cancel()
+		}
 		pong, err := p.transport.Ping(pctx, seq)
 		if err == nil {
 			p.setLastStats(gusset.AllocStats{
@@ -447,57 +459,49 @@ func (p *Proc) controlLoop() {
 	}
 
 	var tickC <-chan time.Time
-	var ticker *time.Ticker
-	if p.retire != nil && p.stall > 0 {
-		interval := min(max(p.stall/4, 15*time.Millisecond), time.Second, p.stall)
-		ticker = time.NewTicker(interval)
+	if supervised {
+		ticker := time.NewTicker(heartbeatInterval(p.stall))
 		defer ticker.Stop()
 		tickC = ticker.C
 	}
 
 	for {
+		var reply chan gusset.AllocStats
 		select {
 		case <-p.ctrlStop:
 			return
-		case reply := <-p.statsReq:
-			_, err := doPing(statsQueryTimeout)
-			if err != nil {
-				if loopCtx.Err() != nil {
-					reply <- gusset.AllocStats{}
-					return
-				}
-				reply <- p.getLastStats()
-			} else {
-				reply <- p.getLastStats()
-			}
+		case reply = <-p.statsReq:
 		case <-tickC:
-			pong, err := doPing(p.stall)
-			if loopCtx.Err() != nil {
-				return
+		}
+		pong, err := doPing()
+		if loopCtx.Err() != nil {
+			return
+		}
+		if reply != nil {
+			reply <- p.getLastStats() // buffered: the caller may have left
+		}
+		if supervised && (err != nil || pong.OldestCancelledNS >= uint64(p.stall)) {
+			p.mu.Lock()
+			if !p.closed && p.dead == nil && !p.exited() {
+				p.notifyRetireLocked("unresponsive")
 			}
-			if err != nil {
-				p.mu.Lock()
-				if !p.closed && p.dead == nil && !p.exited() {
-					p.notifyRetireLocked("unresponsive")
-				}
-				p.mu.Unlock()
-				return
-			}
-			if pong.OldestCancelledNS >= uint64(p.stall) {
-				p.mu.Lock()
-				if !p.closed && p.dead == nil && !p.exited() {
-					p.notifyRetireLocked("unresponsive")
-				}
-				p.mu.Unlock()
-				return
-			}
+			p.mu.Unlock()
+			return
 		}
 	}
 }
 
-// AllocStats returns the worker process's current Rust allocator statistics
-// queried over the dedicated control pipe, or a zero AllocStats once the
-// worker has closed or exited.
+// heartbeatInterval is a quarter of the stall bound, between 15 ms and 1 s and
+// never longer than the bound itself.
+func heartbeatInterval(stall time.Duration) time.Duration {
+	return min(max(stall/4, 15*time.Millisecond), time.Second, stall)
+}
+
+// AllocStats returns the worker process's Rust allocator statistics, asked for
+// over the dedicated control pipe. It waits at most statsQueryTimeout: a worker
+// that has not answered by then, or a ping still in flight, gets the caller the
+// last figures received (zero if there were none). It returns a zero
+// AllocStats once the worker has closed or exited.
 func (p *Proc) AllocStats() gusset.AllocStats {
 	if p == nil {
 		return gusset.AllocStats{}
@@ -508,21 +512,27 @@ func (p *Proc) AllocStats() gusset.AllocStats {
 	if inactive {
 		return gusset.AllocStats{}
 	}
-	if p.transport != nil && p.transport.HasControl() && p.statsReq != nil && p.ctrlDone != nil {
-		reply := make(chan gusset.AllocStats, 1)
-		select {
-		case p.statsReq <- reply:
-			select {
-			case st := <-reply:
-				return st
-			case <-p.ctrlDone:
-				return gusset.AllocStats{}
-			}
-		case <-p.ctrlDone:
-			return gusset.AllocStats{}
-		}
+	if p.transport == nil || !p.transport.HasControl() || p.statsReq == nil || p.ctrlDone == nil {
+		return p.getLastStats()
 	}
-	return p.getLastStats()
+	timer := time.NewTimer(statsQueryTimeout)
+	defer timer.Stop()
+	reply := make(chan gusset.AllocStats, 1)
+	select {
+	case p.statsReq <- reply:
+	case <-p.ctrlDone:
+		return gusset.AllocStats{}
+	case <-timer.C:
+		return p.getLastStats()
+	}
+	select {
+	case st := <-reply:
+		return st
+	case <-p.ctrlDone:
+		return gusset.AllocStats{}
+	case <-timer.C:
+		return p.getLastStats()
+	}
 }
 
 // waitProc is the only cmd.Wait after a successful Start. Once the worker
@@ -1131,18 +1141,37 @@ func (p *Proc) Wait(ctx context.Context, ticket uint64) ([]byte, error) {
 	t.cancelled = true
 	p.judgeStallLocked()
 	p.mu.Unlock()
-	// Best effort, and not on this goroutine. The cancel takes writeMu; doing
+	// Not on this goroutine. The cancel takes writeMu; doing
 	// that here would make the caller's deadline wait on a writer already in
-	// the pipe (I3). Its own budget is cancelSendBudget: Background never
+	// the pipe (I3). Each try has cancelSendBudget: Background never
 	// arms a write deadline, so this goroutine would otherwise pin writeMu
 	// until Close. Waiting out the budget on the lock, with nothing written,
 	// does not poison; a write that hits the deadline does.
-	go func() {
-		cctx, cancel := context.WithTimeout(context.Background(), cancelSendBudget)
-		defer cancel()
-		_ = p.send(cctx, &request{Op: opCancel, ID: ticket})
-	}()
+	go p.sendCancel(ticket)
 	return nil, ctx.Err()
+}
+
+// sendCancel delivers ticket's cancel frame, trying again for as long as
+// another writer keeps the pipe past cancelSendBudget. The worker times a
+// cancelled job from this frame, so a lost one would leave a wedged engine
+// thread undetected. It ends when the frame is written, the ticket is answered,
+// or the Proc is closed, poisoned or dead, so at most one per permit is alive.
+func (p *Proc) sendCancel(ticket uint64) {
+	for {
+		p.mu.Lock()
+		_, running := p.tickets[ticket]
+		done := !running || p.closed || p.poisoned || p.dead != nil
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), cancelSendBudget)
+		err := p.send(ctx, &request{Op: opCancel, ID: ticket})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+	}
 }
 
 // Discard gives up ticket's result without cancelling the work.

@@ -32,19 +32,28 @@ const supervisorIDCeiling uint64 = 1 << 63
 // and reaped, and the failed attempt spends one restart like any other failed
 // hello. Default 30 seconds (defaultStartTimeout).
 //
-// StallTimeout bounds a worker that is alive and silent. A generation is
-// retired as "unresponsive", spending one restart, when every pool permit is
-// held by a ticket whose caller already gave up (Wait's context ended and the
-// cancel frame was sent) and no frame has been delivered for StallTimeout
-// since the last of those permits was stranded. A worker answers a cancel,
-// so a generation that is still silent after the cancel is wedged: hung in
-// the engine, or stalled inside a frame. A frame arriving inside the window
-// restarts the judgement, so a slow job that answers is never retired, and
-// neither is a worker with a free permit or one whose callers are still
-// waiting inside their own deadlines. A job that ignores its cancel for longer
-// than StallTimeout is indistinguishable from a wedge and is retired. Default
-// 30 seconds (defaultStallTimeout). A caller that passes context.Background
-// and never abandons is not bounded by this rule; Close is its bound.
+// StallTimeout bounds a worker that is alive and stuck. A generation is retired
+// as "unresponsive", spending one restart, when any of these holds:
+//
+//   - A heartbeat on the control pipe is not answered within StallTimeout, or
+//     the control pipe ends or breaks its protocol while the worker is alive.
+//     Heartbeats do not share the data pipes, so a worker writing a large
+//     response still answers them.
+//   - A job is still running StallTimeout after the worker received the host's
+//     cancel frame for it. This does not depend on the other permits: one
+//     wedged engine thread is enough, even while its siblings answer.
+//   - Every pool permit is held by a cancelled ticket and no response frame
+//     arrived for StallTimeout. A frame inside the window restarts this one.
+//
+// The host sends a cancel frame only when Wait's (or Call's) context ends
+// before the result. A ticket given up with Discard is not cancelled, and a
+// deadline that merely expires in the worker is not a cancel, so neither a
+// discarded job nor one whose caller is still waiting is ever evidence of a
+// wedge, however long it runs. A cancelled job that ignores its cancel for
+// longer than StallTimeout is indistinguishable from a wedge: set StallTimeout
+// above the longest stretch an engine goes without polling. Default 30 seconds
+// (defaultStallTimeout). Close is the bound on work nobody cancelled.
+//
 // InitialBackoff and MaxBackoff bound exponential delay before a restart
 // attempt. Zero disables backoff (the default). When InitialBackoff > 0, the
 // k-th in-window restart sleeps InitialBackoff * 2^(k-1), capped at MaxBackoff

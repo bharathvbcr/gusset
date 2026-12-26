@@ -198,16 +198,7 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 			id := req.ID
 			in := req.In
 			wg.Go(func() {
-				onCancel := func() {
-					mu.Lock()
-					if _, active := cancels[id]; active {
-						if _, already := cancelledAt[id]; !already {
-							cancelledAt[id] = time.Now()
-						}
-					}
-					mu.Unlock()
-				}
-				err := runAndSend(serveCtx, ctx, h, id, in, send, onCancel, func() {
+				err := runAndSend(serveCtx, ctx, h, id, in, send, func() {
 					mu.Lock()
 					delete(cancels, id)
 					delete(cancelledAt, id)
@@ -221,6 +212,9 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 				}
 			})
 		case opCancel:
+			// The host sends this only when a Wait gave up. A deadline that
+			// expires here is not stamped: the ticket may have been discarded,
+			// or its caller may still be waiting for a slow answer.
 			mu.Lock()
 			if cancel, ok := cancels[req.ID]; ok {
 				cancel()
@@ -243,11 +237,12 @@ func Serve(r io.Reader, w io.Writer, h Caller, poolSize int) error {
 //
 // When h implements ticketCanceller (like *gusset.Handle), runAndSend waits
 // with serveCtx and propagates per-request cancellation via Cancel(ticket).
-// That keeps cancelledAt live for exactly as long as the Rust worker thread is
-// still occupied: a slow job that finishes promptly clears cancelledAt, while
-// a wedged engine thread keeps aging until the supervisor retires the worker,
-// and serveCancel still unblocks shutdown immediately.
-func runAndSend(serveCtx, ctx context.Context, h Caller, id uint64, in []byte, send func(*response) error, onCancel func(), cleanup func()) error {
+// That keeps cancelledAt, which only the host's cancel frame stamps, live for
+// exactly as long as the Rust worker thread is still occupied: a slow job that
+// finishes promptly clears it, while a wedged engine thread keeps aging until
+// the supervisor retires the worker, and serveCancel still unblocks shutdown
+// immediately.
+func runAndSend(serveCtx, ctx context.Context, h Caller, id uint64, in []byte, send func(*response) error, cleanup func()) error {
 	var submitArg any = in
 	if len(in) > inProcInlineLimit {
 		if ba, ok := h.(bufferAllocator); ok {
@@ -276,7 +271,6 @@ func runAndSend(serveCtx, ctx context.Context, h Caller, id uint64, in []byte, s
 	if tc, ok := h.(ticketCanceller); ok {
 		waitCtx = serveCtx
 		stopAfter := context.AfterFunc(ctx, func() {
-			onCancel()
 			_ = tc.Cancel(ticket)
 		})
 		defer stopAfter()
