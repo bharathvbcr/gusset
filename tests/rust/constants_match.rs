@@ -100,7 +100,7 @@ fn constants_agree_across_rust_c_and_go() {
     use gusset::pool::{
         INLINE_CANCEL_DEADLINE, INLINE_CANCEL_EXPLICIT, INLINE_CANCEL_SHUTDOWN, INLINE_ERROR_FLAG,
         INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, MAX_BUFFER_BYTES,
-        MAX_INLINE_INPUT, MAX_POOL_SIZE, RING_RECORD_MAX, TAKE_OWNED_FLAG, ring,
+        MAX_INLINE_INPUT, MAX_POOL_SIZE, OPEN_FLAG_NO_SPIN, RING_RECORD_MAX, TAKE_OWNED_FLAG, ring,
     };
 
     let h = read_repo_file("internal/ffi/gusset.h");
@@ -126,6 +126,7 @@ fn constants_agree_across_rust_c_and_go() {
             GUSSET_FLAG_DIAGNOSTIC_ENGINE as u64,
         ),
         ("GUSSET_MAX_POOL_SIZE", MAX_POOL_SIZE as u64),
+        ("GUSSET_OPEN_FLAG_NO_SPIN", OPEN_FLAG_NO_SPIN as u64),
         ("GUSSET_MAX_INLINE_INPUT", MAX_INLINE_INPUT as u64),
         ("GUSSET_MAX_BUFFER_BYTES", MAX_BUFFER_BYTES as u64),
         ("GUSSET_TAKE_OWNED_FLAG", TAKE_OWNED_FLAG),

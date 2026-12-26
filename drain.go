@@ -49,15 +49,39 @@ func drainPipe(s *handleState) {
 			return
 		}
 	}
-	// Only a lone in-flight job earns the longer poll: under parallel load a
-	// completion is always pending, and polling between them took a core the
-	// workers needed (1 ms parallel jobs +18% on 4 vCPUs).
-	tr.inFlight = func() bool { return len(s.sem) == 1 }
-	// At most one call in flight with a P to spare is the case the poll is
-	// quiet for (see ticketReader.pollPause and quietAt): a serial caller's
-	// next call comes while the reader still polls after the last. Otherwise
-	// the reader yields on every poll.
-	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
+	switch s.spinPolicy {
+	case SpinLowCPU:
+		// Disable completion-reader spinning completely and always yield/park.
+		tr.noSpin = true
+		tr.inFlight = func() bool { return false }
+		tr.yieldEachPoll = func() bool { return true }
+	case SpinLowLatency:
+		// Extend quiet reader polling up to 2 concurrent callers when GOMAXPROCS >= 4.
+		tr.inFlight = func() bool {
+			n := len(s.sem)
+			return n == 1 || (n == 2 && s.lastProcs.Load() >= 4)
+		}
+		tr.yieldEachPoll = func() bool {
+			n := len(s.sem)
+			if n <= 1 {
+				return !s.quietProcs.Load()
+			}
+			if n == 2 {
+				return s.lastProcs.Load() < 4
+			}
+			return true
+		}
+	default:
+		// Only a lone in-flight job earns the longer poll: under parallel load a
+		// completion is always pending, and polling between them took a core the
+		// workers needed (1 ms parallel jobs +18% on 4 vCPUs).
+		tr.inFlight = func() bool { return len(s.sem) == 1 }
+		// At most one call in flight with a P to spare is the case the poll is
+		// quiet for (see ticketReader.pollPause and quietAt): a serial caller's
+		// next call comes while the reader still polls after the last. Otherwise
+		// the reader yields on every poll.
+		tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
+	}
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
 	handOff := func(ticket uint64, res callResult, takeID uint64, copyData bool) {
@@ -79,7 +103,9 @@ func drainPipe(s *handleState) {
 		rec, err := tr.next()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
-			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+			procs := runtime.GOMAXPROCS(0)
+			s.quietProcs.Store(quietAt(procs))
+			s.lastProcs.Store(int32(procs))
 		}
 		if err != nil {
 			s.exitDrain(err)

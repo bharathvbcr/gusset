@@ -113,6 +113,10 @@ extern "C" {
  * completion pipe must be able to hold 8 bytes per worker (grown on Linux), and
  * GUSSET_INLINE_RECORD_MAX per worker for inline completions to be used. */
 #define GUSSET_MAX_POOL_SIZE 1024u
+/* High-bit flag ORed into gusset_handle_open's pool_size argument: disables the
+ * Rust worker pool's spin-before-park polling loop so idle workers park on the
+ * condvar immediately (SpinLowCPU). */
+#define GUSSET_OPEN_FLAG_NO_SPIN (1u << 31)
 /* Largest inline input gusset_submit copies; larger returns FFI_BAD_ARG, as
  * does a NULL input_ptr with a nonzero input_len. Use a buffer instead. */
 #define GUSSET_MAX_INLINE_INPUT 4096u

@@ -374,6 +374,10 @@ pub const MAX_BUFFER_BYTES: usize = sys::MAX_BUFFER_BYTES;
 /// a full pipe under the documented bounded-concurrency contract (I4, R11).
 pub const MAX_POOL_SIZE: usize = 1024;
 
+/// High-bit flag ORed into `pool_size` on `Handle::open` / `gusset_handle_open`
+/// to disable the Rust worker pool's spin-before-park polling loop (`SpinLowCPU`).
+pub const OPEN_FLAG_NO_SPIN: u32 = 1 << 31;
+
 /// Tickets and buffer ids occupy the low 62 bits and start at 1. Bit 63 marks an
 /// inline result or an owned buffer; bit 62 of a record's ticket word is reserved
 /// for an inline error.
@@ -483,10 +487,12 @@ impl Handle {
     ) -> Result<Arc<Self>, PoolError> {
         install_panic_hook();
 
-        let pool_size = if pool_size == 0 {
+        let no_spin = (pool_size & OPEN_FLAG_NO_SPIN) != 0;
+        let raw_pool_size = pool_size & !OPEN_FLAG_NO_SPIN;
+        let pool_size = if raw_pool_size == 0 {
             DEFAULT_POOL_SIZE
         } else {
-            pool_size as usize
+            raw_pool_size as usize
         };
 
         // Every argument is checked before anything changes. The descriptor is
@@ -531,7 +537,12 @@ impl Handle {
         #[cfg(test)]
         let inline_ok = inline_ok && !tests::force_ticket_only();
 
-        let (sender, receiver) = JobQueue::new(pool_size * 2);
+        let (worker_spin, worker_spin_hot) = if no_spin {
+            (std::time::Duration::ZERO, std::time::Duration::ZERO)
+        } else {
+            (queue::WORKER_SPIN, queue::WORKER_SPIN_HOT)
+        };
+        let (sender, receiver) = JobQueue::with_spin(pool_size * 2, worker_spin, worker_spin_hot);
 
         let handle = Arc::new(Self {
             id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),

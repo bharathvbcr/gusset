@@ -1,4 +1,4 @@
-.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
+.PHONY: all linked-target-dir build test acceptance test-uniffi-link bench bench-crossover bench-spin-policy bench-scaling bench-dispatch bench-alloc-counters bench-adversarial soak loadgen-stress loadgen-soak lint alloc-gate check-specs check-formal ci-local docs docs-check cross fuzz clean install install-build uninstall bench-wasm
 
 GOBIN := $(shell go env GOBIN)
 ifeq ($(GOBIN),)
@@ -257,6 +257,19 @@ bench-crossover: linked-target-dir
 		'ThreadPressure/10000000it/SemCgo'
 	RECORD_ISOLATE_REPS=1 bench/record.sh $(CROSS_DIR)/threads-gusset-$(CROSS_SUFFIX) 5x $(PRESSURE_COUNT) \
 		'ThreadPressure/10000000it/Gusset'
+
+# Spin-policy comparison: SpinBalanced (default) versus SpinLowCPU across
+# serial work sizes, 1/2/4/8/GOMAXPROCS concurrency sweeps, and co-located
+# goroutine wakeup latency, reporting both wall-clock ns/op and cpu-ns/op.
+SPIN_BENCHTIME ?= 200ms
+bench-spin-policy: linked-target-dir
+	cargo build --locked --release
+	cargo build --locked --release --manifest-path bench/seed/rs/Cargo.toml
+	go generate ./internal/ffi
+	bench/record.sh bench/results/crossover/spin-policy-$(CROSS_SUFFIX) $(SPIN_BENCHTIME) $(SCALING_COUNT) \
+		CrossoverSerial/Gusset CrossoverSerial/LowCPU \
+		CrossoverConcurrency/Gusset CrossoverConcurrency/LowCPU \
+		CoLocatedWakeup/SpinBalanced CoLocatedWakeup/SpinLowCPU
 
 # The concurrency sweep the thread-cost chart is drawn from.
 #

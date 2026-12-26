@@ -13,6 +13,9 @@ const MaxBufferBytes
 const MaxDrain
 const MaxInlineBytes
 const MaxPoolSize
+const SpinBalanced SpinPolicy
+const SpinLowCPU
+const SpinLowLatency
 const TelemetryOutcomeBuffer uint32
 const TelemetryOutcomeCancelled uint32
 const TelemetryOutcomeDeadline uint32
@@ -56,6 +59,7 @@ func WithDiagnosticEngine() Option
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
+func WithSpinPolicy(p SpinPolicy) Option
 func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Option
 type AllocStats struct {
 	LiveBytes uint64
@@ -91,6 +95,7 @@ type LogDrainer struct {
 	// contains filtered or unexported fields
 }
 type Option func(*handleConfig)
+type SpinPolicy uint8
 type TraceCarrier interface {
 	TraceID() [16]byte
 	SpanID() [8]byte
