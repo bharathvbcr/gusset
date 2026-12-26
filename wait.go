@@ -502,10 +502,14 @@ func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res c
 		default:
 		}
 		if i&7 == 7 {
+			// closed is set before closing is closed, so the flag says the same
+			// thing. A second case here would turn a one-channel poll into a
+			// full select, which locks every channel on every pass.
+			if s.closed.Load() {
+				return callResult{}, false
+			}
 			select {
 			case <-done:
-				return callResult{}, false
-			case <-s.closing:
 				return callResult{}, false
 			default:
 			}
