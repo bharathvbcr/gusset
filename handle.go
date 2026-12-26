@@ -105,7 +105,8 @@ type handleState struct {
 	// drainPipe skips locking mu on the normal path when nothing is abandoned.
 	abandoned      map[uint64]struct{}
 	abandonedCount atomic.Int32
-	// parkedWaiters counts waiters blocked on their result channel. A delivery
+	// parkedWaiters counts waiters blocked on their result channel that parked
+	// with at most one call in flight, or two under SpinLowLatency. A delivery
 	// to one readies it onto the reader's P, so drainPipe yields after it; with
 	// none parked the reader keeps polling (see ticketReader.pollPause).
 	parkedWaiters atomic.Int32

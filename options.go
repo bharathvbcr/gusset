@@ -210,6 +210,13 @@ func WithMaxUncollected(n int) Option {
 // permit is acquired. If fn returns ok == true, the returned trace and span IDs
 // populate CallHeader.TraceID and CallHeader.SpanID. If fn returns false (or is
 // nil), Gusset falls back to reading a [TraceCarrier] from [SpanContextKey].
+//
+// fn returns no trace flags, so IDs it supplies travel with trace-flags 0x00
+// (unsampled), whatever the span's sampling decision and whatever carrier ctx
+// holds. To send the sampled bit, have fn return false (or set no extractor)
+// and put a [TraceFlagsCarrier], or a [TraceCarrier] with an IsSampled() bool
+// method, under [SpanContextKey].
+//
 // A panic inside fn is recovered and returned as an error without leaking a
 // pool permit.
 func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Option {

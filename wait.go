@@ -360,13 +360,15 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	var closing bool
 	if !received {
 		// Counted before the receive, read by deliver after its send: see
-		// deliver's readied. Only with at most one call in flight, the one
-		// case the reader reads it in (drainPipe's yieldEachPoll): under
+		// deliver's readied. Only with at most one call in flight, or two
+		// under SpinLowLatency: the cases in which the reader polls without
+		// yielding and so reads it (drainPipe's yieldEachPoll). Under
 		// parallel load every caller bumping one shared counter would bounce
 		// its cache line between them. A waiter that parked under load and is
 		// delivered to once the load has drained is not counted, and runs
 		// when another P steals it, a few microseconds later.
-		counted := len(s.sem) <= 1
+		inFlight := len(s.sem)
+		counted := inFlight <= 1 || (inFlight == 2 && s.spinPolicy == SpinLowLatency)
 		if counted {
 			s.parkedWaiters.Add(1)
 		}

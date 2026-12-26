@@ -325,3 +325,173 @@ func TestPitfall_BufferSealPreventsMutationAfterSubmission(t *testing.T) {
 		t.Fatalf("View after Free succeeded, want error")
 	}
 }
+
+// TestPitfall_BufferSealStopsWrite proves an explicit Seal stops Buffer.Write,
+// while the sealing Submit does on its own leaves a buffer reusable: submit,
+// wait, Write, submit again.
+func TestPitfall_BufferSealStopsWrite(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 8192 bytes come back Rust-owned, 64 bytes in Go memory (id 0).
+	for _, size := range []int{8192, 64} {
+		in, err := h.NewBuffer(size)
+		if err != nil {
+			t.Fatalf("NewBuffer(%d) failed: %v", size, err)
+		}
+		defer in.Free()
+		buf, err := h.CallBuffer(ctx, in)
+		if err != nil {
+			t.Fatalf("CallBuffer(%d) failed: %v", size, err)
+		}
+		defer buf.Free()
+
+		for round := range 3 {
+			if err := buf.Write(func(dst []byte) error {
+				dst[0], dst[1] = 0, byte(round+1)
+				return nil
+			}); err != nil {
+				t.Fatalf("size %d round %d: Write failed: %v", size, round, err)
+			}
+			ticket, err := h.Submit(ctx, buf)
+			if err != nil {
+				t.Fatalf("size %d round %d: Submit failed: %v", size, round, err)
+			}
+			out, err := h.Wait(ctx, ticket)
+			if err != nil {
+				t.Fatalf("size %d round %d: Wait failed: %v", size, round, err)
+			}
+			if len(out) != size || out[1] != byte(round+1) {
+				t.Fatalf("size %d round %d: stale or short echo", size, round)
+			}
+		}
+
+		buf.Seal()
+		called := false
+		if err := buf.Write(func([]byte) error {
+			called = true
+			return nil
+		}); !errors.Is(err, gusset.ErrBufferSealed) {
+			t.Fatalf("size %d: Write after Seal = %v, want ErrBufferSealed", size, err)
+		}
+		if called {
+			t.Fatalf("size %d: Write ran its callback on a sealed buffer", size)
+		}
+		if err := buf.Read(func(src []byte) error {
+			if src[1] != 3 {
+				return errors.New("sealed buffer lost its last write")
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("size %d: Read after Seal: %v", size, err)
+		}
+
+		// Still an input after Seal, and still sealed after that job ends.
+		out, err := h.CallBuffer(ctx, buf)
+		if err != nil {
+			t.Fatalf("size %d: CallBuffer on a sealed buffer failed: %v", size, err)
+		}
+		defer out.Free()
+		if err := buf.Write(func([]byte) error { return nil }); !errors.Is(err, gusset.ErrBufferSealed) {
+			t.Fatalf("size %d: Write after sealed reuse = %v, want ErrBufferSealed", size, err)
+		}
+	}
+}
+
+// TestPitfall_BufferSealRacesWrite proves that once Seal returns no Write
+// callback is running and none starts. writes is deliberately unsynchronized:
+// under -race, a Seal that does not order itself after a running Write is
+// reported there.
+func TestPitfall_BufferSealRacesWrite(t *testing.T) {
+	h, err := gusset.Open(gusset.WithPoolSize(2), gusset.WithDiagnosticEngine())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	// Seal waits for a Write callback that is already running.
+	buf, err := h.NewBuffer(8192)
+	if err != nil {
+		t.Fatalf("NewBuffer failed: %v", err)
+	}
+	defer buf.Free()
+	inside, release := make(chan struct{}), make(chan struct{})
+	wrote := make(chan error, 1)
+	go func() {
+		wrote <- buf.Write(func([]byte) error {
+			close(inside)
+			<-release
+			return nil
+		})
+	}()
+	<-inside
+	sealed := make(chan struct{})
+	go func() {
+		buf.Seal()
+		close(sealed)
+	}()
+	select {
+	case <-sealed:
+		t.Error("Seal returned while a Write callback was running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-wrote; err != nil {
+		t.Fatalf("Write that began before Seal = %v, want nil", err)
+	}
+	<-sealed
+
+	for iter := range 200 {
+		buf, err := h.NewBuffer(8192)
+		if err != nil {
+			t.Fatalf("iter %d: NewBuffer failed: %v", iter, err)
+		}
+		writes := 0
+		var wg sync.WaitGroup
+		started := make(chan struct{})
+		for g := range 2 {
+			wg.Go(func() {
+				for i := 0; ; i++ {
+					err := buf.Write(func(dst []byte) error {
+						writes++
+						dst[g] = byte(i)
+						return nil
+					})
+					if g == 0 && i == 0 {
+						close(started)
+					}
+					if errors.Is(err, gusset.ErrBufferSealed) {
+						return
+					}
+					if err != nil {
+						t.Errorf("iter %d: Write = %v, want nil or ErrBufferSealed", iter, err)
+						return
+					}
+					if i%64 == 63 {
+						runtime.Gosched() // with one P, let Seal run
+					}
+					if i >= 1_000_000 {
+						t.Errorf("iter %d: Write never saw the Seal", iter)
+						return
+					}
+				}
+			})
+		}
+		// Seal lands among running Writes, not before the first.
+		<-started
+		buf.Seal()
+		after := writes
+		wg.Wait()
+		if writes != after {
+			t.Fatalf("iter %d: %d Write callbacks ran after Seal returned", iter, writes-after)
+		}
+		if err := buf.Free(); err != nil {
+			t.Fatalf("iter %d: Free failed: %v", iter, err)
+		}
+	}
+}

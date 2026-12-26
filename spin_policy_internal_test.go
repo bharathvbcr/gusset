@@ -158,3 +158,83 @@ func TestSpinPolicy_FFIOpenFlagNoSpinCompatibility(t *testing.T) {
 		t.Fatalf("HandleClose failed: %v", err)
 	}
 }
+
+// A waiter that parks is counted in every state the reader polls quietly in,
+// so the delivery that readies it makes the reader yield. SpinLowLatency polls
+// quietly with two calls in flight, the other policies with one.
+func TestSpinPolicy_ParkedWaitersCountedWhereReaderPolls(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		policy   SpinPolicy
+		inFlight int
+		counted  bool
+	}{
+		{"SpinBalanced/1", SpinBalanced, 1, true},
+		{"SpinBalanced/2", SpinBalanced, 2, false},
+		{"SpinLowLatency/1", SpinLowLatency, 1, true},
+		{"SpinLowLatency/2", SpinLowLatency, 2, true},
+		{"SpinLowLatency/3", SpinLowLatency, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// No drainPipe runs here: the test delivers, so nothing completes
+			// before every waiter has parked.
+			s := &handleState{
+				sem:        make(chan struct{}, 4),
+				closing:    make(chan struct{}),
+				spinPolicy: tc.policy,
+				semTickets: make(map[uint64]struct{}),
+				pending:    make(map[uint64]chan callResult),
+				completed:  make(map[uint64]callResult),
+				abandoned:  make(map[uint64]struct{}),
+				takeIDs:    make(map[uint64]uint64),
+			}
+			for i := range tc.inFlight {
+				s.sem <- struct{}{}
+				s.semTickets[uint64(i+1)] = struct{}{}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			done := make(chan error, tc.inFlight)
+			for i := range tc.inFlight {
+				go func() {
+					_, _, err := s.waitInternal(ctx, uint64(i+1))
+					done <- err
+				}()
+			}
+
+			var want int32
+			if tc.counted {
+				want = int32(tc.inFlight)
+			}
+			ready := func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return len(s.pending) == tc.inFlight && s.parkedWaiters.Load() == want
+			}
+			for !ready() {
+				if ctx.Err() != nil {
+					t.Fatalf("parkedWaiters = %d with %d waiters parked, want %d",
+						s.parkedWaiters.Load(), tc.inFlight, want)
+				}
+				time.Sleep(100 * time.Microsecond)
+			}
+			// A lone waiter may wake and uncount itself before deliver reads
+			// the counter; with two, the other one is still parked.
+			got := s.deliver(1, callResult{}, 0, slotTelemetry{}, false)
+			if got != tc.counted && (got || tc.inFlight > 1) {
+				t.Errorf("deliver readied = %v with %d in flight, want %v", got, tc.inFlight, tc.counted)
+			}
+			for i := 1; i < tc.inFlight; i++ {
+				s.deliver(uint64(i+1), callResult{}, 0, slotTelemetry{}, false)
+			}
+			for range tc.inFlight {
+				if err := <-done; err != nil {
+					t.Fatalf("waitInternal: %v", err)
+				}
+			}
+			if got := s.parkedWaiters.Load(); got != 0 {
+				t.Fatalf("parkedWaiters = %d after every waiter returned, want 0", got)
+			}
+		})
+	}
+}

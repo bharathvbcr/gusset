@@ -271,8 +271,9 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // job from sharing its worker (I4).
 //
 // readied reports that the delivery may have made a goroutine runnable: a
-// waiter parked on its channel while at most one call was in flight (see
-// waitInternal), or a submitter parked on the permit returned here.
+// waiter that parked on its channel with at most one call in flight, or two
+// under SpinLowLatency (see waitInternal), or a submitter parked on the permit
+// returned here.
 func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel slotTelemetry, copyData bool) (readied bool) {
 	s.mu.Lock()
 	s.releaseInFlightIDLocked(ticket)

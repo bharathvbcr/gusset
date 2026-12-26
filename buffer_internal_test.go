@@ -1,6 +1,8 @@
 package gusset
 
 import (
+	"context"
+	"errors"
 	"math"
 	"testing"
 )
@@ -101,5 +103,40 @@ func TestClampUint64ToInt64(t *testing.T) {
 		if got := clampUint64ToInt64(tc.in); got != tc.want {
 			t.Errorf("clampUint64ToInt64(%d) = %d, want %d", tc.in, got, tc.want)
 		}
+	}
+}
+
+// A Submit the engine refuses leaves the buffer writable. Submit marks the
+// buffer as submitted before Rust answers, and that mark must not stop Write.
+func TestBufferWriteAfterRejectedSubmit(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	buf, err := h.NewBuffer(8192)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Free()
+
+	// An id Rust never issued is refused inside ffi.Submit.
+	id := buf.id
+	buf.id = 1 << 40
+	_, err = h.Submit(context.Background(), buf)
+	buf.id = id
+	if err == nil {
+		t.Fatal("Submit with an unknown buffer id succeeded, want a refusal")
+	}
+	if !buf.sealed.Load() {
+		t.Fatalf("Submit failed (%v) before reaching the engine", err)
+	}
+
+	if err := buf.Write(func(dst []byte) error { dst[0] = 0; return nil }); err != nil {
+		t.Fatalf("Write after a rejected Submit = %v, want nil", err)
+	}
+	buf.Seal()
+	if err := buf.Write(func([]byte) error { return nil }); !errors.Is(err, ErrBufferSealed) {
+		t.Fatalf("Write after Seal = %v, want ErrBufferSealed", err)
 	}
 }

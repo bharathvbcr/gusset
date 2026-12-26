@@ -24,16 +24,21 @@ type Buffer struct {
 	// mu covers freed and data together. Free writes both; Bytes reads both.
 	// An atomic on freed alone still races the slice header: Bytes can load
 	// freed==false and then read data while Free nils it.
-	mu     sync.Mutex
-	id     uint64
-	state  *handleState
-	data   []byte
-	freed  atomic.Bool
+	mu    sync.Mutex
+	id    uint64
+	state *handleState
+	data  []byte
+	freed atomic.Bool
+	// sealed stops View. Submit sets it before the engine answers, so it is
+	// also set after a refused Submit.
 	sealed atomic.Bool
 	// inFlight guards the brief window between entering ffi.Submit and
 	// publishing the ticket in handleState.inFlightIDs. Placed after freed so
 	// it fits in the existing alignment padding without growing Buffer.
 	inFlight atomic.Int32
+	// readOnly is set by an explicit Seal only, and stops Write as well as
+	// View. Guarded by mu; it fits in the same padding.
+	readOnly bool
 	cleanup  runtime.Cleanup
 	// owner keeps the Handle reachable for as long as this Buffer is. The
 	// Handle's AddCleanup closes it when it becomes unreachable, and closing
@@ -51,8 +56,9 @@ type Buffer struct {
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
 
-// ErrBufferSealed is returned by Buffer.View when the buffer has been sealed
-// explicitly via Buffer.Seal or automatically upon submission.
+// ErrBufferSealed is returned by Buffer.Write once Buffer.Seal has been called,
+// and by Buffer.View once Buffer.Seal has been called or the buffer has been
+// submitted. Submitting alone does not make Write return it.
 var ErrBufferSealed = errors.New("gusset: buffer is sealed and cannot be mutated")
 
 // ErrBufferInFlight is returned by Buffer.Write when a job submitted with this
@@ -318,16 +324,26 @@ func (b *Buffer) Bytes() []byte {
 	return b.data
 }
 
-// Seal permanently marks the buffer as read-only for the rest of its lifetime.
-// Once sealed (either explicitly via Seal or automatically when accepted by
-// Submit or CallBuffer), subsequent calls to [Buffer.View] return
-// [ErrBufferSealed], preventing writes to memory that a Rust worker may be
-// reading. A sealed buffer may still be submitted repeatedly as read-only input.
+// Seal permanently marks the buffer as read-only for the rest of its lifetime:
+// every later [Buffer.Write] and [Buffer.View] returns [ErrBufferSealed]. A
+// sealed buffer may still be read with [Buffer.Read] and submitted repeatedly
+// as input.
+//
+// Submit and CallBuffer also stop [Buffer.View], from the moment they hand the
+// buffer to the engine, even if the engine then refuses the job. They do not
+// stop [Buffer.Write], which refuses only while such a job is in flight, so a
+// buffer that was never explicitly sealed can be refilled and submitted again.
+//
+// Seal waits for a Read, Write or View callback already running on b: once it
+// returns, no Write or View callback is running and none will start. Do not
+// call it from inside such a callback, which would deadlock.
 func (b *Buffer) Seal() {
 	if b == nil {
 		return
 	}
-	b.sealed.Store(true)
+	b.mu.Lock()
+	b.readOnly = true
+	b.mu.Unlock()
 }
 
 // View invokes fn with the buffer's backing slice while holding the handle's
@@ -337,10 +353,11 @@ func (b *Buffer) Seal() {
 //
 // Returns [ErrNilBuffer] on a nil receiver, an error matching [ErrBadArg] if fn
 // is nil, [ErrClosed] if the parent handle is closed, an error if the buffer
-// has been freed, or [ErrBufferSealed] if the buffer has been sealed.
+// has been freed, or [ErrBufferSealed] if the buffer has been sealed or
+// submitted (see [Buffer.Seal]).
 //
 // Do not retain the slice passed to fn after fn returns, and do not call
-// Buffer.Free, Buffer.View, or Handle.Close from inside fn.
+// Buffer.Free, Buffer.Seal, Buffer.View, or Handle.Close from inside fn.
 func (b *Buffer) View(fn func([]byte) error) error {
 	if b == nil {
 		return ErrNilBuffer
@@ -367,7 +384,7 @@ func (b *Buffer) View(fn func([]byte) error) error {
 	if b.freed.Load() {
 		return errors.New("gusset: buffer is freed")
 	}
-	if b.sealed.Load() {
+	if b.readOnly || b.sealed.Load() {
 		return ErrBufferSealed
 	}
 	return fn(b.data)
@@ -380,9 +397,9 @@ func (b *Buffer) View(fn func([]byte) error) error {
 // buffer is in flight because Rust workers only read input buffers as &[u8].
 //
 // Callbacks must not retain the slice after returning and must not call
-// b.Free(), Handle.Close(), or nested b.Read/b.Write on the same buffer, as
-// b.mu and cgoMu.RLock are held for the callback duration and doing so will
-// deadlock.
+// b.Free(), b.Seal(), Handle.Close(), or nested b.Read/b.Write on the same
+// buffer, as b.mu and cgoMu.RLock are held for the callback duration and doing
+// so will deadlock.
 func (b *Buffer) Read(fn func([]byte) error) error {
 	if b == nil {
 		return ErrNilBuffer
@@ -414,13 +431,14 @@ func (b *Buffer) Read(fn func([]byte) error) error {
 // Write invokes fn with a mutable view of the buffer's bytes while holding
 // cgoMu.RLock (for Rust-backed buffers) and the buffer lock, keeping b alive
 // for the duration of fn so Handle.Close cannot free the backing memory
-// mid-write. Returns [ErrBufferInFlight] if any job submitted with this buffer
-// as input is still in flight.
+// mid-write. Returns [ErrBufferSealed] if [Buffer.Seal] was called, and
+// [ErrBufferInFlight] if any job submitted with this buffer as input is still
+// in flight; once those jobs end the buffer can be written and submitted again.
 //
 // Callbacks must not retain the slice after returning and must not call
-// b.Free(), Handle.Close(), or nested b.Read/b.Write on the same buffer, as
-// b.mu and cgoMu.RLock are held for the callback duration and doing so will
-// deadlock.
+// b.Free(), b.Seal(), Handle.Close(), or nested b.Read/b.Write on the same
+// buffer, as b.mu and cgoMu.RLock are held for the callback duration and doing
+// so will deadlock.
 func (b *Buffer) Write(fn func([]byte) error) error {
 	if b == nil {
 		return ErrNilBuffer
@@ -444,6 +462,9 @@ func (b *Buffer) Write(fn func([]byte) error) error {
 	}
 	if b.freed.Load() {
 		return errors.New("gusset: buffer is freed")
+	}
+	if b.readOnly {
+		return ErrBufferSealed
 	}
 	if b.inFlight.Load() > 0 || (b.id != 0 && b.state.isBufInFlight(b.id)) {
 		return ErrBufferInFlight

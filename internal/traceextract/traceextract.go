@@ -23,15 +23,19 @@ type FlagsCarrier interface {
 
 // Extractor is a per-handle callback that extracts OpenTelemetry trace and
 // span IDs from a context. Returning ok == false falls back to the carrier key.
+// It has no way to return trace flags: IDs from an Extractor carry trace-flags
+// 0 (unsampled). A FlagsCarrier, or a Carrier with IsSampled() bool, is what
+// conveys the sampled bit.
 type Extractor = func(context.Context) ([16]byte, [8]byte, bool)
 
 // Extract reads trace ID, span ID, and W3C trace flags from ctx.
 //
 // If extractor is non-nil, it is invoked first under open-coded panic recovery.
-// When extractor returns ok == true, those IDs are returned (with zero trace
-// flags) without inspecting carrierKey. When extractor is nil or returns false,
+// When extractor returns ok == true, those IDs are returned with trace flags 0
+// (unsampled) without inspecting carrierKey, even if it holds a FlagsCarrier
+// with the sampled bit set. When extractor is nil or returns false,
 // ctx.Value(carrierKey) is checked for a Carrier and read under open-coded
-// panic recovery.
+// panic recovery; its flags are those ReadCarrier reports.
 func Extract(ctx context.Context, extractor Extractor, carrierKey any) (traceID [16]byte, spanID [8]byte, traceFlags byte, ok bool, err error) {
 	if ctx == nil {
 		return [16]byte{}, [8]byte{}, 0, false, nil

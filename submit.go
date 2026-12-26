@@ -126,9 +126,8 @@ func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error) {
 // otherwise, as for WaitBuffer.
 //
 // Call cannot express this. Its input is a []byte, and a []byte over 4 KiB is
-// refused precisely because copying it would run on the cgo thread — so the
-// payload sizes zero-copy exists for are exactly the ones Call rejects. Without
-// this, every adopter following the zero-copy path hand-rolls Submit plus
+// copied into a temporary Rust buffer on every call, which is the copy
+// zero-copy exists to avoid. Without this, every adopter following the zero-copy path hand-rolls Submit plus
 // WaitBuffer, including the KeepAlive that stops the input Buffer's AddCleanup
 // backstop from freeing Rust memory while Rust is still resolving its id.
 //
