@@ -337,11 +337,14 @@ const FlagTraceFlagsMask uint32 = C.GUSSET_FLAG_TRACE_FLAGS_MASK
 
 // Completion record layout (gusset.h).
 const (
-	InlineRecordFlag uint64 = C.GUSSET_INLINE_RECORD_FLAG
-	InlineErrorFlag  uint64 = C.GUSSET_INLINE_ERROR_FLAG
-	InlineResultMax         = int(C.GUSSET_INLINE_RESULT_MAX)
-	InlineRecordMax         = int(C.GUSSET_INLINE_RECORD_MAX)
-	RingRecordMax           = int(C.GUSSET_RING_RECORD_MAX)
+	InlineRecordFlag     uint64 = C.GUSSET_INLINE_RECORD_FLAG
+	InlineErrorFlag      uint64 = C.GUSSET_INLINE_ERROR_FLAG
+	InlineResultMax             = int(C.GUSSET_INLINE_RESULT_MAX)
+	InlineRecordMax             = int(C.GUSSET_INLINE_RECORD_MAX)
+	RingRecordMax               = int(C.GUSSET_RING_RECORD_MAX)
+	InlineCancelExplicit uint64 = C.GUSSET_INLINE_CANCEL_EXPLICIT
+	InlineCancelDeadline uint64 = C.GUSSET_INLINE_CANCEL_DEADLINE
+	InlineCancelShutdown uint64 = C.GUSSET_INLINE_CANCEL_SHUTDOWN
 )
 
 // TakeOwnedFlag marks a Take buffer id as the result's own buffer, which the
@@ -671,6 +674,14 @@ func (r *Ring) Ready(head, mask uint64) bool {
 	return atomic.LoadUint64((*uint64)(r.slot(head, mask))) == head+1
 }
 
+// IsInlineCancelTag reports whether word 1 of an inline record is one of the
+// three cancel-reason sentinels (16-byte record, zero payload bytes).
+func IsInlineCancelTag(n uint64) bool {
+	return n == InlineCancelExplicit ||
+		n == InlineCancelDeadline ||
+		n == InlineCancelShutdown
+}
+
 // SlotTelemetry is what a worker writes into a ring slot for a job submitted
 // with FlagTelemetry.
 type SlotTelemetry struct {
@@ -705,10 +716,12 @@ func (r *Ring) SetTelemetryForTest(idx uint64, t SlotTelemetry) {
 
 // Record is one decoded completion record, from a ring slot or the pipe. Data
 // aliases the reader's buffer and holds the result, or the message when IsErr.
+// For an inline cancel sentinel, CancelTag is non-zero and Data is nil.
 type Record struct {
 	Ticket     uint64
 	Data       []byte
 	DomainCode uint32
+	CancelTag  uint64
 	Inline     bool
 	IsErr      bool
 }
@@ -734,6 +747,9 @@ func DecodeRecordHeader(word0, word1 uint64) (Record, int, error) {
 	if rec.IsErr {
 		rec.DomainCode = uint32(word1 >> 32)
 		n = word1 & (1<<32 - 1)
+	} else if IsInlineCancelTag(word1) {
+		rec.CancelTag = word1
+		return rec, 0, nil
 	}
 	if n > uint64(InlineResultMax) {
 		return Record{}, 0, corruptRecordLengthError(n)
@@ -761,7 +777,7 @@ func (r *Ring) Pop(head, mask uint64, dst []byte) (Record, error) {
 		// zero id is a corrupt slot, not a completion.
 		return Record{}, errCorruptRingZeroTicket
 	}
-	if rec.Inline {
+	if rec.Inline && rec.CancelTag == 0 {
 		// Ordered after the acquire load of the sequence in Ready.
 		copy(dst[:n], unsafe.Slice((*byte)(unsafe.Add(src, inlineHeaderBytes)), n))
 		rec.Data = dst[:n]

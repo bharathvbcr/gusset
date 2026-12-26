@@ -92,6 +92,9 @@ extern "C" {
 #define GUSSET_INLINE_ERROR_FLAG (1ull << 62)
 #define GUSSET_INLINE_RESULT_MAX 48u
 #define GUSSET_INLINE_RECORD_MAX 64u
+#define GUSSET_INLINE_CANCEL_EXPLICIT ((1ull << 63) | 1ull)
+#define GUSSET_INLINE_CANCEL_DEADLINE ((1ull << 63) | 2ull)
+#define GUSSET_INLINE_CANCEL_SHUTDOWN ((1ull << 63) | 3ull)
 /* Largest record a ring slot holds. GUSSET_INLINE_RECORD_MAX stays the pipe's. */
 #define GUSSET_RING_RECORD_MAX 64u
 

@@ -9,6 +9,29 @@ import (
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
+// Pre-allocated sentinel errors for inline cancel tags: zero allocations and
+// zero cgo calls on cancelled completions. Messages match Rust's CancelReason
+// Display and gusset_take shutdown classification so ffi.Error.Is matches
+// context.Canceled, context.DeadlineExceeded, and ErrShutdown.
+var (
+	errCancelledExplicit = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_CANCELED, "cancelled: Explicit", "", 0)
+	errCancelledDeadline = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_DEADLINE_EXCEEDED, "cancelled: DeadlineExceeded", "", 0)
+	errCancelledShutdown = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_SHUTDOWN, "cancelled: Shutdown", "", 0)
+)
+
+func inlineCancelError(tag uint64) error {
+	switch tag {
+	case ffi.InlineCancelExplicit:
+		return errCancelledExplicit
+	case ffi.InlineCancelDeadline:
+		return errCancelledDeadline
+	case ffi.InlineCancelShutdown:
+		return errCancelledShutdown
+	default:
+		return nil
+	}
+}
+
 // drainPipe reads completion records from the pipe and routes each result.
 func drainPipe(s *handleState) {
 	defer func() {
@@ -37,12 +60,12 @@ func drainPipe(s *handleState) {
 	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
-	handOff := func(ticket uint64, res callResult, takeID uint64) {
+	handOff := func(ticket uint64, res callResult, takeID uint64, copyData bool) {
 		var tel slotTelemetry
 		if s.observer != nil {
 			tel = tr.lastTelemetry
 		}
-		if s.deliver(ticket, res, takeID, tel) && !tr.yieldsEachPoll() {
+		if s.deliver(ticket, res, takeID, tel, copyData) && !tr.yieldsEachPoll() {
 			runtime.Gosched()
 		}
 	}
@@ -61,10 +84,10 @@ func drainPipe(s *handleState) {
 
 		ticket := rec.Ticket
 
-		// A small success or engine error arrived whole in its record: no
-		// gusset_take, no registry buffer or status to free, and no cgoMu. The
-		// bytes alias the reader's buffer, so they are copied out before the
-		// next read.
+		// An inline completion (small success, small engine error, or cancel
+		// tag) arrived whole in its record: no gusset_take, no registry buffer
+		// or status to free, and no cgoMu. For inline data, deliver copies out
+		// of the reader's buffer only when the ticket is not abandoned.
 		if rec.Inline {
 			if s.observer == nil && s.abandonedCount.Load() > 0 {
 				if abandoned, readied := s.consumeAbandoned(ticket); abandoned {
@@ -74,19 +97,18 @@ func drainPipe(s *handleState) {
 					continue
 				}
 			}
-			var res callResult
 			switch {
 			case s.closed.Load():
-				res.err = errDrainClosed
+				handOff(ticket, callResult{err: errDrainClosed}, 0, false)
+			case rec.CancelTag != 0:
+				handOff(ticket, callResult{err: inlineCancelError(rec.CancelTag)}, 0, false)
 			case rec.IsErr:
 				// What gusset_take reports for a JobError. The kind stays zero,
 				// FFI_KIND_ENGINE, so it can match no runtime sentinel.
-				res.err = &ffi.Error{Code: ffi.FFI_ERR, DomainCode: rec.DomainCode, Msg: string(rec.Data)}
-			case len(rec.Data) > 0:
-				res.data = make([]byte, len(rec.Data))
-				copy(res.data, rec.Data)
+				handOff(ticket, callResult{err: &ffi.Error{Code: ffi.FFI_ERR, DomainCode: rec.DomainCode, Msg: string(rec.Data)}}, 0, false)
+			default:
+				handOff(ticket, callResult{data: rec.Data}, 0, true)
 			}
-			handOff(ticket, res, 0)
 			continue
 		}
 
@@ -98,7 +120,7 @@ func drainPipe(s *handleState) {
 		// Close took that long. During a close every result is discarded
 		// anyway, so keep reading and hand each waiter "closed".
 		if !s.enterCgo() {
-			handOff(ticket, callResult{err: errDrainClosed}, 0)
+			handOff(ticket, callResult{err: errDrainClosed}, 0, false)
 			continue
 		}
 
@@ -133,7 +155,7 @@ func drainPipe(s *handleState) {
 		}
 		s.cgoMu.RUnlock()
 
-		handOff(ticket, res, takeID)
+		handOff(ticket, res, takeID, false)
 	}
 }
 
@@ -221,7 +243,7 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // readied reports that the delivery may have made a goroutine runnable: a
 // waiter parked on its channel while at most one call was in flight (see
 // waitInternal), or a submitter parked on the permit returned here.
-func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel slotTelemetry) (readied bool) {
+func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel slotTelemetry, copyData bool) (readied bool) {
 	s.mu.Lock()
 	s.releaseInFlightIDLocked(ticket)
 	if _, gone := s.abandoned[ticket]; gone {
@@ -253,6 +275,16 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 			s.invokeObserver(stats)
 		}
 		return heldPermit
+	}
+
+	if copyData {
+		if len(res.data) > 0 {
+			out := make([]byte, len(res.data))
+			copy(out, res.data)
+			res.data = out
+		} else {
+			res.data = nil
+		}
 	}
 
 	if takeID != 0 {

@@ -35,6 +35,7 @@ var gatedBenchmarks = []string{
 	"bench:BenchmarkArea1",
 	"bench:BenchmarkArea1_ErrorPath",
 	"bench:BenchmarkBufferAllocParallel",
+	"bench:BenchmarkCancelStorm",
 	"bench:BenchmarkChannelHop",
 	"bench:BenchmarkDeadlineExpiry",
 	"bench:BenchmarkDeadlineInFlight",
