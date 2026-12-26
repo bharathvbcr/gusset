@@ -354,6 +354,15 @@ pub fn sigaltstack_size() -> usize {
     }
 }
 
+/// The system page size, or 4096 if the system will not say.
+pub(crate) fn page_size() -> usize {
+    // SAFETY: `sysconf` takes an integer argument and touches no caller memory.
+    match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+        p if p > 0 => p as usize,
+        _ => 4096,
+    }
+}
+
 /// Installs an alternate signal stack (at least 64 KiB) on the current OS thread.
 ///
 /// Go requires SA_ONSTACK handlers to have an alternate stack on threads it did
@@ -365,10 +374,7 @@ pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
     // the mapping is unmapped immediately; on success `SigAltStackGuard` owns
     // it until thread exit.
     unsafe {
-        let page = match libc::sysconf(libc::_SC_PAGESIZE) {
-            p if p > 0 => p as usize,
-            _ => 4096,
-        };
+        let page = page_size();
         let stack_size = sigaltstack_size().div_ceil(page) * page;
         // One PROT_NONE page below the stack: a signal frame that overruns it
         // faults instead of silently corrupting whatever malloc put there.

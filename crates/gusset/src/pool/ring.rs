@@ -252,6 +252,16 @@ impl Ring {
         self.shared.overflow.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Test helper: announces a park as the reader must, before it re-checks
+    /// the ring. A `SeqCst` store alone is not enough: Apple arm64 compiles it
+    /// and the acquire load of the slot to `stlr; ldapr`, which may reorder, so
+    /// the reader could park on a slot whose publisher saw `waiting == 0`.
+    #[cfg(test)]
+    pub fn announce_park_for_test(&self) {
+        self.shared.waiting.fetch_or(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+    }
+
     /// Test helper: takes the next completion as the reader would, returning
     /// its record words and raw telemetry fields.
     #[cfg(test)]
@@ -629,8 +639,9 @@ mod loom_tests {
     /// `try_publish` + `take_waiter` and Go's `waitRing` (`ticket_reader.go`).
     ///
     /// Go's `atomic.OrUint32(waiting, 1)` emits `LDSETALW` on ARM64 (RCsc
-    /// sequentially consistent RMW), modeled here as `fetch_or(1, AcqRel)` plus
-    /// `fence(SeqCst)` before reading the slot sequence (`ringReady`).
+    /// sequentially consistent RMW), modeled by `announce_park_for_test` as
+    /// `fetch_or(1)` plus `fence(SeqCst)` before reading the slot sequence
+    /// (`ringReady`).
     /// Weakening `fence(Ordering::SeqCst)` in `Ring::take_waiter` allows
     /// StoreLoad reordering and fails this test deterministically.
     #[test]
@@ -649,10 +660,8 @@ mod loom_tests {
                 })
             };
 
-            // Reader (Go's waitRing): announce waiting with an AcqRel swap
-            // and sequential-consistency barrier, then re-check the ring.
-            r.shared().waiting.fetch_or(1, Ordering::AcqRel);
-            fence(Ordering::SeqCst);
+            // Reader (Go's waitRing): announce waiting, then re-check the ring.
+            r.announce_park_for_test();
             let parks = r.slots[0].seq.load(Ordering::Acquire) != 1;
             let took = if parks {
                 // Reader parks on the pipe while `waiting` remains 1, and

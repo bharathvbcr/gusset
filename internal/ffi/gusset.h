@@ -62,8 +62,13 @@ extern "C" {
  * the pipe with its ticket and is never stored for gusset_take. Every record is
  * a whole number of native-endian u64 words, written atomically:
  *   word 0: ticket, with GUSSET_INLINE_RECORD_FLAG set if a result follows
- *   word 1: result length n (only when the flag is set)
+ *   word 1: result length n, or a cancel tag (only when the flag is set)
  *   then n result bytes, zero-padded to a multiple of 8
+ * If GUSSET_INLINE_RECORD_FLAG is set, GUSSET_INLINE_ERROR_FLAG is clear and
+ * word 1 equals a GUSSET_INLINE_CANCEL_* value, it is not a length: the record
+ * is exactly those 16 bytes, with no payload. The job was cancelled for that
+ * reason, nothing is stored, and gusset_take must not be called for the ticket.
+ * Compare word 1 with the tags before using it as a length.
  * Without the flag in word 0 the record is that one word, a bare ticket: take
  * the outcome with gusset_take as usual. A host that leaves this bit clear on
  * every submission only ever sees bare tickets. The library may deliver a
@@ -81,7 +86,8 @@ extern "C" {
  *   word 1: domain_code in the high 32 bits, message length n in the low 32
  *   then n message bytes, zero-padded to a multiple of 8
  * It stands for FFI_ERR with FFI_KIND_ENGINE, as gusset_take would report it.
- * Longer errors, panics and cancellations stay bare tickets. */
+ * Longer errors and panics stay bare tickets. Cancellations do not depend on
+ * this bit: bit 1 alone selects the inline cancel record described there. */
 #define GUSSET_FLAG_INLINE_ERROR 8u
 /* Bit 4 is assigned and refused until this library implements it:
  * 4 streaming. */
@@ -100,6 +106,8 @@ extern "C" {
 #define GUSSET_INLINE_ERROR_FLAG (1ull << 62)
 #define GUSSET_INLINE_RESULT_MAX 80u
 #define GUSSET_INLINE_RECORD_MAX 96u
+/* Cancel tags: word 1 of an inline record for a cancelled job (see bit 1). They
+ * stand for FFI_KIND_CANCELED, FFI_KIND_DEADLINE_EXCEEDED and FFI_KIND_SHUTDOWN. */
 #define GUSSET_INLINE_CANCEL_EXPLICIT ((1ull << 63) | 1ull)
 #define GUSSET_INLINE_CANCEL_DEADLINE ((1ull << 63) | 2ull)
 #define GUSSET_INLINE_CANCEL_SHUTDOWN ((1ull << 63) | 3ull)
@@ -111,7 +119,9 @@ extern "C" {
 
 /* Largest pool gusset_handle_open accepts; larger is refused, not clamped. The
  * completion pipe must be able to hold 8 bytes per worker (grown on Linux), and
- * GUSSET_INLINE_RECORD_MAX per worker for inline completions to be used. */
+ * GUSSET_INLINE_RECORD_MAX per worker for inline completions to be used. Linux
+ * counts whole pages for those: a page holds page / GUSSET_INLINE_RECORD_MAX
+ * records, because a small write is not split across two pages. */
 #define GUSSET_MAX_POOL_SIZE 1024u
 /* High-bit flag ORed into gusset_handle_open's pool_size argument: disables the
  * Rust worker pool's spin-before-park polling loop so idle workers park on the

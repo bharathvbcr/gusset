@@ -217,17 +217,23 @@ fn fill_record(buf: &mut [u8; RING_RECORD_MAX], word0: u64, word1: u64, data: &[
 /// first and tickets are the fallback; only a pipe too small for tickets is an
 /// error. Elsewhere nothing can be grown, and every BSD-derived pipe holds at
 /// least 16 KiB, so records are allowed only while they fit there.
+///
+/// Linux never splits a write below `PIPE_BUF` across two of the pipe's pages
+/// (`page` bytes each), so a page holds only whole records and the rest of it
+/// is lost: 42 maximum-length records in 4 KiB. Tickets divide a page exactly,
+/// and a BSD pipe is one flat buffer, so those two are sized by bytes.
 pub(super) fn size_completion_pipe(
     pool_size: usize,
+    page: usize,
     can_grow: bool,
     grow: impl Fn(usize) -> Result<(), String>,
 ) -> Result<bool, String> {
-    let records = pool_size.saturating_mul(INLINE_RECORD_MAX);
     if !can_grow {
         grow(pool_size.saturating_mul(8))?;
-        return Ok(records <= 16 * 1024);
+        return Ok(pool_size.saturating_mul(INLINE_RECORD_MAX) <= 16 * 1024);
     }
-    if grow(records).is_ok() {
+    let pages = pool_size.div_ceil(page / INLINE_RECORD_MAX);
+    if grow(pages.saturating_mul(page)).is_ok() {
         return Ok(true);
     }
     grow(pool_size.saturating_mul(8))?;

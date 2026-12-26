@@ -73,7 +73,7 @@ func TestInlineError_RingAndPipePaths(t *testing.T) {
 	}
 }
 
-// Panics and cooperative cancellations continue to travel as bare tickets so
+// A panic travels as a bare ticket and a cancellation as an inline cancel tag, so
 // handle poisoning, panic metadata, and context error classification remain intact.
 func TestInlineError_PanicAndCancelPreserveExistingSemantics(t *testing.T) {
 	t.Run("cancel", func(t *testing.T) {

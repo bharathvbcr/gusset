@@ -45,10 +45,15 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX) bytes is written into
 /// the completion pipe with its ticket, and never stored for `gusset_take`: the
 /// caller skips two FFI calls (`gusset_take`, `gusset_buf_free`), a registry
-/// buffer, and the results-map insert and remove. Any other outcome is a bare
-/// ticket as before. The record format is in `gusset.h`. Go always sets it; a
-/// C host that only understands 8-byte tickets leaves it clear and is
-/// unaffected.
+/// buffer, and the results-map insert and remove. A cancelled job is a 16-byte
+/// record with no payload whose second word is one of
+/// [`INLINE_CANCEL_EXPLICIT`](crate::pool::INLINE_CANCEL_EXPLICIT),
+/// [`INLINE_CANCEL_DEADLINE`](crate::pool::INLINE_CANCEL_DEADLINE) or
+/// [`INLINE_CANCEL_SHUTDOWN`](crate::pool::INLINE_CANCEL_SHUTDOWN); it is not
+/// stored either. Any other outcome is a bare ticket, unless
+/// [`GUSSET_FLAG_INLINE_ERROR`] is set too. The record format is in `gusset.h`.
+/// Go always sets it; a C host that only understands 8-byte tickets leaves it
+/// clear and is unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
 
 /// Header flag: the caller wants per-call worker timings written into the
@@ -65,8 +70,9 @@ pub const GUSSET_FLAG_TELEMETRY: u32 = 1 << 2;
 /// [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX) bytes then travels in
 /// the completion record, marked with
 /// [`INLINE_ERROR_FLAG`](crate::pool::INLINE_ERROR_FLAG), and is never stored
-/// for `gusset_take`. Longer errors, panics and cancellations stay bare
-/// tickets, as does every error when this bit is clear.
+/// for `gusset_take`. Longer errors and panics stay bare tickets, as does every
+/// error when this bit is clear. Cancellations do not depend on this bit: see
+/// [`GUSSET_FLAG_INLINE_COMPLETION`].
 pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 3;
 
 /// The caller passes a writable scratch buffer via `*out_ptr` and `*out_len` on

@@ -525,15 +525,18 @@ impl Handle {
         // pipe to fit, or refuse the pool size instead of discovering it later.
         //
         // Inline completion records (up to INLINE_RECORD_MAX bytes each) need
-        // pool_size of those. When the pipe cannot grow that far, fall back to
+        // room for pool_size of those, in whole pages. When the pipe cannot grow that far, fall back to
         // 8-byte tickets for every result rather than refuse the pool.
         //
         // Growing the pipe is the one change made before the pool is up. It only
         // ever adds capacity, so a later failure leaves the caller a pipe that
         // holds more, never one that behaves differently.
-        let inline_ok = size_completion_pipe(pool_size, cfg!(target_os = "linux"), |bytes| {
-            sys::ensure_pipe_capacity(pipe_write_fd, bytes)
-        })?;
+        let inline_ok = size_completion_pipe(
+            pool_size,
+            sys::page_size(),
+            cfg!(target_os = "linux"),
+            |bytes| sys::ensure_pipe_capacity(pipe_write_fd, bytes),
+        )?;
         #[cfg(test)]
         let inline_ok = inline_ok && !tests::force_ticket_only();
 

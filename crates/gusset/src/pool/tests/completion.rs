@@ -191,21 +191,69 @@ fn completion_pipe_sizing_falls_back_to_tickets_then_refuses() {
             }
         }
     };
-    // Room for 4 records: inline.
+    const PAGE: usize = 4096;
+    // Whole pages of 42 records each: inline once they fit, tickets if not.
+    for (pool, pages) in [(1, 1), (42, 1), (43, 2), (672, 16), (682, 17), (1024, 25)] {
+        assert_eq!(
+            size_completion_pipe(pool, PAGE, true, limit(pages * PAGE)),
+            Ok(true),
+            "pool {pool} in {pages} pages"
+        );
+        assert_eq!(
+            size_completion_pipe(pool, PAGE, true, limit(pages * PAGE - 1)),
+            Ok(false),
+            "pool {pool} in under {pages} pages"
+        );
+    }
+    // A larger page wastes less: 682 records fill one 64 KiB page.
     assert_eq!(
-        size_completion_pipe(4, true, limit(4 * INLINE_RECORD_MAX)),
+        size_completion_pipe(682, 65536, true, limit(65536)),
         Ok(true)
     );
     // Room for tickets but not records: tickets, not an error.
-    assert_eq!(size_completion_pipe(4, true, limit(4 * 8)), Ok(false));
+    assert_eq!(size_completion_pipe(4, PAGE, true, limit(4 * 8)), Ok(false));
     // Not even tickets: refused.
-    assert!(size_completion_pipe(4, true, limit(4 * 8 - 1)).is_err());
+    assert!(size_completion_pipe(4, PAGE, true, limit(4 * 8 - 1)).is_err());
     // Cannot grow: records only while pool_size of them fit in 16 KiB.
     let any = |_: usize| Ok(());
     let max_in_16k = (16 * 1024) / INLINE_RECORD_MAX;
     assert_eq!(max_in_16k, 170);
-    assert_eq!(size_completion_pipe(max_in_16k, false, any), Ok(true));
-    assert_eq!(size_completion_pipe(max_in_16k + 1, false, any), Ok(false));
+    assert_eq!(size_completion_pipe(max_in_16k, PAGE, false, any), Ok(true));
+    assert_eq!(
+        size_completion_pipe(max_in_16k + 1, PAGE, false, any),
+        Ok(false)
+    );
+}
+
+/// A pipe sized for records takes `pool_size` of the longest ones with nobody
+/// reading. Sized by bytes alone, pool 682 kept the default 64 KiB pipe, which
+/// holds 672 of them in 4 KiB pages.
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+fn a_pipe_sized_for_records_holds_pool_size_of_the_longest() {
+    for pool in [1, 42, 43, 170, 672, 673, 682, 683, 1024] {
+        let (r, w) = make_pipe();
+        sys::set_nonblocking(w).must("set_nonblocking");
+        assert_eq!(
+            size_completion_pipe(pool, sys::page_size(), true, |bytes| {
+                sys::ensure_pipe_capacity(w, bytes)
+            }),
+            Ok(true),
+            "pool {pool}: the pipe could not be grown for records"
+        );
+        let record = [1u8; INLINE_RECORD_MAX];
+        for i in 0..pool {
+            if let Err(e) = sys::write_record_attempt(w, &record) {
+                panic!("pool {pool}: record {i} did not fit: {e}");
+            }
+        }
+        // SAFETY: both ends are owned by this test.
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+    }
 }
 
 /// With the pipe sized for tickets only, a caller that asks for inline
@@ -598,7 +646,7 @@ fn ring_reader_protocol_loses_and_strands_nothing_under_load() {
                 }
             }
             // waitRing: announce, re-check, park.
-            shared.waiting.store(1, SeqCst);
+            ring.announce_park_for_test();
             let mut popped = None;
             if let Some(words) = ring.pop_for_test(&mut head) {
                 popped = Some(words);
