@@ -45,7 +45,9 @@ func freeze(t *testing.T, pid int) (thaw func()) {
 // may still be answered.
 func outwaitStats(t *testing.T, p *Proc) gusset.AllocStats {
 	t.Helper()
-	for range 100 {
+	// A count would not do: a fast machine fits any number of calls in before
+	// the signal lands.
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 		start := time.Now()
 		st := timedStats(t, p)
 		if time.Since(start) >= statsQueryTimeout {
