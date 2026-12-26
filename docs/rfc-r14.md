@@ -254,7 +254,7 @@ that would take:
 - a meaning for the process-wide entry points (`Shutdown`, `Stats`, `Threads`,
   `DrainLogs`) when several runtimes sit behind them.
 
-That is a new public surface (AGENTS.md: 17 exports, 13 Go entry points), and
+That is a new public surface (AGENTS.md: 17 exports and a fixed list of Go entry points), and
 the need is already met: one Gusset runtime dispatches to many engines by
 opcode. Option F was neither built nor measured.
 
