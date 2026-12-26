@@ -2,7 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -498,29 +502,40 @@ func sampleCPUIdle(window time.Duration) (float64, bool) {
 		if err != nil {
 			return 0, false
 		}
-		var lastIdle string
-		sc := bufio.NewScanner(strings.NewReader(string(out)))
-		for sc.Scan() {
-			line := sc.Text()
-			if strings.HasPrefix(line, "CPU usage:") {
-				fields := strings.Fields(line)
-				for i, f := range fields {
-					if f == "idle" && i > 0 {
-						lastIdle = strings.TrimSuffix(fields[i-1], "%")
-					}
-				}
-			}
-		}
-		if lastIdle == "" {
-			return 0, false
-		}
-		v, err := strconv.ParseFloat(lastIdle, 64)
+		v, err := parseTopIdle(bytes.NewReader(out))
 		if err != nil {
+			reportReadError("top", err)
 			return 0, false
 		}
 		return v, true
 	}
 	return 0, false
+}
+
+// parseTopIdle returns the idle percentage of the last "CPU usage:" line. top's
+// first sample covers the time since boot, so a scan that stops early is an
+// error and not that sample.
+func parseTopIdle(r io.Reader) (float64, error) {
+	var lastIdle string
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "CPU usage:") {
+			fields := strings.Fields(line)
+			for i, f := range fields {
+				if f == "idle" && i > 0 {
+					lastIdle = strings.TrimSuffix(fields[i-1], "%")
+				}
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	if lastIdle == "" {
+		return 0, errors.New("no idle figure in a CPU usage line")
+	}
+	return strconv.ParseFloat(lastIdle, 64)
 }
 
 func readProcStatCPU() (idle, total uint64, ok bool) {
@@ -529,28 +544,52 @@ func readProcStatCPU() (idle, total uint64, ok bool) {
 		return 0, 0, false
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	idle, total, err = parseProcStatCPU(f)
+	if err != nil {
+		reportReadError("/proc/stat", err)
+		return 0, 0, false
+	}
+	return idle, total, true
+}
+
+// parseProcStatCPU returns the idle and total jiffies of the aggregate cpu line.
+func parseProcStatCPU(r io.Reader) (idle, total uint64, err error) {
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := sc.Text()
 		if strings.HasPrefix(line, "cpu ") {
 			fields := strings.Fields(line)
 			if len(fields) < 5 {
-				return 0, 0, false
+				return 0, 0, fmt.Errorf("short cpu line %q", line)
 			}
 			for i := 1; i < len(fields); i++ {
 				v, err := strconv.ParseUint(fields[i], 10, 64)
 				if err != nil {
-					return 0, 0, false
+					return 0, 0, err
 				}
 				total += v
 				if i == 4 { // idle jiffies
 					idle = v
 				}
 			}
-			return idle, total, true
+			return idle, total, nil
 		}
 	}
-	return 0, 0, false
+	if err := sc.Err(); err != nil {
+		return 0, 0, err
+	}
+	return 0, 0, errors.New("no cpu line")
+}
+
+// reportedReads holds the sources reportReadError has already named.
+var reportedReads sync.Map
+
+// reportReadError names a host reading that failed on stderr, once per source:
+// the report only shows it as unmeasured, or as the peak-RSS fallback.
+func reportReadError(source string, err error) {
+	if _, seen := reportedReads.LoadOrStore(source, true); !seen {
+		fmt.Fprintf(os.Stderr, "loadgen: reading %s: %v\n", source, err)
+	}
 }
 
 // readRSSBytes returns current resident set size in bytes (live VmRSS on Linux,
@@ -577,20 +616,35 @@ func readLinuxVmRSS() (uint64, bool) {
 		return 0, false
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	rss, err := parseVmRSS(f)
+	if err != nil {
+		reportReadError("/proc/self/status", err)
+		return 0, false
+	}
+	return rss, true
+}
+
+// parseVmRSS returns the VmRSS line of a /proc/<pid>/status file in bytes.
+func parseVmRSS(r io.Reader) (uint64, error) {
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := sc.Text()
 		if strings.HasPrefix(line, "VmRSS:") {
 			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				kb, err := strconv.ParseUint(fields[1], 10, 64)
-				if err == nil {
-					return kb * 1024, true
-				}
+			if len(fields) < 2 {
+				return 0, fmt.Errorf("short VmRSS line %q", line)
 			}
+			kb, err := strconv.ParseUint(fields[1], 10, 64)
+			if err != nil {
+				return 0, err
+			}
+			return kb * 1024, nil
 		}
 	}
-	return 0, false
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, errors.New("no VmRSS line")
 }
 
 // readOpenFDs counts open file descriptors for the current process, or -1 if

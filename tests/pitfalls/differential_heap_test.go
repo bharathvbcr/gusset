@@ -532,6 +532,9 @@ func TestDifferentialHeap_PprofZeroObjectAccumulation(t *testing.T) {
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("reading the heap profile: %v", err)
+	}
 	checkRecord()
 
 	t.Logf("pprof heap audit: %d Gusset internal leaking records found after drain and close", len(leakedRecords))

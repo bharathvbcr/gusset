@@ -61,8 +61,15 @@ jobs:
         run: |
           set -euo pipefail
           go version
-          go vet ./...
           go test -v -timeout 20m ./...
+
+      # Vet is its own step after the tests: an upstream release adds vet checks,
+      # and one new finding must not hide the test result.
+      - name: Go vet on Go RC
+        if: success() || failure()
+        env:
+          GOTOOLCHAIN: local
+        run: go vet ./...
 
       - name: Go suite under GOEXPERIMENT=cgobindings
         if: success() || failure()
@@ -72,8 +79,14 @@ jobs:
         run: |
           set -euo pipefail
           go version
-          go vet ./...
           go test -timeout 20m ./...
+
+      - name: Go vet under GOEXPERIMENT=cgobindings
+        if: success() || failure()
+        env:
+          GOTOOLCHAIN: local
+          GOEXPERIMENT: cgobindings
+        run: go vet ./...
 
   go-rc-musl:
     name: Go RC (Linux musl)
@@ -81,6 +94,15 @@ jobs:
     timeout-minutes: 45
     container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
+      # Without git, checkout unpacks a tarball with no .git; the tests run git
+      # and bash. The workspace belongs to the host user, so git and go build
+      # refuse it until it is marked safe.
+      - name: Install git and bash
+        run: |
+          set -euo pipefail
+          apk add --no-cache bash git
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -119,15 +141,21 @@ jobs:
           cargo build --locked --release
           go generate ./internal/ffi
 
-      - name: Run Go test suite on Go RC (musl)
+      - name: Musl deep recursion and thread cap on Go RC
         run: |
           set -euo pipefail
           go version
-          go vet ./...
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
-          go test -timeout 20m ./...
+
+      - name: Run Go test suite on Go RC (musl)
+        if: success() || failure()
+        run: go test -timeout 20m ./...
+
+      - name: Go vet on Go RC (musl)
+        if: success() || failure()
+        run: go vet ./...
 
       - name: Go suite under GOEXPERIMENT=cgobindings (musl)
         if: success() || failure()
@@ -136,8 +164,13 @@ jobs:
         run: |
           set -euo pipefail
           go version
-          go vet ./...
           go test -timeout 20m ./...
+
+      - name: Go vet under GOEXPERIMENT=cgobindings (musl)
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: go vet ./...
 
   go-tip:
     name: Go Tip (${{ matrix.os }})
@@ -224,10 +257,13 @@ jobs:
         if: success() || failure()
         env:
           GOEXPERIMENT: cgobindings
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test -timeout 20m ./...
+        run: go test -timeout 20m ./...
+
+      - name: Go vet under GOEXPERIMENT=cgobindings
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: go vet ./...
 
   go-tip-musl:
     name: Go Tip (Linux musl)
@@ -235,6 +271,15 @@ jobs:
     timeout-minutes: 90
     container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
     steps:
+      # Without git, checkout unpacks a tarball with no .git; the tests run git
+      # and bash. The workspace belongs to the host user, so git and go build
+      # refuse it until it is marked safe.
+      - name: Install git and bash
+        run: |
+          set -euo pipefail
+          apk add --no-cache bash git
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -273,23 +318,32 @@ jobs:
           cargo build --locked --release
           go generate ./internal/ffi
 
-      - name: Run Go test suite on Go Tip (musl)
+      - name: Musl deep recursion and thread cap on Go Tip
         run: |
           set -euo pipefail
-          go vet ./...
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
-          go test -timeout 20m ./...
+
+      - name: Run Go test suite on Go Tip (musl)
+        if: success() || failure()
+        run: go test -timeout 20m ./...
+
+      - name: Go vet on Go Tip (musl)
+        if: success() || failure()
+        run: go vet ./...
 
       - name: Go suite under GOEXPERIMENT=cgobindings (musl)
         if: success() || failure()
         env:
           GOEXPERIMENT: cgobindings
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test -timeout 20m ./...
+        run: go test -timeout 20m ./...
+
+      - name: Go vet under GOEXPERIMENT=cgobindings (musl)
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: cgobindings
+        run: go vet ./...
 
   rust-leading-edge:
     name: Rust ${{ matrix.channel }} (${{ matrix.os }})
@@ -346,6 +400,15 @@ jobs:
       matrix:
         channel: [beta, nightly]
     steps:
+      # Without git, checkout unpacks a tarball with no .git; the tests run git
+      # and bash. The workspace belongs to the host user, so git and go build
+      # refuse it until it is marked safe.
+      - name: Install git and bash
+        run: |
+          set -euo pipefail
+          apk add --no-cache bash git
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -378,7 +441,10 @@ jobs:
           go run ./tools/ci/cigate test-filtered -- go test -v -timeout 20m \
             -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
             ./tests/pitfalls/
-          go test -timeout 20m ./...
+
+      - name: Run Go test suite (musl)
+        if: success() || failure()
+        run: go test -timeout 20m ./...
 
   report:
     name: Open or update leading-edge tracking issue
