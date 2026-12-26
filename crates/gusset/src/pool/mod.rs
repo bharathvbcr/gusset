@@ -419,6 +419,33 @@ fn reserve_id(counter: &AtomicU64) -> Result<u64, String> {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn verify_reserve_id_ceiling() {
+        let initial: u64 = kani::any();
+        let counter = AtomicU64::new(initial);
+        let res = reserve_id(&counter);
+
+        if initial == 0 || initial >= ID_CEILING {
+            assert!(res.is_err());
+            assert_eq!(counter.load(Ordering::Relaxed), initial);
+        } else {
+            let Ok(id) = res else {
+                panic!("valid id below ceiling must succeed");
+            };
+            assert_eq!(id, initial);
+            assert!(id >= 1 && id < ID_CEILING);
+            assert_eq!(id & TAKE_OWNED_FLAG, 0);
+            assert_eq!(id & INLINE_RECORD_FLAG, 0);
+            assert_eq!(counter.load(Ordering::Relaxed), initial + 1);
+        }
+    }
+}
+
 impl Handle {
     /// Opens a new handle with a dedicated worker pool of pool_size threads.
     ///
