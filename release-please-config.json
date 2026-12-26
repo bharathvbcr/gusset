@@ -1,9 +1,11 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
-  "release-type": "rust",
+  "release-type": "simple",
   "bump-minor-pre-major": true,
   "bump-patch-for-minor-pre-major": true,
   "skip-github-release": true,
+  "include-component-in-tag": false,
+  "bootstrap-sha": "9e1b12713bda8bf25603fa877f1e38657302e092",
   "packages": {
     ".": {
       "package-name": "gusset",
@@ -20,6 +22,41 @@
         {
           "type": "generic",
           "path": "docs/adoption.md"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == 'gusset')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == 'gusset-example')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == 'gusset-uniffi-macros')].version"
+        },
+        {
+          "type": "toml",
+          "path": "examples/uniffi_bindgen_go/rust/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == 'gusset')].version"
+        },
+        {
+          "type": "toml",
+          "path": "examples/uniffi_bindgen_go/rust/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == 'gusset-uniffi-macros')].version"
+        },
+        {
+          "type": "toml",
+          "path": "fuzz/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == 'gusset')].version"
         }
       ]
     }
