@@ -602,7 +602,7 @@ Things worth knowing before you hit them:
   `gusset_handle_ring`. Workers publish each record into a 128-byte slot and
   the reader polls it with atomic loads. The pipe wakes a reader that has
   parked (one 8-byte token of zeros) and carries a record only when the ring
-  is full. A success of at most 48 bytes, or an engine error whose message
+  is full. A success of at most 80 bytes, or an engine error whose message
   is that short, is inside that record, so a small `Call` does not call
   `gusset_take`. A C host that never attaches the ring
   keeps the pipe protocol. The ring stays valid until `gusset_ring_release`,

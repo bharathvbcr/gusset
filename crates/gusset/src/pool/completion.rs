@@ -1,6 +1,6 @@
 //! Completion records: building, writing and publishing them (I4).
 
-use super::{Handle, JobError, JobResult, lock_recover, ring, sys};
+use super::{Handle, JobError, JobResult, StoredResult, lock_recover, ring, sys};
 use crate::ffi::{LogContext, LogLevel, log_structured};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,7 +96,7 @@ fn write_completion_with_ctx(
 /// (see `GUSSET_FLAG_INLINE_COMPLETION`). With the ticket and length words a
 /// record is at most [`INLINE_RECORD_MAX`] bytes, far below `PIPE_BUF`, so a
 /// record is written atomically and records never interleave.
-pub const INLINE_RESULT_MAX: usize = 48;
+pub const INLINE_RESULT_MAX: usize = 80;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
 /// below 2^62 (`ID_CEILING`), so the bit never collides with a ticket.
@@ -108,18 +108,20 @@ pub const INLINE_ERROR_FLAG: u64 = 1 << 62;
 
 const _: () = assert!(super::ID_CEILING == INLINE_ERROR_FLAG);
 
-/// Which outcomes a job's caller reads inside the completion record.
+/// Which completion-delivery options a job's caller opted into via `CallHeader::flags`.
 #[derive(Clone, Copy)]
 pub(super) struct InlineWants {
     result: bool,
     error: bool,
+    take_copy_out: bool,
 }
 
 impl InlineWants {
-    /// Every outcome is stored for `take` and announced by a bare ticket.
+    /// Every outcome is stored for `take` (without copy-out) and announced by a bare ticket.
     pub(super) const NONE: Self = Self {
         result: false,
         error: false,
+        take_copy_out: false,
     };
 
     /// The wants a submission's `flags` declare.
@@ -127,6 +129,7 @@ impl InlineWants {
         Self {
             result: flags & crate::header::GUSSET_FLAG_INLINE_COMPLETION != 0,
             error: flags & crate::header::GUSSET_FLAG_INLINE_ERROR != 0,
+            take_copy_out: flags & crate::header::GUSSET_FLAG_TAKE_COPY_OUT != 0,
         }
     }
 }
@@ -251,12 +254,14 @@ impl Handle {
         ticket: u64,
         result: JobResult,
         wants_inline: bool,
+        take_copy_out: bool,
         log_ctx: &LogContext,
     ) {
         let published = AtomicBool::new(false);
         let wants = InlineWants {
             result: wants_inline,
             error: false,
+            take_copy_out,
         };
         self.complete_tracked(ticket, result, wants, None, log_ctx, &published);
     }
@@ -319,7 +324,13 @@ impl Handle {
             }
             (len, Some(result))
         } else {
-            lock_recover(&self.results).insert(ticket, result);
+            lock_recover(&self.results).insert(
+                ticket,
+                StoredResult {
+                    result,
+                    take_copy_out: wants.take_copy_out,
+                },
+            );
             record[..8].copy_from_slice(&ticket.to_ne_bytes());
             (8, None)
         };
@@ -348,7 +359,13 @@ impl Handle {
         // Go side reports it as unavailable for that call.
         let landed = if len > 8 && (!self.inline_ok || len > INLINE_RECORD_MAX) {
             if let Some(res) = stored {
-                lock_recover(&self.results).insert(ticket, res);
+                lock_recover(&self.results).insert(
+                    ticket,
+                    StoredResult {
+                        result: res,
+                        take_copy_out: wants.take_copy_out,
+                    },
+                );
             }
             self.publish_completion(ticket, &ticket.to_ne_bytes(), log_ctx)
         } else {

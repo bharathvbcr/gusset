@@ -153,7 +153,7 @@ sequenceDiagram
         Note over Pool: Runs under catch_unwind (I2) with explicit 8 MiB stack (I5)
         Pool->>Pool: ctx.check() (timeout & cancel flag)
         Pool->>Pool: Execute registered engine
-        Pool->>Ring: Publish completion record (inline when the success or error message is ≤ 48 bytes)
+        Pool->>Ring: Publish completion record (inline when the success or error message is ≤ 80 bytes)
         opt Reader has parked
             Pool->>Pipe: Write one wake token (8 zero bytes)
         end

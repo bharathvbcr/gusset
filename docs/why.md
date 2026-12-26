@@ -231,7 +231,7 @@ Handle and communication, at the language level:
 
 1. **Go `Handle`** is a GC object with an explicit `Close`, a bounded semaphore, and a dispatch goroutine parked on the netpoller. `AddCleanup` is a leak backstop, not the contract.
 2. **Rust `Handle`** is an `Arc` over a fixed worker pool, a results map, a buffer map, the completion ring, and a non-blocking pipe write fd. `Drop` joins workers; Go `HandleClose` is what actually drops it. The ring stays alive until the reader calls `gusset_ring_release`.
-3. **The shared addresses** are Rust-owned: `Buffer`s, the completion ring, cancel `AtomicBool`s, and status strings. Header fields are copied. A success of at most 48 bytes, or an engine error with a message that short, comes back inside the completion record; anything else comes back through `gusset_take`.
+3. **The shared addresses** are Rust-owned: `Buffer`s, the completion ring, cancel `AtomicBool`s, and status strings. Header fields are copied. A success of at most 80 bytes, or an engine error with a message that short, comes back inside the completion record; anything else comes back through `gusset_take`.
 4. **Clocks do not cross.** Go computes relative `timeout_ns`; Rust builds its own `Instant`. Overflow of that add is expiry, not infinity.
 5. **Upcoming runtimes** (Go tip weekly, Rust nightly monthly) are gates, never shipped code. A boundary-behaviour change is a version-gated path plus a test, not a raised floor.
 

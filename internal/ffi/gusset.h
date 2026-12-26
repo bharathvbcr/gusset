@@ -83,20 +83,28 @@ extern "C" {
  * It stands for FFI_ERR with FFI_KIND_ENGINE, as gusset_take would report it.
  * Longer errors, panics and cancellations stay bare tickets. */
 #define GUSSET_FLAG_INLINE_ERROR 8u
+/* Bit 4 is assigned and refused until this library implements it:
+ * 4 streaming. */
+/* Bit 5: the caller initializes *out_ptr and *out_len on entry to gusset_take
+ * with a writable scratch buffer. For a non-empty JobResult::Ok that fits
+ * (*out_ptr != NULL && *out_len >= len), gusset_take copies the bytes directly
+ * into *out_ptr, writes *out_buf_id = 0 and *out_len = len, leaves *out_ptr
+ * unchanged, and allocates no registry buffer. Otherwise it falls back to
+ * allocating a registry buffer as usual. Hosts that leave this bit clear may
+ * pass uninitialized *out_ptr and *out_len, which gusset_take never reads. */
+#define GUSSET_FLAG_TAKE_COPY_OUT 32u
 /* Bits 8..15: W3C Trace Context 8-bit trace-flags byte (bit 8 is sampled, 0x01). */
-/* Bits 4 and 5 are assigned and refused until this library implements them:
- * 4 streaming, 5 copy-out take. */
 #define GUSSET_FLAG_TRACE_FLAGS_SHIFT 8u
 #define GUSSET_FLAG_TRACE_FLAGS_MASK (255u << 8)
 #define GUSSET_INLINE_RECORD_FLAG (1ull << 63)
 #define GUSSET_INLINE_ERROR_FLAG (1ull << 62)
-#define GUSSET_INLINE_RESULT_MAX 48u
-#define GUSSET_INLINE_RECORD_MAX 64u
+#define GUSSET_INLINE_RESULT_MAX 80u
+#define GUSSET_INLINE_RECORD_MAX 96u
 #define GUSSET_INLINE_CANCEL_EXPLICIT ((1ull << 63) | 1ull)
 #define GUSSET_INLINE_CANCEL_DEADLINE ((1ull << 63) | 2ull)
 #define GUSSET_INLINE_CANCEL_SHUTDOWN ((1ull << 63) | 3ull)
 /* Largest record a ring slot holds. GUSSET_INLINE_RECORD_MAX stays the pipe's. */
-#define GUSSET_RING_RECORD_MAX 64u
+#define GUSSET_RING_RECORD_MAX 96u
 
 /* Limits and encodings a C host must honour. tests/rust/constants_match.rs checks
  * each against the Rust constant and the Go constant that mirror it. */
@@ -240,7 +248,9 @@ int32_t gusset_submit(GussetHandle* handle, const CallHeader* header, const uint
  * of a Rust-owned result buffer.
  * Every nonzero out_buf_id, flagged or not, is released with gusset_buf_free(id & ~GUSSET_TAKE_OWNED_FLAG).
  * A result of 4096 bytes or less comes back without the flag, in a registry buffer
- * that stays until that free or gusset_handle_close.
+ * that stays until that free or gusset_handle_close (or copied directly into
+ * *out_ptr with *out_buf_id == 0 when the ticket set GUSSET_FLAG_TAKE_COPY_OUT
+ * and the caller-supplied buffer fit).
  * An out_buf_id of 0 with a NULL out_ptr means an empty result.
  * The out_ptr stays valid until that free. */
 int32_t gusset_take(GussetHandle* handle, uint64_t ticket, uint64_t* out_buf_id, uint8_t** out_ptr, size_t* out_len, FfiStatus* status);

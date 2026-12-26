@@ -23,7 +23,7 @@ func diagTypedErrorPayload(domainCode uint32, msg string) []byte {
 }
 
 // A typed error reads the same in Go whether its message fits the record (0,
-// 32 and 48 bytes) or goes through gusset_take (49), by ring and by pipe.
+// 32, 48, 49 and 80 bytes) or goes through gusset_take (81), by ring and by pipe.
 func TestInlineError_RingAndPipePaths(t *testing.T) {
 	paths := []struct {
 		name string
@@ -33,7 +33,7 @@ func TestInlineError_RingAndPipePaths(t *testing.T) {
 		{"pipe", []Option{WithPoolSize(2), WithDiagnosticEngine(), withPipeOnly()}},
 	}
 
-	lengths := []int{0, 32, 48, 49}
+	lengths := []int{0, 32, 48, 49, ffi.InlineResultMax, ffi.InlineResultMax + 1}
 
 	for _, p := range paths {
 		t.Run(p.name, func(t *testing.T) {
@@ -61,7 +61,7 @@ func TestInlineError_RingAndPipePaths(t *testing.T) {
 				if ge.DomainCode != code {
 					t.Fatalf("len=%d: DomainCode = %d, want %d", n, ge.DomainCode, code)
 				}
-				// The length must not show: 49 bytes come through gusset_take.
+				// The length must not show: 81 bytes come through gusset_take.
 				if got := ffi.ErrorKind(ge); got != ffi.FFI_KIND_ENGINE {
 					t.Fatalf("len=%d: kind = %d, want %d", n, got, ffi.FFI_KIND_ENGINE)
 				}

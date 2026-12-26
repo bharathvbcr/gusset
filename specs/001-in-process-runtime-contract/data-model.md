@@ -30,4 +30,4 @@ Source: `docs/PLAN.md` lines 53-58.
 
 ## 4. Serialisation
 
-Completion records are native-endian `u64` words: word 0 is the ticket (bit 63 flags an inline result), word 1 the result length, then the result bytes padded to 8 (`GUSSET_FLAG_INLINE_COMPLETION` in `internal/ffi/gusset.h`). Inline results are at most 48 bytes; larger results are fetched with `gusset_take`.
+Completion records are native-endian `u64` words: word 0 is the ticket (bit 63 flags an inline result), word 1 the result length, then the result bytes padded to 8 (`GUSSET_FLAG_INLINE_COMPLETION` in `internal/ffi/gusset.h`). Inline results are at most 80 bytes; larger results are fetched with `gusset_take`.

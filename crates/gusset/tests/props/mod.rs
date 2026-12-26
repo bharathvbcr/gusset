@@ -32,9 +32,11 @@ use std::time::{Duration, Instant};
 
 use gusset::ffi::guard::extract_panic_payload;
 use gusset::ffi::{gusset_drain_logs, log_event};
-use gusset::header::{CallHeader, JobContext};
+use gusset::header::{CallHeader, GUSSET_FLAGS_KNOWN, JobContext};
 use gusset::pool::ring::{RING_SLOT_BYTES, RING_SLOT_OFF_RECORD, Ring};
-use gusset::pool::{Handle, INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RESULT_MAX, JobResult};
+use gusset::pool::{
+    Handle, INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, JobResult,
+};
 
 /// Small deterministic PRNG (xorshift64*) for the seeded loops.
 pub struct Rng(pub u64);
@@ -290,7 +292,7 @@ pub fn check_log_ring(ops: &[u8]) {
 // ------------------------------------------------------------ completion ring
 
 /// Reads the next published record the way the Go reader does (gusset.h).
-fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; 8]> {
+fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; INLINE_RECORD_MAX / 8]> {
     let cap = ring.shared().capacity;
     let base = ring.slots_ptr() as *const u8;
     // SAFETY: `cap` is a power of two, so `(*head & (cap - 1)) < cap`, keeping the
@@ -302,7 +304,7 @@ fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; 8]> {
     if seq.load(Ordering::Acquire) != *head + 1 {
         return None;
     }
-    let mut words = [0u64; 8];
+    let mut words = [0u64; INLINE_RECORD_MAX / 8];
     for (i, w) in words.iter_mut().enumerate() {
         // SAFETY: `RING_SLOT_OFF_RECORD + i * 8` for `i < 8` stays within the slot's
         // 8-byte-aligned record area, and `seq.load(Acquire) == *head + 1` establishes
@@ -318,7 +320,7 @@ fn ring_pop(ring: &Ring, head: &mut u64) -> Option<[u64; 8]> {
 /// Encodes a completion record from gusset.h: `ticket | flag`, `len`, data
 /// padded to 8 — or a bare ticket.
 pub fn encode_record(ticket: u64, data: Option<&[u8]>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
+    let mut out = Vec::with_capacity(INLINE_RECORD_MAX);
     match data {
         None => out.extend_from_slice(&ticket.to_ne_bytes()),
         Some(d) => {
@@ -549,7 +551,7 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
     let mut h = header_from(header_bytes);
     // Keep the flags space interesting: mostly known bits, sometimes others.
     if header_bytes.get(40).is_none_or(|b| b & 7 != 0) {
-        h.flags &= gusset::header::GUSSET_FLAGS_KNOWN;
+        h.flags &= GUSSET_FLAGS_KNOWN;
     }
     // Long deadlines only: a short one races the pre-dispatch check, which is
     // correct behaviour but not what this property is about.
@@ -570,7 +572,7 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
     let ticket = match rig.handle.submit(h, &input, 0) {
         Err(e) => {
             assert!(
-                h.flags & !gusset::header::GUSSET_FLAGS_KNOWN != 0,
+                h.flags & !GUSSET_FLAGS_KNOWN != 0,
                 "known flags {:#x} refused: {e}",
                 h.flags
             );
@@ -579,7 +581,7 @@ pub fn check_submit(header_bytes: &[u8], payload: &[u8], with_ring: bool) {
         }
         Ok(t) => {
             assert!(
-                h.flags & !gusset::header::GUSSET_FLAGS_KNOWN == 0,
+                h.flags & !GUSSET_FLAGS_KNOWN == 0,
                 "unknown flags {:#x} accepted",
                 h.flags
             );

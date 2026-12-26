@@ -70,6 +70,10 @@ func drainPipe(s *handleState) {
 		}
 	}
 	var procsAt time.Time
+	var takeBuf [MaxInlineBytes]byte
+	var takePinner runtime.Pinner
+	takePinner.Pin(&takeBuf[0])
+	defer takePinner.Unpin()
 
 	for {
 		rec, err := tr.next()
@@ -125,7 +129,7 @@ func drainPipe(s *handleState) {
 		}
 
 		// Retrieve result from Rust
-		bufID, outBytes, takeErr := ffi.Take(s.ptr, ticket)
+		bufID, outBytes, takeErr := ffi.TakeCopy(s.ptr, ticket, takeBuf[:])
 		var res callResult
 		var takeID uint64
 		switch {

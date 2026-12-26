@@ -377,7 +377,7 @@ func TestReusedWaitChansUnderCloseAndDrainExit(t *testing.T) {
 					var got, want []byte
 					var err error
 					switch r.IntN(4) {
-					case 0, 1: // inline record (<= 48 bytes) or bare ticket + take copy
+					case 0, 1: // inline record (<= 80 bytes) or bare ticket + take copy
 						n := 11 + r.IntN(200)
 						if r.IntN(2) == 0 {
 							n = 11 + r.IntN(30)

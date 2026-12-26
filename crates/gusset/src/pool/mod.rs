@@ -270,6 +270,12 @@ pub enum JobResult {
     Cancelled(CancelReason),
 }
 
+/// Completed result stored until `take`, paired with per-ticket take options.
+pub(crate) struct StoredResult {
+    pub(crate) result: JobResult,
+    pub(crate) take_copy_out: bool,
+}
+
 /// Locks one of this module's mutexes, recovering from poisoning.
 ///
 /// Every mutex here guards a plain collection, so a panic while one is held leaves
@@ -310,7 +316,7 @@ pub struct Handle {
     /// submit behind the cancel-flag and queue locks it held, and under
     /// parallel load that was most of the time Rust threads waited on a mutex.
     sender: QueueSender<WorkUnit>,
-    results: Mutex<IdMap<u64, JobResult>>,
+    results: Mutex<IdMap<u64, StoredResult>>,
     cancel_flags: Mutex<IdMap<u64, Arc<AtomicBool>>>,
     buffers: Mutex<IdMap<u64, BufferSlot>>,
     next_worker_id: AtomicU64,
@@ -715,6 +721,11 @@ impl Handle {
 
     /// Moves out the result of a completed job (moves out exactly once).
     pub fn take(&self, ticket: u64) -> Result<JobResult, String> {
+        self.take_stored(ticket).map(|stored| stored.result)
+    }
+
+    /// Moves out the stored result and its per-ticket take options.
+    pub(crate) fn take_stored(&self, ticket: u64) -> Result<StoredResult, String> {
         let mut results = lock_recover(&self.results);
         results
             .remove(&ticket)

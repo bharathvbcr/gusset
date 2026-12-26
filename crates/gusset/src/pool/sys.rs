@@ -418,14 +418,14 @@ pub(crate) const WRITE_TICKET_MAX_BACKOFF: std::time::Duration =
 /// the record is reported torn. Generous on purpose: it only decides when to
 /// give up on a reader that has stopped, and a slow one must never qualify.
 ///
-/// On a real pipe this is unreachable: records are at most 64 bytes, under
+/// On a real pipe this is unreachable: records are at most 96 bytes, under
 /// `PIPE_BUF`, so the kernel writes them whole or not at all, and `open` now
 /// refuses any descriptor that is not a pipe. It stays for a descriptor that
 /// is not (tests hand in a socketpair) so a stuck one cannot hang a worker.
 pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One non-blocking attempt to write a whole completion record (a bare ticket,
-/// or an inline-result record of at most 64 bytes). Records are far below
+/// or an inline-result record of at most 96 bytes). Records are far below
 /// `PIPE_BUF`, so on a pipe the write is all-or-nothing; the short-write
 /// handling below is for anything else the descriptor might be.
 ///

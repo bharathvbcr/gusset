@@ -319,13 +319,18 @@ const FlagDiagnosticEngine uint32 = C.GUSSET_FLAG_DIAGNOSTIC_ENGINE
 // completion record. See GUSSET_FLAG_INLINE_COMPLETION in gusset.h.
 const FlagInlineCompletion uint32 = C.GUSSET_FLAG_INLINE_COMPLETION
 
+// FlagTelemetry asks workers to write per-call timings into the completion
+// ring slot. See GUSSET_FLAG_TELEMETRY in gusset.h.
+const FlagTelemetry uint32 = C.GUSSET_FLAG_TELEMETRY
+
 // FlagInlineError asks for engine errors with small messages inside the
 // completion record. See GUSSET_FLAG_INLINE_ERROR in gusset.h.
 const FlagInlineError uint32 = C.GUSSET_FLAG_INLINE_ERROR
 
-// FlagTelemetry asks workers to write per-call timings into the completion
-// ring slot. See GUSSET_FLAG_TELEMETRY in gusset.h.
-const FlagTelemetry uint32 = C.GUSSET_FLAG_TELEMETRY
+// FlagTakeCopyOut opts a ticket into direct copy-out during gusset_take when
+// the caller provides a large enough destination buffer.
+// See GUSSET_FLAG_TAKE_COPY_OUT in gusset.h.
+const FlagTakeCopyOut uint32 = C.GUSSET_FLAG_TAKE_COPY_OUT
 
 // FlagTraceFlagsShift is the bit offset of the 8-bit W3C trace-flags byte in
 // CallHeader.flags. See GUSSET_FLAG_TRACE_FLAGS_SHIFT in gusset.h.
@@ -1020,6 +1025,66 @@ func Take(h Handle, ticket uint64) (uint64, []byte, error) {
 		return 0, nil, err
 	}
 	return bufID, slice, nil
+}
+
+// TakeCopy retrieves a job result, copying a non-empty JobResult::Ok directly
+// into dst when the ticket set FlagTakeCopyOut and len(dst) is large enough.
+//
+// When len(dst) > 0, the caller must pin &dst[0] via runtime.Pinner for the
+// duration of the call so passing &outPtr to C.gusset_take satisfies Go's cgo
+// pointer rules (cgocheck=1 and GOEXPERIMENT=cgocheck2).
+//
+// When err == nil:
+//   - bufID != 0: the result lives in a Rust buffer (outBytes aliases Rust
+//     memory and must be freed with BufFree(h, bufID &^ TakeOwnedFlag)).
+//   - bufID == 0 && len(outBytes) > 0: the result was copied directly into dst
+//     (outBytes is dst[:n]) and no Rust buffer was allocated.
+//   - bufID == 0 && len(outBytes) == 0: empty result.
+func TakeCopy(h Handle, ticket uint64, dst []byte) (uint64, []byte, error) {
+	var bufID C.uint64_t
+	var outPtr *C.uint8_t
+	var outLen C.size_t
+	var st C.FfiStatus
+
+	if len(dst) > 0 {
+		outPtr = (*C.uint8_t)(unsafe.Pointer(&dst[0]))
+		outLen = C.size_t(len(dst))
+	}
+
+	code := C.gusset_take(
+		(*C.GussetHandle)(h.ptr),
+		C.uint64_t(ticket),
+		&bufID,
+		&outPtr,
+		&outLen,
+		&st,
+	)
+	if code != C.FFI_OK {
+		return 0, nil, statusToError(&st)
+	}
+
+	if bufID == 0 {
+		if outLen > 0 {
+			if uint64(outLen) > uint64(len(dst)) {
+				return 0, nil, &Error{
+					Code: FFI_ERR,
+					Msg:  fmt.Sprintf("take copy-out length %d exceeds dst capacity %d", uint64(outLen), len(dst)),
+				}
+			}
+			return 0, dst[:int(outLen)], nil
+		}
+		return 0, nil, nil
+	}
+
+	slice, err := takeSlice(unsafe.Pointer(outPtr), uint64(outLen))
+	if err != nil {
+		// The result is refused, so nothing else will free its buffer (R4).
+		if id := uint64(bufID) &^ TakeOwnedFlag; id != 0 {
+			_ = BufFree(h, id)
+		}
+		return 0, nil, err
+	}
+	return uint64(bufID), slice, nil
 }
 
 // Cancel cancels a task by ticket. A nil error does not mean the ticket was
