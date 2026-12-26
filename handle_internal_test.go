@@ -856,7 +856,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 
 	t.Run("plain TraceCarrier leaves trace flags zero", func(t *testing.T) {
 		ctx := context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: tid})
-		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil, nil)
 		if err != nil {
 			t.Fatalf("callHeaderIDs: %v", err)
 		}
@@ -872,7 +872,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 				span:  sid,
 				flags: want,
 			})
-			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil, nil)
 			if err != nil {
 				t.Fatalf("flags %#02x: callHeaderIDs: %v", want, err)
 			}
@@ -894,7 +894,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 				span:    sid,
 				sampled: sampled,
 			})
-			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil, nil)
 			if err != nil {
 				t.Fatalf("sampled=%v: callHeaderIDs: %v", sampled, err)
 			}
@@ -914,7 +914,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 			testTraceFlagsCarrier: testTraceFlagsCarrier{trace: tid, span: sid, flags: 0x02},
 			sampled:               true,
 		})
-		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil, nil)
 		if err != nil {
 			t.Fatalf("callHeaderIDs: %v", err)
 		}
@@ -961,8 +961,11 @@ func TestTraceFlags_PanickingCarrierRecoveredWithoutLeakingPermit(t *testing.T) 
 
 var benchSink []byte
 
-func benchmarkCallNoop(b *testing.B, ctx context.Context) {
-	h, err := Open(WithDiagnosticEngine())
+type benchExtractorKey struct{}
+
+func benchmarkCallNoop(b *testing.B, ctx context.Context, opts ...Option) {
+	allOpts := append([]Option{WithDiagnosticEngine()}, opts...)
+	h, err := Open(allOpts...)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -983,6 +986,18 @@ func BenchmarkCallNoopBare(b *testing.B) { benchmarkCallNoop(b, context.Backgrou
 
 func BenchmarkCallNoopTraced(b *testing.B) {
 	benchmarkCallNoop(b, context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: [16]byte{1}}))
+}
+
+func BenchmarkCallNoopExtractor(b *testing.B) {
+	ctx := context.WithValue(context.Background(), benchExtractorKey{}, testSpanCarrier{trace: [16]byte{1}})
+	extractor := func(c context.Context) ([16]byte, [8]byte, bool) {
+		sc, ok := c.Value(benchExtractorKey{}).(testSpanCarrier)
+		if !ok {
+			return [16]byte{}, [8]byte{}, false
+		}
+		return sc.trace, [8]byte{sc.trace[0]}, true
+	}
+	benchmarkCallNoop(b, ctx, WithTraceExtractor(extractor))
 }
 
 // A SetNonblock failure on the duplicated write end must fail Open, wrap the

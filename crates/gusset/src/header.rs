@@ -129,6 +129,8 @@ pub struct JobContext {
     deadline: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
     dequeued_at: Option<Instant>,
+    handle_id: u64,
+    ticket: u64,
     continuations: Arc<ContinuationStore>,
 }
 
@@ -152,8 +154,26 @@ impl JobContext {
             deadline,
             cancel_flag,
             dequeued_at: None,
+            handle_id: 0,
+            ticket: 0,
             continuations,
         }
+    }
+
+    /// Attaches the owning handle and ticket identifiers for structured log correlation.
+    pub(crate) fn set_ids(&mut self, handle_id: u64, ticket: u64) {
+        self.handle_id = handle_id;
+        self.ticket = ticket;
+    }
+
+    /// Returns the owning handle identifier (0 if constructed outside a pool).
+    pub(crate) fn handle_id(&self) -> u64 {
+        self.handle_id
+    }
+
+    /// Returns the job ticket identifier (0 if constructed outside a pool).
+    pub(crate) fn ticket(&self) -> u64 {
+        self.ticket
     }
 
     /// Returns the handle-scoped continuation store for yield-resume turns.

@@ -1,6 +1,7 @@
 package gusset
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
@@ -31,6 +32,7 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	traceExtractor    func(context.Context) ([16]byte, [8]byte, bool)
 	observer          func(CallStats)
 }
 
@@ -156,6 +158,22 @@ func WithMaxUncollected(n int) Option {
 		c.maxUncollectedErr = nil
 		c.maxUncollected = n
 		c.maxUncollectedSet = true
+	}
+}
+
+// WithTraceExtractor configures a per-handle callback that extracts trace and
+// span IDs from each call's context without requiring per-call [SpanContextKey]
+// wrapping (R9).
+//
+// When set, fn is invoked on every Call, CallBuffer, and Submit before any pool
+// permit is acquired. If fn returns ok == true, the returned trace and span IDs
+// populate CallHeader.TraceID and CallHeader.SpanID. If fn returns false (or is
+// nil), Gusset falls back to reading a [TraceCarrier] from [SpanContextKey].
+// A panic inside fn is recovered and returned as an error without leaking a
+// pool permit.
+func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Option {
+	return func(c *handleConfig) {
+		c.traceExtractor = fn
 	}
 }
 

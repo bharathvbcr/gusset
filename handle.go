@@ -49,6 +49,7 @@ type handleState struct {
 	callFlags      uint32
 	defaultOpcode  uint32
 	allowedOpcodes []uint32
+	traceExtractor func(context.Context) ([16]byte, [8]byte, bool)
 	sem            chan struct{}
 	// ring is the attached completion ring, if any (!Attached() when not).
 	// drainPipe releases it once it has stopped reading.
@@ -274,6 +275,7 @@ func Open(opts ...Option) (*Handle, error) {
 		callFlags:      callFlags,
 		defaultOpcode:  cfg.defaultOpcode,
 		allowedOpcodes: allowedOpcodes,
+		traceExtractor: cfg.traceExtractor,
 		bufBudget:      cfg.bufferBudget,
 		sem:            make(chan struct{}, cfg.poolSize),
 		ring:           ring,

@@ -148,6 +148,154 @@ pub fn log_event(line: &str) {
     append_line(buf, line);
 }
 
+/// Severity level for structured JSONL log records emitted into `LOG_BUFFER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    /// Verbose diagnostic information.
+    Debug,
+    /// Normal operational event.
+    Info,
+    /// Recoverable anomaly or degraded protection.
+    Warn,
+    /// Fault, panic, or unrecoverable failure.
+    Error,
+}
+
+impl LogLevel {
+    /// Canonical uppercase level string for JSONL records and Go `slog` mapping.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Debug => "DEBUG",
+            LogLevel::Info => "INFO",
+            LogLevel::Warn => "WARN",
+            LogLevel::Error => "ERROR",
+        }
+    }
+}
+
+/// Optional request and handle correlation metadata attached to a structured log record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogContext {
+    /// OpenTelemetry 16-byte trace ID (omitted from JSON when `None` or all zero).
+    pub trace_id: Option<[u8; 16]>,
+    /// OpenTelemetry 8-byte span ID (omitted from JSON when `None` or all zero).
+    pub span_id: Option<[u8; 8]>,
+    /// Process-unique handle identifier.
+    pub handle_id: Option<u64>,
+    /// Engine dispatch opcode (`CallHeader::reserved`).
+    pub opcode: Option<u32>,
+    /// Job ticket identifier.
+    pub ticket: Option<u64>,
+}
+
+/// Appends `s` as a JSON-escaped string (without surrounding quotes) onto `out`.
+///
+/// Hand-written so `crates/gusset` stays free of `serde` / `serde_json`.
+/// Escapes `"`, `\`, and all ASCII control characters (`< 0x20`), guaranteeing
+/// no literal newline or unescaped control byte ever enters a JSONL record.
+fn push_json_escaped(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+/// Appends `bytes` as lowercase hex characters onto `out`.
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
+
+/// Formats one JSONL record with `ts_ns`, `level`, `msg`, and any present
+/// correlation fields from `ctx`.
+fn format_structured_log(ts_ns: u64, level: LogLevel, msg: &str, ctx: &LogContext) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(msg.len().saturating_add(128));
+    out.push_str("{\"ts_ns\":");
+    let _ = write!(out, "{}", ts_ns);
+    out.push_str(",\"level\":\"");
+    out.push_str(level.as_str());
+    out.push_str("\",\"msg\":\"");
+    push_json_escaped(&mut out, msg);
+    out.push('"');
+
+    if let Some(tid) = ctx.trace_id
+        && tid != [0u8; 16]
+    {
+        out.push_str(",\"trace_id\":\"");
+        push_hex(&mut out, &tid);
+        out.push('"');
+    }
+    if let Some(sid) = ctx.span_id
+        && sid != [0u8; 8]
+    {
+        out.push_str(",\"span_id\":\"");
+        push_hex(&mut out, &sid);
+        out.push('"');
+    }
+    if let Some(hid) = ctx.handle_id {
+        out.push_str(",\"handle_id\":");
+        let _ = write!(out, "{}", hid);
+    }
+    if let Some(op) = ctx.opcode {
+        out.push_str(",\"opcode\":");
+        let _ = write!(out, "{}", op);
+    }
+    if let Some(ticket) = ctx.ticket {
+        out.push_str(",\"ticket\":");
+        let _ = write!(out, "{}", ticket);
+    }
+    out.push('}');
+    out
+}
+
+/// Formats a structured JSONL log record and appends it to the bounded
+/// `LOG_BUFFER` ring.
+///
+/// Formatting runs before acquiring `LOG_BUFFER` so lock holds stay bounded
+/// with no allocation or blocking surprises (R7).
+pub fn log_structured(level: LogLevel, msg: &str, ctx: &LogContext) {
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let line = format_structured_log(ts_ns, level, msg, ctx);
+    log_event(&line);
+}
+
 /// Appends one line to the ring, evicting whole lines from the front.
 fn append_line(buf: &mut Vec<u8>, line: &str) {
     // Reserve one byte for the newline. Truncate on a char boundary so the ring
@@ -303,7 +451,11 @@ fn log_caught_lifecycle_panic(what: &str, payload: Box<dyn std::any::Any + Send>
         let msg = extract_panic_payload(payload);
         #[cfg(test)]
         fault::trip_lifecycle_log();
-        log_event(&format!("gusset: {} panicked: {}", what, msg));
+        log_structured(
+            LogLevel::Error,
+            &format!("gusset: {} panicked: {}", what, msg),
+            &LogContext::default(),
+        );
     })) {
         drop_panic_payload(secondary);
         clear_panic_location();
@@ -435,10 +587,14 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
         if remaining == 0 {
             FFI_OK
         } else {
-            log_event(&format!(
-                "gusset: shutdown drain budget of {} ms expired with {} work unit(s) still in flight",
-                drain_ms, remaining
-            ));
+            log_structured(
+                LogLevel::Warn,
+                &format!(
+                    "gusset: shutdown drain budget of {} ms expired with {} work unit(s) still in flight",
+                    drain_ms, remaining
+                ),
+                &LogContext::default(),
+            );
             FFI_ERR
         }
     })) {
@@ -1871,6 +2027,102 @@ mod lifecycle_panic_tests {
             text.lines().any(|l| l.contains("gusset: init panicked: ")),
             "the init panic text never reached the log ring: {text:?}"
         );
+    }
+
+    #[test]
+    fn structured_log_formats_json_with_escaping_and_optional_fields() {
+        let mut ctx = LogContext {
+            trace_id: Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+                0xdc, 0xfe,
+            ]),
+            span_id: Some([0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04]),
+            handle_id: Some(7),
+            opcode: Some(42),
+            ticket: Some(99),
+        };
+        let line = format_structured_log(
+            123456789,
+            LogLevel::Warn,
+            "quote \" slash \\ nl \n cr \r tab \t nul \x00 euro €",
+            &ctx,
+        );
+        assert!(
+            !line.contains('\n'),
+            "JSONL line must not contain raw newline"
+        );
+        assert_eq!(
+            line,
+            r#"{"ts_ns":123456789,"level":"WARN","msg":"quote \" slash \\ nl \n cr \r tab \t nul \u0000 euro €","trace_id":"0123456789abcdef1032547698badcfe","span_id":"aabbccdd01020304","handle_id":7,"opcode":42,"ticket":99}"#
+        );
+
+        // Zero trace/span IDs and None fields are omitted.
+        ctx.trace_id = Some([0u8; 16]);
+        ctx.span_id = Some([0u8; 8]);
+        ctx.handle_id = None;
+        ctx.opcode = None;
+        ctx.ticket = None;
+        let minimal = format_structured_log(42, LogLevel::Info, "plain", &ctx);
+        assert_eq!(minimal, r#"{"ts_ns":42,"level":"INFO","msg":"plain"}"#);
+    }
+
+    #[test]
+    fn structured_log_preserves_whole_line_eviction_and_draining() {
+        let _drain = LOG_RING_DRAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Drain any residual lines from earlier tests.
+        loop {
+            let mut buf = vec![0u8; LOG_RING_CAPACITY];
+            let mut written = 0usize;
+            // SAFETY: buf is valid and written is a valid out pointer.
+            unsafe { gusset_drain_logs(buf.as_mut_ptr(), buf.len(), &mut written) };
+            if written == 0 {
+                break;
+            }
+        }
+
+        let ctx = LogContext {
+            trace_id: Some([1u8; 16]),
+            span_id: Some([2u8; 8]),
+            handle_id: Some(3),
+            opcode: Some(4),
+            ticket: Some(5),
+        };
+        for i in 0..500 {
+            log_structured(
+                LogLevel::Info,
+                &format!("overflow event {} {}", i, "x".repeat(160)),
+                &ctx,
+            );
+        }
+
+        let mut all = Vec::new();
+        loop {
+            let mut buf = vec![0u8; 4096];
+            let mut written = 0usize;
+            // SAFETY: buf is valid and written is a valid out pointer.
+            unsafe { gusset_drain_logs(buf.as_mut_ptr(), buf.len(), &mut written) };
+            if written == 0 {
+                break;
+            }
+            let chunk = std::str::from_utf8(&buf[..written]);
+            assert!(chunk.is_ok(), "drained chunk must be valid UTF-8");
+            all.extend_from_slice(&buf[..written]);
+        }
+        let text = String::from_utf8_lossy(&all);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty(), "expected drained structured lines");
+        for l in &lines {
+            assert!(
+                l.starts_with("{\"ts_ns\":"),
+                "expected whole JSONL line, got: {l:?}"
+            );
+            assert!(
+                l.ends_with('}'),
+                "expected complete JSON object, got: {l:?}"
+            );
+        }
     }
 
     #[test]

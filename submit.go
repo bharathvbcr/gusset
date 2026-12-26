@@ -286,9 +286,9 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 }
 
 func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
-	// Trace carrier and opcode before the permit: the carrier is caller code,
-	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
-	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes)
+	// Trace extractor/carrier and opcode before the permit: caller code may
+	// panic or call runtime.Goexit, which cannot be recovered (see callHeaderIDs).
+	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes, s.traceExtractor)
 	if err != nil {
 		return 0, err
 	}

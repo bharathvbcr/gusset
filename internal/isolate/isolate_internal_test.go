@@ -1645,7 +1645,7 @@ func TestIsolate_TraceFlagsRoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.WithValue(context.Background(), gusset.SpanContextKey, tc.carrier)
 			var req request
-			if err := readContext(ctx, &req); err != nil {
+			if err := readContext(ctx, &req, nil); err != nil {
 				t.Fatalf("readContext: %v", err)
 			}
 			if req.Trace == nil {
@@ -1674,7 +1674,7 @@ func TestIsolate_TraceFlagsRoundTrip(t *testing.T) {
 	t.Run("panicking TraceFlags is recovered", func(t *testing.T) {
 		ctx := context.WithValue(context.Background(), gusset.SpanContextKey, isolatePanicFlagsCarrier{})
 		var req request
-		err := readContext(ctx, &req)
+		err := readContext(ctx, &req, nil)
 		if err == nil || !strings.Contains(err.Error(), "panicked") {
 			t.Fatalf("readContext with panicking TraceFlags: got %v, want panic error", err)
 		}
