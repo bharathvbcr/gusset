@@ -1,6 +1,8 @@
 //lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
+
 import (
 	"bufio"
 	"bytes"
@@ -529,6 +531,9 @@ func TestDifferentialHeap_PprofZeroObjectAccumulation(t *testing.T) {
 				currentInuseObjects = inuse
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("reading the heap profile: %v", err)
 	}
 	checkRecord()
 

@@ -49,6 +49,7 @@ type handleState struct {
 	callFlags      uint32
 	defaultOpcode  uint32
 	allowedOpcodes []uint32
+	traceExtractor func(context.Context) ([16]byte, [8]byte, bool)
 	sem            chan struct{}
 	// ring is the attached completion ring, if any (!Attached() when not).
 	// drainPipe releases it once it has stopped reading.
@@ -100,15 +101,23 @@ type handleState struct {
 	// abandoned holds tickets whose owner was released by its context before
 	// the engine finished. The permit stays in semTickets — the worker is still
 	// busy — and deliver reclaims both the result and the permit when the
-	// completion finally lands.
-	abandoned map[uint64]struct{}
-	// parkedWaiters counts waiters blocked on their result channel. A delivery
+	// completion finally lands. abandonedCount mirrors len(abandoned) so
+	// drainPipe skips locking mu on the normal path when nothing is abandoned.
+	abandoned      map[uint64]struct{}
+	abandonedCount atomic.Int32
+	// parkedWaiters counts waiters blocked on their result channel that parked
+	// with at most one call in flight, or two under SpinLowLatency. A delivery
 	// to one readies it onto the reader's P, so drainPipe yields after it; with
 	// none parked the reader keeps polling (see ticketReader.pollPause).
 	parkedWaiters atomic.Int32
 	// quietProcs caches quietAt(runtime.GOMAXPROCS(0)), whose read takes the
 	// scheduler's global lock. drainPipe refreshes it every gomaxprocsRefresh.
 	quietProcs atomic.Bool
+	// lastProcs caches runtime.GOMAXPROCS(0) alongside quietProcs for
+	// SpinLowLatency's 2-caller threshold (GOMAXPROCS >= 4).
+	lastProcs atomic.Int32
+	// spinPolicy is the handle's configured spin-wait policy (immutable after Open).
+	spinPolicy SpinPolicy
 	// takeIDs holds Rust buffer ids for large take() results until a waiter
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
@@ -194,6 +203,9 @@ func Open(opts ...Option) (*Handle, error) {
 	if cfg.maxUncollectedErr != nil {
 		return nil, cfg.maxUncollectedErr
 	}
+	if cfg.spinPolicyErr != nil {
+		return nil, cfg.spinPolicyErr
+	}
 	if cfg.bufferBudget < 0 {
 		return nil, &Error{Code: ErrBadArg.Code, Msg: fmt.Sprintf("buffer budget must not be negative (got %d); 0 means unlimited", cfg.bufferBudget)}
 	}
@@ -242,7 +254,11 @@ func Open(opts ...Option) (*Handle, error) {
 		return nil, fmt.Errorf("gusset: set completion pipe non-blocking: %w", err)
 	}
 
-	hPtr, err := ffi.HandleOpen(cfg.poolSize, writeFD)
+	openPoolSize := cfg.poolSize
+	if cfg.spinPolicy == SpinLowCPU {
+		openPoolSize |= ffi.OpenFlagNoSpin
+	}
+	hPtr, err := ffi.HandleOpen(openPoolSize, writeFD)
 	if err != nil {
 		_ = r.Close()
 		_ = syscall.Close(writeFD)
@@ -262,7 +278,7 @@ func Open(opts ...Option) (*Handle, error) {
 		}
 	}
 
-	callFlags := cfg.callFlags | ffi.FlagInlineCompletion | ffi.FlagInlineError
+	callFlags := cfg.callFlags | ffi.FlagInlineCompletion | ffi.FlagInlineError | ffi.FlagTakeCopyOut
 	if cfg.observer != nil {
 		callFlags |= ffi.FlagTelemetry
 	}
@@ -272,6 +288,8 @@ func Open(opts ...Option) (*Handle, error) {
 		callFlags:      callFlags,
 		defaultOpcode:  cfg.defaultOpcode,
 		allowedOpcodes: allowedOpcodes,
+		traceExtractor: cfg.traceExtractor,
+		spinPolicy:     cfg.spinPolicy,
 		bufBudget:      cfg.bufferBudget,
 		sem:            make(chan struct{}, cfg.poolSize),
 		ring:           ring,
@@ -300,7 +318,9 @@ func Open(opts ...Option) (*Handle, error) {
 		state.pendingObserve = make(map[uint64]pendingObservation)
 	}
 
-	state.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+	procs := runtime.GOMAXPROCS(0)
+	state.quietProcs.Store(quietAt(procs))
+	state.lastProcs.Store(int32(procs))
 
 	h := &Handle{state: state}
 
@@ -450,7 +470,7 @@ func (s *handleState) finishClose() error {
 	// left with the work, and the work is over now that the pool has joined.
 	s.mu.Lock()
 	_ = s.takeUnclaimedLocked()
-	s.abandoned = make(map[uint64]struct{})
+	s.clearAbandonedLocked()
 	if s.callTimings != nil {
 		clear(s.callTimings)
 	}
@@ -509,6 +529,59 @@ func (s *handleState) enterCgo() bool {
 		return false
 	}
 	return true
+}
+
+func (s *handleState) markAbandonedLocked(ticket uint64) {
+	if _, already := s.abandoned[ticket]; !already {
+		s.abandoned[ticket] = struct{}{}
+		s.abandonedCount.Add(1)
+	}
+}
+
+func (s *handleState) clearAbandonedLocked() {
+	if len(s.abandoned) > 0 {
+		s.abandoned = make(map[uint64]struct{})
+		s.abandonedCount.Store(0)
+	}
+}
+
+func (s *handleState) releaseInFlightIDLocked(ticket uint64) {
+	if len(s.inFlightIDs) == 0 {
+		return
+	}
+	if id, ok := s.inFlightIDs[ticket]; ok {
+		delete(s.inFlightIDs, ticket)
+		if s.inFlightIDCounts[id] <= 1 {
+			delete(s.inFlightIDCounts, id)
+		} else {
+			s.inFlightIDCounts[id]--
+		}
+		if len(s.inFlightIDs) == 0 {
+			s.hasInFlightIDs.Store(false)
+		}
+	}
+}
+
+func (s *handleState) consumeAbandoned(ticket uint64) (abandoned bool, readied bool) {
+	s.mu.Lock()
+	if _, gone := s.abandoned[ticket]; !gone {
+		s.mu.Unlock()
+		return false, false
+	}
+	s.releaseInFlightIDLocked(ticket)
+	delete(s.abandoned, ticket)
+	s.abandonedCount.Add(-1)
+	heldPermit := false
+	if _, held := s.semTickets[ticket]; held {
+		delete(s.semTickets, ticket)
+		heldPermit = true
+	}
+	s.mu.Unlock()
+	if heldPermit {
+		// Never blocks: the permit for this ticket is held by definition.
+		<-s.sem
+	}
+	return true, heldPermit
 }
 
 // signalStop closes stopCh once to wake any submitter parked on s.sem or

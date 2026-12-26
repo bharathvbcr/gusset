@@ -96,6 +96,9 @@ type ticketReader struct {
 	// yieldEachPoll reports whether a poll must yield its P (see pollPause).
 	// nil means always, for a reader that is not attached to a handle.
 	yieldEachPoll func() bool
+	// noSpin disables polling completely so the reader parks immediately
+	// (SpinLowCPU).
+	noSpin bool
 	// readTelemetry is true when the handle has a CallObserver configured
 	// (GUSSET_FLAG_TELEMETRY). When false, popRing never loads a slot's
 	// telemetry.
@@ -130,10 +133,17 @@ func newTicketReader(f *os.File) *ticketReader {
 	return tr
 }
 
+// isInlineCancelTag reports whether word 1 of an inline record is one of the
+// three cancel-reason sentinels (16-byte record, zero payload bytes).
+func isInlineCancelTag(n uint64) bool {
+	return ffi.IsInlineCancelTag(n)
+}
+
 // next returns the next completion: its ticket and, for an inline record
-// (GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR), the result bytes or
-// error message, which alias the reader's buffers and are valid only until the
-// following call. A bare ticket's outcome is collected with gusset_take.
+// (GUSSET_FLAG_INLINE_COMPLETION, GUSSET_FLAG_INLINE_ERROR), the result bytes,
+// error message (which alias the reader's buffers and are valid only until the
+// following call), or a non-zero CancelTag. A bare ticket's outcome is
+// collected with gusset_take.
 func (tr *ticketReader) next() (ffi.Record, error) {
 	if !tr.ring.Attached() {
 		return tr.nextPipe()
@@ -211,16 +221,18 @@ func (tr *ticketReader) overflowPending() bool {
 // waitRing polls the ring until something arrives or the spin budget runs
 // out, then parks on the pipe behind the waiting flag (gusset.h).
 func (tr *ticketReader) waitRing() error {
-	if !tr.lastTicket.IsZero() {
+	if !tr.noSpin && !tr.lastTicket.IsZero() {
 		budget := tr.spinBudget()
-		for i := 0; ; i++ {
-			if tr.ringReady() || tr.overflowPending() {
-				return nil
+		if budget > 0 {
+			for i := 0; ; i++ {
+				if tr.ringReady() || tr.overflowPending() {
+					return nil
+				}
+				if i&7 == 7 && time.Since(tr.lastTicket) >= budget {
+					break
+				}
+				tr.pollPause()
 			}
-			if i&7 == 7 && time.Since(tr.lastTicket) >= budget {
-				break
-			}
-			tr.pollPause()
 		}
 	}
 	// OrWaiting sets bit 0 (waiting flag) with sequential consistency
@@ -298,7 +310,9 @@ func (tr *ticketReader) parseBuffered() (rec ffi.Record, size int, err error) {
 	if rec.Ticket == 0 {
 		return ffi.Record{}, 0, errors.New("gusset: corrupt completion record (inline ticket 0)")
 	}
-	rec.Data = b[inlineHeaderBytes : inlineHeaderBytes+n]
+	if rec.CancelTag == 0 {
+		rec.Data = b[inlineHeaderBytes : inlineHeaderBytes+n]
+	}
 	return rec, size, nil
 }
 
@@ -396,6 +410,9 @@ func (tr *ticketReader) yieldsEachPoll() bool {
 }
 
 func (tr *ticketReader) spinBudget() time.Duration {
+	if tr.noSpin {
+		return 0
+	}
 	if tr.inFlight != nil && tr.inFlight() {
 		return min(max(2*tr.gapEWMA, ticketReaderSpin), ticketReaderSpinBusy)
 	}
@@ -435,7 +452,7 @@ func (tr *ticketReader) readOnce(fd uintptr) bool {
 			case readPark:
 				return false
 			}
-			if !tr.lastTicket.IsZero() && time.Since(tr.lastTicket) < tr.spinBudget() {
+			if !tr.noSpin && !tr.lastTicket.IsZero() && time.Since(tr.lastTicket) < tr.spinBudget() {
 				tr.pollPause()
 				continue
 			}

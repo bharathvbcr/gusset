@@ -73,9 +73,9 @@ func TestTicketReaderParsesMixedRecordsAcrossShortReads(t *testing.T) {
 			if err != nil {
 				t.Fatalf("chunk %d record %d: %v", chunk, i, err)
 			}
-			if rec.Ticket != wt.ticket || rec.Inline != wt.inline || !bytes.Equal(rec.Data, wt.data) {
-				t.Fatalf("chunk %d record %d: got (%d, %q, %v), want (%d, %q, %v)",
-					chunk, i, rec.Ticket, rec.Data, rec.Inline, wt.ticket, wt.data, wt.inline)
+			if rec.Ticket != wt.ticket || rec.Inline != wt.inline || rec.CancelTag != 0 || !bytes.Equal(rec.Data, wt.data) {
+				t.Fatalf("chunk %d record %d: got (%+v), want (%d, %q, %v)",
+					chunk, i, rec, wt.ticket, wt.data, wt.inline)
 			}
 		}
 		if _, err := tr.next(); err == nil {
@@ -856,7 +856,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 
 	t.Run("plain TraceCarrier leaves trace flags zero", func(t *testing.T) {
 		ctx := context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: tid})
-		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil, nil)
 		if err != nil {
 			t.Fatalf("callHeaderIDs: %v", err)
 		}
@@ -872,7 +872,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 				span:  sid,
 				flags: want,
 			})
-			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil, nil)
 			if err != nil {
 				t.Fatalf("flags %#02x: callHeaderIDs: %v", want, err)
 			}
@@ -894,7 +894,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 				span:    sid,
 				sampled: sampled,
 			})
-			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+			hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil, nil)
 			if err != nil {
 				t.Fatalf("sampled=%v: callHeaderIDs: %v", sampled, err)
 			}
@@ -914,7 +914,7 @@ func TestTraceFlags_PackingAndFallbacks(t *testing.T) {
 			testTraceFlagsCarrier: testTraceFlagsCarrier{trace: tid, span: sid, flags: 0x02},
 			sampled:               true,
 		})
-		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil)
+		hdr, err := callHeaderIDs(ctx, baseFlags, 0, nil, nil)
 		if err != nil {
 			t.Fatalf("callHeaderIDs: %v", err)
 		}
@@ -961,8 +961,11 @@ func TestTraceFlags_PanickingCarrierRecoveredWithoutLeakingPermit(t *testing.T) 
 
 var benchSink []byte
 
-func benchmarkCallNoop(b *testing.B, ctx context.Context) {
-	h, err := Open(WithDiagnosticEngine())
+type benchExtractorKey struct{}
+
+func benchmarkCallNoop(b *testing.B, ctx context.Context, opts ...Option) {
+	allOpts := append([]Option{WithDiagnosticEngine()}, opts...)
+	h, err := Open(allOpts...)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -983,6 +986,18 @@ func BenchmarkCallNoopBare(b *testing.B) { benchmarkCallNoop(b, context.Backgrou
 
 func BenchmarkCallNoopTraced(b *testing.B) {
 	benchmarkCallNoop(b, context.WithValue(context.Background(), SpanContextKey, testSpanCarrier{trace: [16]byte{1}}))
+}
+
+func BenchmarkCallNoopExtractor(b *testing.B) {
+	ctx := context.WithValue(context.Background(), benchExtractorKey{}, testSpanCarrier{trace: [16]byte{1}})
+	extractor := func(c context.Context) ([16]byte, [8]byte, bool) {
+		sc, ok := c.Value(benchExtractorKey{}).(testSpanCarrier)
+		if !ok {
+			return [16]byte{}, [8]byte{}, false
+		}
+		return sc.trace, [8]byte{sc.trace[0]}, true
+	}
+	benchmarkCallNoop(b, ctx, WithTraceExtractor(extractor))
 }
 
 // A SetNonblock failure on the duplicated write end must fail Open, wrap the
@@ -1010,4 +1025,285 @@ func TestOpenSetNonblockFailureFailsAndClosesBothDescriptors(t *testing.T) {
 	if after := procstat.RequireOpenFDs(t); after-before > 10 {
 		t.Fatalf("descriptors grew from %d to %d over %d failed Opens", before, after, rounds)
 	}
+}
+
+// Pre-cancelled Wait on a live ticket marks it abandoned and returns ctx.Err()
+// without allocating a wait channel.
+func TestWaitPreCancelledSkipsWaitChanAndAbandons(t *testing.T) {
+	const ticket = 42
+	s := fakeWaitState(ticket)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _, err := s.waitInternal(ctx, ticket)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled waitInternal returned %v, want context.Canceled", err)
+	}
+
+	s.mu.Lock()
+	_, isAbandoned := s.abandoned[ticket]
+	pendingLen := len(s.pending)
+	waitChansLen := len(s.waitChans)
+	abandonedCount := s.abandonedCount.Load()
+	s.mu.Unlock()
+
+	if !isAbandoned || abandonedCount != 1 {
+		t.Fatalf("abandoned=%v abandonedCount=%d, want true and 1", isAbandoned, abandonedCount)
+	}
+	if pendingLen != 0 {
+		t.Fatalf("pending has %d entries, want 0", pendingLen)
+	}
+	if waitChansLen != 0 {
+		t.Fatalf("waitChans has %d entries, want 0 (no channel should be allocated)", waitChansLen)
+	}
+
+	// Second Wait on the now-abandoned ticket is refused as unknown.
+	if _, _, err := s.waitInternal(context.Background(), ticket); !errors.Is(err, ErrUnknownTicket) {
+		t.Fatalf("re-Wait on abandoned ticket returned %v, want ErrUnknownTicket", err)
+	}
+}
+
+// In the ctx.Done() race window, when ticketCh already holds a panic result,
+// waitInternal reports ErrPanic rather than ctx.Err() and does not abandon the
+// ticket.
+func TestWaitCtxDoneRacePreservesPanic(t *testing.T) {
+	const ticket = 99
+	s := fakeWaitState(ticket)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.waitInternal(ctx, ticket)
+		done <- err
+	}()
+
+	var ch chan callResult
+	discardTestWait(t, s, "waiter to register", func() bool {
+		ch = s.pending[ticket]
+		return ch != nil
+	})
+
+	// Hold mu across cancel so the waiter enters the ctx.Done() branch and
+	// blocks on mu until we deliver ErrPanic into ticketCh.
+	s.mu.Lock()
+	cancel()
+	time.Sleep(2 * time.Millisecond)
+	s.pending[ticket] = nil
+	ch <- callResult{err: &Error{Code: ffi.FFI_PANIC, Msg: "PANIC: raced"}}
+	s.mu.Unlock()
+
+	err := <-done
+	if !errors.Is(err, ErrPanic) {
+		t.Fatalf("raced ctx.Done with panic returned %v, want ErrPanic", err)
+	}
+	if got := s.abandonedCount.Load(); got != 0 {
+		t.Fatalf("abandonedCount=%d after raced completion, want 0", got)
+	}
+	if len(s.sem) != 0 {
+		t.Fatalf("sem len=%d after raced completion, want 0", len(s.sem))
+	}
+}
+
+// An abandoned non-inline ticket whose job panics must still latch s.poisoned
+// in drainPipe so later calls fail with ErrPoisoned (I2).
+func TestAbandonedNonInlinePanicLatchesPoisoned(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	s := h.state
+
+	// Mode 9 delay prefix: sleep 50 ms then run mode 1 (plain panic).
+	ticket, err := h.Submit(context.Background(), []byte{9, 5, 1})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	// Abandon via Discard (which does not cancel the job) so the worker
+	// deterministically reaches mode 1 and panics.
+	if err := h.Discard(ticket); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+
+	// Wait until drainPipe processes the abandoned panic, clears abandoned
+	// bookkeeping, releases the permit, and latches poisoned.
+	discardTestWait(t, s, "abandoned panic to poison handle and release permit", func() bool {
+		return s.poisoned.Load() && len(s.abandoned) == 0 && s.abandonedCount.Load() == 0 && len(s.sem) == 0
+	})
+
+	if _, err := h.Call(context.Background(), []byte{0, 1}); !errors.Is(err, ErrPoisoned) {
+		t.Fatalf("Call after abandoned panic returned %v, want ErrPoisoned", err)
+	}
+}
+
+func TestInlineCancelErrorsMatchSentinels(t *testing.T) {
+	cases := []struct {
+		tag    uint64
+		target error
+	}{
+		{ffi.InlineCancelExplicit, context.Canceled},
+		{ffi.InlineCancelDeadline, context.DeadlineExceeded},
+		{ffi.InlineCancelShutdown, ErrShutdown},
+	}
+	for _, tc := range cases {
+		err := inlineCancelError(tc.tag)
+		if err == nil {
+			t.Fatalf("tag %#x returned nil", tc.tag)
+		}
+		if !errors.Is(err, tc.target) {
+			t.Fatalf("inlineCancelError(%#x) = %v, does not match %v", tc.tag, err, tc.target)
+		}
+		if !errors.Is(err, ffi.ErrGeneric) {
+			t.Fatalf("inlineCancelError(%#x) = %v, does not match ErrGeneric", tc.tag, err)
+		}
+	}
+}
+
+func TestDeliverAbandonedSkipsInlineCopyAndReleasesPermit(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	s := h.state
+
+	// Non-abandoned inline delivery must copy out of the caller's slice.
+	buf := []byte("hello")
+	s.sem <- struct{}{}
+	s.mu.Lock()
+	s.semTickets[1001] = struct{}{}
+	s.mu.Unlock()
+	s.deliver(1001, callResult{data: buf}, 0, slotTelemetry{}, true)
+	buf[0] = 'X'
+	got, err := h.Wait(context.Background(), 1001)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("non-abandoned inline copy: got (%q, %v), want (\"hello\", nil)", got, err)
+	}
+	if len(s.sem) != 0 {
+		t.Fatalf("permit not released after Wait: len(sem)=%d", len(s.sem))
+	}
+
+	// Abandoned inline delivery must release the permit and perform zero allocations.
+	payload := []byte("abandoned-payload")
+	allocs := testing.AllocsPerRun(100, func() {
+		s.sem <- struct{}{}
+		s.mu.Lock()
+		s.semTickets[1002] = struct{}{}
+		s.markAbandonedLocked(1002)
+		s.mu.Unlock()
+		s.deliver(1002, callResult{data: payload}, 0, slotTelemetry{}, true)
+	})
+	if allocs != 0 {
+		t.Fatalf("abandoned inline deliver allocated %.2f allocs/op, want 0", allocs)
+	}
+	if len(s.sem) != 0 {
+		t.Fatalf("permit not released after abandoned deliver: len(sem)=%d", len(s.sem))
+	}
+}
+
+func TestSubmitInputFastPathChecksCtxErrBeforeSemaphore(t *testing.T) {
+	h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	s := h.state
+
+	// Fill the single semaphore slot so entering the select would only unblock
+	// on ctx.Done; the fast path returns before touching s.sem or callHeaderIDs.
+	s.sem <- struct{}{}
+	defer func() { <-s.sem }()
+
+	expired, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer cancel()
+
+	// Precedence: input validation still runs before ctx.Err().
+	if _, err := h.Submit(expired, make([]byte, MaxInlineBytes+1)); !errors.Is(err, ErrInputTooLarge) {
+		t.Fatalf("oversized input with expired ctx: got %v, want ErrInputTooLarge", err)
+	}
+
+	// Valid input with expired ctx returns DeadlineExceeded with 0 allocs and without touching s.sem.
+	if _, err := h.Submit(expired, []byte{0}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired ctx: got %v, want DeadlineExceeded", err)
+	}
+	if len(s.sem) != 1 {
+		t.Fatalf("s.sem length changed: got %d, want 1", len(s.sem))
+	}
+}
+
+func TestWaitInternalFastPathSkipsCancelWhenResultReady(t *testing.T) {
+	t.Run("normal result returns ctx.Err and releases permit", func(t *testing.T) {
+		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		s := h.state
+
+		// Submit a fast noop job and let it complete into s.completed, then test
+		// waitInternal when ticketCh is pre-populated before ctx.Done fires.
+		s.sem <- struct{}{}
+		ticket := uint64(9001)
+		s.mu.Lock()
+		s.semTickets[ticket] = struct{}{}
+		s.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		// Simulate completion arriving while waiter is registered (or after it
+		// already abandoned the ticket under an already-cancelled ctx).
+		delivered := make(chan struct{})
+		go func() {
+			defer close(delivered)
+			for {
+				s.mu.Lock()
+				_, inPending := s.pending[ticket]
+				_, inAbandoned := s.abandoned[ticket]
+				s.mu.Unlock()
+				if inPending || inAbandoned {
+					s.deliver(ticket, callResult{data: []byte("ok")}, 0, slotTelemetry{}, false)
+					return
+				}
+				runtime.Gosched()
+			}
+		}()
+
+		_, err = h.Wait(ctx, ticket)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("got unexpected err: %v", err)
+		}
+		<-delivered
+		if len(s.sem) != 0 {
+			t.Fatalf("permit leaked: len(sem)=%d", len(s.sem))
+		}
+	})
+
+	t.Run("panic result preserved over ctx.Err", func(t *testing.T) {
+		h, err := Open(WithPoolSize(1), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		s := h.state
+
+		s.sem <- struct{}{}
+		ticket := uint64(9002)
+		s.mu.Lock()
+		s.semTickets[ticket] = struct{}{}
+		s.completed[ticket] = callResult{err: ErrPanic}
+		s.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err = h.Wait(ctx, ticket)
+		if !errors.Is(err, ErrPanic) {
+			t.Fatalf("got %v, want ErrPanic", err)
+		}
+		if len(s.sem) != 0 {
+			t.Fatalf("permit leaked: len(sem)=%d", len(s.sem))
+		}
+	})
 }

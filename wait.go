@@ -319,7 +319,7 @@ func (s *handleState) discard(ticket uint64) error {
 	if !done && err == nil {
 		// Running, with no waiter: deliver frees the result and returns the
 		// permit when the completion lands.
-		s.abandoned[ticket] = struct{}{}
+		s.markAbandonedLocked(ticket)
 	}
 	s.mu.Unlock()
 	s.discardTake(takeID)
@@ -340,6 +340,18 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		return res, takeID, nil
 	}
 
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// Context is already done while the ticket is live: abandon without
+		// allocating a wait channel, then ask Rust to stop best-effort.
+		s.markAbandonedLocked(ticket)
+		s.mu.Unlock()
+		if s.enterCgo() {
+			_ = ffi.Cancel(s.ptr, ticket)
+			s.cgoMu.RUnlock()
+		}
+		return callResult{}, 0, ctxErr
+	}
+
 	ticketCh := s.waitChanLocked()
 	s.pending[ticket] = ticketCh
 	s.mu.Unlock()
@@ -348,13 +360,15 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	var closing bool
 	if !received {
 		// Counted before the receive, read by deliver after its send: see
-		// deliver's readied. Only with at most one call in flight, the one
-		// case the reader reads it in (drainPipe's yieldEachPoll): under
+		// deliver's readied. Only with at most one call in flight, or two
+		// under SpinLowLatency: the cases in which the reader polls without
+		// yielding and so reads it (drainPipe's yieldEachPoll). Under
 		// parallel load every caller bumping one shared counter would bounce
 		// its cache line between them. A waiter that parked under load and is
 		// delivered to once the load has drained is not counted, and runs
 		// when another P steals it, a few microseconds later.
-		counted := len(s.sem) <= 1
+		inFlight := len(s.sem)
+		counted := inFlight <= 1 || (inFlight == 2 && s.spinPolicy == SpinLowLatency)
 		if counted {
 			s.parkedWaiters.Add(1)
 		}
@@ -397,24 +411,15 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 			delete(s.pending, ticket)
 			s.recycleWaitChanLocked(ticketCh)
 		}
-		s.abandoned[ticket] = struct{}{}
+		s.markAbandonedLocked(ticket)
 		s.mu.Unlock()
 		return callResult{}, 0, s.closedErr()
 	}
-
-	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
-	// read by an engine that calls JobContext::check, and an engine that
-	// never does — a tokenizer, a regex scan, a proof verifier — runs to
-	// completion regardless.
-	// Never blocks: a close in progress cancels every job itself, and
-	// parking behind its worker join would hold this caller past the
-	// deadline it is returning for.
-	if s.enterCgo() {
-		_ = ffi.Cancel(s.ptr, ticket)
-		s.cgoMu.RUnlock()
-	}
-
 	// Detach rather than wait for the completion.
+	//
+	// Lock mu and check ticketCh before crossing cgo for ffi.Cancel: if the
+	// completion already arrived in the race window, there is nothing to cancel
+	// or abandon and we skip the cgo call entirely.
 	//
 	// This receive used to be unconditional, which made the caller's
 	// deadline a statement about the engine rather than about Gusset: an
@@ -431,7 +436,7 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 	select {
 	case res := <-ticketCh:
 		// Raced: the completion landed between ctx firing and this lock, so
-		// there is nothing to abandon and the permit is free now.
+		// there is nothing to cancel or abandon and the permit is free now.
 		s.recycleWaitChanLocked(ticketCh)
 		takeID := s.collectLocked(ticket)
 		s.mu.Unlock()
@@ -449,8 +454,20 @@ func (s *handleState) waitInternal(ctx context.Context, ticket uint64) (callResu
 		delete(s.pending, ticket)
 		s.recycleWaitChanLocked(ticketCh)
 	}
-	s.abandoned[ticket] = struct{}{}
+	s.markAbandonedLocked(ticket)
 	s.mu.Unlock()
+
+	// ctx ended first. Ask Rust to stop. This is all cancellation can be: the flag is only
+	// read by an engine that calls JobContext::check, and an engine that
+	// never does — a tokenizer, a regex scan, a proof verifier — runs to
+	// completion regardless.
+	// Never blocks: a close in progress cancels every job itself, and
+	// parking behind its worker join would hold this caller past the
+	// deadline it is returning for.
+	if s.enterCgo() {
+		_ = ffi.Cancel(s.ptr, ticket)
+		s.cgoMu.RUnlock()
+	}
 	return callResult{}, 0, ctx.Err()
 }
 
@@ -475,7 +492,7 @@ const waiterSpin = ticketReaderSpin
 // ok is false when the window ran out or ctx ended; the caller then waits
 // as before, and its select sees ctx.
 func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res callResult, ok bool) {
-	if len(s.sem) != 1 || !s.quietProcs.Load() {
+	if s.spinPolicy == SpinLowCPU || len(s.sem) != 1 || !s.quietProcs.Load() {
 		return callResult{}, false
 	}
 	done := ctx.Done()
@@ -487,10 +504,14 @@ func (s *handleState) pollResult(ctx context.Context, ch chan callResult) (res c
 		default:
 		}
 		if i&7 == 7 {
+			// closed is set before closing is closed, so the flag says the same
+			// thing. A second case here would turn a one-channel poll into a
+			// full select, which locks every channel on every pass.
+			if s.closed.Load() {
+				return callResult{}, false
+			}
 			select {
 			case <-done:
-				return callResult{}, false
-			case <-s.closing:
 				return callResult{}, false
 			default:
 			}

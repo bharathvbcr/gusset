@@ -13,9 +13,9 @@
 //     --default-toolchain, cargo +X, rustup toolchain install/default,
 //     RUSTUP_TOOLCHAIN, GOTOOLCHAIN) is on an allow list: the expected Go
 //     and Rust releases, the Rust floor's first release (rustFloorRelease),
-//     the listed two-part Rust versions, a dated RUST_NIGHTLY the same
-//     workflow defines (a beta channel or a Go release candidate needs its
-//     own entry, added with the workflow that runs it). Anything else
+//     the listed two-part Rust versions, a dated RUST_NIGHTLY/RUST_BETA the
+//     same workflow defines (a Go release candidate needs its own entry,
+//     added with the workflow that runs it). Anything else
 //     fails, so a new spelling of "float" is refused rather than missed; an
 //     exempt module the listing did not return, and workflows that name no
 //     toolchain at all, fail too;
@@ -67,7 +67,22 @@ var rustTwoPartAllowed = map[string]bool{"1.100": true, "1.97": true}
 // toolchain, each with the dated form its value must have.
 var datedChannelEnv = map[string]*regexp.Regexp{
 	"RUST_NIGHTLY": regexp.MustCompile(`^nightly-\d{4}-\d{2}-\d{2}$`),
+	"RUST_BETA":    regexp.MustCompile(`^beta-\d{4}-\d{2}-\d{2}$`),
 }
+
+// leadingEdgeWorkflow is the dedicated non-blocking workflow that tests
+// upcoming Go release candidates and floating Rust beta/nightly channels.
+// Scoped allow-list entries below apply only to this file so other workflows
+// cannot accidentally float.
+const leadingEdgeWorkflow = ".github/workflows/leading-edge.yml"
+
+var (
+	reGoReleaseCandidate   = regexp.MustCompile(`^\d+\.\d+\.\d+-rc\.\d+$`)
+	leadingEdgeRustAllowed = map[string]bool{
+		"${{ matrix.channel }}": true,
+		"$RUST_CHANNEL":         true,
+	}
+)
 
 var (
 	reGoDirective        = regexp.MustCompile(`(?m)^go\s+(\S+)\s*$`)
@@ -85,8 +100,8 @@ var (
 	reRustupTCEnv      = regexp.MustCompile(`\bRUSTUP_TOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
 	reRustupInstall    = regexp.MustCompile(`\brustup[ \t]+(?:toolchain[ \t]+install|default|override[ \t]+set)[ \t]+(\S+)`)
 	reGoToolchainEnv   = regexp.MustCompile(`\bGOTOOLCHAIN[ \t]*[=:][ \t]*(\S+)`)
-	reDatedEnvDef      = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY):[ \t]*(\S+)[ \t]*$`)
-	reDatedEnvInputDef = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY):[ \t]*\$\{\{\s*inputs\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}[ \t]*$`)
+	reDatedEnvDef      = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY|RUST_BETA):[ \t]*(\S+)[ \t]*$`)
+	reDatedEnvInputDef = regexp.MustCompile(`(?m)^[ \t]+(RUST_NIGHTLY|RUST_BETA):[ \t]*\$\{\{\s*inputs\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}[ \t]*$`)
 	reWorkflowCall     = regexp.MustCompile(`(?m)^[ \t]+workflow_call[ \t]*:`)
 	reEnvExpr          = regexp.MustCompile(`^\$\{\{\s*env\.([A-Z_]+)\s*\}\}$`)
 	reShellVar         = regexp.MustCompile(`^\$\{?([A-Z_]+)\}?$`)
@@ -496,6 +511,9 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 		if v == expectedRust || v == rustFloorRelease || rustTwoPartAllowed[v] {
 			return true
 		}
+		if rel == leadingEdgeWorkflow && leadingEdgeRustAllowed[v] {
+			return true
+		}
 		if name := envRef(v); name != "" {
 			_, ok := datedChannelEnv[name]
 			_, def := defined[name]
@@ -534,6 +552,9 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 		pins++
 		v := toolchainValue(m[1])
 		if v == expectedGo {
+			continue
+		}
+		if rel == leadingEdgeWorkflow && reGoReleaseCandidate.MatchString(v) {
 			continue
 		}
 		problems = append(problems, fmt.Sprintf("%s: go-version %s, expected %s", rel, v, expectedGo))

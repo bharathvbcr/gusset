@@ -45,21 +45,16 @@ pub const GUSSET_FLAG_DIAGNOSTIC_ENGINE: u32 = 1 << 0;
 /// [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX) bytes is written into
 /// the completion pipe with its ticket, and never stored for `gusset_take`: the
 /// caller skips two FFI calls (`gusset_take`, `gusset_buf_free`), a registry
-/// buffer, and the results-map insert and remove. Any other outcome is a bare
-/// ticket as before. The record format is in `gusset.h`. Go always sets it; a
-/// C host that only understands 8-byte tickets leaves it clear and is
-/// unaffected.
+/// buffer, and the results-map insert and remove. A cancelled job is a 16-byte
+/// record with no payload whose second word is one of
+/// [`INLINE_CANCEL_EXPLICIT`](crate::pool::INLINE_CANCEL_EXPLICIT),
+/// [`INLINE_CANCEL_DEADLINE`](crate::pool::INLINE_CANCEL_DEADLINE) or
+/// [`INLINE_CANCEL_SHUTDOWN`](crate::pool::INLINE_CANCEL_SHUTDOWN); it is not
+/// stored either. Any other outcome is a bare ticket, unless
+/// [`GUSSET_FLAG_INLINE_ERROR`] is set too. The record format is in `gusset.h`.
+/// Go always sets it; a C host that only understands 8-byte tickets leaves it
+/// clear and is unaffected.
 pub const GUSSET_FLAG_INLINE_COMPLETION: u32 = 1 << 1;
-
-/// Header flag: the caller reads inline error records.
-///
-/// An engine error whose message is at most
-/// [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX) bytes then travels in
-/// the completion record, marked with
-/// [`INLINE_ERROR_FLAG`](crate::pool::INLINE_ERROR_FLAG), and is never stored
-/// for `gusset_take`. Longer errors, panics and cancellations stay bare
-/// tickets, as does every error when this bit is clear.
-pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 3;
 
 /// Header flag: the caller wants per-call worker timings written into the
 /// completion ring slot (bytes 8..32: `queue_delay_ns`, `exec_ns`,
@@ -68,6 +63,30 @@ pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 3;
 /// When this bit is clear, workers skip the end-of-execution `Instant::now()`
 /// read and store nothing in the slot's telemetry fields.
 pub const GUSSET_FLAG_TELEMETRY: u32 = 1 << 2;
+
+/// Header flag: the caller reads inline error records.
+///
+/// An engine error whose message is at most
+/// [`INLINE_RESULT_MAX`](crate::pool::INLINE_RESULT_MAX) bytes then travels in
+/// the completion record, marked with
+/// [`INLINE_ERROR_FLAG`](crate::pool::INLINE_ERROR_FLAG), and is never stored
+/// for `gusset_take`. Longer errors and panics stay bare tickets, as does every
+/// error when this bit is clear. Cancellations do not depend on this bit: see
+/// [`GUSSET_FLAG_INLINE_COMPLETION`].
+pub const GUSSET_FLAG_INLINE_ERROR: u32 = 1 << 3;
+
+/// The caller passes a writable scratch buffer via `*out_ptr` and `*out_len` on
+/// entry to `gusset_take`, opting into direct copy-out for `JobResult::Ok`.
+///
+/// When this bit is set on submission and `gusset_take` retrieves a non-empty
+/// `JobResult::Ok(data)` with `*out_ptr != NULL` and `*out_len >= data.len()`,
+/// `gusset_take` copies `data` directly into `*out_ptr`, writes `*out_buf_id = 0`
+/// and `*out_len = data.len()`, leaves `*out_ptr` unchanged, and skips
+/// allocating a temporary `RawBuffer`. If `*out_ptr` is NULL or `*out_len` is
+/// smaller than `data.len()`, `gusset_take` falls back to allocating a
+/// registry buffer as usual. C hosts that omit this bit may pass uninitialized
+/// `*out_ptr` and `*out_len`, and `gusset_take` never reads them.
+pub const GUSSET_FLAG_TAKE_COPY_OUT: u32 = 1 << 5;
 
 /// Bit offset of the 8-bit W3C Trace Context `trace-flags` field in
 /// `CallHeader::flags` (bits 8 through 15).
@@ -85,6 +104,7 @@ pub const GUSSET_FLAGS_KNOWN: u32 = GUSSET_FLAG_DIAGNOSTIC_ENGINE
     | GUSSET_FLAG_INLINE_COMPLETION
     | GUSSET_FLAG_TELEMETRY
     | GUSSET_FLAG_INLINE_ERROR
+    | GUSSET_FLAG_TAKE_COPY_OUT
     | GUSSET_FLAG_TRACE_FLAGS_MASK;
 
 /// Cancellation or timeout reason.
@@ -129,6 +149,8 @@ pub struct JobContext {
     deadline: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
     dequeued_at: Option<Instant>,
+    handle_id: u64,
+    ticket: u64,
     continuations: Arc<ContinuationStore>,
 }
 
@@ -152,8 +174,26 @@ impl JobContext {
             deadline,
             cancel_flag,
             dequeued_at: None,
+            handle_id: 0,
+            ticket: 0,
             continuations,
         }
+    }
+
+    /// Attaches the owning handle and ticket identifiers for structured log correlation.
+    pub(crate) fn set_ids(&mut self, handle_id: u64, ticket: u64) {
+        self.handle_id = handle_id;
+        self.ticket = ticket;
+    }
+
+    /// Returns the owning handle identifier (0 if constructed outside a pool).
+    pub(crate) fn handle_id(&self) -> u64 {
+        self.handle_id
+    }
+
+    /// Returns the job ticket identifier (0 if constructed outside a pool).
+    pub(crate) fn ticket(&self) -> u64 {
+        self.ticket
     }
 
     /// Returns the handle-scoped continuation store for yield-resume turns.
@@ -346,6 +386,7 @@ mod tests {
         assert_eq!(GUSSET_FLAG_INLINE_COMPLETION, 2);
         assert_eq!(GUSSET_FLAG_TELEMETRY, 4);
         assert_eq!(GUSSET_FLAG_INLINE_ERROR, 8);
+        assert_eq!(GUSSET_FLAG_TAKE_COPY_OUT, 32);
         assert_eq!(GUSSET_FLAG_TRACE_FLAGS_SHIFT, 8);
         assert_eq!(GUSSET_FLAG_TRACE_FLAGS_MASK, 255 << 8);
         assert_eq!(
@@ -354,11 +395,12 @@ mod tests {
                 | GUSSET_FLAG_INLINE_COMPLETION
                 | GUSSET_FLAG_TELEMETRY
                 | GUSSET_FLAG_INLINE_ERROR
+                | GUSSET_FLAG_TAKE_COPY_OUT
                 | GUSSET_FLAG_TRACE_FLAGS_MASK
         );
         // Anything outside the known mask must be detectable as unknown:
-        // bits 4..=7 and bits 16..=31.
-        for bit in (4..=7).chain(16..=31) {
+        // bits 4, 6, 7 and bits 16..=31.
+        for bit in [4u32, 6, 7].into_iter().chain(16..=31) {
             assert_ne!(
                 (1u32 << bit) & !GUSSET_FLAGS_KNOWN,
                 0,

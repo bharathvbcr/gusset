@@ -1,6 +1,8 @@
 //lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
+
 import (
 	"bytes"
 	"context"
@@ -802,7 +804,7 @@ func TestPhase2_CpuBoundEngine(t *testing.T) {
 	t.Logf("Phase 2 CPU-bound engine calculation verified successfully: sum-sq = %d", actualAcc)
 }
 
-// Results at, below and above the inline-record limit (48 bytes) come back
+// Results at, below and above the inline-record limit (80 bytes) come back
 // identical whichever path carried them, serially and under concurrency,
 // through Call and through Submit+Wait.
 func TestInlineCompletionBoundaryRoundTrips(t *testing.T) {
@@ -821,7 +823,7 @@ func TestInlineCompletionBoundaryRoundTrips(t *testing.T) {
 		}
 		return in
 	}
-	sizes := []int{1, 2, 8, 9, 40, 47, 48, 49, 56, 64, 4096}
+	sizes := []int{1, 2, 8, 9, 40, 47, 48, 49, 56, 64, 79, 80, 81, 4096}
 
 	for _, n := range sizes {
 		in := echo(n)

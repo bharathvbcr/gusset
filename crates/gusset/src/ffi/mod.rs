@@ -148,6 +148,154 @@ pub fn log_event(line: &str) {
     append_line(buf, line);
 }
 
+/// Severity level for structured JSONL log records emitted into `LOG_BUFFER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    /// Verbose diagnostic information.
+    Debug,
+    /// Normal operational event.
+    Info,
+    /// Recoverable anomaly or degraded protection.
+    Warn,
+    /// Fault, panic, or unrecoverable failure.
+    Error,
+}
+
+impl LogLevel {
+    /// Canonical uppercase level string for JSONL records and Go `slog` mapping.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Debug => "DEBUG",
+            LogLevel::Info => "INFO",
+            LogLevel::Warn => "WARN",
+            LogLevel::Error => "ERROR",
+        }
+    }
+}
+
+/// Optional request and handle correlation metadata attached to a structured log record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogContext {
+    /// OpenTelemetry 16-byte trace ID (omitted from JSON when `None` or all zero).
+    pub trace_id: Option<[u8; 16]>,
+    /// OpenTelemetry 8-byte span ID (omitted from JSON when `None` or all zero).
+    pub span_id: Option<[u8; 8]>,
+    /// Process-unique handle identifier.
+    pub handle_id: Option<u64>,
+    /// Engine dispatch opcode (`CallHeader::reserved`).
+    pub opcode: Option<u32>,
+    /// Job ticket identifier.
+    pub ticket: Option<u64>,
+}
+
+/// Appends `s` as a JSON-escaped string (without surrounding quotes) onto `out`.
+///
+/// Hand-written so `crates/gusset` stays free of `serde` / `serde_json`.
+/// Escapes `"`, `\`, and all ASCII control characters (`< 0x20`), guaranteeing
+/// no literal newline or unescaped control byte ever enters a JSONL record.
+fn push_json_escaped(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+/// Appends `bytes` as lowercase hex characters onto `out`.
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
+
+/// Formats one JSONL record with `ts_ns`, `level`, `msg`, and any present
+/// correlation fields from `ctx`.
+fn format_structured_log(ts_ns: u64, level: LogLevel, msg: &str, ctx: &LogContext) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(msg.len().saturating_add(128));
+    out.push_str("{\"ts_ns\":");
+    let _ = write!(out, "{}", ts_ns);
+    out.push_str(",\"level\":\"");
+    out.push_str(level.as_str());
+    out.push_str("\",\"msg\":\"");
+    push_json_escaped(&mut out, msg);
+    out.push('"');
+
+    if let Some(tid) = ctx.trace_id
+        && tid != [0u8; 16]
+    {
+        out.push_str(",\"trace_id\":\"");
+        push_hex(&mut out, &tid);
+        out.push('"');
+    }
+    if let Some(sid) = ctx.span_id
+        && sid != [0u8; 8]
+    {
+        out.push_str(",\"span_id\":\"");
+        push_hex(&mut out, &sid);
+        out.push('"');
+    }
+    if let Some(hid) = ctx.handle_id {
+        out.push_str(",\"handle_id\":");
+        let _ = write!(out, "{}", hid);
+    }
+    if let Some(op) = ctx.opcode {
+        out.push_str(",\"opcode\":");
+        let _ = write!(out, "{}", op);
+    }
+    if let Some(ticket) = ctx.ticket {
+        out.push_str(",\"ticket\":");
+        let _ = write!(out, "{}", ticket);
+    }
+    out.push('}');
+    out
+}
+
+/// Formats a structured JSONL log record and appends it to the bounded
+/// `LOG_BUFFER` ring.
+///
+/// Formatting runs before acquiring `LOG_BUFFER` so lock holds stay bounded
+/// with no allocation or blocking surprises (R7).
+pub fn log_structured(level: LogLevel, msg: &str, ctx: &LogContext) {
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let line = format_structured_log(ts_ns, level, msg, ctx);
+    log_event(&line);
+}
+
 /// Appends one line to the ring, evicting whole lines from the front.
 fn append_line(buf: &mut Vec<u8>, line: &str) {
     // Reserve one byte for the newline. Truncate on a char boundary so the ring
@@ -303,7 +451,11 @@ fn log_caught_lifecycle_panic(what: &str, payload: Box<dyn std::any::Any + Send>
         let msg = extract_panic_payload(payload);
         #[cfg(test)]
         fault::trip_lifecycle_log();
-        log_event(&format!("gusset: {} panicked: {}", what, msg));
+        log_structured(
+            LogLevel::Error,
+            &format!("gusset: {} panicked: {}", what, msg),
+            &LogContext::default(),
+        );
     })) {
         drop_panic_payload(secondary);
         clear_panic_location();
@@ -435,10 +587,14 @@ pub unsafe extern "C" fn gusset_shutdown(drain_ms: u32) -> i32 {
         if remaining == 0 {
             FFI_OK
         } else {
-            log_event(&format!(
-                "gusset: shutdown drain budget of {} ms expired with {} work unit(s) still in flight",
-                drain_ms, remaining
-            ));
+            log_structured(
+                LogLevel::Warn,
+                &format!(
+                    "gusset: shutdown drain budget of {} ms expired with {} work unit(s) still in flight",
+                    drain_ms, remaining
+                ),
+                &LogContext::default(),
+            );
             FFI_ERR
         }
     })) {
@@ -652,8 +808,8 @@ pub unsafe extern "C" fn gusset_take(
         ffi_guard_code(status, || -> Result<(), FfiError> {
             #[cfg(test)]
             fault::trip();
-            let job_result = h.take(ticket).map_err(FfiError::from)?;
-            match job_result {
+            let stored = h.take_stored(ticket).map_err(FfiError::from)?;
+            match stored.result {
                 JobResult::Ok(data) => {
                     if data.is_empty() {
                         ptr::write(out_buf_id, 0);
@@ -661,6 +817,19 @@ pub unsafe extern "C" fn gusset_take(
                         ptr::write(out_len, 0);
                     } else {
                         let len = data.len();
+                        // Only read *out_ptr and *out_len when the ticket opted
+                        // into GUSSET_FLAG_TAKE_COPY_OUT: C hosts that omit the
+                        // flag may pass uninitialized out parameters.
+                        if stored.take_copy_out {
+                            let dst = ptr::read(out_ptr);
+                            let cap = ptr::read(out_len);
+                            if !dst.is_null() && cap >= len {
+                                ptr::copy_nonoverlapping(data.as_ptr(), dst, len);
+                                ptr::write(out_buf_id, 0);
+                                ptr::write(out_len, len);
+                                return Ok(());
+                            }
+                        }
                         // Not buf_alloc: that refuses a poisoned handle, and this
                         // result already exists — a sibling's panic must not
                         // turn it into an error (I2 refuses new work only).
@@ -1874,6 +2043,102 @@ mod lifecycle_panic_tests {
     }
 
     #[test]
+    fn structured_log_formats_json_with_escaping_and_optional_fields() {
+        let mut ctx = LogContext {
+            trace_id: Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+                0xdc, 0xfe,
+            ]),
+            span_id: Some([0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04]),
+            handle_id: Some(7),
+            opcode: Some(42),
+            ticket: Some(99),
+        };
+        let line = format_structured_log(
+            123456789,
+            LogLevel::Warn,
+            "quote \" slash \\ nl \n cr \r tab \t nul \x00 euro €",
+            &ctx,
+        );
+        assert!(
+            !line.contains('\n'),
+            "JSONL line must not contain raw newline"
+        );
+        assert_eq!(
+            line,
+            r#"{"ts_ns":123456789,"level":"WARN","msg":"quote \" slash \\ nl \n cr \r tab \t nul \u0000 euro €","trace_id":"0123456789abcdef1032547698badcfe","span_id":"aabbccdd01020304","handle_id":7,"opcode":42,"ticket":99}"#
+        );
+
+        // Zero trace/span IDs and None fields are omitted.
+        ctx.trace_id = Some([0u8; 16]);
+        ctx.span_id = Some([0u8; 8]);
+        ctx.handle_id = None;
+        ctx.opcode = None;
+        ctx.ticket = None;
+        let minimal = format_structured_log(42, LogLevel::Info, "plain", &ctx);
+        assert_eq!(minimal, r#"{"ts_ns":42,"level":"INFO","msg":"plain"}"#);
+    }
+
+    #[test]
+    fn structured_log_preserves_whole_line_eviction_and_draining() {
+        let _drain = LOG_RING_DRAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Drain any residual lines from earlier tests.
+        loop {
+            let mut buf = vec![0u8; LOG_RING_CAPACITY];
+            let mut written = 0usize;
+            // SAFETY: buf is valid and written is a valid out pointer.
+            unsafe { gusset_drain_logs(buf.as_mut_ptr(), buf.len(), &mut written) };
+            if written == 0 {
+                break;
+            }
+        }
+
+        let ctx = LogContext {
+            trace_id: Some([1u8; 16]),
+            span_id: Some([2u8; 8]),
+            handle_id: Some(3),
+            opcode: Some(4),
+            ticket: Some(5),
+        };
+        for i in 0..500 {
+            log_structured(
+                LogLevel::Info,
+                &format!("overflow event {} {}", i, "x".repeat(160)),
+                &ctx,
+            );
+        }
+
+        let mut all = Vec::new();
+        loop {
+            let mut buf = vec![0u8; 4096];
+            let mut written = 0usize;
+            // SAFETY: buf is valid and written is a valid out pointer.
+            unsafe { gusset_drain_logs(buf.as_mut_ptr(), buf.len(), &mut written) };
+            if written == 0 {
+                break;
+            }
+            let chunk = std::str::from_utf8(&buf[..written]);
+            assert!(chunk.is_ok(), "drained chunk must be valid UTF-8");
+            all.extend_from_slice(&buf[..written]);
+        }
+        let text = String::from_utf8_lossy(&all);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty(), "expected drained structured lines");
+        for l in &lines {
+            assert!(
+                l.starts_with("{\"ts_ns\":"),
+                "expected whole JSONL line, got: {l:?}"
+            );
+            assert!(
+                l.ends_with('}'),
+                "expected complete JSON object, got: {l:?}"
+            );
+        }
+    }
+
+    #[test]
     fn init_and_shutdown_contain_secondary_panics_and_clear_stale_locations() {
         install_panic_hook();
 
@@ -1924,6 +2189,283 @@ mod lifecycle_panic_tests {
             take_panic_location().is_none(),
             "secondary panic in gusset_shutdown must not leave a stale panic location"
         );
+    }
+}
+
+/// Tests for `GUSSET_FLAG_TAKE_COPY_OUT` in `gusset_take`:
+/// - direct copy-out when the flag is set and `*out_ptr` / `*out_len` fit;
+/// - fallback to `RawBuffer` when `dst` is NULL or too small;
+/// - empty result encoding (`out_buf_id == 0`, `out_ptr == NULL`, `out_len == 0`);
+/// - C-host compatibility when the flag is omitted (never reads `*out_ptr`/`*out_len`);
+/// - promoted `JobResult::Buffer` (> 4096 B) still returns `TAKE_OWNED_FLAG`.
+#[cfg(test)]
+mod take_copy_out_tests {
+    use super::*;
+    use crate::header::{GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_TAKE_COPY_OUT};
+    use crate::pool::TAKE_OWNED_FLAG;
+
+    fn make_pipe() -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-int array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    fn read_ticket(fd: i32) -> u64 {
+        let mut buf = [0u8; 8];
+        let mut got = 0;
+        while got < 8 {
+            // SAFETY: `buf[got..]` is writable for `8 - got` bytes.
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf[got..].as_mut_ptr() as *mut libc::c_void,
+                    buf.len() - got,
+                )
+            };
+            assert!(n > 0, "pipe read returned {n}");
+            got += n as usize;
+        }
+        u64::from_ne_bytes(buf)
+    }
+
+    fn submit_echo(raw: *mut Handle, r: i32, flags: u32, payload: &[u8]) -> u64 {
+        let header = CallHeader {
+            flags,
+            ..Default::default()
+        };
+        let mut ticket = 0u64;
+        let rc = if payload.len() <= crate::pool::MAX_INLINE_INPUT {
+            // SAFETY: `raw` is live; `header` and `ticket` are local.
+            unsafe {
+                gusset_submit(
+                    raw,
+                    &header,
+                    payload.as_ptr(),
+                    payload.len(),
+                    0,
+                    &mut ticket,
+                    ptr::null_mut(),
+                )
+            }
+        } else {
+            let mut in_id = 0u64;
+            let mut in_ptr = ptr::null_mut();
+            // SAFETY: `raw` is live; `in_id` and `in_ptr` are local.
+            let alloc_rc = unsafe {
+                gusset_buf_alloc(raw, payload.len(), &mut in_id, &mut in_ptr, ptr::null_mut())
+            };
+            assert_eq!(alloc_rc, FFI_OK);
+            // SAFETY: `in_ptr` is valid for `payload.len()` bytes.
+            unsafe { ptr::copy_nonoverlapping(payload.as_ptr(), in_ptr, payload.len()) };
+            // SAFETY: `raw` is live; `header` and `ticket` are local.
+            let rc = unsafe {
+                gusset_submit(
+                    raw,
+                    &header,
+                    ptr::null(),
+                    0,
+                    in_id,
+                    &mut ticket,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, FFI_OK);
+            assert_eq!(read_ticket(r), ticket);
+            // SAFETY: `raw` is live and `in_id` was allocated on it.
+            let free_rc = unsafe { gusset_buf_free(raw, in_id, ptr::null_mut()) };
+            assert_eq!(free_rc, FFI_OK);
+            return ticket;
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(read_ticket(r), ticket);
+        ticket
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn copy_out_flag_copies_directly_falls_back_when_small_and_ignores_unflagged() {
+        let (r, w) = make_pipe();
+        let mut raw: *mut Handle = ptr::null_mut();
+        // SAFETY: `w` is a valid pipe write end; `raw` is a valid out pointer.
+        let open_rc =
+            unsafe { gusset_handle_open(1, w as libc::uintptr_t, &mut raw, ptr::null_mut()) };
+        assert_eq!(open_rc, FFI_OK);
+
+        let copy_flags = GUSSET_FLAG_DIAGNOSTIC_ENGINE | GUSSET_FLAG_TAKE_COPY_OUT;
+
+        // 1. Flag set + destination fits: copies directly, buf_id == 0, out_ptr unchanged.
+        let payload: Vec<u8> = (0..256)
+            .map(|i| if i == 0 { 0 } else { (i & 0xff) as u8 })
+            .collect();
+        let ticket = submit_echo(raw, r, copy_flags, &payload);
+        let mut dst = [0xAAu8; 512];
+        let dst_addr = dst.as_mut_ptr();
+        let mut buf_id = 999u64;
+        let mut out_ptr = dst_addr;
+        let mut out_len = dst.len();
+        // SAFETY: `raw` is live; `dst` is writable for `out_len` bytes.
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(buf_id, 0, "copy-out must not allocate a registry buffer");
+        assert_eq!(out_ptr, dst_addr, "out_ptr stays pointing at caller buffer");
+        assert_eq!(out_len, payload.len());
+        assert_eq!(&dst[..payload.len()], payload.as_slice());
+        assert_eq!(dst[payload.len()], 0xAA, "must not overwrite past payload");
+
+        // 2. Flag set + destination too small: falls back to RawBuffer without touching dst.
+        let ticket = submit_echo(raw, r, copy_flags, &payload);
+        let mut small_dst = [0x55u8; 64];
+        let mut buf_id = 0u64;
+        let mut out_ptr = small_dst.as_mut_ptr();
+        let mut out_len = small_dst.len();
+        // SAFETY: `raw` is live; `small_dst` is writable for `out_len` bytes.
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_ne!(buf_id, 0, "short dst must fall back to registry buffer");
+        assert_eq!(buf_id & TAKE_OWNED_FLAG, 0);
+        assert_eq!(out_len, payload.len());
+        assert_eq!(small_dst, [0x55u8; 64], "short dst must not be modified");
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until `gusset_buf_free`.
+        let got = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(got, payload.as_slice());
+        // SAFETY: `raw` is live and `buf_id` is a valid buffer id.
+        let free_rc = unsafe { gusset_buf_free(raw, buf_id, ptr::null_mut()) };
+        assert_eq!(free_rc, FFI_OK);
+
+        // 3. Flag set + NULL dst: falls back to RawBuffer.
+        let ticket = submit_echo(raw, r, copy_flags, &payload);
+        let mut buf_id = 0u64;
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len = 4096usize;
+        // SAFETY: `raw` is live; out params are valid.
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_ne!(buf_id, 0, "null dst must fall back to registry buffer");
+        assert_eq!(out_len, payload.len());
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until `gusset_buf_free`.
+        let got = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(got, payload.as_slice());
+        // SAFETY: `raw` is live and `buf_id` is a valid buffer id.
+        let free_rc = unsafe { gusset_buf_free(raw, buf_id, ptr::null_mut()) };
+        assert_eq!(free_rc, FFI_OK);
+
+        // 4. Flag set + empty result: out_buf_id == 0, out_ptr == NULL, out_len == 0.
+        let ticket = submit_echo(raw, r, copy_flags, &[]);
+        let mut buf_id = 999u64;
+        let mut out_ptr = dst.as_mut_ptr();
+        let mut out_len = dst.len();
+        // SAFETY: `raw` is live; out params are valid.
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_eq!(buf_id, 0);
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+
+        // 5. Flag NOT set + sentinel non-null dangling pointer: gusset_take must
+        //    never dereference *out_ptr or read *out_len, and must allocate a buffer.
+        let ticket = submit_echo(raw, r, GUSSET_FLAG_DIAGNOSTIC_ENGINE, &payload);
+        let mut buf_id = 0u64;
+        let mut out_ptr = std::ptr::dangling_mut::<u8>();
+        let mut out_len = usize::MAX;
+        // SAFETY: `raw` is live; without GUSSET_FLAG_TAKE_COPY_OUT, gusset_take only writes out params.
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_ne!(
+            buf_id, 0,
+            "unflagged ticket must allocate a registry buffer"
+        );
+        assert_eq!(out_len, payload.len());
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until `gusset_buf_free`.
+        let got = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(got, payload.as_slice());
+        // SAFETY: `raw` is live and `buf_id` is a valid buffer id.
+        let free_rc = unsafe { gusset_buf_free(raw, buf_id, ptr::null_mut()) };
+        assert_eq!(free_rc, FFI_OK);
+
+        // 6. Flag set + promoted > 4096 B result: returns TAKE_OWNED_FLAG buffer.
+        let big: Vec<u8> = (0..4097)
+            .map(|i| if i == 0 { 0 } else { (i & 0xff) as u8 })
+            .collect();
+        let ticket = submit_echo(raw, r, copy_flags, &big);
+        let mut buf_id = 0u64;
+        let mut out_ptr = dst.as_mut_ptr();
+        let mut out_len = dst.len();
+        // SAFETY: `raw` is live; out params are valid.
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, FFI_OK);
+        assert_ne!(
+            buf_id & TAKE_OWNED_FLAG,
+            0,
+            "promoted result keeps TAKE_OWNED_FLAG"
+        );
+        assert_eq!(out_len, big.len());
+        // SAFETY: `out_ptr` is valid for `out_len` bytes until `gusset_buf_free`.
+        let got = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(got, big.as_slice());
+        // SAFETY: `raw` is live and `buf_id & !TAKE_OWNED_FLAG` is a valid buffer id.
+        let free_rc = unsafe { gusset_buf_free(raw, buf_id & !TAKE_OWNED_FLAG, ptr::null_mut()) };
+        assert_eq!(free_rc, FFI_OK);
+
+        // SAFETY: `raw` is live and owned by this test.
+        let close_rc = unsafe { gusset_handle_close(raw, ptr::null_mut()) };
+        assert_eq!(close_rc, FFI_OK);
+        // SAFETY: `r` is owned by this test.
+        unsafe { libc::close(r) };
     }
 }
 

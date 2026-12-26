@@ -145,7 +145,7 @@ func TestTelemetry_ObserverReceivesTimingsOutcomesAndGauges(t *testing.T) {
 		t.Fatal("expected Poisoned=false before any panic")
 	}
 
-	// 2. Non-inline OK call (> 48 bytes).
+	// 2. Non-inline OK call (> InlineResultMax bytes).
 	largeIn := make([]byte, 128)
 	largeIn[0] = 0 // diagnostic echo
 	out, err = h.Call(ctx, largeIn)
@@ -160,7 +160,8 @@ func TestTelemetry_ObserverReceivesTimingsOutcomesAndGauges(t *testing.T) {
 		t.Fatalf("non-inline outcome flags = %#x, want %#x", st.OutcomeFlags, TelemetryOutcomeOK)
 	}
 
-	// 3. Error call (unregistered nonzero opcode).
+	// 3. Error call (unregistered nonzero opcode; its message fits inline in the
+	// 80-byte completion record).
 	_, err = h.Call(ContextWithOpcode(ctx, 99999), []byte{0})
 	if err == nil {
 		t.Fatal("expected error for unregistered opcode")
@@ -172,8 +173,9 @@ func TestTelemetry_ObserverReceivesTimingsOutcomesAndGauges(t *testing.T) {
 	if st.Err == nil {
 		t.Fatal("expected non-nil CallStats.Err on error completion")
 	}
-	if st.OutcomeFlags != TelemetryOutcomeErr {
-		t.Fatalf("error outcome flags = %#x, want %#x", st.OutcomeFlags, TelemetryOutcomeErr)
+	wantErrFlags := TelemetryOutcomeErr | TelemetryOutcomeInline
+	if st.OutcomeFlags != wantErrFlags {
+		t.Fatalf("error outcome flags = %#x, want %#x", st.OutcomeFlags, wantErrFlags)
 	}
 
 	// 4. Uncollected gauge: Submit without Wait, observe Uncollected >= 1, then collect.
@@ -202,7 +204,7 @@ func TestTelemetry_ObserverReceivesTimingsOutcomesAndGauges(t *testing.T) {
 	if !st.TelemetryAvailable {
 		t.Fatal("expected TelemetryAvailable=true on deadline completion")
 	}
-	deadlineFlags := TelemetryOutcomeCancelled | TelemetryOutcomeDeadline
+	deadlineFlags := TelemetryOutcomeCancelled | TelemetryOutcomeDeadline | TelemetryOutcomeInline
 	if st.OutcomeFlags != deadlineFlags {
 		t.Fatalf("deadline outcome flags = %#x, want %#x", st.OutcomeFlags, deadlineFlags)
 	}
@@ -223,9 +225,10 @@ func TestTelemetry_ObserverReceivesTimingsOutcomesAndGauges(t *testing.T) {
 	if !st.TelemetryAvailable {
 		t.Fatal("expected TelemetryAvailable=true on cancelled completion")
 	}
-	if st.OutcomeFlags != TelemetryOutcomeCancelled && st.OutcomeFlags != deadlineFlags {
+	cancelledFlags := TelemetryOutcomeCancelled | TelemetryOutcomeInline
+	if st.OutcomeFlags != cancelledFlags && st.OutcomeFlags != deadlineFlags {
 		t.Fatalf("waited deadline outcome flags = %#x, want %#x or %#x",
-			st.OutcomeFlags, TelemetryOutcomeCancelled, deadlineFlags)
+			st.OutcomeFlags, cancelledFlags, deadlineFlags)
 	}
 
 	// 5. Panic call sets OutcomeFlags = TelemetryOutcomePanic and Poisoned = true.

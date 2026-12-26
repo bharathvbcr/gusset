@@ -1,0 +1,188 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-12-24T05:24:41Z
+# gusset-bench-host: devbox
+# gusset-bench-uname: Linux 6.18.65 x86_64
+# gusset-bench-package: each variant's directory, ./bench/...
+# gusset-bench-commit: 5248c0ec20d44b196963569e371b262c2780b468
+# gusset-bench-commit-modified: 0
+# gusset-bench-arms: ^BenchmarkGussetCallNoop$
+# gusset-bench-benchtime: 1s
+# gusset-bench-count: 10
+# gusset-bench-cpu: default
+# gusset-bench-order: 10 rounds; each round ran every arm once (-count=1); variant order alternates (odd rounds listed, even rounds reversed)
+# gusset-bench-round-1: base cand
+# gusset-bench-round-2: cand base
+# gusset-bench-round-3: base cand
+# gusset-bench-round-4: cand base
+# gusset-bench-round-5: base cand
+# gusset-bench-round-6: cand base
+# gusset-bench-round-7: base cand
+# gusset-bench-round-8: cand base
+# gusset-bench-round-9: base cand
+# gusset-bench-round-10: cand base
+# gusset-bench-variant-base: 5248c0e, 0 tracked path(s) modified, /tmp/gusset-base
+# gusset-bench-variant-cand: 545cc86, 0 tracked path(s) modified, /app/gusset
+# gusset-bench-cpu-idle-before: 99.50
+# gusset-bench-cpu-idle-after: 99.50
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  369504	      3320 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.033s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  289647	      3638 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.118s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  308877	      4153 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.337s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  335578	      3365 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.084s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  301053	      3384 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.075s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  312655	      3387 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.988s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  331707	      3435 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.085s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  367676	      3520 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.342s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  332319	      4007 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.383s
+variant: base
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  334849	      4362 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.454s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  310720	      3340 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.092s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  321744	      3235 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.100s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  352232	      3255 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.019s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  356911	      3536 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.311s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  321769	      3219 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.089s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  343094	      3464 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.109s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  358423	      3283 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	2.180s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  326192	      3630 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.236s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  367558	      3275 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.252s
+variant: cand
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gusset/bench
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkGussetCallNoop-4   	  335178	      3273 ns/op	       1 B/op	       1 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gusset/bench	1.148s

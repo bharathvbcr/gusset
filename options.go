@@ -1,6 +1,7 @@
 package gusset
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bharathvbcr/gusset/internal/ffi"
@@ -31,7 +32,49 @@ type handleConfig struct {
 	maxUncollected    int
 	maxUncollectedSet bool
 	maxUncollectedErr error
+	traceExtractor    func(context.Context) ([16]byte, [8]byte, bool)
+	spinPolicy        SpinPolicy
+	spinPolicyErr     error
 	observer          func(CallStats)
+}
+
+// SpinPolicy selects how aggressively Gusset's Go handoff and Rust worker pool
+// spin-poll before parking.
+type SpinPolicy uint8
+
+const (
+	// SpinBalanced is the default policy. It polls briefly for serial calls
+	// when CPU headroom is available and parks idle workers and readers.
+	SpinBalanced SpinPolicy = iota
+	// SpinLowCPU disables Go waiter polling, Go completion-reader polling, and
+	// Rust worker spin-before-park so callers and workers park immediately
+	// instead of burning CPU cycles. Recommended under tight container CPU
+	// quotas.
+	SpinLowCPU
+	// SpinLowLatency extends quiet reader polling up to 2 concurrent callers
+	// when GOMAXPROCS >= 4, trading extra CPU cycles for lower wakeup latency
+	// on dedicated cores.
+	SpinLowLatency
+)
+
+// WithSpinPolicy configures the spin-wait policy for both the Go completion
+// handoff and the Rust worker pool on this handle.
+//
+// An unknown SpinPolicy value is refused by Open with an error matching
+// [ErrBadArg]. The default when omitted is [SpinBalanced].
+func WithSpinPolicy(p SpinPolicy) Option {
+	return func(c *handleConfig) {
+		switch p {
+		case SpinBalanced, SpinLowCPU, SpinLowLatency:
+			c.spinPolicyErr = nil
+			c.spinPolicy = p
+		default:
+			c.spinPolicyErr = &Error{
+				Code: ErrBadArg.Code,
+				Msg:  fmt.Sprintf("invalid spin policy %d", p),
+			}
+		}
+	}
 }
 
 // MaxPoolSize mirrors gusset::pool::MAX_POOL_SIZE.
@@ -156,6 +199,29 @@ func WithMaxUncollected(n int) Option {
 		c.maxUncollectedErr = nil
 		c.maxUncollected = n
 		c.maxUncollectedSet = true
+	}
+}
+
+// WithTraceExtractor configures a per-handle callback that extracts trace and
+// span IDs from each call's context without requiring per-call [SpanContextKey]
+// wrapping (R9).
+//
+// When set, fn is invoked on every Call, CallBuffer, and Submit before any pool
+// permit is acquired. If fn returns ok == true, the returned trace and span IDs
+// populate CallHeader.TraceID and CallHeader.SpanID. If fn returns false (or is
+// nil), Gusset falls back to reading a [TraceCarrier] from [SpanContextKey].
+//
+// fn returns no trace flags, so IDs it supplies travel with trace-flags 0x00
+// (unsampled), whatever the span's sampling decision and whatever carrier ctx
+// holds. To send the sampled bit, have fn return false (or set no extractor)
+// and put a [TraceFlagsCarrier], or a [TraceCarrier] with an IsSampled() bool
+// method, under [SpanContextKey].
+//
+// A panic inside fn is recovered and returned as an error without leaking a
+// pool permit.
+func WithTraceExtractor(fn func(context.Context) ([16]byte, [8]byte, bool)) Option {
+	return func(c *handleConfig) {
+		c.traceExtractor = fn
 	}
 }
 

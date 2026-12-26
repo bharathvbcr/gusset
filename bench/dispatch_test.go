@@ -3,6 +3,7 @@ package bench_test
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,4 +142,47 @@ func BenchmarkStats(b *testing.B) {
 	if sink.LiveBytes == ^uint64(0) && sink.PeakBytes == ^uint64(0) && sink.AllocCount == ^uint64(0) {
 		b.Fatal("stats sentinel")
 	}
+}
+
+// BenchmarkCancelStorm measures concurrent cooperative cancellation throughput,
+// allocations, and permit release latency when many goroutines submit work and
+// cancel it via context cancellation before completion.
+func BenchmarkCancelStorm(b *testing.B) {
+	h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+	if err != nil {
+		b.Fatalf("Open failed: %v", err)
+	}
+	defer h.Close()
+
+	// Diagnostic mode 5 checks cancellation between short 10 ms iterations,
+	// so cancelling immediately after Submit exercises the inline cancel path
+	// and permit release under concurrent contention.
+	payload := []byte{5, 20}
+	var totalSubmitWaitNS atomic.Int64
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	b.RunParallel(func(pb *testing.PB) {
+		var localNS int64
+		for pb.Next() {
+			start := time.Now()
+			ticket, err := h.Submit(context.Background(), payload)
+			if err != nil {
+				b.Errorf("Submit failed: %v", err)
+				return
+			}
+			waitCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err = h.Wait(waitCtx, ticket)
+			localNS += time.Since(start).Nanoseconds()
+			if err != nil && !errors.Is(err, context.Canceled) {
+				b.Errorf("Wait returned unexpected error: %v", err)
+				return
+			}
+		}
+		totalSubmitWaitNS.Add(localNS)
+	})
+
+	b.ReportMetric(float64(totalSubmitWaitNS.Load())/float64(b.N), "permit-release-ns/op")
 }

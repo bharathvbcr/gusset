@@ -1,6 +1,8 @@
 //lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package pitfalls_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
+
 // Fuzz targets for the FFI boundary.
 //
 // AGENTS.md listed a `fuzz` job naming `cargo fuzz run header` and a Go

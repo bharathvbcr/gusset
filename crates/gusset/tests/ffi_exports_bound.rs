@@ -24,7 +24,7 @@ use gusset::pool::MAX_BUFFER_BYTES;
 
 /// Calls per input. Bounds the work and keeps the completion pipe (at least
 /// 64 KiB on every supported OS) from filling: each call completes at most one
-/// record of 64 bytes.
+/// record of 96 bytes.
 pub const MAX_OPS: usize = 48;
 
 /// Largest buffer one call really allocates.

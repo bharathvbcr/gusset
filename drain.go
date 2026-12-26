@@ -9,6 +9,29 @@ import (
 	"github.com/bharathvbcr/gusset/internal/ffi"
 )
 
+// Pre-allocated sentinel errors for inline cancel tags: zero allocations and
+// zero cgo calls on cancelled completions. Messages match Rust's CancelReason
+// Display and gusset_take shutdown classification so ffi.Error.Is matches
+// context.Canceled, context.DeadlineExceeded, and ErrShutdown.
+var (
+	errCancelledExplicit = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_CANCELED, "cancelled: Explicit", "", 0)
+	errCancelledDeadline = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_DEADLINE_EXCEEDED, "cancelled: DeadlineExceeded", "", 0)
+	errCancelledShutdown = ffi.NewError(ffi.FFI_ERR, ffi.FFI_KIND_SHUTDOWN, "cancelled: Shutdown", "", 0)
+)
+
+func inlineCancelError(tag uint64) error {
+	switch tag {
+	case ffi.InlineCancelExplicit:
+		return errCancelledExplicit
+	case ffi.InlineCancelDeadline:
+		return errCancelledDeadline
+	case ffi.InlineCancelShutdown:
+		return errCancelledShutdown
+	default:
+		return nil
+	}
+}
+
 // drainPipe reads completion records from the pipe and routes each result.
 func drainPipe(s *handleState) {
 	defer func() {
@@ -26,33 +49,63 @@ func drainPipe(s *handleState) {
 			return
 		}
 	}
-	// Only a lone in-flight job earns the longer poll: under parallel load a
-	// completion is always pending, and polling between them took a core the
-	// workers needed (1 ms parallel jobs +18% on 4 vCPUs).
-	tr.inFlight = func() bool { return len(s.sem) == 1 }
-	// At most one call in flight with a P to spare is the case the poll is
-	// quiet for (see ticketReader.pollPause and quietAt): a serial caller's
-	// next call comes while the reader still polls after the last. Otherwise
-	// the reader yields on every poll.
-	tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
+	switch s.spinPolicy {
+	case SpinLowCPU:
+		// Disable completion-reader spinning completely and always yield/park.
+		tr.noSpin = true
+		tr.inFlight = func() bool { return false }
+		tr.yieldEachPoll = func() bool { return true }
+	case SpinLowLatency:
+		// Extend quiet reader polling up to 2 concurrent callers when GOMAXPROCS >= 4.
+		tr.inFlight = func() bool {
+			n := len(s.sem)
+			return n == 1 || (n == 2 && s.lastProcs.Load() >= 4)
+		}
+		tr.yieldEachPoll = func() bool {
+			n := len(s.sem)
+			if n <= 1 {
+				return !s.quietProcs.Load()
+			}
+			if n == 2 {
+				return s.lastProcs.Load() < 4
+			}
+			return true
+		}
+	default:
+		// Only a lone in-flight job earns the longer poll: under parallel load a
+		// completion is always pending, and polling between them took a core the
+		// workers needed (1 ms parallel jobs +18% on 4 vCPUs).
+		tr.inFlight = func() bool { return len(s.sem) == 1 }
+		// At most one call in flight with a P to spare is the case the poll is
+		// quiet for (see ticketReader.pollPause and quietAt): a serial caller's
+		// next call comes while the reader still polls after the last. Otherwise
+		// the reader yields on every poll.
+		tr.yieldEachPoll = func() bool { return !s.quietProcs.Load() || len(s.sem) > 1 }
+	}
 	// handOff delivers a completion and, when that readied a goroutine the
 	// reader's polls will not yield to, yields to it now.
-	handOff := func(ticket uint64, res callResult, takeID uint64) {
+	handOff := func(ticket uint64, res callResult, takeID uint64, copyData bool) {
 		var tel slotTelemetry
 		if s.observer != nil {
 			tel = tr.lastTelemetry
 		}
-		if s.deliver(ticket, res, takeID, tel) && !tr.yieldsEachPoll() {
+		if s.deliver(ticket, res, takeID, tel, copyData) && !tr.yieldsEachPoll() {
 			runtime.Gosched()
 		}
 	}
 	var procsAt time.Time
+	var takeBuf [MaxInlineBytes]byte
+	var takePinner runtime.Pinner
+	takePinner.Pin(&takeBuf[0])
+	defer takePinner.Unpin()
 
 	for {
 		rec, err := tr.next()
 		if err == nil && tr.lastTicket.Sub(procsAt) >= gomaxprocsRefresh {
 			procsAt = tr.lastTicket
-			s.quietProcs.Store(quietAt(runtime.GOMAXPROCS(0)))
+			procs := runtime.GOMAXPROCS(0)
+			s.quietProcs.Store(quietAt(procs))
+			s.lastProcs.Store(int32(procs))
 		}
 		if err != nil {
 			s.exitDrain(err)
@@ -61,24 +114,31 @@ func drainPipe(s *handleState) {
 
 		ticket := rec.Ticket
 
-		// A small success or engine error arrived whole in its record: no
-		// gusset_take, no registry buffer or status to free, and no cgoMu. The
-		// bytes alias the reader's buffer, so they are copied out before the
-		// next read.
+		// An inline completion (small success, small engine error, or cancel
+		// tag) arrived whole in its record: no gusset_take, no registry buffer
+		// or status to free, and no cgoMu. For inline data, deliver copies out
+		// of the reader's buffer only when the ticket is not abandoned.
 		if rec.Inline {
-			var res callResult
+			if s.observer == nil && s.abandonedCount.Load() > 0 {
+				if abandoned, readied := s.consumeAbandoned(ticket); abandoned {
+					if readied && !tr.yieldsEachPoll() {
+						runtime.Gosched()
+					}
+					continue
+				}
+			}
 			switch {
 			case s.closed.Load():
-				res.err = errDrainClosed
+				handOff(ticket, callResult{err: errDrainClosed}, 0, false)
+			case rec.CancelTag != 0:
+				handOff(ticket, callResult{err: inlineCancelError(rec.CancelTag)}, 0, false)
 			case rec.IsErr:
 				// What gusset_take reports for a JobError. The kind stays zero,
 				// FFI_KIND_ENGINE, so it can match no runtime sentinel.
-				res.err = &ffi.Error{Code: ffi.FFI_ERR, DomainCode: rec.DomainCode, Msg: string(rec.Data)}
-			case len(rec.Data) > 0:
-				res.data = make([]byte, len(rec.Data))
-				copy(res.data, rec.Data)
+				handOff(ticket, callResult{err: &ffi.Error{Code: ffi.FFI_ERR, DomainCode: rec.DomainCode, Msg: string(rec.Data)}}, 0, false)
+			default:
+				handOff(ticket, callResult{data: rec.Data}, 0, true)
 			}
-			handOff(ticket, res, 0)
 			continue
 		}
 
@@ -90,12 +150,12 @@ func drainPipe(s *handleState) {
 		// Close took that long. During a close every result is discarded
 		// anyway, so keep reading and hand each waiter "closed".
 		if !s.enterCgo() {
-			handOff(ticket, callResult{err: errDrainClosed}, 0)
+			handOff(ticket, callResult{err: errDrainClosed}, 0, false)
 			continue
 		}
 
 		// Retrieve result from Rust
-		bufID, outBytes, takeErr := ffi.Take(s.ptr, ticket)
+		bufID, outBytes, takeErr := ffi.TakeCopy(s.ptr, ticket, takeBuf[:])
 		var res callResult
 		var takeID uint64
 		switch {
@@ -125,7 +185,7 @@ func drainPipe(s *handleState) {
 		}
 		s.cgoMu.RUnlock()
 
-		handOff(ticket, res, takeID)
+		handOff(ticket, res, takeID, false)
 	}
 }
 
@@ -157,7 +217,7 @@ func (s *handleState) exitDrain(err error) {
 	// drains every entry in semTickets. Clearing the set here only stops
 	// a late completion from being treated as abandoned after the drain
 	// reader has already given up on the pipe.
-	s.abandoned = make(map[uint64]struct{})
+	s.clearAbandonedLocked()
 	clear(s.callTimings)
 	clear(s.pendingObserve)
 	s.mu.Unlock()
@@ -211,25 +271,15 @@ func quietAt(procs int) bool { return procs >= quietMinProcs }
 // job from sharing its worker (I4).
 //
 // readied reports that the delivery may have made a goroutine runnable: a
-// waiter parked on its channel while at most one call was in flight (see
-// waitInternal), or a submitter parked on the permit returned here.
-func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel slotTelemetry) (readied bool) {
+// waiter that parked on its channel with at most one call in flight, or two
+// under SpinLowLatency (see waitInternal), or a submitter parked on the permit
+// returned here.
+func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel slotTelemetry, copyData bool) (readied bool) {
 	s.mu.Lock()
-	if len(s.inFlightIDs) > 0 {
-		if id, ok := s.inFlightIDs[ticket]; ok {
-			delete(s.inFlightIDs, ticket)
-			if s.inFlightIDCounts[id] <= 1 {
-				delete(s.inFlightIDCounts, id)
-			} else {
-				s.inFlightIDCounts[id]--
-			}
-			if len(s.inFlightIDs) == 0 {
-				s.hasInFlightIDs.Store(false)
-			}
-		}
-	}
+	s.releaseInFlightIDLocked(ticket)
 	if _, gone := s.abandoned[ticket]; gone {
 		delete(s.abandoned, ticket)
+		s.abandonedCount.Add(-1)
 		heldPermit := false
 		if _, held := s.semTickets[ticket]; held {
 			delete(s.semTickets, ticket)
@@ -256,6 +306,16 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 			s.invokeObserver(stats)
 		}
 		return heldPermit
+	}
+
+	if copyData {
+		if len(res.data) > 0 {
+			out := make([]byte, len(res.data))
+			copy(out, res.data)
+			res.data = out
+		} else {
+			res.data = nil
+		}
 	}
 
 	if takeID != 0 {

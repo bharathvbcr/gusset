@@ -20,7 +20,8 @@ pub mod sys;
 mod worker;
 
 pub use completion::{
-    INLINE_ERROR_FLAG, INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, RING_RECORD_MAX,
+    INLINE_CANCEL_DEADLINE, INLINE_CANCEL_EXPLICIT, INLINE_CANCEL_SHUTDOWN, INLINE_ERROR_FLAG,
+    INLINE_RECORD_FLAG, INLINE_RECORD_MAX, INLINE_RESULT_MAX, RING_RECORD_MAX,
 };
 pub use diagnostic::{DIAG_MODE_ALLOCATED, DIAG_MODE_TYPED_ERROR, diagnostic_dispatch};
 pub use engine::{
@@ -269,6 +270,12 @@ pub enum JobResult {
     Cancelled(CancelReason),
 }
 
+/// Completed result stored until `take`, paired with per-ticket take options.
+pub(crate) struct StoredResult {
+    pub(crate) result: JobResult,
+    pub(crate) take_copy_out: bool,
+}
+
 /// Locks one of this module's mutexes, recovering from poisoning.
 ///
 /// Every mutex here guards a plain collection, so a panic while one is held leaves
@@ -291,6 +298,7 @@ pub(super) fn join_ignoring_panic(handle: thread::JoinHandle<()>) {
 
 /// Represents an active Gusset runtime handle (I4).
 pub struct Handle {
+    id: u64,
     pool_size: usize,
     /// Completion-pipe write descriptor, or -1 when this handle does not own one.
     ///
@@ -308,7 +316,7 @@ pub struct Handle {
     /// submit behind the cancel-flag and queue locks it held, and under
     /// parallel load that was most of the time Rust threads waited on a mutex.
     sender: QueueSender<WorkUnit>,
-    results: Mutex<IdMap<u64, JobResult>>,
+    results: Mutex<IdMap<u64, StoredResult>>,
     cancel_flags: Mutex<IdMap<u64, Arc<AtomicBool>>>,
     buffers: Mutex<IdMap<u64, BufferSlot>>,
     next_worker_id: AtomicU64,
@@ -366,6 +374,10 @@ pub const MAX_BUFFER_BYTES: usize = sys::MAX_BUFFER_BYTES;
 /// a full pipe under the documented bounded-concurrency contract (I4, R11).
 pub const MAX_POOL_SIZE: usize = 1024;
 
+/// High-bit flag ORed into `pool_size` on `Handle::open` / `gusset_handle_open`
+/// to disable the Rust worker pool's spin-before-park polling loop (`SpinLowCPU`).
+pub const OPEN_FLAG_NO_SPIN: u32 = 1 << 31;
+
 /// Tickets and buffer ids occupy the low 62 bits and start at 1. Bit 63 marks an
 /// inline result or an owned buffer; bit 62 of a record's ticket word is reserved
 /// for an inline error.
@@ -393,6 +405,9 @@ pub const TAKE_OWNED_FLAG: u64 = 1 << 63;
 /// is ~146,000 years at a million submissions a second.
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
+/// Handle-id counter shared by every handle in the process for structured log attribution.
+static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Buffer-id counter shared by every handle in the process.
 ///
 /// The engine registry is process-global, so a Rust host's engine can hold a
@@ -415,6 +430,33 @@ fn reserve_id(counter: &AtomicU64) -> Result<u64, String> {
         match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return Ok(cur),
             Err(_) => continue,
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn verify_reserve_id_ceiling() {
+        let initial: u64 = kani::any();
+        let counter = AtomicU64::new(initial);
+        let res = reserve_id(&counter);
+
+        if initial == 0 || initial >= ID_CEILING {
+            assert!(res.is_err());
+            assert_eq!(counter.load(Ordering::Relaxed), initial);
+        } else {
+            let Ok(id) = res else {
+                panic!("valid id below ceiling must succeed");
+            };
+            assert_eq!(id, initial);
+            assert!(id >= 1 && id < ID_CEILING);
+            assert_eq!(id & TAKE_OWNED_FLAG, 0);
+            assert_eq!(id & INLINE_RECORD_FLAG, 0);
+            assert_eq!(counter.load(Ordering::Relaxed), initial + 1);
         }
     }
 }
@@ -445,10 +487,12 @@ impl Handle {
     ) -> Result<Arc<Self>, PoolError> {
         install_panic_hook();
 
-        let pool_size = if pool_size == 0 {
+        let no_spin = (pool_size & OPEN_FLAG_NO_SPIN) != 0;
+        let raw_pool_size = pool_size & !OPEN_FLAG_NO_SPIN;
+        let pool_size = if raw_pool_size == 0 {
             DEFAULT_POOL_SIZE
         } else {
-            pool_size as usize
+            raw_pool_size as usize
         };
 
         // Every argument is checked before anything changes. The descriptor is
@@ -481,21 +525,30 @@ impl Handle {
         // pipe to fit, or refuse the pool size instead of discovering it later.
         //
         // Inline completion records (up to INLINE_RECORD_MAX bytes each) need
-        // pool_size of those. When the pipe cannot grow that far, fall back to
+        // room for pool_size of those, in whole pages. When the pipe cannot grow that far, fall back to
         // 8-byte tickets for every result rather than refuse the pool.
         //
         // Growing the pipe is the one change made before the pool is up. It only
         // ever adds capacity, so a later failure leaves the caller a pipe that
         // holds more, never one that behaves differently.
-        let inline_ok = size_completion_pipe(pool_size, cfg!(target_os = "linux"), |bytes| {
-            sys::ensure_pipe_capacity(pipe_write_fd, bytes)
-        })?;
+        let inline_ok = size_completion_pipe(
+            pool_size,
+            sys::page_size(),
+            cfg!(target_os = "linux"),
+            |bytes| sys::ensure_pipe_capacity(pipe_write_fd, bytes),
+        )?;
         #[cfg(test)]
         let inline_ok = inline_ok && !tests::force_ticket_only();
 
-        let (sender, receiver) = JobQueue::new(pool_size * 2);
+        let (worker_spin, worker_spin_hot) = if no_spin {
+            (std::time::Duration::ZERO, std::time::Duration::ZERO)
+        } else {
+            (queue::WORKER_SPIN, queue::WORKER_SPIN_HOT)
+        };
+        let (sender, receiver) = JobQueue::with_spin(pool_size * 2, worker_spin, worker_spin_hot);
 
         let handle = Arc::new(Self {
+            id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
             pool_size,
             // Not owned yet: published below, only once the pool is fully up.
             pipe_write_fd: AtomicI32::new(-1),
@@ -632,11 +685,12 @@ impl Handle {
         let ticket = reserve_id(&NEXT_TICKET)?;
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        let ctx = JobContext::with_continuations(
+        let mut ctx = JobContext::with_continuations(
             header,
             Arc::clone(&cancel_flag),
             Arc::clone(&self.continuations),
         );
+        ctx.set_ids(self.id, ticket);
         let unit = WorkUnit {
             ticket,
             ctx,
@@ -681,6 +735,11 @@ impl Handle {
 
     /// Moves out the result of a completed job (moves out exactly once).
     pub fn take(&self, ticket: u64) -> Result<JobResult, String> {
+        self.take_stored(ticket).map(|stored| stored.result)
+    }
+
+    /// Moves out the stored result and its per-ticket take options.
+    pub(crate) fn take_stored(&self, ticket: u64) -> Result<StoredResult, String> {
         let mut results = lock_recover(&self.results);
         results
             .remove(&ticket)

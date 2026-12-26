@@ -13,8 +13,8 @@
 - [x] [T-008] [P] [US2] Kill the worker's whole process group on retirement and on `Close`, and return `ErrBudgetExhausted` distinctly from poison `internal/isolate/supervisor.go` `internal/isolate/proc.go`
 - [x] [T-009] [P] [US1] Benchmark the isolate path and gate benchmark lists in CI `internal/isolate/bench_internal_test.go` `tests/ci/benchmark_lists_test.go`
 
-## Phase 3: Specified but Not Built (`docs/ipc.md`, `docs/PLAN.md` Phase 4)
-- [ ] [T-010] [US2] Implement worker heartbeats on a side channel that cannot be satisfied while an engine thread is stuck, without false-killing a worker still writing a large response `docs/ipc.md` `internal/isolate/proc.go`
+## Phase 3: Specified but Not Finished (`docs/ipc.md`, `docs/PLAN.md` Phase 4)
+- [ ] [T-010] [US2] Implement worker heartbeats on a side channel that cannot be satisfied while an engine thread is stuck, without false-killing a worker still writing a large response. Built: the control-pipe heartbeats, retirement of a cancelled job that runs on, and the large-response case. Open: a thread stuck on a job the host never cancelled still answers `docs/ipc.md` `internal/isolate/proc.go` `internal/isolate/liveness_internal_test.go`
 - [ ] [T-011] [US4] Decide the Buffer carrier: a third buffer backing, an ownership rule for a dead worker's segment, and a host-side budget `docs/ipc.md` `DECISIONS.md` `buffer.go`
-- [ ] [T-012] [P] [US3] Replace the JSON stand-in with the iceoryx2 shared-memory transport once its Go binding is released `docs/ipc.md` `internal/isolate/wire.go`
+- [ ] [T-012] [P] [US3] Replace the pipe stand-in with the iceoryx2 shared-memory transport once its Go binding is released `docs/ipc.md` `internal/isolate/wire.go`
 - [ ] [T-013] [US1] Demonstrate a GPU-driving engine (tessl) behind the daemon surviving an induced Metal fault with the Go service still serving (Phase 4 exit criterion) `docs/PLAN.md` `docs/ipc.md`

@@ -1,37 +1,91 @@
-# Contract: isolate worker process protocol (internal, protocol version 1)
-# Source of truth: internal/isolate/wire.go (frames, bounds, errors) and
-# internal/isolate/proc.go (handshake, EnvProtocolFD). Spike only: not public API.
+# Contract: isolate worker process protocol (internal, protocol version 2)
+# Source of truth: internal/isolate/wire.go (frames, bounds, errors),
+# internal/isolate/proc.go (handshake, descriptors, limits) and
+# internal/isolate/transport.go (pings). Spike only: not public API.
 transport:
-  framing: "4-byte big-endian length, then a JSON body; byte fields are base64"
+  framing: "4-byte big-endian body length, then a 1-byte frame type, big-endian fields and the raw payload"
   requests: "worker stdin"
   responses: "inherited protocol pipe, descriptor 3 when the caller passed no other ExtraFiles"
-  env: GUSSET_ISOLATE_PROTOCOL_FD   # replaced if already present in the command environment
+  control: "inherited pipe pair for heartbeats and AllocStats, the two descriptors after the protocol pipe"
+  env:   # each is replaced if already present in the command environment
+    protocol_out: GUSSET_ISOLATE_PROTOCOL_FD
+    control_in: GUSSET_ISOLATE_CTRL_IN_FD
+    control_out: GUSSET_ISOLATE_CTRL_OUT_FD
+    max_input_bytes: GUSSET_ISOLATE_MAX_INPUT_BYTES
   worker_stdout: "belongs to the engine; never used for framing"
 bounds:
-  request_frame_bytes: 65536                       # maxRequestFrame, 64 KiB
-  response_frame_bytes: "gusset.MaxBufferBytes/3*4 + 65536"   # base64 inflates 4/3
-  inline_input_bytes: 4096                          # maxInlineInput, equals the in-process copy limit (R16)
+  request_frame_bytes: "gusset.MaxBufferBytes + 65536"    # maxRequestFrame
+  response_frame_bytes: "gusset.MaxBufferBytes + 65536"   # maxResponseFrame
+  control_frame_bytes: 4096                               # maxControlFrame
+  inline_input_bytes:
+    default: 4194304                                      # defaultMaxInlineInput, 4 MiB
+    max: "gusset.MaxBufferBytes"
+    set_by: [WithMaxInputBytes, Policy.MaxInputBytes]
 handshake:
-  first_frame_from_worker: {op: hello, version: 1, pool_size: "worker's pool size, used by the host as its semaphore"}
-  on_mismatch: "host refuses to start the worker (version or op differs)"
+  first_frame_from_worker: {type: hello, version: 2, pool_size: "worker's pool size, used by the host as its semaphore"}
+  on_mismatch: "host refuses to start the worker (version or frame type differs)"
 request:
-  op: {enum: [hello, submit, cancel]}
-  id: "uint64 ticket"
-  in: "bytes, at most inline_input_bytes"
-  timeout_ns: "uint64, relative to the moment the host stamped it; 0 none, 1 already expired"
-  opcode: "optional uint32"
-  trace: "optional 24 bytes: trace id then span id"
+  submit:
+    type: 1
+    fields:
+      - {name: flags, type: uint8, bits: {opcode: 1, trace: 2, has_in: 4}}
+      - {name: id, type: uint64, note: "ticket; 0 is invalid"}
+      - {name: timeout_ns, type: uint64, note: "relative to the moment the host stamped it; 0 none, 1 already expired"}
+      - {name: opcode, type: uint32, when: "flags.opcode"}
+      - {name: trace, type: "24 bytes", when: "flags.trace", note: "trace id then span id"}
+      - {name: trace_flags, type: uint8, when: "flags.trace", note: "W3C trace-flags"}
+      - {name: in, type: "rest of the frame", note: "at most inline_input_bytes"}
+  cancel:
+    type: 2
+    fields:
+      - {name: id, type: uint64}
+    sent_when: "the context of a Wait or Call ended before the result; never for Discard"
 response:
-  op: "optional"
-  id: "uint64 ticket"
-  out: "bytes"
-  err:
-    code: int
-    msg: string
-    file: "optional"
-    line: "optional int"
-    kind: {enum: ["", closed, shutdown, deadline, canceled, other]}   # "" means a *gusset.Error crossing by code
-host_methods: [Call, Submit, Wait, Discard, Close]   # same names and error semantics as *gusset.Handle
+  hello:
+    type: 1
+    fields:
+      - {name: version, type: uint32}
+      - {name: pool_size, type: uint32}
+  result:
+    type: 2
+    fields:
+      - {name: flags, type: uint8, bits: {has_err: 1, has_out: 2}}
+      - {name: id, type: uint64}
+      - {name: err, type: err, when: "flags.has_err"}
+      - {name: out, type: "rest of the frame"}
+err:
+  fields:
+    - {name: kind, type: uint8, values: {ffi: 0, closed: 1, shutdown: 2, deadline: 3, canceled: 4, other: 5, shutdown_incomplete: 6}}   # ffi is a *gusset.Error
+    - {name: code, type: int32}
+    - {name: ffi_kind, type: uint32}
+    - {name: domain_code, type: uint32}
+    - {name: line, type: int32}
+    - {name: msg, type: "uint32 length, then bytes"}
+    - {name: file, type: "uint32 length, then bytes"}
+    - {name: sentinels, type: "uint16 count, then per tag a uint16 length and bytes"}
+control:
+  ping:
+    type: 1
+    fields:
+      - {name: seq, type: uint64}
+  pong:
+    type: 2
+    fields:
+      - {name: seq, type: uint64, note: "must equal the ping's"}
+      - {name: live_bytes, type: uint64}
+      - {name: peak_bytes, type: uint64}
+      - {name: alloc_count, type: uint64}
+      - {name: device_live_bytes, type: uint64}
+      - {name: unified_device_bytes, type: uint64}
+      - {name: oldest_cancelled_ns, type: uint64, note: "age of the oldest job still running after its cancel frame; 0 if none"}
+  interval: "StallTimeout/4, at least 15 ms and at most 1 s, and never longer than StallTimeout; supervised workers only"
+  stats_query_wait_ms: 200   # statsQueryTimeout; then the last figures are returned and the ping runs on
+retired_unresponsive_when:   # Policy.StallTimeout, default 30 s
+  - "a ping is unanswered for StallTimeout, or the control pipe ends or breaks protocol while the worker is alive"
+  - "oldest_cancelled_ns reaches StallTimeout"
+  - "cancelled tickets hold every permit and no response frame arrived for StallTimeout"
+host_methods: [Call, Submit, Wait, Discard, Close]   # same names and error semantics as *gusset.Handle, except the inline input limit
 refused:
   - "*gusset.Buffer as Submit input -> isolate.ErrBufferUnsupported"
-  - "zero Policy, negative MaxRestarts, non-positive Window, negative timeouts -> refused by Supervise"
+  - "[]byte input above inline_input_bytes -> gusset.ErrInputTooLarge"
+  - "zero Policy, negative MaxRestarts, non-positive Window, negative timeouts or backoff, MaxInputBytes out of range -> refused by Supervise"

@@ -1,6 +1,7 @@
 //! Completion records: building, writing and publishing them (I4).
 
-use super::{Handle, JobError, JobResult, lock_recover, ring, sys};
+use super::{Handle, JobError, JobResult, StoredResult, lock_recover, ring, sys};
+use crate::ffi::{LogContext, LogLevel, log_structured};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,12 +31,28 @@ pub(super) enum WriteEnd {
 /// The descriptor is read under `lock` on every attempt, and `close` swaps it to
 /// -1 and closes it under the same lock: a write can never land on a number
 /// `close` has already released and the process has reused for another file.
+#[cfg(test)]
 pub(super) fn write_completion(
     lock: &Mutex<()>,
     fd: &AtomicI32,
     closed: &AtomicBool,
     ticket: u64,
     record: &[u8],
+) -> Result<(), WriteEnd> {
+    let ctx = LogContext {
+        ticket: Some(ticket),
+        ..Default::default()
+    };
+    write_completion_with_ctx(lock, fd, closed, ticket, record, &ctx)
+}
+
+fn write_completion_with_ctx(
+    lock: &Mutex<()>,
+    fd: &AtomicI32,
+    closed: &AtomicBool,
+    ticket: u64,
+    record: &[u8],
+    log_ctx: &LogContext,
 ) -> Result<(), WriteEnd> {
     let started = std::time::Instant::now();
     let mut warned = false;
@@ -56,12 +73,16 @@ pub(super) fn write_completion(
                 }
                 if !warned && started.elapsed() >= sys::WRITE_TICKET_TIMEOUT {
                     warned = true;
-                    crate::ffi::log_event(&format!(
-                        "gusset: completion pipe full for {:?}; reader is not draining \
-                         (ticket {} still waiting)",
-                        sys::WRITE_TICKET_TIMEOUT,
-                        ticket
-                    ));
+                    log_structured(
+                        LogLevel::Warn,
+                        &format!(
+                            "gusset: completion pipe full for {:?}; reader is not draining \
+                             (ticket {} still waiting)",
+                            sys::WRITE_TICKET_TIMEOUT,
+                            ticket
+                        ),
+                        log_ctx,
+                    );
                 }
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(sys::WRITE_TICKET_MAX_BACKOFF);
@@ -75,7 +96,7 @@ pub(super) fn write_completion(
 /// (see `GUSSET_FLAG_INLINE_COMPLETION`). With the ticket and length words a
 /// record is at most [`INLINE_RECORD_MAX`] bytes, far below `PIPE_BUF`, so a
 /// record is written atomically and records never interleave.
-pub const INLINE_RESULT_MAX: usize = 48;
+pub const INLINE_RESULT_MAX: usize = 80;
 
 /// Set on a record's first word when an inline result follows. Tickets stay
 /// below 2^62 (`ID_CEILING`), so the bit never collides with a ticket.
@@ -87,18 +108,20 @@ pub const INLINE_ERROR_FLAG: u64 = 1 << 62;
 
 const _: () = assert!(super::ID_CEILING == INLINE_ERROR_FLAG);
 
-/// Which outcomes a job's caller reads inside the completion record.
+/// Which completion-delivery options a job's caller opted into via `CallHeader::flags`.
 #[derive(Clone, Copy)]
 pub(super) struct InlineWants {
     result: bool,
     error: bool,
+    take_copy_out: bool,
 }
 
 impl InlineWants {
-    /// Every outcome is stored for `take` and announced by a bare ticket.
+    /// Every outcome is stored for `take` (without copy-out) and announced by a bare ticket.
     pub(super) const NONE: Self = Self {
         result: false,
         error: false,
+        take_copy_out: false,
     };
 
     /// The wants a submission's `flags` declare.
@@ -106,6 +129,7 @@ impl InlineWants {
         Self {
             result: flags & crate::header::GUSSET_FLAG_INLINE_COMPLETION != 0,
             error: flags & crate::header::GUSSET_FLAG_INLINE_ERROR != 0,
+            take_copy_out: flags & crate::header::GUSSET_FLAG_TAKE_COPY_OUT != 0,
         }
     }
 }
@@ -114,6 +138,15 @@ impl InlineWants {
 /// padded to 8.
 pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
 
+/// Inline length-word sentinel for a job cancelled explicitly (`CancelReason::Explicit`).
+pub const INLINE_CANCEL_EXPLICIT: u64 = (1 << 63) | 1;
+
+/// Inline length-word sentinel for a job cancelled by deadline (`CancelReason::DeadlineExceeded`).
+pub const INLINE_CANCEL_DEADLINE: u64 = (1 << 63) | 2;
+
+/// Inline length-word sentinel for a job cancelled by `gusset_shutdown`.
+pub const INLINE_CANCEL_SHUTDOWN: u64 = (1 << 63) | 3;
+
 /// Largest completion record a ring slot holds. Its own constant, because a slot
 /// can grow without the pipe's atomic write growing with it: a record that spills
 /// from a full ring and exceeds [`INLINE_RECORD_MAX`] is stored for `take`
@@ -121,6 +154,28 @@ pub const INLINE_RECORD_MAX: usize = 16 + INLINE_RESULT_MAX;
 pub const RING_RECORD_MAX: usize = INLINE_RECORD_MAX;
 
 const _: () = assert!(RING_RECORD_MAX >= INLINE_RECORD_MAX);
+
+/// Maps a cancellation reason to its inline length-word sentinel, matching
+/// `gusset_take`'s shutdown classification.
+fn inline_cancel_tag(reason: crate::header::CancelReason) -> u64 {
+    match reason {
+        crate::header::CancelReason::Explicit => {
+            if super::is_shutting_down() {
+                INLINE_CANCEL_SHUTDOWN
+            } else {
+                INLINE_CANCEL_EXPLICIT
+            }
+        }
+        crate::header::CancelReason::DeadlineExceeded => INLINE_CANCEL_DEADLINE,
+    }
+}
+
+/// Builds a 16-byte inline cancel record (ticket word + cancel tag, no payload).
+fn inline_tag_record(buf: &mut [u8; RING_RECORD_MAX], ticket: u64, tag: u64) -> usize {
+    buf[..8].copy_from_slice(&(ticket | INLINE_RECORD_FLAG).to_ne_bytes());
+    buf[8..16].copy_from_slice(&tag.to_ne_bytes());
+    16
+}
 
 /// Builds an inline completion record into `buf`, returning its length.
 ///
@@ -162,17 +217,23 @@ fn fill_record(buf: &mut [u8; RING_RECORD_MAX], word0: u64, word1: u64, data: &[
 /// first and tickets are the fallback; only a pipe too small for tickets is an
 /// error. Elsewhere nothing can be grown, and every BSD-derived pipe holds at
 /// least 16 KiB, so records are allowed only while they fit there.
+///
+/// Linux never splits a write below `PIPE_BUF` across two of the pipe's pages
+/// (`page` bytes each), so a page holds only whole records and the rest of it
+/// is lost: 42 maximum-length records in 4 KiB. Tickets divide a page exactly,
+/// and a BSD pipe is one flat buffer, so those two are sized by bytes.
 pub(super) fn size_completion_pipe(
     pool_size: usize,
+    page: usize,
     can_grow: bool,
     grow: impl Fn(usize) -> Result<(), String>,
 ) -> Result<bool, String> {
-    let records = pool_size.saturating_mul(INLINE_RECORD_MAX);
     if !can_grow {
         grow(pool_size.saturating_mul(8))?;
-        return Ok(records <= 16 * 1024);
+        return Ok(pool_size.saturating_mul(INLINE_RECORD_MAX) <= 16 * 1024);
     }
-    if grow(records).is_ok() {
+    let pages = pool_size.div_ceil(page / INLINE_RECORD_MAX);
+    if grow(pages.saturating_mul(page)).is_ok() {
         return Ok(true);
     }
     grow(pool_size.saturating_mul(8))?;
@@ -193,21 +254,31 @@ impl Handle {
     }
 
     /// Hands a finished job's outcome to the reader (see [`Handle::complete_tracked`]).
-    #[cfg(test)]
-    pub(super) fn complete(&self, ticket: u64, result: JobResult, wants_inline: bool) {
+    #[cfg(all(test, not(loom)))]
+    pub(super) fn complete(
+        &self,
+        ticket: u64,
+        result: JobResult,
+        wants_inline: bool,
+        take_copy_out: bool,
+        log_ctx: &LogContext,
+    ) {
         let published = AtomicBool::new(false);
         let wants = InlineWants {
             result: wants_inline,
             error: false,
+            take_copy_out,
         };
-        self.complete_tracked(ticket, result, wants, None, &published);
+        self.complete_tracked(ticket, result, wants, None, log_ctx, &published);
     }
 
     /// Hands a finished job's outcome to the reader: in the ring if one is
     /// attached and has room, else through the pipe. A success or an engine
     /// error small enough, for a caller that asked for it inline, travels in
     /// the record and is never stored; anything else is stored for `take` and
-    /// announced by a bare ticket. Panics and cancellations are never inline.
+    /// announced by a bare ticket. Panics are never inline; cancellations
+    /// travel as 16-byte inline tag records when the caller opted into inline
+    /// completions.
     ///
     /// Sets `published` once the completion record has landed in the ring or
     /// pipe so panic guards know whether a fallback panic completion is needed.
@@ -224,6 +295,7 @@ impl Handle {
         result: JobResult,
         wants: InlineWants,
         telemetry: Option<ring::SlotTelemetry>,
+        log_ctx: &LogContext,
         published: &AtomicBool,
     ) {
         let ring = self.ring.get();
@@ -246,6 +318,10 @@ impl Handle {
             {
                 Some(inline_error_record(&mut record, ticket, err))
             }
+            JobResult::Cancelled(reason) if records && wants.result => {
+                let tag = inline_cancel_tag(reason);
+                Some(inline_tag_record(&mut record, ticket, tag))
+            }
             _ => None,
         };
         let (len, stored) = if let Some(len) = inline_len {
@@ -254,12 +330,18 @@ impl Handle {
             }
             (len, Some(result))
         } else {
-            lock_recover(&self.results).insert(ticket, result);
+            lock_recover(&self.results).insert(
+                ticket,
+                StoredResult {
+                    result,
+                    take_copy_out: wants.take_copy_out,
+                },
+            );
             record[..8].copy_from_slice(&ticket.to_ne_bytes());
             (8, None)
         };
         let Some(r) = ring else {
-            if self.publish_completion(ticket, &record[..len]) {
+            if self.publish_completion(ticket, &record[..len], log_ctx) {
                 published.store(true, Ordering::Release);
             }
             return;
@@ -271,7 +353,7 @@ impl Handle {
                 // If the pipe write fails (closed or hard error), record the
                 // failed wake in bits 1..31 of `waiting` so the Go reader does
                 // not leave `tokensOwed` permanently positive.
-                if !self.publish_completion(ticket, &0u64.to_ne_bytes()) {
+                if !self.publish_completion(ticket, &0u64.to_ne_bytes(), log_ctx) {
                     r.note_failed_wake();
                 }
             }
@@ -283,11 +365,17 @@ impl Handle {
         // Go side reports it as unavailable for that call.
         let landed = if len > 8 && (!self.inline_ok || len > INLINE_RECORD_MAX) {
             if let Some(res) = stored {
-                lock_recover(&self.results).insert(ticket, res);
+                lock_recover(&self.results).insert(
+                    ticket,
+                    StoredResult {
+                        result: res,
+                        take_copy_out: wants.take_copy_out,
+                    },
+                );
             }
-            self.publish_completion(ticket, &ticket.to_ne_bytes())
+            self.publish_completion(ticket, &ticket.to_ne_bytes(), log_ctx)
         } else {
-            self.publish_completion(ticket, &record[..len])
+            self.publish_completion(ticket, &record[..len], log_ctx)
         };
         // Counted only once the record is in the pipe. The reader polls,
         // rather than parks, while the counter is ahead of what it has read,
@@ -302,22 +390,27 @@ impl Handle {
     /// Writes a completion ticket (see [`write_completion`] for the retry rule).
     ///
     /// Returns whether the record reached the pipe.
-    fn publish_completion(&self, ticket: u64, record: &[u8]) -> bool {
-        match write_completion(
+    fn publish_completion(&self, ticket: u64, record: &[u8], log_ctx: &LogContext) -> bool {
+        match write_completion_with_ctx(
             &self.pipe_write_lock,
             &self.pipe_write_fd,
             &self.closed,
             ticket,
             record,
+            log_ctx,
         ) {
             Ok(()) => true,
             // Closing: the waiter is told "closed" by Go.
             Err(WriteEnd::Closed) => false,
             Err(WriteEnd::Failed(e)) => {
-                crate::ffi::log_event(&format!(
-                    "gusset: completion write failed for ticket {}: {}",
-                    ticket, e
-                ));
+                log_structured(
+                    LogLevel::Error,
+                    &format!(
+                        "gusset: completion write failed for ticket {}: {}",
+                        ticket, e
+                    ),
+                    log_ctx,
+                );
                 // EPIPE/EBADF: the reader is gone for good. Refuse new work
                 // instead of accepting jobs whose completions cannot be delivered.
                 self.poisoned.store(true, Ordering::Release);

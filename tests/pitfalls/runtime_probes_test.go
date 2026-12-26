@@ -3,12 +3,12 @@
 package pitfalls_test
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"strconv"
 	"strings"
@@ -240,8 +240,8 @@ func TestPitfall_AddCleanupProgressUnderLoweredGOMAXPROCS(t *testing.T) {
 //
 // When available (or required via GUSSET_REQUIRE_PROCMEM_PROFILE=1 on Go tip),
 // it verifies that allocating a Rust Buffer increases Stats().LiveBytes and
-// that pprof.Lookup("procmem") reports "Non-Go Memory" alongside Go heap
-// memory. On Go 1.27 (where procmem does not exist), it skips cleanly unless
+// that the anonymous non-Go memory in pprof.Lookup("procmem") grows with it,
+// alongside Go heap memory. On Go 1.27 (where procmem does not exist), it skips cleanly unless
 // GUSSET_REQUIRE_PROCMEM_PROFILE=1 is set.
 func TestPitfall_ProcmemProfileCorrelatesRustMemory(t *testing.T) {
 	prof := pprof.Lookup("procmem")
@@ -260,7 +260,10 @@ func TestPitfall_ProcmemProfileCorrelatesRustMemory(t *testing.T) {
 
 	beforeLive := livebytes.Quiesce(t)
 
-	const rustAlloc = 8 * 1024 * 1024 // 8 MiB
+	debug.FreeOSMemory()
+	before := readProcmem(t, prof)
+
+	const rustAlloc = 64 * 1024 * 1024 // 64 MiB
 	buf, err := h.NewBuffer(rustAlloc)
 	if err != nil {
 		t.Fatalf("NewBuffer(%d) failed: %v", rustAlloc, err)
@@ -285,21 +288,20 @@ func TestPitfall_ProcmemProfileCorrelatesRustMemory(t *testing.T) {
 			rustAlloc, beforeLive, during.LiveBytes)
 	}
 
-	var out bytes.Buffer
-	if err := prof.WriteTo(&out, 1); err != nil {
-		t.Fatalf("procmem WriteTo failed: %v", err)
-	}
+	after := readProcmem(t, prof)
 	runtime.KeepAlive(buf)
 	runtime.KeepAlive(goHeap)
 
-	text := out.String()
-	if !strings.Contains(text, "Non-Go Memory") {
-		t.Fatalf("procmem profile did not report \"Non-Go Memory\" alongside %d MiB Rust allocation:\n%s",
-			rustAlloc>>20, text)
+	// The profile estimates anonymous non-Go memory as anonymous RSS minus Go
+	// memory, so half the allocation leaves room for Go pages that are not
+	// resident.
+	if grew := after.nonGo - before.nonGo; grew < rustAlloc/2 {
+		t.Fatalf("anonymous non-Go memory grew by %d bytes (%d to %d) across a %d-byte Rust allocation",
+			grew, before.nonGo, after.nonGo, rustAlloc)
 	}
-	if !strings.Contains(strings.ToLower(text), "heap") {
-		t.Fatalf("procmem profile did not report Go heap memory alongside Non-Go Memory:\n%s", text)
+	if after.goMem < int64(len(goHeap)) {
+		t.Fatalf("procmem reports %d bytes of Go memory; want at least the live %d-byte slice", after.goMem, len(goHeap))
 	}
-	t.Logf("procmem profile reported Non-Go Memory alongside Go heap memory (Rust LiveBytes delta=%d)",
-		during.LiveBytes-beforeLive)
+	t.Logf("procmem: non-Go %d -> %d, Go %d; Rust LiveBytes delta %d",
+		before.nonGo, after.nonGo, after.goMem, during.LiveBytes-beforeLive)
 }

@@ -31,6 +31,7 @@ import (
 
 	"github.com/bharathvbcr/gusset/internal/callctx"
 	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/gusset/internal/traceextract"
 )
 
 // Re-exported error types and sentinels for errors.Is matching.
@@ -455,14 +456,14 @@ func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context {
 // context's trace carrier and opcode. The timeout is left for stampTimeout.
 //
 // It runs before submit takes a pool permit, because the carrier is caller
-// code. A panic is recovered into an error (readTraceCarrier), but
+// code. A panic is recovered into an error (traceextract.Extract), but
 // runtime.Goexit — t.Fatal or t.FailNow in a test carrier — cannot be
 // recovered: it unwound through submit with the permit taken, and the permit
 // was gone for the life of the handle (I4). Out here nothing is held yet.
 //
 // An opcode that does not fit in the header's u32 is an error. Narrowing it
 // used to store the low 32 bits, and `1<<32` became 0 — the diagnostic engine.
-func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, allowedOpcodes []uint32) (ffi.CallHeader, error) {
+func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, allowedOpcodes []uint32, extractor func(context.Context) ([16]byte, [8]byte, bool)) (ffi.CallHeader, error) {
 	header := ffi.CallHeader{
 		Flags:    flags,
 		Reserved: defaultOpcode,
@@ -472,10 +473,14 @@ func callHeaderIDs(ctx context.Context, flags uint32, defaultOpcode uint32, allo
 		return header, nil
 	}
 
-	if sc, ok := ctx.Value(SpanContextKey).(TraceCarrier); ok && sc != nil {
-		if err := readTraceCarrier(sc, &header); err != nil {
-			return header, err
-		}
+	tid, sid, traceFlags, ok, err := traceextract.Extract(ctx, extractor, SpanContextKey)
+	if err != nil {
+		return header, err
+	}
+	if ok {
+		header.TraceID = tid
+		header.SpanID = sid
+		header.Flags = (header.Flags &^ ffi.FlagTraceFlagsMask) | (uint32(traceFlags) << ffi.FlagTraceFlagsShift)
 	}
 
 	if opVal := ctx.Value(OpcodeContextKey); opVal != nil {
@@ -508,27 +513,6 @@ func opcodeAllowed(allowed []uint32, op uint32) bool {
 // is not handed to Rust as time the job may still run (R9, I3).
 func stampTimeout(ctx context.Context, header *ffi.CallHeader) {
 	header.TimeoutNS = callctx.RelativeTimeoutNS(ctx)
-}
-
-// readTraceCarrier copies the carrier's ids into the header, turning a panic in
-// its methods into an error.
-//
-// `sc != nil` is true for an interface holding a typed-nil pointer, so a
-// (*T)(nil) stored under SpanContextKey reached TraceID() on a nil receiver and
-// panicked on the caller's goroutine — after submit had taken a pool permit,
-// which a caller that recovered then never got back (I4). A nil check through
-// reflect would refuse carriers whose methods are nil-safe; recovering keeps
-// those working and costs nothing unless a carrier is present. The defer is
-// open-coded, so the hot path stays allocation-free.
-func readTraceCarrier(sc TraceCarrier, header *ffi.CallHeader) error {
-	tid, sid, flags, err := callctx.ReadTraceCarrier(sc)
-	if err != nil {
-		return err
-	}
-	header.TraceID = tid
-	header.SpanID = sid
-	header.Flags = (header.Flags &^ ffi.FlagTraceFlagsMask) | (uint32(flags) << ffi.FlagTraceFlagsShift)
-	return nil
 }
 
 func opcodeFromContext(opVal any) (uint32, error) {

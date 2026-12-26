@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`Handle.CallBytes` takes a `[]byte` up to `MaxBufferBytes`, and `Call` now does too.** Over 4 KiB both copy the input into a temporary Rust buffer charged to `WithBufferBudget`. `Submit` still returns `ErrInputTooLarge`.
+- **`Buffer.View` lends the bytes to a function, and `Buffer.Seal` makes a buffer read-only; writing or viewing a sealed buffer returns `ErrBufferSealed`.** `Seal` waits for a callback already running on the buffer, so do not call it from inside one. Submitting a buffer also stops `View`, but not `Write`: once the job ends, the buffer can be written and submitted again. `Buffer.Bytes` is deprecated in favour of `View`.
+- **`WithSpinPolicy` chooses how a handle waits: `SpinBalanced` (default, unchanged), `SpinLowCPU` (park at once, for CPU quotas and shared hosts) or `SpinLowLatency`.**
+- **`WithTraceExtractor` supplies trace and span ids from a context without a tracing dependency.** Calls whose ids it supplies are marked unsampled, whatever carrier the context holds. To send the sampled bit, have it return false and use a `TraceFlagsCarrier`.
+- **`LogDrainer` (`NewLogDrainer`) forwards the Rust log to a `slog.Handler`.**
+- **TLA+ models of ring wake tokens, submit backpressure and handle poisoning run in CI with the Kani proofs (`make check-formal`).**
+
 ### ABI version 3
 
 A Go binary and a Rust archive must both be built from this version; `init()` refuses a mixed pair.
@@ -11,9 +20,13 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **A ring slot's record moved from byte 8 to byte 32 (`GUSSET_RING_SLOT_OFF_RECORD`).** A C host that reads the ring must recompile, and should check the slot stride at `GUSSET_RING_OFF_SLOT_BYTES`.
 - **An engine can return a typed error: `JobError { domain_code, message }` through `register_typed_engine` or `set_typed_engine_handler`, read in Go as `Error.DomainCode`.** `register_engine` and `set_engine_handler` are unchanged and report code 0.
 - **`WithCallObserver` reports each call's timings (`CallStats`): time queued and time running in Rust, time waiting to be admitted, the worker, the outcome and the handle's gauges.** Flag bit 2, `GUSSET_FLAG_TELEMETRY`, carries the request, and the worker writes its part into the completion ring slot. Without an observer the flag is clear, and no clock is read or slot field written for it.
-- **An engine error whose message is at most 48 bytes arrives inside the completion record, with its domain code, and no longer costs a `gusset_take`.** Flag bit 3, `GUSSET_FLAG_INLINE_ERROR`, asks for it and Go always sets it. Longer errors, panics and cancellations are delivered as before, and the Go error reads the same either way. A C host that leaves the bit clear sees no change.
+- **An engine error whose message is at most 80 bytes arrives inside the completion record, with its domain code, and no longer costs a `gusset_take`.** Flag bit 3, `GUSSET_FLAG_INLINE_ERROR`, asks for it and Go always sets it. Longer errors and panics are delivered as before, and the Go error reads the same either way. A C host that leaves the bit clear sees no change.
 - **An engine can report device memory through `set_external_memory_hook`; Go reads it as `AllocStats.DeviceLiveBytes` and `UnifiedDeviceBytes`.** `AdviseMemoryLimit` and `AdviseMemoryLimitWithExtra` take the unified part off Go's limit. Without a hook both fields are 0 and the limits are unchanged. `host_live_bytes()` reads the Rust heap alone, for allocator wrappers.
 - **`errors.Is` matches `ErrShutdown`, `context.Canceled` and `context.DeadlineExceeded` by `FfiStatus.kind`, not by message text.** An engine error that copies the runtime's wording no longer matches them, and neither does a `gusset.Error` built by hand with that text.
+
+- **A cancelled job arrives as a 16-byte record with no payload and needs no `gusset_take`.** This applies when `GUSSET_FLAG_INLINE_COMPLETION` is set, which Go always does. Word 1 is `GUSSET_INLINE_CANCEL_EXPLICIT`, `_DEADLINE` or `_SHUTDOWN`. A C host that sets the flag must handle these values.
+- **The inline limit for results and error messages (`GUSSET_INLINE_RESULT_MAX`) is 80 bytes, up from 48, and the largest record is 96 bytes.**
+- **`GUSSET_FLAG_TAKE_COPY_OUT` (32) lets `gusset_take` copy a small result into the caller's memory, which saves the `gusset_buf_free` call.** Go sets it. A host that leaves it clear sees no change.
 
 ### Fixed
 
@@ -22,10 +35,14 @@ A Go binary and a Rust archive must both be built from this version; `init()` re
 - **`NewBuffer` latches the poisoned state when the allocation panics in Rust (`buffer.go`), and poison learned by a large-input `Call` or by `Cancel` wakes parked submitters (`submit.go`, `wait.go`).**
 - **A worker panic before a completion is published now delivers a panic result instead of leaving the waiter without one (`crates/gusset/src/pool/worker.rs`, `completion.rs`).**
 - **A wake token whose pipe write failed is counted in bits 1..31 of the ring's `waiting` word, so the reader stops polling for it (`ring.rs`, `ticket_reader.go`, `internal/ffi/gusset.h`).**
+- **The completion pipe is sized in whole pages of inline records.** Linux does not split a small write across two pipe pages, so a pool near a page boundary could find its pipe full and delay a completion until the reader caught up.
+- **`tools/loadgen` reports a failed read of `/proc` or `top` instead of using a truncated one as a measurement.**
 - **Rust buffers are freed when `Take` or `BufAlloc` refuses the pointer or length it was given (`internal/ffi/ffi.go`).**
 
 ### Changed
 
+- **Most lines from `DrainLogs` are now JSON objects (`ts_ns`, `level`, `msg`, and the trace, handle, opcode and ticket when known).** A few are still plain text. A program that parses the old text must be updated.
+- **The isolate protocol is binary (version 2), and a supervised worker is judged by heartbeats on its own control pipes (`internal/isolate`, `DECISIONS.md` 2026-12-26).** `Proc` and `Supervisor` take up to 4 MiB of `[]byte` by default. A worker is retired when a heartbeat goes unanswered for `StallTimeout`, when a job runs on that long after its caller's context ended, or when cancelled jobs hold every permit and nothing is answered. A discarded job never counts. `AllocStats` returns the worker's figures within about 200 ms, or the last ones it has.
 - **A completion ring that fails validation stops the reader with an error; it used to be ignored in favour of the pipe (`ticket_reader.go`, `drain.go`, `internal/ffi/ffi.go`).** `Open` also refuses a ring with a nil pointer or a capacity that is not a power of two.
 
 ## [0.1.0] - 2026-12-13

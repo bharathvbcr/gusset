@@ -7,7 +7,7 @@
 | ID | Title | Scope | State | Entry |
 |---|---|---|---|---|
 | `001` | In-Process Go-Rust Runtime Contract | Panic firewall, poisoned handles, 17-export C ABI and its drift checks, bounded pool, deadlines and cancellation, allocator accounting, adoption and CI enforcement tooling | Shipped; three exit-criteria or publication tasks open | [`001-in-process-runtime-contract/spec.md`](001-in-process-runtime-contract/spec.md) |
-| `002` | Out-of-Process Crash Isolation | `internal/isolate` worker protocol and supervisor (spike), plus the specified `gusset-ipc` daemon | Internal spike implemented; heartbeats, Buffer carrier, shared-memory transport and the Phase 4 exit demonstration open | [`002-out-of-process-isolation/spec.md`](002-out-of-process-isolation/spec.md) |
+| `002` | Out-of-Process Crash Isolation | `internal/isolate` worker protocol and supervisor (spike), plus the specified `gusset-ipc` daemon | Internal spike implemented, with heartbeats; detecting a thread stuck on a job nobody cancelled (T-010), Buffer carrier, shared-memory transport and the Phase 4 exit demonstration open | [`002-out-of-process-isolation/spec.md`](002-out-of-process-isolation/spec.md) |
 
 ## Validation
 

@@ -29,10 +29,16 @@ type Buffer struct {
 	state *handleState
 	data  []byte
 	freed atomic.Bool
+	// sealed stops View. Submit sets it before the engine answers, so it is
+	// also set after a refused Submit.
+	sealed atomic.Bool
 	// inFlight guards the brief window between entering ffi.Submit and
 	// publishing the ticket in handleState.inFlightIDs. Placed after freed so
 	// it fits in the existing alignment padding without growing Buffer.
 	inFlight atomic.Int32
+	// readOnly is set by an explicit Seal only, and stops Write as well as
+	// View. Guarded by mu; it fits in the same padding.
+	readOnly bool
 	cleanup  runtime.Cleanup
 	// owner keeps the Handle reachable for as long as this Buffer is. The
 	// Handle's AddCleanup closes it when it becomes unreachable, and closing
@@ -49,6 +55,11 @@ type Buffer struct {
 // ErrBufferBudget is returned by NewBuffer when the handle's live
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
+
+// ErrBufferSealed is returned by Buffer.Write once Buffer.Seal has been called,
+// and by Buffer.View once Buffer.Seal has been called or the buffer has been
+// submitted. Submitting alone does not make Write return it.
+var ErrBufferSealed = errors.New("gusset: buffer is sealed and cannot be mutated")
 
 // ErrBufferInFlight is returned by Buffer.Write when a job submitted with this
 // buffer as input is still in flight.
@@ -279,9 +290,12 @@ func (s *handleState) bufFree(id uint64) error {
 // an engine that validates its input and then re-reads it can act on bytes it
 // never validated. Reading is always fine.
 //
-// Deprecated: Use [Buffer.Read] and [Buffer.Write], which hold cgoMu.RLock and
-// the buffer lock across the callback and keep the *Buffer alive so Handle.Close
-// cannot free Rust memory mid-access.
+// Deprecated: Bytes releases internal locks before returning a slice backed by
+// Rust memory, so a concurrent Handle.Close or Free can unmap the backing
+// memory while the slice is still in use. Use [Buffer.Read], [Buffer.Write], or
+// [Buffer.View], which hold cgoMu.RLock and the buffer lock across the callback
+// and keep the *Buffer alive, or [Handle.Call] / [Handle.CallBytes] for
+// arbitrary-size byte-slice calls without managing a Buffer directly.
 func (b *Buffer) Bytes() []byte {
 	if b == nil || b.state == nil {
 		return nil
@@ -310,6 +324,72 @@ func (b *Buffer) Bytes() []byte {
 	return b.data
 }
 
+// Seal permanently marks the buffer as read-only for the rest of its lifetime:
+// every later [Buffer.Write] and [Buffer.View] returns [ErrBufferSealed]. A
+// sealed buffer may still be read with [Buffer.Read] and submitted repeatedly
+// as input.
+//
+// Submit and CallBuffer also stop [Buffer.View], from the moment they hand the
+// buffer to the engine, even if the engine then refuses the job. They do not
+// stop [Buffer.Write], which refuses only while such a job is in flight, so a
+// buffer that was never explicitly sealed can be refilled and submitted again.
+//
+// Seal waits for a Read, Write or View callback already running on b: once it
+// returns, no Write or View callback is running and none will start. Do not
+// call it from inside such a callback, which would deadlock.
+func (b *Buffer) Seal() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.readOnly = true
+	b.mu.Unlock()
+}
+
+// View invokes fn with the buffer's backing slice while holding the handle's
+// cgo read lock (for Rust-owned buffers) and the buffer lock, and keeps b
+// reachable across fn. This prevents a concurrent Handle.Close or Buffer.Free
+// from unmapping the backing memory while fn executes.
+//
+// Returns [ErrNilBuffer] on a nil receiver, an error matching [ErrBadArg] if fn
+// is nil, [ErrClosed] if the parent handle is closed, an error if the buffer
+// has been freed, or [ErrBufferSealed] if the buffer has been sealed or
+// submitted (see [Buffer.Seal]).
+//
+// Do not retain the slice passed to fn after fn returns, and do not call
+// Buffer.Free, Buffer.Seal, Buffer.View, or Handle.Close from inside fn.
+func (b *Buffer) View(fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "buffer view callback is nil"}
+	}
+	defer runtime.KeepAlive(b)
+
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		return errors.New("gusset: buffer is freed")
+	}
+	if b.readOnly || b.sealed.Load() {
+		return ErrBufferSealed
+	}
+	return fn(b.data)
+}
+
 // Read invokes fn with a read-only view of the buffer's bytes while holding
 // cgoMu.RLock (for Rust-backed buffers) and the buffer lock, keeping b alive
 // for the duration of fn so Handle.Close cannot free the backing memory
@@ -317,9 +397,9 @@ func (b *Buffer) Bytes() []byte {
 // buffer is in flight because Rust workers only read input buffers as &[u8].
 //
 // Callbacks must not retain the slice after returning and must not call
-// b.Free(), Handle.Close(), or nested b.Read/b.Write on the same buffer, as
-// b.mu and cgoMu.RLock are held for the callback duration and doing so will
-// deadlock.
+// b.Free(), b.Seal(), Handle.Close(), or nested b.Read/b.Write on the same
+// buffer, as b.mu and cgoMu.RLock are held for the callback duration and doing
+// so will deadlock.
 func (b *Buffer) Read(fn func([]byte) error) error {
 	if b == nil {
 		return ErrNilBuffer
@@ -351,13 +431,14 @@ func (b *Buffer) Read(fn func([]byte) error) error {
 // Write invokes fn with a mutable view of the buffer's bytes while holding
 // cgoMu.RLock (for Rust-backed buffers) and the buffer lock, keeping b alive
 // for the duration of fn so Handle.Close cannot free the backing memory
-// mid-write. Returns [ErrBufferInFlight] if any job submitted with this buffer
-// as input is still in flight.
+// mid-write. Returns [ErrBufferSealed] if [Buffer.Seal] was called, and
+// [ErrBufferInFlight] if any job submitted with this buffer as input is still
+// in flight; once those jobs end the buffer can be written and submitted again.
 //
 // Callbacks must not retain the slice after returning and must not call
-// b.Free(), Handle.Close(), or nested b.Read/b.Write on the same buffer, as
-// b.mu and cgoMu.RLock are held for the callback duration and doing so will
-// deadlock.
+// b.Free(), b.Seal(), Handle.Close(), or nested b.Read/b.Write on the same
+// buffer, as b.mu and cgoMu.RLock are held for the callback duration and doing
+// so will deadlock.
 func (b *Buffer) Write(fn func([]byte) error) error {
 	if b == nil {
 		return ErrNilBuffer
@@ -381,6 +462,9 @@ func (b *Buffer) Write(fn func([]byte) error) error {
 	}
 	if b.freed.Load() {
 		return errors.New("gusset: buffer is freed")
+	}
+	if b.readOnly {
+		return ErrBufferSealed
 	}
 	if b.inFlight.Load() > 0 || (b.id != 0 && b.state.isBufInFlight(b.id)) {
 		return ErrBufferInFlight

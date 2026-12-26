@@ -94,7 +94,7 @@ func TestRingReaderTakesOverflowFromThePipe(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rec.Ticket != tk || !rec.Inline || !bytes.Equal(rec.Data, []byte{0, byte(i)}) {
+		if rec.Ticket != tk || !rec.Inline || rec.CancelTag != 0 || !bytes.Equal(rec.Data, []byte{0, byte(i)}) {
 			t.Fatalf("completion %d: got (%+v), want (%d, [0 %d], true)", i, rec, tk, i)
 		}
 	}
@@ -185,7 +185,7 @@ func TestPipeOnlyAndRingTransportsAgree(t *testing.T) {
 			go func(g int) {
 				defer wg.Done()
 				for i := range 300 {
-					n := 1 + (g*31+i)%80 // both sides of the 48-byte inline limit
+					n := 1 + (g*31+i)%112 // both sides of the 80-byte inline limit
 					in := bytes.Repeat([]byte{byte(g + 1)}, n)
 					in[0] = 0
 					out, err := h.Call(ctx, in)

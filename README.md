@@ -153,7 +153,7 @@ sequenceDiagram
         Note over Pool: Runs under catch_unwind (I2) with explicit 8 MiB stack (I5)
         Pool->>Pool: ctx.check() (timeout & cancel flag)
         Pool->>Pool: Execute registered engine
-        Pool->>Ring: Publish completion record (inline when the success or error message is ≤ 48 bytes)
+        Pool->>Ring: Publish completion record (inline when the success or error message is ≤ 80 bytes)
         opt Reader has parked
             Pool->>Pipe: Write one wake token (8 zero bytes)
         end
@@ -309,13 +309,16 @@ Gusset exports strictly 17 C ABI functions from `libgusset.a` (enforced by `test
 - `gusset_buf_alloc(handle, len, out_id, out_ptr, status)`: Allocates 64-byte aligned Rust buffer.
 - `gusset_buf_free(handle, id, status)`: Frees Rust-owned buffer.
 
-### 13 Go Public Entry Points
+### 16 Go Public Entry Points
 - `gusset.Open(opts ...Option) (*Handle, error)`
 - `(*Handle).Close() error` — cancels, then **joins** the pool for at most 30 seconds. An engine that honours cancellation exits and `Close` returns `nil`. If a worker is still inside an engine call at the deadline, `Close` returns an error instead of wedging the caller, and a background thread keeps the Rust pool allocated until that worker exits, so the error is not permission to treat the engine's memory as freed. A second `Close` waits for the first. See `gusset.Shutdown` for the process-wide, budgeted drain.
+- `(*Handle).CloseContext(ctx context.Context) error` — `Close`, bounded by the caller's context.
 - `(*Handle).Call(ctx context.Context, in []byte) ([]byte, error)`
-- `(*Handle).CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)` — the zero-copy round trip. `Call` refuses `[]byte` over 4 KiB, so the payloads zero-copy is for are the ones it cannot carry.
+- `(*Handle).CallBytes(ctx context.Context, in []byte) ([]byte, error)` — the same as `Call`, which also takes input up to `MaxBufferBytes`. Over 4 KiB both copy the input into a temporary Rust buffer, charged to `WithBufferBudget`, and free it before returning.
+- `(*Handle).CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)` — the zero-copy round trip. `Call` copies a `[]byte` over 4 KiB into a temporary buffer each time.
 - `(*Handle).Submit(ctx context.Context, in any) (uint64, error)`
 - `(*Handle).Wait(ctx context.Context, ticket uint64) ([]byte, error)` (and `WaitBuffer` for zero-copy egress)
+- `(*Handle).Cancel(ticket uint64) error` — asks the engine to stop a ticket's work and leaves the ticket live, so it still has to be waited or discarded.
 - `(*Handle).Discard(ticket uint64) error` — gives up a ticket's result without waiting. A result nobody collects is otherwise kept, as Rust memory the Go GC cannot see when it is over 4 KiB, until `Close`. Discard frees a stored result at once and a running job's result when it lands; it does not cancel the work.
 - `(*Handle).NewBuffer(n int) (*Buffer, error)` (with `(*Buffer).Free() error`)
 - `gusset.Shutdown(drain time.Duration) error` — process-wide, one-way, budgeted drain. Returns non-nil when work was still in flight at the deadline rather than reporting a success the caller cannot rely on.
@@ -324,7 +327,7 @@ Gusset exports strictly 17 C ABI functions from `libgusset.a` (enforced by `test
 - `gusset.Threads() int64`
 - `gusset.DrainLogs(buf []byte) int`
 
-Options (not entry points): `WithPoolSize`, `WithDiagnosticEngine`, `WithOpcode` (or `ContextWithOpcode` per call; any integer kind is accepted), and `WithBufferBudget`, which caps live `NewBuffer` bytes per handle (a negative budget is refused by `Open`; 0 means unlimited) so a missing `Free` becomes `ErrBufferBudget` instead of an OOM the Go GC cannot see coming. `WithCallObserver` hands a callback one `CallStats` per completed call: time queued and time running in Rust, time waiting to be admitted, the outcome and the handle's gauges. Errors to match with `errors.Is`: `ErrClosed` (any call after `Close`, and a waiter whose ticket `Close` or the completion reader ended; the texts "gusset: handle is closed" and "gusset: handle closed" are unchanged), `ErrPanic`, `ErrPoisoned`, `ErrUnknownTicket`, `ErrTicketBusy`, `ErrBufferBudget`, `ErrShutdown` (work cancelled by or refused after `Shutdown`, distinct from `context.Canceled`) and `ErrShutdownIncomplete` (drain budget expired).
+Options (not entry points): `WithPoolSize`, `WithDiagnosticEngine`, `WithOpcode` (or `ContextWithOpcode` per call; any integer kind is accepted), and `WithBufferBudget`, which caps live `NewBuffer` bytes per handle (a negative budget is refused by `Open`; 0 means unlimited) so a missing `Free` becomes `ErrBufferBudget` instead of an OOM the Go GC cannot see coming. `WithSpinPolicy` chooses between polling and parking (`SpinBalanced`, `SpinLowCPU`, `SpinLowLatency`; `docs/choosing.md`). `WithTraceExtractor` takes trace and span ids from a context without importing a tracing library. `WithCallObserver` hands a callback one `CallStats` per completed call: time queued and time running in Rust, time waiting to be admitted, the outcome and the handle's gauges. Errors to match with `errors.Is`: `ErrClosed` (any call after `Close`, and a waiter whose ticket `Close` or the completion reader ended; the texts "gusset: handle is closed" and "gusset: handle closed" are unchanged), `ErrPanic`, `ErrPoisoned`, `ErrUnknownTicket`, `ErrTicketBusy`, `ErrBufferBudget`, `ErrShutdown` (work cancelled by or refused after `Shutdown`, distinct from `context.Canceled`) and `ErrShutdownIncomplete` (drain budget expired).
 
 A context deadline bounds **the caller**, not the work. `Call` and `Wait` return
 `ctx.Err()` when the context expires, whatever the engine is doing; the pool

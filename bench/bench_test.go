@@ -1,14 +1,25 @@
 //lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
 package bench_test
 
+//lint:file-ignore SA1019 exercises deprecated Buffer.Bytes for backward compatibility
+
 import (
 	"bytes"
 	"context"
 	"fmt"
+	"syscall"
 	"testing"
 
 	"github.com/bharathvbcr/gusset"
 )
+
+func cpuTimeNS() int64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0
+	}
+	return ru.Utime.Nano() + ru.Stime.Nano()
+}
 
 func verifyNoopEcho(res []byte) error {
 	if len(res) != 1 || res[0] != 0 {
@@ -72,6 +83,7 @@ func BenchmarkGussetCallNoop(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		res, err := h.Call(ctx, payload)
@@ -82,6 +94,8 @@ func BenchmarkGussetCallNoop(b *testing.B) {
 			b.Fatalf("Call parity mismatch: %v", verifyNoopEcho(res))
 		}
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkGussetCallParallel(b *testing.B) {
@@ -96,6 +110,7 @@ func BenchmarkGussetCallParallel(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
@@ -110,6 +125,8 @@ func BenchmarkGussetCallParallel(b *testing.B) {
 			}
 		}
 	})
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkGussetSubmitWait(b *testing.B) {
@@ -124,6 +141,7 @@ func BenchmarkGussetSubmitWait(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, payload)
@@ -138,6 +156,8 @@ func BenchmarkGussetSubmitWait(b *testing.B) {
 			b.Fatalf("Wait parity mismatch: %v", verifyNoopEcho(res))
 		}
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkGussetBufferLarge(b *testing.B) {
@@ -182,6 +202,7 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, buf)
@@ -196,6 +217,8 @@ func BenchmarkGussetBufferLarge(b *testing.B) {
 			b.Fatalf("Wait parity mismatch: %v", verifyLargeEcho(res, bufSize))
 		}
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
@@ -241,6 +264,7 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		ticket, err := h.Submit(ctx, buf)
@@ -261,6 +285,8 @@ func BenchmarkGussetBufferLargeZeroCopy(b *testing.B) {
 			b.Fatalf("Free failed: %v", err)
 		}
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }
 
 func BenchmarkChannelHop(b *testing.B) {
@@ -274,10 +300,13 @@ func BenchmarkChannelHop(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
+	startCPU := cpuTimeNS()
 
 	for i := 0; i < b.N; i++ {
 		ch <- uint64(i)
 	}
 	close(ch)
 	<-done
+	b.StopTimer()
+	b.ReportMetric(float64(cpuTimeNS()-startCPU)/float64(b.N), "cpu-ns/op")
 }

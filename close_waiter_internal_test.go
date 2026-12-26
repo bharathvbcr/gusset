@@ -112,7 +112,7 @@ func TestClose_ReleasesALiveContextWaiterWithErrClosed(t *testing.T) {
 				var ticket uint64
 				var inputBuf *Buffer
 				if payloadKind == "inline" {
-					// Mode 9, 50 ms non-cooperative, returns 2 bytes (<= 48 B inline).
+					// Mode 9, 50 ms non-cooperative, returns 2 bytes (<= 80 B inline).
 					ticket, err = h.Submit(live, []byte{9, 5})
 				} else {
 					// Mode 9, 50 ms non-cooperative, echoes 8190 bytes (> 4 KiB large).
