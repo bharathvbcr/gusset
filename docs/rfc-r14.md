@@ -200,11 +200,9 @@ and verifies `ET_DYN`, no `PT_INTERP`, and no `DT_TEXTREL`.
 In CI (`.github/workflows/matrix.yml`), the `r14` job runs a parallel
 `(os, linker)` matrix across GNU `ld`, system `ld.lld`, and `rust-lld` on
 Linux x86-64, GNU `ld` and `ld.lld` on Linux arm64, and `ld64` on macOS arm64
-plus x86-64 (Rosetta). The `r14-musl` job runs on Alpine with Go 1.27.4+
-(pinned Go 1.27.5) across parallel legs for `stable` with GNU `ld`, `stable`
-with `ld.lld`, and a dedicated Rust 1.102 musl `static-pie` leg. Every leg
-fails on any skipped `internal/ltostrip`/`tools/gussetseal` test or `SKIPPED`
-harness scenario.
+plus x86-64 (Rosetta). The `r14-musl` job runs on Alpine x86-64 and arm64 with
+Go 1.27.4+ (pinned Go 1.27.5). Every leg fails on any skipped
+`internal/ltostrip`/`tools/gussetseal` test or `SKIPPED` harness scenario.
 
 ## 5. What a sealed engine shares, and what it does not
 
@@ -213,7 +211,7 @@ harness scenario.
 | Panic runtime, payloads, `catch_unwind` | ✅ | | concurrent panics in all three archives |
 | Panic hook (`set_hook`) | ✅ | | B's exact hook count; the nolto naive link breaks it |
 | Personality routine | ✅ (local, plus a renamed `DW.ref` group on ELF) | | nocomdat control |
-| Unwinder (`_Unwind_*`) | on musl ✅ (std bundles libunwind, and the seal localizes it) | on glibc and darwin ✅ (libgcc_s / libSystem, language-agnostic, finds FDEs by PC) | musl and glibc legs |
+| Unwinder (`_Unwind_*`) | on musl ✅ under default `+crt-static` / Rust 1.102 `static-pie` (std bundles static `libunwind` as PIC objects, and the seal localizes it) | on glibc, darwin, and musl with `-C target-feature=-crt-static` ✅ (system unwinder, language-agnostic, finds FDEs by PC) | `r14`, `r14-musl`, and `musl-beta` legs |
 | `#[global_allocator]` | ✅ | | allocator check: B's 64 MiB invisible to A and Gusset |
 | `thread_local!`, std's panic count | ✅ | | thread-local check: 200 alternating panics on one OS thread |
 | libc heap, pthreads, signal dispositions, fds | | ✅ | the system's |
