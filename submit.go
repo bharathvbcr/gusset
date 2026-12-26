@@ -101,6 +101,25 @@ func (s *handleState) callSpill(ctx context.Context, in []byte) ([]byte, error) 
 	return res, err
 }
 
+// CallBytes executes a unit of work synchronously for a byte slice of any
+// supported size (up to [MaxBufferBytes]).
+//
+// Inputs up to 4 KiB travel inline without allocating a Rust buffer. Larger
+// inputs allocate a temporary Rust-owned buffer (charging [WithBufferBudget]),
+// copy in under the handle's cgo read lock, submit by buffer ID, wait for
+// completion, and free the temporary buffer before returning.
+func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error) {
+	if h == nil || h.state == nil {
+		return nil, ErrNilHandle
+	}
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	res, err := h.state.call(ctx, in)
+	runtime.KeepAlive(h)
+	return res, err
+}
+
 // CallBuffer is Call for a Rust-owned input buffer, returning an output buffer:
 // the whole zero-copy round trip in one call. The output is Rust-owned when it
 // is over 4 KiB or is the engine's own buffer, and 64-byte aligned Go memory
@@ -263,6 +282,10 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 		}
 	}
 
+	return s.submitPrepared(ctx, rawInput, bufferID, buf)
+}
+
+func (s *handleState) submitPrepared(ctx context.Context, rawInput []byte, bufferID uint64, buf *Buffer) (uint64, error) {
 	// Trace carrier and opcode before the permit: the carrier is caller code,
 	// and a Goexit inside it cannot be recovered (see callHeaderIDs).
 	header, err := callHeaderIDs(ctx, s.callFlags, s.defaultOpcode, s.allowedOpcodes)
@@ -390,8 +413,11 @@ func (s *handleState) submitInput(ctx context.Context, raw []byte, buf *Buffer, 
 		<-s.sem
 		return 0, errHandlePoisoned
 	}
-	if buf != nil && bufferID != 0 {
-		buf.inFlight.Add(1)
+	if buf != nil {
+		buf.sealed.Store(true)
+		if bufferID != 0 {
+			buf.inFlight.Add(1)
+		}
 	}
 	ticket, err := ffi.Submit(s.ptr, header, rawInput, bufferID)
 	if err != nil {

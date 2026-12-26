@@ -24,11 +24,12 @@ type Buffer struct {
 	// mu covers freed and data together. Free writes both; Bytes reads both.
 	// An atomic on freed alone still races the slice header: Bytes can load
 	// freed==false and then read data while Free nils it.
-	mu    sync.Mutex
-	id    uint64
-	state *handleState
-	data  []byte
-	freed atomic.Bool
+	mu     sync.Mutex
+	id     uint64
+	state  *handleState
+	data   []byte
+	freed  atomic.Bool
+	sealed atomic.Bool
 	// inFlight guards the brief window between entering ffi.Submit and
 	// publishing the ticket in handleState.inFlightIDs. Placed after freed so
 	// it fits in the existing alignment padding without growing Buffer.
@@ -49,6 +50,10 @@ type Buffer struct {
 // ErrBufferBudget is returned by NewBuffer when the handle's live
 // caller-allocated buffers would exceed WithBufferBudget.
 var ErrBufferBudget = errors.New("gusset: handle buffer budget exhausted; Free buffers before allocating more")
+
+// ErrBufferSealed is returned by Buffer.View when the buffer has been sealed
+// explicitly via Buffer.Seal or automatically upon submission.
+var ErrBufferSealed = errors.New("gusset: buffer is sealed and cannot be mutated")
 
 // ErrBufferInFlight is returned by Buffer.Write when a job submitted with this
 // buffer as input is still in flight.
@@ -279,9 +284,12 @@ func (s *handleState) bufFree(id uint64) error {
 // an engine that validates its input and then re-reads it can act on bytes it
 // never validated. Reading is always fine.
 //
-// Deprecated: Use [Buffer.Read] and [Buffer.Write], which hold cgoMu.RLock and
-// the buffer lock across the callback and keep the *Buffer alive so Handle.Close
-// cannot free Rust memory mid-access.
+// Deprecated: Bytes releases internal locks before returning a slice backed by
+// Rust memory, so a concurrent Handle.Close or Free can unmap the backing
+// memory while the slice is still in use. Use [Buffer.Read], [Buffer.Write], or
+// [Buffer.View], which hold cgoMu.RLock and the buffer lock across the callback
+// and keep the *Buffer alive, or [Handle.Call] / [Handle.CallBytes] for
+// arbitrary-size byte-slice calls without managing a Buffer directly.
 func (b *Buffer) Bytes() []byte {
 	if b == nil || b.state == nil {
 		return nil
@@ -308,6 +316,61 @@ func (b *Buffer) Bytes() []byte {
 		return nil
 	}
 	return b.data
+}
+
+// Seal permanently marks the buffer as read-only for the rest of its lifetime.
+// Once sealed (either explicitly via Seal or automatically when accepted by
+// Submit or CallBuffer), subsequent calls to [Buffer.View] return
+// [ErrBufferSealed], preventing writes to memory that a Rust worker may be
+// reading. A sealed buffer may still be submitted repeatedly as read-only input.
+func (b *Buffer) Seal() {
+	if b == nil {
+		return
+	}
+	b.sealed.Store(true)
+}
+
+// View invokes fn with the buffer's backing slice while holding the handle's
+// cgo read lock (for Rust-owned buffers) and the buffer lock, and keeps b
+// reachable across fn. This prevents a concurrent Handle.Close or Buffer.Free
+// from unmapping the backing memory while fn executes.
+//
+// Returns [ErrNilBuffer] on a nil receiver, an error matching [ErrBadArg] if fn
+// is nil, [ErrClosed] if the parent handle is closed, an error if the buffer
+// has been freed, or [ErrBufferSealed] if the buffer has been sealed.
+//
+// Do not retain the slice passed to fn after fn returns, and do not call
+// Buffer.Free, Buffer.View, or Handle.Close from inside fn.
+func (b *Buffer) View(fn func([]byte) error) error {
+	if b == nil {
+		return ErrNilBuffer
+	}
+	if b.state == nil {
+		return errors.New("gusset: buffer is not initialized")
+	}
+	if fn == nil {
+		return &Error{Code: ErrBadArg.Code, Msg: "buffer view callback is nil"}
+	}
+	defer runtime.KeepAlive(b)
+
+	if b.id != 0 {
+		if !b.state.enterCgo() {
+			return ErrClosed
+		}
+		defer b.state.cgoMu.RUnlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.closed.Load() {
+		return ErrClosed
+	}
+	if b.freed.Load() {
+		return errors.New("gusset: buffer is freed")
+	}
+	if b.sealed.Load() {
+		return ErrBufferSealed
+	}
+	return fn(b.data)
 }
 
 // Read invokes fn with a read-only view of the buffer's bytes while holding

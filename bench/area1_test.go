@@ -1,4 +1,4 @@
-//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write; kept for backward-compatibility tests.
+//lint:file-ignore SA1019 Buffer.Bytes is deprecated in favor of Read/Write/View; kept for backward-compatibility tests.
 package bench_test
 
 import (
@@ -10,8 +10,8 @@ import (
 )
 
 // BenchmarkArea1 compares the pre-existing GoSree manual split + bufferMem
-// roundTrip wrapper against auto-spilling Handle.Call, inline Handle.Call at
-// 4096 bytes, and reused-buffer CallBuffer at 64 KiB.
+// roundTrip wrapper against auto-spilling Handle.Call, Handle.CallBytes,
+// inline Handle.Call at 4096 bytes, and reused-buffer CallBuffer at 64 KiB.
 func BenchmarkArea1(b *testing.B) {
 	b.Run("Inline4096B", func(b *testing.B) {
 		h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
@@ -110,6 +110,33 @@ func BenchmarkArea1(b *testing.B) {
 				res, err := h.Call(ctx, req)
 				if err != nil {
 					b.Fatalf("Call failed: %v", err)
+				}
+				if len(res) != len(req) {
+					b.Fatalf("got %d bytes, want %d", len(res), len(req))
+				}
+			}
+		})
+
+		b.Run("CallBytes/"+tc.name, func(b *testing.B) {
+			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer h.Close()
+
+			ctx := context.Background()
+			req := make([]byte, tc.size)
+			for i := range req {
+				req[i] = byte(i)
+			}
+			req[0] = 0
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res, err := h.CallBytes(ctx, req)
+				if err != nil {
+					b.Fatalf("CallBytes failed: %v", err)
 				}
 				if len(res) != len(req) {
 					b.Fatalf("got %d bytes, want %d", len(res), len(req))
